@@ -359,6 +359,45 @@ class G0CoverageRunner(Runner):
                                                                  policy=self.policy)}, None
 
 
+class G0ModelTreeRunner(Runner):
+    """G0 agent 訊號案例（#380）：把 input.files 寫成受驗樹，以 scripts/g0_threat_model.py 的 tree_agent_signals 掃描，
+    再以 model_tree_findings 與 input.threat_model 比對（G0 閘門用同一組函式；LLM SDK 名單取自本 repo）。"""
+    name = "g0-model-tree"
+
+    def __init__(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("g0_threat_model", ROOT / "scripts/g0_threat_model.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.policy, self.problem = self.mod.load_policy(ROOT)
+        self.sdk, sdk_problem = self.mod.load_sdk_list()
+        self.problem = self.problem or sdk_problem   # 政策或名單讀不到 → 案例記 incomplete
+
+    def handles(self, case):
+        if case.get("gate") != "G0" or case["expected"].get("rule_id") != self.mod.MISMATCH_RULE:
+            return "非 G0 agent 訊號案例"
+        if not isinstance(case["input"].get("threat_model"), dict) or not isinstance(case["input"].get("files"), dict):
+            return "案例沒有 input.threat_model 或 input.files"
+        return None
+
+    def run(self, case):
+        if self.problem:
+            return None, self.problem
+        inp = case["input"]
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for rel, body in inp["files"].items():
+                safe = pathlib.PurePosixPath(rel)
+                if safe.is_absolute() or ".." in safe.parts:
+                    return None, f"input.files 的路徑不安全：{rel}"
+                (root / safe).parent.mkdir(parents=True, exist_ok=True)
+                (root / safe).write_text(body, encoding="utf-8")
+            signals, unread = self.mod.tree_agent_signals(root, self.sdk)
+        if unread:
+            return None, f"受驗樹有檔案讀不到：{unread}"
+        return {f["rule_id"] for f in self.mod.model_tree_findings(inp["threat_model"], signals, self.policy)}, None
+
+
 class RulesFileRunner(Runner):
     """G1 規則檔案例：把 snippet 寫成 agent 規則檔，經 scripts/g1_screen.py 的 screen 實測（預設查即時套件登錄庫）。"""
     name = "slopcheck-rules-file"
@@ -1348,7 +1387,7 @@ def main(argv=None) -> int:
         want = a.split == "held_out"
         cases = [c for c in cases if bool(c.get("held_out")) == want]
     targets = None if a.no_target else {name: Vulnapp(mode) for name, mode in TARGET_MODES.items()}
-    runners: list[Runner] = [SemgrepRunner(), SlopcheckRunner(network=not a.no_network), RulesFileRunner(network=not a.no_network), KevRunner(network=not a.no_network), G1FixtureRunner(), G0TrifectaRunner(), G0CoverageRunner(), G4StaticRunner(),
+    runners: list[Runner] = [SemgrepRunner(), SlopcheckRunner(network=not a.no_network), RulesFileRunner(network=not a.no_network), KevRunner(network=not a.no_network), G1FixtureRunner(), G0TrifectaRunner(), G0CoverageRunner(), G0ModelTreeRunner(), G4StaticRunner(),
                              GitleaksRunner(), CheckovRunner(), EnvCheckRunner(), VulnappRunner(targets), ZapRunner(), IntegrationRunner()]
     try:
         rows = evaluate(cases, runners)
@@ -1522,6 +1561,7 @@ def selftest() -> list[str]:
         for runner, case_dir in (
             (G0TrifectaRunner(), "evals/cases/g0"),
             (G0CoverageRunner(), "evals/cases/g0"),
+            (G0ModelTreeRunner(), "evals/cases/g0"),
             (G1FixtureRunner(policy_root=_pr), "evals/cases/g1"),
         ):
             ran = 0

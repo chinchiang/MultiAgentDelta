@@ -153,6 +153,10 @@ _避免_：base、main（main 是分支名，不是信任概念）
 被檢查的專案內容，在 CI 中是 PR head；只當資料讀取。
 _避免_：目標、target（target 專指 G5／G6 的受測服務）
 
+**agent 訊號（agent signal）**：
+受驗樹中顯示系統含有 agent 或 LLM 的證據：註冊給 agent 的工具、LLM SDK 相依套件、MCP 程式碼或設定。它跟威脅模型的自述相對：模型說沒有 agent，受驗樹卻有訊號，就是自述漏列了。
+_避免_：與 `contains_llm` 混用（那是 `vibesec.yaml` 的自述欄位）；把開發用的 agent 設定（例如 Claude Code、Cursor 的設定）當成訊號，因為它們描述的是誰在寫這份程式，不是系統裡有沒有 agent
+
 **政策例外（exception）**：
 阻擋政策中經人類核准、附到期日的一筆豁免：指定規則在指定路徑上的發現由 blocking 降為 advisory，發現本身保留；只對本 repo 的受驗樹生效。
 _避免_：allowlist（專指 G1 的套件允許清單）、抑制註解、suppression（受驗方自己寫的抑制註解不採信）
@@ -331,6 +335,10 @@ _Avoid_: base, main (main is a branch name, not a trust concept)
 **Project tree**:
 The content being checked, the PR head in CI; it is read only as data.
 _Avoid_: target (target means the service under test in G5/G6)
+
+**Agent signal**:
+Evidence in the project tree that the system contains an agent or an LLM: tools registered for an agent, LLM SDK dependencies, MCP code or configuration. It stands against the threat model's self-description: if the model says there is no agent but the project tree has signals, the self-description left something out.
+_Avoid_: mixing it up with `contains_llm` (a self-described field in `vibesec.yaml`); treating developer agent settings (for example Claude Code or Cursor settings) as signals, because they describe who writes the code, not whether the system has an agent
 
 **Exception**:
 A human-approved, expiring waiver in the blocking policy: findings of a given rule on a given path are lowered from blocking to advisory and the findings themselves are kept; it applies only to this repo's project tree.

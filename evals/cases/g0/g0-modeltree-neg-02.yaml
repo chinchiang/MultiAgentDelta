@@ -1,0 +1,26 @@
+id: g0-modeltree-neg-02
+gate: G0
+domain: ai_agent_security
+title: 只有開發用的 agent 設定（Claude Code、Cursor），不算系統裡的 agent
+input:
+  kind: tree
+  files:
+    .claude/settings.json: |
+      {"permissions": {"ask": ["Bash(git push:*)"]}, "mcpServers": {"docs": {"command": "docs-mcp"}}}
+    .mcp.json: |
+      {"mcpServers": {"github": {"command": "gh-mcp"}}}
+    AGENTS.md: |
+      用 `@tool` 註冊新工具前先讀 docs/。
+    app/main.py: |
+      print("hello")
+  threat_model:
+    agents: []
+    components:
+      - {id: api, name: API, kind: api, zone: internal}
+expected:
+  should_flag: false
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.model-tree-mismatch
+  policy_tier: blocking
+held_out: true
+notes: 開發用的 agent 設定描述的是「誰在寫這份程式」，不是「這個系統裡有沒有 agent」，不算訊號（#328 grilling Q1）。

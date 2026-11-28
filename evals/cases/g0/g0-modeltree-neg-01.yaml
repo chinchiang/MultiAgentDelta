@@ -1,0 +1,26 @@
+id: g0-modeltree-neg-01
+gate: G0
+domain: ai_agent_security
+title: 受驗樹有 agent 工具，威脅模型也宣告了 agent
+input:
+  kind: tree
+  files:
+    app/agent.py: |
+      from langchain_core.tools import tool
+
+      @tool
+      def search_orders(customer_id: str) -> str:
+          return db.query(customer_id)
+  threat_model:
+    agents:
+      - {id: support-agent, accesses_private_data: true, exposed_to_untrusted_content: false, can_communicate_externally: false}
+    components:
+      - {id: api, name: API, kind: api, zone: internal}
+      - {id: support-agent, name: Support agent, kind: agent, zone: internal}
+expected:
+  should_flag: false
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.model-tree-mismatch
+  policy_tier: blocking
+held_out: false
+notes: 自述與受驗樹一致：有訊號，模型也宣告了 agent，不回報（只比對有無，不逐一比對工具名稱）。
