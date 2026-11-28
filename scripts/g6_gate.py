@@ -731,6 +731,8 @@ def selftest() -> list[str]:
                 globals()["CWE_MAP"] = bad
                 try:
                     g = run(cost_ok, base=ev + ["--redteam", str(dp / "red4.json")] + gk)
+                except Exception as e:   # 紅燈要是 FAIL、不是崩潰（例如沒有檢查結構就把 rules 當成物件用）
+                    g = {"status": f"例外 {type(e).__name__}", "status_reason": str(e)}
                 finally:
                     globals()["CWE_MAP"] = cmap
                 if g["status"] != "incomplete" or "cwe-map" not in (g["status_reason"] or ""):
