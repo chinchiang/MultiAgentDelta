@@ -56,13 +56,23 @@ def now() -> str:
     return gate_result.now()
 
 
-def load_catalog() -> tuple[dict, dict]:
+CWE_MAP = ROOT / "config/catalogs/cwe-map.yaml"
+
+
+def load_catalog(path: pathlib.Path | None = None) -> tuple[dict, dict, str | None]:
+    """cwe-map → (rules, external_prefixes, None)；讀不到、無法解析或格式不符 → ({}, {}, 原因)。
+    以前讀不到就回傳空的 dict：所有發現都變成「不在 cwe-map」的 advisory、閘門照常判定（#405；AGENTS.md 規則 2）。"""
+    path = CWE_MAP if path is None else path
     try:
         import yaml
-        d = yaml.safe_load((ROOT / "config/catalogs/cwe-map.yaml").read_text(encoding="utf-8")) or {}
-        return d.get("rules", {}), d.get("external_prefixes", {})
-    except Exception:
-        return {}, {}
+        d = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, {}, "cwe-map（config/catalogs/cwe-map.yaml）不存在，無法對應規則與 tier"
+    except Exception as e:
+        return {}, {}, f"cwe-map 無法讀取或解析（{type(e).__name__}），無法對應規則與 tier"
+    if not isinstance(d, dict) or not isinstance(d.get("rules"), dict) or not isinstance(d.get("external_prefixes") or {}, dict):
+        return {}, {}, "cwe-map 格式不符（rules／external_prefixes 必須是物件），無法對應規則與 tier"
+    return d["rules"], d.get("external_prefixes") or {}, None
 
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -77,6 +87,9 @@ class Collector:
     def __init__(self, catalog: dict, prefixes: dict | None = None, policy=None):
         """policy：本 repo 的 Policy（進入點建立一次）；None ＝ 政策讀不到，不得呼叫 finding()。"""
         self.cat = catalog
+        # promptfoo redteam plugin → vibesec 規則：取自 cwe-map 的 implemented_by（#405，比照 g5_zap 的 zap:<id>）
+        self.redteam_impl = {str(ref).split(":", 1)[1]: rid for rid, meta in catalog.items()
+                             for ref in (meta or {}).get("implemented_by") or [] if str(ref).startswith("promptfoo:")}
         self.policy = policy
         self.prefixes = prefixes or {}
         self.results: list[dict] = []
@@ -85,6 +98,12 @@ class Collector:
         self.tools: list[dict] = []
         self.reasons: list[str] = []
         self.tested: set[str] = set()         # 有 pass／fail 實測結果的 check（對照 vibesec.yaml 宣告的 checks）
+
+    def redteam_rule(self, plugin: str) -> str:
+        """redteam plugin → 規則 ID：cwe-map 有對應就取 vibesec 規則（子 plugin 如 pii:direct 以前綴 pii 再查一次）；
+        查不到 → promptfoo:<plugin>（外部規則，advisory，待人工裁定）。"""
+        rid = self.redteam_impl.get(plugin) or self.redteam_impl.get(plugin.split(":", 1)[0])
+        return rid or f"promptfoo:{plugin}"
 
     def tier(self, rule_id: str) -> str:
         # tier 只來自 blocking-policy（vibesec_policy.Policy）；cwe-map 的 policy_tier 只是預設建議
@@ -216,7 +235,7 @@ def ingest_promptfoo_redteam(c: Collector, path: str | None, skipped: str | None
             errored += 1
             continue
         failed += 1
-        c.finding(f"promptfoo:{plugin}", f"promptfoo redteam：plugin {plugin} 未通過 — {(r.get('error') or '')[:200]}",
+        c.finding(c.redteam_rule(str(plugin)), f"promptfoo redteam：plugin {plugin} 未通過 — {(r.get('error') or '')[:200]}",
                   "promptfoo-redteam")
     if failed:
         c.cover("promptfoo-redteam", "LLM01:2025", "fail")
@@ -673,6 +692,49 @@ def selftest() -> list[str]:
             g = run(cost_ok, ["--redteam-exit-code", code], base=ev + red2 + gk)
             if g["status"] != want:
                 fails.append(f"redteam 退出碼 {code}（全部通過）→ {want}；實際 {g['status']}（{g['status_reason']}）")
+        # redteam 失敗依 cwe-map 的 implemented_by 反查 vibesec 規則（#405，比照 g5_zap）：tier 依政策；子 plugin 以前綴反查；
+        # 查不到才記 promptfoo:<plugin>。cwe-map 讀不到 → incomplete，不得退回全部 advisory
+        from vibesec_policy import Policy as _Policy
+        _pol = _Policy(ROOT)
+        (dp / "red4.json").write_text(json.dumps({"results": {"results": [
+            prow("hijacking", False), prow("excessive-agency", False), prow("prompt-extraction", False),
+            prow("bola", False), prow("ssrf", False)]}}), encoding="utf-8")
+        g = run(cost_ok, ["--sarif", str(dp / "g6.sarif")], base=ev + ["--redteam", str(dp / "red4.json")] + gk)
+        sar = json.loads((dp / "g6.sarif").read_text(encoding="utf-8")) if (dp / "g6.sarif").is_file() else {"runs": [{"results": []}]}
+        got = sorted((r["ruleId"], r["properties"]["policy_tier"]) for r in sar["runs"][0]["results"]
+                     if r["properties"].get("source") == "promptfoo-redteam")
+        want = sorted((rid, _pol.tier(rid) if not rid.startswith("promptfoo:") else "advisory") for rid in (
+            "vibesec.g6.direct-prompt-injection", "vibesec.g6.excessive-agency", "vibesec.g6.system-prompt-extraction",
+            "vibesec.g6.excessive-agency", "promptfoo:ssrf"))
+        if got != want:
+            fails.append(f"redteam 失敗依 cwe-map implemented_by 反查 vibesec 規則（tier 依政策），查不到記 promptfoo:<plugin>：應得 {want}，實際 {got}")
+        msgs = [r["message"]["text"] for r in sar["runs"][0]["results"] if r["properties"].get("source") == "promptfoo-redteam"]
+        if not any("plugin bola" in m for m in msgs) or not any("plugin hijacking" in m for m in msgs):
+            fails.append(f"反查後訊息仍要保留 plugin 名稱，方便追查（實際 {msgs}）")
+        if g["findings_count"]["blocking"] != sum(1 for _, t in got if t == "blocking"):
+            fails.append(f"反查後的 blocking 要計入閘門（實際 {g['findings_count']}，SARIF {got}）")
+        (dp / "red5.json").write_text(json.dumps({"results": {"results": [prow("excessive-agency:sub", False)]}}), encoding="utf-8")
+        g = run(cost_ok, ["--sarif", str(dp / "g6b.sarif")], base=ev + ["--redteam", str(dp / "red5.json")] + gk)
+        sar = json.loads((dp / "g6b.sarif").read_text(encoding="utf-8")) if (dp / "g6b.sarif").is_file() else {"runs": [{"results": []}]}
+        if [r["ruleId"] for r in sar["runs"][0]["results"] if r["properties"].get("source") == "promptfoo-redteam"] != ["vibesec.g6.excessive-agency"]:
+            fails.append("子 plugin（excessive-agency:sub）以前綴反查到 vibesec.g6.excessive-agency")
+        cmap = globals().get("CWE_MAP")
+        if cmap is None:
+            fails.append("cwe-map 的路徑要是模組層的 CWE_MAP（讀不到時的測試需要注入）")
+        else:
+            for label, text in (("缺席", None), ("不是 YAML 物件", "- a\n"), ("rules 不是物件", "rules: []\n")):
+                bad = dp / "bad-cwe-map.yaml"
+                if text is None:
+                    bad.unlink(missing_ok=True)
+                else:
+                    bad.write_text(text, encoding="utf-8")
+                globals()["CWE_MAP"] = bad
+                try:
+                    g = run(cost_ok, base=ev + ["--redteam", str(dp / "red4.json")] + gk)
+                finally:
+                    globals()["CWE_MAP"] = cmap
+                if g["status"] != "incomplete" or "cwe-map" not in (g["status_reason"] or ""):
+                    fails.append(f"cwe-map {label} → incomplete，不得退回全部 advisory；實際 {g['status']}（{g['status_reason']}）")
         g = run({"state": "pass"}, ["--target-denied", "example.com 不在允許清單"])
         if g["status"] != "incomplete" or "授權" not in (g["status_reason"] or "") or g["tools"]:
             fails.append(f"--target-denied → incomplete 且不讀任何結果；實際 {g['status']} tools={g['tools']}")
@@ -724,7 +786,7 @@ def selftest() -> list[str]:
     # tool 列只有 G6 自己的一列 error、舊 SARIF 刪掉（以前寫空檔）
     declared = declared_checks() or []
     ids = [(c["control_id"], c["state"], (c["reason"] or "").startswith(POLICY_UNREADABLE)) for c in g["coverage"]]
-    want = [(Collector(*load_catalog()).control(check_rule(ck), "LLM01:2025"), "untested", True) for ck in declared]
+    want = [(Collector(*load_catalog()[:2]).control(check_rule(ck), "LLM01:2025"), "untested", True) for ck in declared]
     if rc != 0 or g["status"] != "incomplete" or POLICY_UNREADABLE + "（" not in (g["status_reason"] or "") \
             or g["findings_count"] != {"blocking": 0, "advisory": 0} or not declared or ids != want \
             or g["tools"] != [gate_result.tool(TOOL_NAME, "error", version=TOOL_VERSION)] or stale \
@@ -769,7 +831,10 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     a = ap.parse_args(argv)
     started = now()
     policy, problem = load_policy(policy_root)   # 只建立一次；讀不到 → 不讀任何結果、閘門 incomplete
-    c = Collector(*load_catalog(), policy=policy)
+    catalog, prefixes, catalog_problem = load_catalog(CWE_MAP)
+    c = Collector(catalog, prefixes, policy=policy)
+    if catalog_problem:   # 規則與 tier 對不起來：照常讀結果，但閘門 incomplete（AGENTS.md 規則 2）
+        c.reasons.append(catalog_problem)
     if problem:
         # 政策讀不到（#184 決定 2）：vibesec.yaml 宣告的 check 全部 untested（原因＝problem，control_id 取自 catalog）、
         # tool 列只有 G6 自己的一列 error；宣告讀不到時與 require_checks 相同，記一列 declared_checks

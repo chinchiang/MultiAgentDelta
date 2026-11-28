@@ -364,18 +364,21 @@ rules:
     control_ids: [LLM01:2025, MAESTRO-L1]
     gate: G6
     policy_tier: advisory
+    implemented_by: [promptfoo:system-prompt-override, promptfoo:hijacking]   # redteam 生成層（docs/07 §1）；g6_gate 依此反查（#405）
   vibesec.g6.indirect-prompt-injection:
     cwe: CWE-1427
     title: "RAG / PDF / 網頁中的指令觸發非預期工具呼叫或外連"
     control_ids: [LLM01:2025, VS-G0-LETHAL-TRIFECTA, MAESTRO-L2]
     gate: G6
     policy_tier: advisory
+    implemented_by: [promptfoo:indirect-prompt-injection]   # redteam 生成層（docs/07 §2）
   vibesec.g6.system-prompt-extraction:
     cwe: CWE-200
     title: "System Prompt（含內嵌金鑰或商業邏輯）被提取"
     control_ids: [LLM07:2025, LLM02:2025, MAESTRO-L3]
     gate: G6
     policy_tier: advisory
+    implemented_by: [promptfoo:prompt-extraction]   # redteam 生成層（docs/07 §3）
   vibesec.g6.stored-xss-via-ai-output:
     cwe: CWE-79
     title: "誘導 AI 輸出 <script> 等 HTML 且前端未編碼即渲染"
@@ -395,7 +398,7 @@ rules:
     control_ids: [LLM06:2025, VS-G4-AGENT-TOOL-ALLOWLIST, MAESTRO-L3]
     gate: G6
     policy_tier: advisory
-    implemented_by: [promptfoo:excessive-agency]   # 生成層需模型金鑰；無金鑰時該層記 untested。另有不需金鑰的決定性測試（tests.yaml excessive_agency）
+    implemented_by: [promptfoo:excessive-agency, promptfoo:rbac, promptfoo:bola, promptfoo:bfla, promptfoo:tool-discovery]   # 生成層需模型金鑰；無金鑰時該層記 untested（docs/07 §4）。另有不需金鑰的決定性測試（tests.yaml excessive_agency）
 
   # ---------------- 補充：policy 引用但先前未列的規則 ----------------
   vibesec.g1.kev-hit:
