@@ -25,7 +25,8 @@ npm:
   - ollama
   - groq-sdk
   - "@huggingface/inference"
-  - "@modelcontextprotocol/*"   # MCP SDK
+  # MCP 的 npm SDK 不列：package.json 裡它的套件名本身就會命中 MCP 訊號（agent_signals.MCP_CTX）。
+  # 本檔也不能寫出那個帶引號的套件前綴，否則 G4 的 MCP 檢查會把本檔當成 MCP 設定。
 
 pypi:
   - openai

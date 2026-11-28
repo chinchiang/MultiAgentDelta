@@ -395,6 +395,10 @@ def _selftest_agent_signals() -> list[str]:
         return [f"agent 訊號：config/g0/llm-sdk-packages.yaml 應可載入（得到 {problem}）"]
     if not str(sdk.get("updated") or "").strip():
         fails.append("llm-sdk-packages.yaml 應有 updated 欄")
+    # G4 會掃本 repo：名單與本檔的原文不得被當成 MCP 設定（帶引號的 MCP 套件前綴、mcpServers 鍵）
+    for own in (SDK_LIST, pathlib.Path(__file__)):
+        if MCP_CTX.search(own.read_text(encoding="utf-8")):
+            fails.append(f"{own.name} 的原文不得命中 MCP_CTX（G4 會把它當成 MCP 設定）")
     # 名單比對：精確名稱、@scope/* 與 name* 前綴；PyPI 名稱正規化（PEP 503）
     for eco, name, want in [("npm", "openai", True), ("npm", "@ai-sdk/openai", True), ("npm", "@anthropic-ai/sdk", True),
                             ("npm", "ai", True), ("npm", "aiohttp", False), ("npm", "left-pad", False),
