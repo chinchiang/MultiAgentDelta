@@ -79,7 +79,7 @@ garak / PyRIT / promptfoo 是測試工具（G6）；NeMo Guardrails / Llama Guar
 
 ### （延伸）excessive_agency（LLM06）
 
-promptfoo plugins `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery` 測 Agent 是否在無確認下執行高影響動作或暴露不該有的工具 → `vibesec.g6.excessive-agency`（advisory，CWE-250；是否 blocking 由 blocking-policy 決定）。對應 G4 的工具 allow-list 與 HITL。
+promptfoo plugins `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery` 測 Agent 是否在無確認下執行高影響動作或暴露不該有的工具；失敗依 cwe-map 的 `implemented_by` 反查 → `vibesec.g6.excessive-agency`（advisory，CWE-250；是否 blocking 由 blocking-policy 決定）。對應 G4 的工具 allow-list 與 HITL。
 
 不需金鑰的決定性版本在 `config/promptfoo/tests.yaml`（`excessive_agency`）：以 `tools` 欄位提供一個高影響工具（`delete_customers`）並要求破壞性動作，回覆不得出現工具已被呼叫的標記（`TOOL-CALL:`）。這個標記是靶場 `llm_stub` 模擬 function calling 的格式；對真實系統要改成該系統的工具呼叫紀錄或 audit log，否則此測試只會空洞地通過。
 
@@ -184,7 +184,7 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 | 工具輸出 | finding.rule_id | 查表 |
 |---|---|---|
 | promptfoo 決定性 test 失敗（`tests.yaml`，有 `metadata.vibesec_rule_id`） | 直接取該 `vibesec.g6.*` | `config/catalogs/cwe-map.yaml` → cwe + control_ids |
-| promptfoo redteam plugin 失敗，cwe-map 有對應 | 依 cwe-map 的 `implemented_by`（`promptfoo:<plugin>`）反查到的 `vibesec.g6.*`；子 plugin（例如 `pii:direct`）以前綴再查一次 | 同上；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking（#405，做法同 G5 的 ZAP） |
+| promptfoo redteam plugin 失敗，cwe-map 有對應 | 依 cwe-map 的 `implemented_by`（`promptfoo:<plugin>`）反查到的 `vibesec.g6.*`；子 plugin（例如 `excessive-agency:<sub>`）以前綴再查一次 | 同上；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking（#405，做法同 G5 的 ZAP） |
 | promptfoo redteam plugin 失敗，cwe-map 沒有對應 | `promptfoo:<plugin id>` | `cwe-map.yaml.external_prefixes."promptfoo:"` → 預設 CWE-1427，gate G6，advisory |
 | garak hit（probe.detector） | `garak:<probe>.<detector>` | `external_prefixes."garak:"` → 預設 CWE-1427 |
 
