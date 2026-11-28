@@ -33,6 +33,8 @@ from g0_trifecta import policy_notes, trifecta_findings  # noqa: E402
 from vibesec_policy import load_policy  # noqa: E402  tier 的唯一來源
 from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#181）
+from agent_signals import MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
+from g1_manifests import classify, parse_manifest  # noqa: E402  G1 的清單判定與解析（只認 npm／PyPI）
 
 CONTROLS = ["VS-G0-LETHAL-TRIFECTA", "VS-G0-RISK-TIER"]
 
@@ -61,6 +63,114 @@ def _model_contains_llm(tm: dict) -> bool:
 
 
 COVERAGE_RULES = ("vibesec.g0.threat-gate-disabled", "vibesec.g0.maestro-missing", "vibesec.g0.threats-empty-public")
+
+# ---------------------------------------------------------------- agent 訊號（#380）
+# 受驗樹中顯示系統含有 agent 或 LLM 的證據（GLOSSARY「agent 訊號」），與威脅模型的自述比對。三類：
+#   tool：agent 工具註冊（agent_signals 的 TOOL_CTX＋tool_names；範圍同 g4_static 的 allow-list lint：.py／.ts／.js）
+#   sdk ：相依清單裡的 LLM SDK（config/g0/llm-sdk-packages.yaml；清單經 g1_manifests 解析，只認 npm／PyPI）
+#   mcp ：MCP 程式碼或設定（agent_signals 的 MCP_CTX；範圍同 g4_mcp：MCP_EXTS、略過 MCP_SKIP）
+# 開發用的 agent 設定（Claude Code、Cursor、VS Code 的設定與 .mcp.json；AGENTS.md 等 markdown 本來就不掃）描述的是
+# 「誰在寫這份程式」，不是「這個系統裡有沒有 agent」，不算訊號。
+MISMATCH_RULE = "vibesec.g0.model-tree-mismatch"
+SDK_LIST = ROOT / "config/g0/llm-sdk-packages.yaml"   # 一律從工具樹讀（受驗樹不能改自己的名單）
+MODEL_AGENT_KINDS = ("llm", "agent", "mcp_server", "tool")   # 模型宣告了這些元件 → 視為已自述含 agent／LLM
+# tool 也算：它是使用者處理誤報（例如測試 fixture 的 @tool）的確認方式（#380 brief 第 5 點）；但只有宣告 agents，三要素才會評估
+TOOL_EXTS = (".py", ".ts", ".js")
+SIGNAL_SKIP = (".git/", "_trusted/")                   # 同 g4_static 的 _skip；node_modules/ 任一層都略過
+DEV_AGENT_CONFIG = (".claude/", ".cursor/", ".vscode/")
+DEV_AGENT_FILES = (".mcp.json",)
+SIGNAL_LABELS = {"tool": "agent 工具註冊", "sdk": "LLM SDK 相依套件", "mcp": "MCP 程式碼或設定"}
+
+
+def load_sdk_list(path: pathlib.Path | None = None) -> tuple[dict | None, str | None]:
+    """LLM SDK 名單 → (名單, None)；缺席、無法解析或格式不符 → (None, 原因)。不退回內建清單（AGENTS.md 規則 2）。"""
+    path = SDK_LIST if path is None else path
+    shown = "config/g0/llm-sdk-packages.yaml" if path == SDK_LIST else str(path)
+    try:
+        data = sarif_gate._yaml(path)
+    except FileNotFoundError:
+        return None, f"LLM SDK 名單 {shown} 不存在"
+    except Exception as e:
+        return None, f"LLM SDK 名單 {shown} 無法解析（{type(e).__name__}）"
+    if not isinstance(data, dict):
+        return None, f"LLM SDK 名單 {shown} 不是 YAML 物件"
+    if not str(data.get("updated") or "").strip():
+        return None, f"LLM SDK 名單 {shown} 缺 updated 欄"
+    for eco in ("npm", "pypi"):
+        items = data.get(eco)
+        if not isinstance(items, list) or not items or not all(isinstance(x, str) and x.strip() for x in items):
+            return None, f"LLM SDK 名單 {shown} 的 {eco} 必須是非空的字串清單"
+    return data, None
+
+
+def _norm_pkg(eco: str, name: str) -> str:
+    """npm 轉小寫；PyPI 依 PEP 503 正規化（小寫，連續的 - _ . 換成 -）。"""
+    import re
+    return re.sub(r"[-_.]+", "-", name).lower() if eco == "pypi" else name.lower()
+
+
+def sdk_matches(sdk: dict, eco: str, name: str) -> bool:
+    """套件是否在 LLM SDK 名單：精確名稱，或以 * 結尾的前綴（@scope/*、name*）。"""
+    n = _norm_pkg(eco, name)
+    for pat in sdk.get(eco) or []:
+        p = _norm_pkg(eco, pat.strip())
+        if (n.startswith(p[:-1]) if p.endswith("*") else n == p):
+            return True
+    return False
+
+
+def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[str]], list[str]]:
+    """掃 root（受驗樹的追蹤檔副本）→ ({tool|sdk|mcp: [位置說明…]}, [讀不到的檔案…])。
+    讀檔失敗不得當成「沒有訊號」：回報給呼叫端記 incomplete（AGENTS.md 規則 2；不沿用 g4_mcp 讀不到就略過的寫法，#384）。"""
+    signals: dict[str, list[str]] = {k: [] for k in SIGNAL_LABELS}
+    problems: list[str] = []
+    for f in sorted(root.rglob("*")):
+        rel = f.relative_to(root).as_posix()
+        if f.is_symlink() or not f.is_file() or rel.startswith(SIGNAL_SKIP) or "/node_modules/" in f"/{rel}":
+            continue
+        if rel.startswith(DEV_AGENT_CONFIG) or rel in DEV_AGENT_FILES:
+            continue
+        want_tool = rel.endswith(TOOL_EXTS)
+        want_mcp = rel.endswith(MCP_EXTS) and not rel.startswith(MCP_SKIP)
+        want_sdk = classify(rel).kind == "parsed"
+        if not (want_tool or want_mcp or want_sdk):
+            continue
+        try:
+            body = f.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            problems.append(f"{rel}（{type(e).__name__}）")
+            continue
+        if want_tool and TOOL_CTX.search(body):
+            names = tool_names(body)
+            if names:
+                signals["tool"].append(f"{rel}:{names[0][1]} {names[0][0]}")
+        if want_mcp:
+            m = MCP_CTX.search(body)
+            if m:
+                signals["mcp"].append(f"{rel}:{body.count(chr(10), 0, m.start()) + 1}")
+        if want_sdk:
+            try:
+                entries = parse_manifest([f], root=root).entries
+            except (OSError, ValueError) as e:
+                problems.append(f"{rel}（{type(e).__name__}）")
+                continue
+            signals["sdk"] += [f"{rel} {d.eco}:{d.name}" for d in entries if sdk_matches(sdk, d.eco, d.name)]
+    return signals, problems
+
+
+def _model_declares_agents(tm: dict) -> bool:
+    return bool(tm.get("agents")) or any((c or {}).get("kind") in MODEL_AGENT_KINDS for c in tm.get("components") or [])
+
+
+def model_tree_findings(tm: dict, signals: dict, policy: "Policy") -> list[dict]:
+    """受驗樹有 agent 訊號，模型卻沒有任何 agent，也沒有 llm／agent／mcp_server／tool 元件 → 一筆 model-tree-mismatch。
+    只比對有無（不逐一比對工具名稱）；誤報由使用者在模型宣告對應的元件確認（docs/01）。tier 取自本 repo 的政策。"""
+    if not any(signals.values()) or _model_declares_agents(tm):
+        return []
+    parts = [f"{SIGNAL_LABELS[k]}：{'、'.join(v[:3])}{f' 等 {len(v)} 處' if len(v) > 3 else ''}" for k, v in signals.items() if v]
+    return [{"rule_id": MISMATCH_RULE, "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": policy.tier(MISMATCH_RULE),
+             "reason": "受驗樹有 agent 訊號，但威脅模型沒有宣告任何 agent，也沒有 llm／agent／mcp_server／tool 元件（"
+                       + "；".join(parts) + "）：致命三要素與風險分級都沒有評估到這些 agent，請在模型的 agents／components 宣告"}]
 
 
 def coverage_findings(tm: dict, vb: dict, contains_llm: bool, external: bool = False, *, policy: "Policy") -> list[dict]:
@@ -209,6 +319,15 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
         # 政策例外綁定受驗樹本身（target），不綁暫存副本 copy：副本一定是外部專案，本 repo 的例外會全部失效
         project = policy.for_project(target)
         findings = trifecta_findings(tm, copy, tm_rel, project=project)
+        # agent 訊號（#380）：受驗樹（副本）與模型自述比對；名單或檔案讀不到 → 交叉核對未完成（incomplete），其餘照常判定
+        sdk, sdk_problem = load_sdk_list(SDK_LIST)
+        if sdk_problem:
+            signals, signal_problems = {k: [] for k in SIGNAL_LABELS}, [f"agent 訊號未核對：{sdk_problem}"]
+        else:
+            signals, unread = tree_agent_signals(copy, sdk)
+            signal_problems = [f"agent 訊號未完整核對：受驗樹有檔案讀不到（{'、'.join(unread[:5])}"
+                               + (f" 等 {len(unread)} 個" if len(unread) > 5 else "") + "）"] if unread else []
+        mismatch = model_tree_findings(tm, signals, policy)
     open_agents = [f for f in findings if f["policy_tier"] == "blocking"]
     for f in findings:
         if f.get("exception"):   # 已接受風險：照實寫進 status_reason，不讓它看起來像「已切斷」
@@ -218,21 +337,30 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
     if open_agents:
         cov["VS-G0-LETHAL-TRIFECTA"]["state"] = "fail"
         reasons.append("致命三要素未切斷：" + "、".join(str(f["agent"]) for f in open_agents))
+    elif mismatch:
+        # 受驗樹有 agent 訊號、模型卻沒有 agent（#380）：不是「不適用」，是三要素沒有評估到這些 agent
+        cov["VS-G0-LETHAL-TRIFECTA"].update(state="fail", reason="受驗樹有 agent 訊號，但模型沒有宣告 agent")
+    elif not tm.get("agents") and signal_problems:
+        # 沒有宣告 agent，但受驗樹沒能完整核對：無法確認「不適用」
+        cov["VS-G0-LETHAL-TRIFECTA"].update(state="untested", reason=signal_problems[0])
     elif not tm.get("agents"):
-        # 沒有任何 agent 可以評估：不是「已確認切斷」（#378）。之後比對受驗樹的 agent 訊號時（#380），
-        # 受驗樹有訊號、模型卻沒有 agent 的情況要在這個分支之前改記 fail
+        # 沒有任何 agent 可以評估：不是「已確認切斷」（#378）
         cov["VS-G0-LETHAL-TRIFECTA"].update(state="not_applicable", reason="威脅模型沒有宣告任何 agent，沒有可評估的致命三要素")
     else:
         cov["VS-G0-LETHAL-TRIFECTA"]["state"] = "pass"
-    contains_llm = bool((vb.get("project") or {}).get("contains_llm")) if not external else _model_contains_llm(tm)
-    extra = coverage_findings(tm, vb, contains_llm, external, policy=policy)
-    findings += extra
+    declared_llm = bool((vb.get("project") or {}).get("contains_llm")) if not external else _model_contains_llm(tm)
+    extra = coverage_findings(tm, vb, declared_llm, external, policy=policy)
+    findings += mismatch + extra
+    reasons += [f"{f['rule_id']}（blocking）：{f['reason']}" for f in mismatch if f["policy_tier"] == "blocking"]
     reasons += [f"{f['rule_id']}（blocking）：{f['reason']}" for f in extra if f["policy_tier"] == "blocking"]
     blocking = [f for f in findings if f["policy_tier"] == "blocking"]
     gate.count(blocking=len(blocking), advisory=len(findings) - len(blocking))
 
     declared = tm["risk_tier"]
-    derived, why = derive_tier(tm, contains_llm)
+    # 分級推導從嚴（#380）：自述不含 LLM，但受驗樹有 agent 訊號 → 視為含 LLM（推不出 L1）
+    derived, why = derive_tier(tm, declared_llm or any(signals.values()))
+    if not declared_llm and any(signals.values()):
+        why += "（受驗樹有 agent 訊號，視為含 LLM）"
     tier_fail = []
     if ORDER[declared] < ORDER[derived]:
         tier_fail.append(f"宣告 {declared} 低於決策樹推導值 {derived}（{why}）")
@@ -246,16 +374,107 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
     findings_ref.write_text(json.dumps(printable({"gate": "G0", "threat_model": shown, "risk_tier": {
         "declared": declared, "derived": derived, "derivation": why, "policy": policy_tier}, "findings": findings}),
         ensure_ascii=False, indent=2), encoding="utf-8")
+    for x in signal_problems:   # 交叉核對未完成 → 閘門 incomplete；其餘檢查的結果照常保留
+        gate.problem(x)
     return done("complete", tier_fail=bool(tier_fail))
 
 
 # ------------------------------------------------------------------ selftest
+def _selftest_agent_signals() -> list[str]:
+    """agent 訊號（#380）：受驗樹掃描、LLM SDK 名單、與威脅模型自述的比對。
+    fixture 的 @tool、mcpServers 在執行時才組出來：G4 會掃本 repo，本檔原文不得讓本 repo 命中自己（同 agent_signals.py）。"""
+    fails: list[str] = []
+    g = globals()
+    scan, findings, load, match = (g.get(n) for n in ("tree_agent_signals", "model_tree_findings", "load_sdk_list", "sdk_matches"))
+    if not all((scan, findings, load, match)):
+        return ["agent 訊號：tree_agent_signals／model_tree_findings／load_sdk_list／sdk_matches 尚未實作"]
+    from vibesec_policy import Policy
+    at, servers = "@" + "tool", "mcp" + "Servers"
+    sdk, problem = load()
+    if problem or not sdk:
+        return [f"agent 訊號：config/g0/llm-sdk-packages.yaml 應可載入（得到 {problem}）"]
+    if not str(sdk.get("updated") or "").strip():
+        fails.append("llm-sdk-packages.yaml 應有 updated 欄")
+    # 名單比對：精確名稱、@scope/* 與 name* 前綴；PyPI 名稱正規化（PEP 503）
+    for eco, name, want in [("npm", "openai", True), ("npm", "@ai-sdk/openai", True), ("npm", "@anthropic-ai/sdk", True),
+                            ("npm", "ai", True), ("npm", "aiohttp", False), ("npm", "left-pad", False),
+                            ("pypi", "anthropic", True), ("pypi", "langchain-core", True), ("pypi", "Llama_Index", True),
+                            ("pypi", "requests", False), ("pypi", "openai-whisper-x", False)]:
+        if bool(match(sdk, eco, name)) != want:
+            fails.append(f"LLM SDK 名單比對 {eco}:{name} 應為 {want}")
+    with tempfile.TemporaryDirectory() as d:
+        bad = pathlib.Path(d, "bad.yaml")
+        for label, text in [("缺席", None), ("npm 不是清單", "updated: '2026-11-28'\nnpm: openai\npypi: []\n"),
+                            ("沒有 updated", "npm: [openai]\npypi: [openai]\n"), ("不是 YAML 物件", "- a\n")]:
+            if text is not None:
+                bad.write_text(text, encoding="utf-8")
+            else:
+                bad.unlink(missing_ok=True)
+            got, prob = load(bad)
+            if got is not None or not prob:
+                fails.append(f"llm-sdk-packages.yaml {label} → 應回報問題、不回傳名單（得到 {got}、{prob}）")
+
+    def tree(files: dict) -> tuple[dict, list]:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for rel, body in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(body, encoding="utf-8")
+            return scan(root, sdk)
+    kinds = lambda sig: {k for k, v in sig.items() if v}
+    for label, files, want in [
+            ("工具註冊（.py）", {"app/agent.py": f"{at}\ndef search_docs(q):\n    pass\n"}, {"tool"}),
+            ("工具註冊（.ts，Vercel AI SDK）", {"web/tools.ts": "const tools = { lookup: tool({ execute }) }\n"}, {"tool"}),
+            ("requirements 的 LLM SDK", {"requirements.txt": "requests==2.32.3\nopenai==1.40.0\n"}, {"sdk"}),
+            ("package.json 的 LLM SDK", {"package.json": '{"dependencies": {"@anthropic-ai/sdk": "^0.30.0"}}\n'}, {"sdk"}),
+            ("MCP 設定", {"config/mcp.json": '{"' + servers + '": {"x": {"command": "srv"}}}\n'}, {"mcp"}),
+            ("一般相依、沒有工具", {"requirements.txt": "requests==2.32.3\n", "app/main.py": "print('hi')\n"}, set()),
+            ("開發用的 agent 設定不算", {".claude/settings.json": '{"' + servers + '": {"x": {}}}\n',
+                                     ".mcp.json": '{"' + servers + '": {"x": {}}}\n', "AGENTS.md": f"{at}\ndef search_docs(): pass\n",
+                                     ".cursor/mcp.json": '{"' + servers + '": {}}\n'}, set()),
+            ("node_modules 與 _trusted 不算", {"node_modules/x/index.js": "const tools = { lookup: tool({ execute }) }\n",
+                                             "_trusted/scripts/a.py": f"{at}\ndef search_docs(): pass\n"}, set())]:
+        sig, probs = tree(files)
+        if kinds(sig) != want or probs:
+            fails.append(f"agent 訊號「{label}」應得 {sorted(want) or '無'}（得到 {sorted(kinds(sig))}，問題 {probs}）")
+    # 讀檔失敗 → 回報問題（G0 記 incomplete），不得當成沒有訊號
+    real_read = pathlib.Path.read_text
+    def flaky(self, *a, **kw):
+        if self.name == "agent.py":
+            raise PermissionError("模擬讀取失敗")
+        return real_read(self, *a, **kw)
+    pathlib.Path.read_text = flaky
+    try:
+        sig, probs = tree({"app/agent.py": f"{at}\ndef search_docs(q):\n    pass\n"})
+    finally:
+        pathlib.Path.read_text = real_read
+    if not probs or "agent.py" not in " ".join(probs) or "PermissionError" not in " ".join(probs):
+        fails.append(f"受驗樹的檔案讀不到 → 應回報問題（路徑與例外類型），不得當成沒有訊號（得到 {sig}、{probs}）")
+    # 比對：受驗樹有訊號、模型沒有 agent 也沒有 llm／agent／mcp_server 元件 → 一筆 blocking 發現
+    pol = Policy(ROOT)
+    some = {"tool": ["app/agent.py:2 search_docs"], "sdk": [], "mcp": []}
+    none = {"tool": [], "sdk": [], "mcp": []}
+    bare = {"agents": [], "components": [{"id": "c", "kind": "api"}]}
+    for label, tm, sig, want in [
+            ("有訊號、模型沒有 agent", bare, some, 1),
+            ("有訊號、模型宣告 agent", dict(bare, agents=[{"id": "a"}]), some, 0),
+            ("有訊號、模型有 llm 元件", dict(bare, components=[{"id": "m", "kind": "llm"}]), some, 0),
+            ("有訊號、模型有 mcp_server 元件", dict(bare, components=[{"id": "m", "kind": "mcp_server"}]), some, 0),
+            ("有訊號、模型以 tool 元件確認（誤報的處理方式）", dict(bare, components=[{"id": "t", "kind": "tool"}]), some, 0),
+            ("沒有訊號", bare, none, 0)]:
+        got = findings(tm, sig, pol)
+        if len(got) != want or any(f["rule_id"] != "vibesec.g0.model-tree-mismatch" or f["policy_tier"] != "blocking"
+                                   or f["control_id"] != "VS-G0-LETHAL-TRIFECTA" or "app/agent.py" not in f["reason"] for f in got):
+            fails.append(f"model_tree_findings「{label}」應得 {want} 筆 blocking 的 model-tree-mismatch（得到 {got}）")
+    return fails
+
+
 def selftest() -> list[str]:
     global locate_model
     from vibesec_policy import Policy
     import contextlib, io, yaml, subprocess
     from jsonschema import Draft202012Validator
-    fails: list[str] = []
+    fails: list[str] = list(_selftest_agent_signals())
     schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")))
     template = sarif_gate._yaml(ROOT / "docs/templates/threat-model.yaml")
 
@@ -351,6 +570,39 @@ def selftest() -> list[str]:
         g = run(repo, out)
         if tri(g)[0] != "pass" or g["status"] != "pass":
             fails.append(f"有 agent 但沒有一個三要素全成立 → 仍是 pass（得到 {tri(g)}，{g['status']}）")
+        # agent 訊號（#380）：模型自稱 internal／business、沒有 agent 也沒有 LLM 元件（自述可推出 L1），
+        # 受驗樹卻註冊了 agent 工具 → model-tree-mismatch（blocking）、三要素 fail、推導值從嚴（不是 L1）
+        plain = dict(good, system=dict(good["system"], exposure="internal", data_sensitivity="business"), agents=[],
+                     components=[c for c in good["components"] if c["kind"] not in ("llm", "agent", "mcp_server", "tool")],
+                     flows=[f for f in good["flows"] if "c-agent" not in (f["from"], f["to"])], risk_tier="L1")
+        commit_model(plain)
+        g = run(repo, out)
+        st, why = tri(g)
+        if g["status"] != "pass" or st != "not_applicable":
+            fails.append(f"自述 L1、受驗樹沒有 agent 訊號 → pass、三要素 not_applicable（得到 {g['status']}、{(st, why)}：{g['status_reason']}）")
+        (repo / "app").mkdir(exist_ok=True)
+        (repo / "app/agent.py").write_text("@" + "tool\ndef search_docs(q):\n    pass\n", encoding="utf-8")
+        git(repo, "add", "-A"); git(repo, "commit", "-qm", "agent tool")
+        g = run(repo, out)
+        st, why = tri(g)
+        got = json.loads((out / "g0-findings.json").read_text())["findings"] if (out / "g0-findings.json").is_file() else []
+        mism = [f for f in got if f["rule_id"] == "vibesec.g0.model-tree-mismatch"]
+        if g["status"] != "fail" or len(mism) != 1 or mism[0]["policy_tier"] != "blocking" or g["findings_count"]["blocking"] < 1:
+            fails.append(f"受驗樹有 agent 工具、模型沒有 agent → model-tree-mismatch（blocking）、fail（得到 {g['status']}，{g['findings_count']}）")
+        if st != "fail" or "agent 訊號" not in (why or ""):
+            fails.append(f"受驗樹有 agent 訊號、模型沒有 agent → VS-G0-LETHAL-TRIFECTA fail 並寫明理由（得到 {(st, why)}）")
+        if "推導值 L2" not in (g["status_reason"] or ""):
+            fails.append(f"受驗樹有 agent 訊號 → 分級推導從嚴，宣告 L1 低於推導值 L2（得到 {g['status_reason']}）")
+        saved_list = globals().get("SDK_LIST")
+        globals()["SDK_LIST"] = repo / "no-such-llm-sdk-packages.yaml"   # 名單讀不到 → 交叉核對未完成
+        try:
+            g = run(repo, out)
+        finally:
+            globals()["SDK_LIST"] = saved_list
+        st, why = tri(g)
+        if g["status"] != "incomplete" or "llm-sdk-packages" not in (g["status_reason"] or "") or st != "untested":
+            fails.append(f"LLM SDK 名單讀不到 → incomplete，沒有 agent 的三要素記 untested（得到 {g['status']}、{(st, why)}：{g['status_reason']}）")
+        git(repo, "rm", "-q", "app/agent.py"); git(repo, "commit", "-qm", "rm agent tool")
         commit_model(dict(good, risk_tier="L1"))
         g = run(repo, out)
         rt = next(c for c in g["coverage"] if c["control_id"] == "VS-G0-RISK-TIER")

@@ -1,0 +1,48 @@
+# G0 交叉核對（#380）的 LLM SDK 名單：受驗樹的相依清單出現這些套件 → 「agent 訊號」（agent signal）之一。
+# 威脅模型卻沒有宣告任何 agent，也沒有 llm／agent／mcp_server 元件 → vibesec.g0.model-tree-mismatch（scripts/g0_threat_model.py）。
+#
+# 讀取者：scripts/g0_threat_model.py 的 load_sdk_list；一律從工具樹（本 repo）讀，不從受驗樹讀。
+#   缺席、無法解析或格式不符 → G0 記 incomplete（AGENTS.md 規則 2），不退回內建清單。
+# 格式：npm／pypi 各一份清單。每筆是精確的套件名，或以 * 結尾的前綴（@scope/*、name*）。
+#   比對前正規化：npm 轉小寫；PyPI 依 PEP 503（小寫，連續的 - _ . 換成 -）。
+# 只收錄 LLM 呼叫或 agent 框架的套件；泛用的 ML 套件（transformers、torch 等）不收，誤報太多。
+# 只認 npm／PyPI（scripts/g1_manifests.py 能解析的清單）；其他生態系不是訊號來源（docs/01 寫明這個限制）。
+# 新增或移除條目前，先在套件登錄庫確認套件存在；改了就更新 updated。
+updated: "2026-11-28"
+
+npm:
+  - openai
+  - "@anthropic-ai/*"          # @anthropic-ai/sdk、@anthropic-ai/bedrock-sdk 等
+  - "@google/generative-ai"
+  - "@google/genai"
+  - ai                          # Vercel AI SDK
+  - "@ai-sdk/*"
+  - langchain
+  - "@langchain/*"
+  - llamaindex
+  - "@mistralai/mistralai"
+  - cohere-ai
+  - ollama
+  - groq-sdk
+  - "@huggingface/inference"
+  - "@modelcontextprotocol/*"   # MCP SDK
+
+pypi:
+  - openai
+  - anthropic
+  - google-generativeai
+  - google-genai
+  - google-cloud-aiplatform     # Vertex AI
+  - langchain*                  # langchain、langchain-core、langchain-openai 等
+  - llama-index*
+  - mistralai
+  - cohere
+  - ollama
+  - groq
+  - litellm
+  - mcp                         # MCP Python SDK
+  - fastmcp
+  - crewai
+  - pyautogen
+  - autogen-agentchat
+  - semantic-kernel

@@ -1,0 +1,22 @@
+id: g0-modeltree-pos-02
+gate: G0
+domain: ai_agent_security
+title: 相依清單有 LLM SDK，威脅模型卻沒有任何 LLM 元件
+input:
+  kind: tree
+  files:
+    requirements.txt: |
+      fastapi==0.115.0
+      anthropic==0.40.0
+  threat_model:
+    agents: []
+    components:
+      - {id: api, name: API, kind: api, zone: internal}
+      - {id: db, name: DB, kind: db, zone: internal}
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.model-tree-mismatch
+  policy_tier: blocking
+held_out: false
+notes: LLM SDK 相依套件是訊號（config/g0/llm-sdk-packages.yaml）；自述看起來是一般的內部 API，可能被推成 L1。

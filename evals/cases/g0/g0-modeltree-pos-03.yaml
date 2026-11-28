@@ -1,0 +1,22 @@
+id: g0-modeltree-pos-03
+gate: G0
+domain: ai_agent_security
+title: 受驗樹有 MCP 伺服器程式，威脅模型卻沒有宣告
+input:
+  kind: tree
+  files:
+    server/main.py: |
+      from mcp.server.fastmcp import FastMCP
+
+      app = FastMCP("billing")
+  threat_model:
+    agents: []
+    components:
+      - {id: api, name: API, kind: api, zone: internal}
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.model-tree-mismatch
+  policy_tier: blocking
+held_out: false
+notes: MCP 程式碼或設定是訊號（agent_signals.MCP_CTX，範圍同 g4_mcp）。

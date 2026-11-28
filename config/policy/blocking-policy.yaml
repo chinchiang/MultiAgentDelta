@@ -52,6 +52,9 @@ blocking:
   # --- 2026-10-05 人類決策（chinchiang）：tier 對照後補入（原本只在 cwe-map 標 blocking，政策未列）---
   - rule_id: vibesec.g0.lethal-trifecta-open
     why: Agent 三要素皆成立、未切腳，且沒有可驗證的 mitigation（scripts/g0_trifecta.py）；設計期不得放行（docs/01）。
+  # --- 2026-11-28 人類決策（chinchiang，#328 grilling Q5）：新增規則，政策變嚴 ---
+  - rule_id: vibesec.g0.model-tree-mismatch
+    why: 受驗樹有 agent 訊號（工具註冊、LLM SDK、MCP），威脅模型卻沒有宣告任何 agent 或 LLM 元件；三要素與分級都沒有評估到這些 agent（scripts/g0_threat_model.py，#380）。
   - rule_id: vibesec.g1.rules-file-unknown-package
     why: 規則檔（.cursorrules、AGENTS.md 等）要 AI 助手安裝 registry 查無的套件；與 hallucinated-package 同性質，助手會照做。
   - rule_id: vibesec.g2.hardcoded-llm-key

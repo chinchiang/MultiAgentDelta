@@ -98,6 +98,13 @@ rules:
     gate: G0
     policy_tier: blocking
     implemented_by: [review:G0-threat-model]   # 威脅模型審查（docs/01）；非自動偵測
+  vibesec.g0.model-tree-mismatch:
+    cwe: null
+    notes: "威脅模型的自述與受驗樹不一致（模型漏列 agent），不是程式弱點，MITRE CWE 無對應類別，不指派 CWE（AGENTS.md 規則 3）"
+    title: "受驗樹有 agent 訊號（工具註冊、LLM SDK 相依套件、MCP），威脅模型卻沒有宣告任何 agent 或 llm／agent／mcp_server／tool 元件"
+    control_ids: [VS-G0-LETHAL-TRIFECTA]
+    gate: G0
+    policy_tier: blocking
   # 以下三條為 docs/01「自動化作法」第 4 項與「阻擋政策」的覆蓋對照（scripts/g0_threat_model.py coverage_findings）；
   # 政策檔未列 → vibesec_policy 的 vibesec.* 預設 advisory，與 docs/01 阻擋政策表一致。
   vibesec.g0.threat-gate-disabled:

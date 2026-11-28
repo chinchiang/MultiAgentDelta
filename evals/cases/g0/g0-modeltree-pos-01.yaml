@@ -1,0 +1,25 @@
+id: g0-modeltree-pos-01
+gate: G0
+domain: ai_agent_security
+title: 受驗樹註冊了 agent 工具，威脅模型卻沒有宣告任何 agent
+input:
+  kind: tree
+  files:
+    app/agent.py: |
+      from langchain_core.tools import tool
+
+      @tool
+      def search_orders(customer_id: str) -> str:
+          """查詢客戶訂單"""
+          return db.query(customer_id)
+  threat_model:
+    agents: []
+    components:
+      - {id: api, name: API, kind: api, zone: internal}
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.model-tree-mismatch
+  policy_tier: blocking
+held_out: true
+notes: docs/01 agent 訊號（#380）：工具註冊是訊號；模型沒有 agent，也沒有 llm／agent／mcp_server 元件，三要素與分級都沒有評估到這個 agent。
