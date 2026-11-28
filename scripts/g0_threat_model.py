@@ -607,6 +607,15 @@ def selftest() -> list[str]:
         if g["status"] != "incomplete" or "llm-sdk-packages" not in (g["status_reason"] or "") or st != "untested":
             fails.append(f"LLM SDK 名單讀不到 → incomplete，沒有 agent 的三要素記 untested（得到 {g['status']}、{(st, why)}：{g['status_reason']}）")
         git(repo, "rm", "-q", "app/agent.py"); git(repo, "commit", "-qm", "rm agent tool")
+        # 模型有宣告 agent（三要素照常判定為 pass）時，名單讀不到仍要讓閘門 incomplete：靠未完成原因，不靠三要素的 untested
+        commit_model(good)
+        globals()["SDK_LIST"] = repo / "no-such-llm-sdk-packages.yaml"
+        try:
+            g = run(repo, out)
+        finally:
+            globals()["SDK_LIST"] = saved_list
+        if g["status"] != "incomplete" or tri(g)[0] != "pass" or "llm-sdk-packages" not in (g["status_reason"] or ""):
+            fails.append(f"模型有 agent、LLM SDK 名單讀不到 → 三要素照常 pass，但閘門 incomplete（得到 {g['status']}、{tri(g)}）")
         commit_model(dict(good, risk_tier="L1"))
         g = run(repo, out)
         rt = next(c for c in g["coverage"] if c["control_id"] == "VS-G0-RISK-TIER")
