@@ -9,8 +9,11 @@ docs/01「自動化作法」的確定性部分（G0 本身是人工活動；簽�
      含 LLM 但模型的 system.methodologies（目標是本 repo 時另看 vibesec.yaml gates.g0_threat_model.methodologies）
      沒有 MAESTRO（vibesec.g0.maestro-missing）；exposure public 但 threats[] 為空（vibesec.g0.threats-empty-public）。
      tier 一律由本 repo 的 blocking-policy 決定（政策未列的 vibesec.* 規則 → advisory，scripts/vibesec_policy.py）。
+  5. agent 訊號（#380）：受驗樹有工具註冊、LLM SDK 相依套件或 MCP 程式碼／設定，模型卻沒有 agent 或 llm／agent／mcp_server／tool
+     元件 → vibesec.g0.model-tree-mismatch（blocking）；三要素記 fail；第 3 項的推導改用「自述 or 訊號」（從嚴）。
 閘門狀態（docs/01「阻擋政策」）：模型缺失／不符 schema／是範本 → incomplete；三要素未切斷、risk_tier 不一致或低於推導值、
-其他 blocking 發現 → fail；否則 pass（advisory 發現只計數、寫進 g0-findings.json，不擋）。
+其他 blocking 發現 → fail；否則 pass（advisory 發現只計數、寫進 g0-findings.json，不擋）。第 5 項未能完整核對
+（LLM SDK 名單讀不到、受驗樹有檔案讀不到、解不了碼或無法解析）→ incomplete，其餘檢查照常判定。
 
 --target <dir>：被檢查的 git repo 根目錄（預設本 repo）。威脅模型依序取：--threat-model 指定的檔案（操作者提供，
   可放在目標之外）→ 目標 vibesec.yaml 的 project.threat_model → 目標的 docs/threat-model.yaml。
@@ -24,7 +27,7 @@ docs/01「自動化作法」的確定性部分（G0 本身是人工活動；簽�
 退出碼：0 pass；1 fail（有 blocking 發現或 risk_tier 不符）；2 incomplete。
 """
 from __future__ import annotations
-import argparse, json, pathlib, sys, tempfile
+import argparse, contextlib, json, pathlib, re, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -80,6 +83,7 @@ SIGNAL_SKIP = (".git/", "_trusted/")                   # 同 g4_static 的 _skip
 DEV_AGENT_CONFIG = (".claude/", ".cursor/", ".vscode/")
 DEV_AGENT_FILES = (".mcp.json",)
 SIGNAL_LABELS = {"tool": "agent 工具註冊", "sdk": "LLM SDK 相依套件", "mcp": "MCP 程式碼或設定"}
+MANIFEST_BROKEN = ("無法解析", "不是 JSON 物件", "不是物件")   # g1_manifests.parse_manifest 的 bad 中代表「清單本身壞掉」的字樣
 
 
 def load_sdk_list(path: pathlib.Path | None = None) -> tuple[dict | None, str | None]:
@@ -105,7 +109,6 @@ def load_sdk_list(path: pathlib.Path | None = None) -> tuple[dict | None, str | 
 
 def _norm_pkg(eco: str, name: str) -> str:
     """npm 轉小寫；PyPI 依 PEP 503 正規化（小寫，連續的 - _ . 換成 -）。"""
-    import re
     return re.sub(r"[-_.]+", "-", name).lower() if eco == "pypi" else name.lower()
 
 
@@ -136,7 +139,10 @@ def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[st
         if not (want_tool or want_mcp or want_sdk):
             continue
         try:
-            body = f.read_text(encoding="utf-8", errors="replace")
+            body = f.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            problems.append(f"{rel}（無法以 UTF-8 解碼）")
+            continue
         except OSError as e:
             problems.append(f"{rel}（{type(e).__name__}）")
             continue
@@ -150,11 +156,19 @@ def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[st
                 signals["mcp"].append(f"{rel}:{body.count(chr(10), 0, m.start()) + 1}")
         if want_sdk:
             try:
-                entries = parse_manifest([f], root=root).entries
+                parsed = parse_manifest([f], root=root)
             except (OSError, ValueError) as e:
                 problems.append(f"{rel}（{type(e).__name__}）")
                 continue
-            signals["sdk"] += [f"{rel} {d.eco}:{d.name}" for d in entries if sdk_matches(sdk, d.eco, d.name)]
+            # 清單本身無法解析（JSON／TOML 壞掉、結構不對）→ 看不到其中的套件；非 registry 來源等其他 bad 不影響訊號判斷
+            broken = [b for b in parsed.bad if any(k in b for k in MANIFEST_BROKEN)]
+            if broken:
+                problems.append(f"{rel}（{broken[0]}）")
+            lines = body.lower().splitlines()
+            for d in parsed.entries:
+                if sdk_matches(sdk, d.eco, d.name):
+                    n = next((i for i, ln in enumerate(lines, 1) if d.name.lower() in ln), None)
+                    signals["sdk"].append(f"{rel}{f':{n}' if n else ''} {d.eco}:{d.name}")
     return signals, problems
 
 
@@ -351,8 +365,7 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
     declared_llm = bool((vb.get("project") or {}).get("contains_llm")) if not external else _model_contains_llm(tm)
     extra = coverage_findings(tm, vb, declared_llm, external, policy=policy)
     findings += mismatch + extra
-    reasons += [f"{f['rule_id']}（blocking）：{f['reason']}" for f in mismatch if f["policy_tier"] == "blocking"]
-    reasons += [f"{f['rule_id']}（blocking）：{f['reason']}" for f in extra if f["policy_tier"] == "blocking"]
+    reasons += [f"{f['rule_id']}（blocking）：{f['reason']}" for f in mismatch + extra if f["policy_tier"] == "blocking"]
     blocking = [f for f in findings if f["policy_tier"] == "blocking"]
     gate.count(blocking=len(blocking), advisory=len(findings) - len(blocking))
 
@@ -380,6 +393,32 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
 
 
 # ------------------------------------------------------------------ selftest
+@contextlib.contextmanager
+def _unreadable(name: str):
+    """selftest 用：讓檔名為 name 的檔案讀取時拋 PermissionError（模擬權限、I/O 錯誤；root 身分時 chmod 000 照樣讀得到）。"""
+    real = pathlib.Path.read_bytes
+    def flaky(self):
+        if self.name == name:
+            raise PermissionError("模擬讀取失敗")
+        return real(self)
+    pathlib.Path.read_bytes = flaky
+    try:
+        yield
+    finally:
+        pathlib.Path.read_bytes = real
+
+
+@contextlib.contextmanager
+def _sdk_list_at(path: pathlib.Path):
+    """selftest 用：暫時把 LLM SDK 名單換成 path（check() 讀模組層的 SDK_LIST）。"""
+    global SDK_LIST
+    saved, SDK_LIST = SDK_LIST, path
+    try:
+        yield
+    finally:
+        SDK_LIST = saved
+
+
 def _selftest_agent_signals() -> list[str]:
     """agent 訊號（#380）：受驗樹掃描、LLM SDK 名單、與威脅模型自述的比對。
     fixture 的 @tool、mcpServers 在執行時才組出來：G4 會掃本 repo，本檔原文不得讓本 repo 命中自己（同 agent_signals.py）。"""
@@ -441,19 +480,26 @@ def _selftest_agent_signals() -> list[str]:
         sig, probs = tree(files)
         if kinds(sig) != want or probs:
             fails.append(f"agent 訊號「{label}」應得 {sorted(want) or '無'}（得到 {sorted(kinds(sig))}，問題 {probs}）")
-    # 讀檔失敗 → 回報問題（G0 記 incomplete），不得當成沒有訊號
-    real_read = pathlib.Path.read_text
-    def flaky(self, *a, **kw):
-        if self.name == "agent.py":
-            raise PermissionError("模擬讀取失敗")
-        return real_read(self, *a, **kw)
-    pathlib.Path.read_text = flaky
-    try:
+    # 讀不到、解不了碼、清單無法解析 → 回報問題（G0 記 incomplete），不得當成沒有訊號
+    with _unreadable("agent.py"):
         sig, probs = tree({"app/agent.py": f"{at}\ndef search_docs(q):\n    pass\n"})
-    finally:
-        pathlib.Path.read_text = real_read
     if not probs or "agent.py" not in " ".join(probs) or "PermissionError" not in " ".join(probs):
         fails.append(f"受驗樹的檔案讀不到 → 應回報問題（路徑與例外類型），不得當成沒有訊號（得到 {sig}、{probs}）")
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / "app").mkdir()
+        (pathlib.Path(d) / "app/agent.py").write_bytes(b"# \xff\xfe\n" + f"{at}\ndef search_docs(q): pass\n".encode())
+        sig, probs = scan(pathlib.Path(d), sdk)
+    if not probs or "UTF-8" not in " ".join(probs):
+        fails.append(f"受驗樹的檔案解不了碼 → 應回報問題，不得當成沒有訊號（得到 {sig}、{probs}）")
+    sig, probs = tree({"package.json": '{"dependencies": {"openai": "^4.0.0"},,}\n'})
+    if not probs or "package.json" not in " ".join(probs):
+        fails.append(f"相依清單無法解析（JSON 壞掉）→ 應回報問題，不得當成沒有訊號（得到 {sig}、{probs}）")
+    sig, probs = tree({"requirements.txt": "openai @ git+https://github.com/x/openai-fork\nrequests==2.32.3\n"})
+    if probs:
+        fails.append(f"非 registry 來源的條目不是「清單壞掉」，不得記成讀不到（得到 {probs}）")
+    sig, _ = tree({"requirements.txt": "requests==2.32.3\nopenai==1.40.0\n"})
+    if sig["sdk"] != ["requirements.txt:2 pypi:openai"]:
+        fails.append(f"LLM SDK 訊號要附行號（得到 {sig['sdk']}）")
     # 比對：受驗樹有訊號、模型沒有 agent 也沒有 llm／agent／mcp_server 元件 → 一筆 blocking 發現
     pol = Policy(ROOT)
     some = {"tool": ["app/agent.py:2 search_docs"], "sdk": [], "mcp": []}
@@ -461,6 +507,8 @@ def _selftest_agent_signals() -> list[str]:
     bare = {"agents": [], "components": [{"id": "c", "kind": "api"}]}
     for label, tm, sig, want in [
             ("有訊號、模型沒有 agent", bare, some, 1),
+            ("只有 LLM SDK、模型沒有 agent", bare, dict(none, sdk=["app/agent.py:1 pypi:openai"]), 1),
+            ("只有 MCP、模型沒有 agent", bare, dict(none, mcp=["app/agent.py:1"]), 1),
             ("有訊號、模型宣告 agent", dict(bare, agents=[{"id": "a"}]), some, 0),
             ("有訊號、模型有 llm 元件", dict(bare, components=[{"id": "m", "kind": "llm"}]), some, 0),
             ("有訊號、模型有 mcp_server 元件", dict(bare, components=[{"id": "m", "kind": "mcp_server"}]), some, 0),
@@ -597,23 +645,21 @@ def selftest() -> list[str]:
             fails.append(f"受驗樹有 agent 訊號、模型沒有 agent → VS-G0-LETHAL-TRIFECTA fail 並寫明理由（得到 {(st, why)}）")
         if "推導值 L2" not in (g["status_reason"] or ""):
             fails.append(f"受驗樹有 agent 訊號 → 分級推導從嚴，宣告 L1 低於推導值 L2（得到 {g['status_reason']}）")
-        saved_list = globals().get("SDK_LIST")
-        globals()["SDK_LIST"] = repo / "no-such-llm-sdk-packages.yaml"   # 名單讀不到 → 交叉核對未完成
-        try:
+        with _unreadable("agent.py"):   # 受驗樹有檔案讀不到 → 交叉核對未完成，不得當成沒有訊號
             g = run(repo, out)
-        finally:
-            globals()["SDK_LIST"] = saved_list
+        st, why = tri(g)
+        if g["status"] != "incomplete" or st != "untested" or "agent.py" not in (g["status_reason"] or ""):
+            fails.append(f"受驗樹有檔案讀不到 → incomplete，沒有 agent 的三要素記 untested（得到 {g['status']}、{(st, why)}：{g['status_reason']}）")
+        with _sdk_list_at(repo / "no-such-llm-sdk-packages.yaml"):   # 名單讀不到 → 交叉核對未完成
+            g = run(repo, out)
         st, why = tri(g)
         if g["status"] != "incomplete" or "llm-sdk-packages" not in (g["status_reason"] or "") or st != "untested":
             fails.append(f"LLM SDK 名單讀不到 → incomplete，沒有 agent 的三要素記 untested（得到 {g['status']}、{(st, why)}：{g['status_reason']}）")
         git(repo, "rm", "-q", "app/agent.py"); git(repo, "commit", "-qm", "rm agent tool")
         # 模型有宣告 agent（三要素照常判定為 pass）時，名單讀不到仍要讓閘門 incomplete：靠未完成原因，不靠三要素的 untested
         commit_model(good)
-        globals()["SDK_LIST"] = repo / "no-such-llm-sdk-packages.yaml"
-        try:
+        with _sdk_list_at(repo / "no-such-llm-sdk-packages.yaml"):
             g = run(repo, out)
-        finally:
-            globals()["SDK_LIST"] = saved_list
         if g["status"] != "incomplete" or tri(g)[0] != "pass" or "llm-sdk-packages" not in (g["status_reason"] or ""):
             fails.append(f"模型有 agent、LLM SDK 名單讀不到 → 三要素照常 pass，但閘門 incomplete（得到 {g['status']}、{tri(g)}）")
         commit_model(dict(good, risk_tier="L1"))
