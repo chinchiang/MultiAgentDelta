@@ -729,7 +729,7 @@ def selftest() -> list[str]:
         if [r["ruleId"] for r in redteam_results(dp / "g6b.sarif")] != ["vibesec.g6.excessive-agency"]:
             fails.append("子 plugin（excessive-agency:sub）以前綴反查到 vibesec.g6.excessive-agency")
         for label, text in (("缺席", None), ("不是 YAML 物件", "- a\n"), ("rules 不是物件", "rules: []\n"),
-                            ("單條規則不是物件", "rules:\n  vibesec.g6.x: [1]\n")):
+                            ("單條規則不是物件", "rules:\n  rule-x: [1]\n")):
             bad = dp / "bad-cwe-map.yaml"
             if text is None:
                 bad.unlink(missing_ok=True)
@@ -742,8 +742,8 @@ def selftest() -> list[str]:
             if g["status"] != "incomplete" or "cwe-map" not in (g["status_reason"] or ""):
                 fails.append(f"cwe-map {label} → incomplete，不得退回全部 advisory；實際 {g['status']}（{g['status_reason']}）")
         # 同一個 plugin 被兩條規則宣告 → 先出現的勝出（與 g5_zap.load_impl 相同）
-        dup = Collector({"vibesec.g6.a": {"implemented_by": ["promptfoo:p"]}, "vibesec.g6.b": {"implemented_by": ["promptfoo:p"]}})
-        if dup.redteam_rule("p") != "vibesec.g6.a":
+        dup = Collector({"rule-a": {"implemented_by": ["promptfoo:p"]}, "rule-b": {"implemented_by": ["promptfoo:p"]}})
+        if dup.redteam_rule("p") != "rule-a":
             fails.append(f"implemented_by 重複宣告時先出現的規則勝出；實際 {dup.redteam_rule('p')}")
         g = run({"state": "pass"}, ["--target-denied", "example.com 不在允許清單"])
         if g["status"] != "incomplete" or "授權" not in (g["status_reason"] or "") or g["tools"]:
