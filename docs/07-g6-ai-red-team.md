@@ -17,7 +17,7 @@ G5 的工具（ZAP、Burp、Nuclei）針對結構化的 HTTP 參數與固定攻�
 
 - 含 LLM / Agent 的系統上線前；模型或 prompt 變更後；定期複測（模型會漂移）。
 - 需要 `VIBESEC_TARGET_URL` 指向跑起來的 staging 聊天 / Agent 端點。
-- 性質：成功的注入 / XSS / 過度代理預設 advisory（E3，有可重現 payload），L3 才升 blocking；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
+- 性質：成功的注入 / XSS / 過度代理預設 advisory（E3，有可重現 payload）。L3 只把直接注入（`vibesec.g6.direct-prompt-injection`）與 AI 輸出 XSS（`vibesec.g6.stored-xss-via-ai-output`）升為 blocking；間接注入與過度代理在 L3 仍是 advisory（`config/policy/blocking-policy.yaml` 的 `tier_overrides.L3`）；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
 - 工具缺席、target 未啟動、provider 失敗 → `incomplete`。
 
 ## 工具表
