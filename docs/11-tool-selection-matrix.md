@@ -59,7 +59,7 @@ G1 的四層快篩（存在性、相似度、安裝 Hook、冷卻期）以純 st
  • Trivy + Gitleaks      • Socket / DevSentinel   • SonarQube AI Code Assurance
  • OWASP ZAP (+Nuclei)   • Trivy + Burp Suite Pro • 商用 DAST + 委外滲透測試
  • garak / promptfoo     • PyRIT + promptfoo      • 商用 AI 紅隊平台 + 沙箱隔離 + HITL
- （重點 G1、G2；政策上 L1 只套用 G1、G2，下列 ZAP／garak／promptfoo 為自願加碼）  （六閘門全開）  （六閘門深度加倍、對齊 EU CRA / ISO 27001）
+ （重點 G1、G2；閘門都照跑，但政策上只有 G1、G2 的規則能阻擋，其餘發現為 advisory；下列 ZAP／garak／promptfoo 為自願加碼）  （六閘門全開）  （六閘門深度加倍、對齊 EU CRA / ISO 27001）
 ```
 
 - **L1**：全開源、零授權費；跨檔污點較弱、需自行整合 SARIF。

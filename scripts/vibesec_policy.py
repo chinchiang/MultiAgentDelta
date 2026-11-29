@@ -108,7 +108,7 @@ class Policy:
         ov = overrides.get(risk_tier) or {}
         self.promoted = set(ov.get("promote_to_blocking") or [])
         self.demoted = set(ov.get("demote_to_advisory") or [])
-        # applies_only_to_gates（例如 L1 只跑 G1、G2）：清單外閘門的規則不套用 → 有效 tier 為 advisory（發現保留、不阻擋）。
+        # applies_only_to_gates（例如 L1 是 [G1, G2]；閘門照樣執行）：清單外閘門的規則不套用 → 有效 tier 為 advisory（發現保留、不阻擋）。
         # 以前宣告了卻沒有實作，L1 下 vibesec.g3.sql-string-concat 仍是 blocking。未宣告 → None（所有閘門都套用）
         only = ov.get("applies_only_to_gates")
         if only is not None:

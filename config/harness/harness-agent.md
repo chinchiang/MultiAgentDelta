@@ -31,7 +31,7 @@ role: harness
 1. **Init**：記錄 `commit`（`git rev-parse HEAD`）、時間、執行情境（claude-code / actions / cli）。建立 `reports/`、`reports/raw/`、`reports/gates/`。
 2. **LoadConfig**：讀四個設定檔並驗 YAML；驗 `vibesec.yaml` 必要鍵（`mode`、`risk_tier`、`gates`、`review`、`scoring`、`output`）。任一失敗 → 寫 `summary.md` 說明後 exit 2。
 3. **ResolveTier**：讀威脅模型，驗 `schemas/threat-model.schema.json`；`risk_tier` 不一致以威脅模型為準並記錄。計算每個 agent 的致命三要素。
-4. **SelectGates**：依事件挑閘門（PR → G1,G2,G3,G4；staging → G5,G6；design → G0），交集 `--gate` 參數與 `enabled: true`。`risk_tier: L1` 只保留 G1、G2。`project.contains_llm: false` → G6 `not_applicable`，理由 `project.contains_llm is false`。
+4. **SelectGates**：依事件挑閘門（PR → G1,G2,G3,G4；staging → G5,G6；design → G0），交集 `--gate` 參數與 `enabled: true`。`risk_tier` 不會跳過閘門：L1 下 G1、G2 以外閘門的規則在 ApplyPolicy 依 `applies_only_to_gates` 降為 advisory，發現保留。`project.contains_llm: false` → G6 `not_applicable`，理由 `project.contains_llm is false`。
 5. **對每個閘門（固定順序 G1→G2→G3→G4 / G5→G6 / G0）**：
    a. 記 `started_at`。
    b. 依 `tools[]` 順序執行，每個工具一個子程序，總預算 `timeout_seconds`。原生輸出存 `reports/raw/G<N>/<tool>.<ext>`。逐一記 `tools[]`：`name / version / state(ran|missing|timeout|error) / exit_code / output_ref / duration_seconds`。
