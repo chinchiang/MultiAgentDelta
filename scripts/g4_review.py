@@ -69,12 +69,15 @@ AGENT_TOOL_CONTROL = "VS-G4-AGENT-TOOL-ALLOWLIST"
 
 
 def high_risk_reason(rule_id: str, tier: str, rule_controls: dict[str, set[str]] | None) -> str | None:
-    """高風險的理由（None ＝ 不是高風險）。rule_controls：cwe-map 的 規則 → control_ids；None ＝ cwe-map 讀不到 → 從嚴。"""
+    """高風險的理由（None ＝ 不是高風險）。rule_controls：cwe-map 的 規則 → control_ids；None ＝ cwe-map 讀不到 → 從嚴；
+    規則不在 cwe-map（漏登目錄）同樣無法判斷類別 → 從嚴（AGENTS.md 規則 2、3）。"""
     if tier == "blocking":
         return "blocking"
     if rule_controls is None:
         return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
-    ctl = rule_controls.get(rule_id, set())
+    if rule_id not in rule_controls:
+        return "規則不在 cwe-map，無法判斷控制類別，從嚴視為高風險"
+    ctl = rule_controls[rule_id]
     v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
     if v8:
         return f"Authorization 類（{'、'.join(v8)}）"
@@ -88,7 +91,7 @@ def _rule_controls() -> dict[str, set[str]] | None:
     try:
         rules = _yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules")
         return {str(k): {str(c) for c in ((v or {}).get("control_ids") or [])} for k, v in rules.items()}
-    except Exception:
+    except (OSError, yaml.YAMLError, AttributeError, TypeError):   # 缺檔、壞 YAML、rules 不是物件、規則內容不是物件
         return None
 
 
@@ -175,6 +178,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     policy, problem = policy_load if policy_load is not None else load_policy(ROOT)
     if problem:   # 政策讀不到 → 記未完成原因、不產出任何發現（不以 blocking 照樣判定）→ 閘門 incomplete
         incomplete.append(problem)
+    if cfg.get("rule_controls") is None and record["findings"]:   # 高風險判斷從嚴，但缺口要看得到（#407）
+        incomplete.append("cwe-map（config/catalogs/cwe-map.yaml）讀不到或格式不符：無法判斷控制類別，所有發現從嚴視為高風險")
     for f in record["findings"]:
         fid = f["id"]
         # 政策讀不到：紀錄的違規檢查照樣執行（external-trust 只看 errors），以較嚴的 blocking 驗證（requires_human 等）
@@ -941,6 +946,11 @@ def selftest() -> list[str]:
         except Exception as e:   # 紅燈要是 FAIL、不是崩潰
             return {"errors": [f"例外 {type(e).__name__}: {e}"], "findings": []}
 
+    def authz_record() -> dict:
+        """範例紀錄改成 Authorization 類（single-middleware-authz，ASVS5-V8.3）、advisory 的發現。"""
+        r = copy.deepcopy(rec); r["findings"][0].update(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory")
+        return r
+
     for rid, why in (("vibesec.g4.single-middleware-authz", "Authorization 類（ASVS5-V8.3）"),
                      ("vibesec.g4.supabase-table-without-rls", "Authorization 類（ASVS5-V8.2）"),
                      ("vibesec.g4.agent-tool-overexposure", "Authorization 類（Agent 工具越權，VS-G4-AGENT-TOOL-ALLOWLIST）")):
@@ -958,18 +968,26 @@ def selftest() -> list[str]:
     errs = one_family("vibesec.g4.missing-owner-filter", policy=(vibesec_policy.Policy(ROOT, risk_tier="L3"), None))["errors"]
     if not any("requires_human 必須為 true" in e and "高風險：blocking" in e for e in errs):
         fails.append(f"blocking、只有一個 family → requires_human 必須為 true，理由 blocking（得到 {errs}）")
-    # 判斷的理由寫進有效發現（check 子指令、gate 的 llm_findings 都看得到 requires_human 的來源）
-    r = copy.deepcopy(rec); r["findings"][0].update(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory")
-    got = [f.get("high_risk") for f in evaluate(r, cfg, controls, None, policy_load=l2)["findings"]]
+    # 判斷的理由寫進有效發現（check 子指令逐筆列出，見下方）
+    try:
+        got = [f.get("high_risk") for f in evaluate(authz_record(), cfg, controls, None, policy_load=l2)["findings"]]
+    except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+        got = [f"例外 {type(e).__name__}"]
     if got != ["Authorization 類（ASVS5-V8.3）"]:
         fails.append(f"有效發現要帶 high_risk 理由（得到 {got}）")
     # cwe-map 讀不到 → 無法判斷類別，從嚴：任何發現都是高風險（AGENTS.md 規則 2）
-    errs = one_family("vibesec.g4.missing-hitl", cfg_=dict(cfg, rule_controls=None))["errors"]
-    if not any("requires_human 必須為 true" in e and "cwe-map 讀不到" in e for e in errs):
-        fails.append(f"cwe-map 讀不到 → 從嚴視為高風險，requires_human 必須為 true（得到 {errs}）")
+    ev_nomap = one_family("vibesec.g4.missing-hitl", cfg_=dict(cfg, rule_controls=None))
+    if not any("requires_human 必須為 true" in e and "cwe-map 讀不到" in e for e in ev_nomap["errors"]) \
+            or not any("cwe-map" in i for i in ev_nomap.get("incomplete", [])):
+        fails.append(f"cwe-map 讀不到 → 從嚴視為高風險（requires_human 必須為 true），並記入 incomplete"
+                     f"（得到 {ev_nomap['errors']}、{ev_nomap.get('incomplete')}）")
+    # 規則不在 cwe-map（漏登目錄）→ 無法判斷類別，同樣從嚴（以前退回非高風險；AGENTS.md 規則 2、3）
+    errs = one_family("vibesec.g4.missing-hitl", cfg_=dict(cfg, rule_controls={}))["errors"]
+    if not any("requires_human 必須為 true" in e and "不在 cwe-map" in e for e in errs):
+        fails.append(f"規則不在 cwe-map → 從嚴視為高風險，requires_human 必須為 true（得到 {errs}）")
     # check 子指令逐筆列出高風險的理由（審查紀錄的輸出）：本 repo 政策下 single-middleware-authz 是 advisory、V8
     import contextlib, io, tempfile
-    r = copy.deepcopy(rec); r["findings"][0].update(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory")
+    r = authz_record()
     with tempfile.TemporaryDirectory() as d:
         rp = pathlib.Path(d, f"{r['commit']}.yaml")
         rp.write_text(yaml.safe_dump(r, allow_unicode=True), encoding="utf-8")
