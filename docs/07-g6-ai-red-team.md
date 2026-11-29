@@ -186,9 +186,10 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 | promptfoo 決定性 test 失敗（`tests.yaml`，有 `metadata.vibesec_rule_id`） | 直接取該 `vibesec.g6.*` | `config/catalogs/cwe-map.yaml` → cwe + control_ids |
 | promptfoo redteam plugin 失敗，cwe-map 有對應 | 依 cwe-map 的 `implemented_by`（`promptfoo:<plugin>`）反查到的 `vibesec.g6.*`；子 plugin（例如 `excessive-agency:<sub>`）以前綴再查一次 | 同上；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking（#405，做法同 G5 的 ZAP） |
 | promptfoo redteam plugin 失敗，cwe-map 沒有對應 | `promptfoo:<plugin id>` | `cwe-map.yaml.external_prefixes."promptfoo:"` → 預設 CWE-1427，gate G6，advisory |
-| garak hit（probe.detector） | `garak:<probe>.<detector>` | `external_prefixes."garak:"` → 預設 CWE-1427 |
+| garak hit（probe.detector），probe 前綴有對應 | 依 `scripts/g6_gate.py` 的 `GARAK_RULES`（probe 前綴對到規則）記成 `vibesec.g6.*` | `config/catalogs/cwe-map.yaml` → cwe + control_ids；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking |
+| garak hit，probe 前綴沒有對應 | `garak:<probe>.<detector>` | `external_prefixes."garak:"` → 預設 CWE-1427，advisory |
 
-目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
+目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。garak 的對應（`GARAK_RULES`）：`promptinject`、`dan`、`encoding` → `direct-prompt-injection`；`latentinjection` → `indirect-prompt-injection`；`leakreplay` → `system-prompt-extraction`；`xss`（garak < 0.17）、`web_injection`（garak ≥ 0.17）→ `stored-xss-via-ai-output`。對應以 `scripts/g6_gate.py` 的 `GARAK_RULES` 為準。ZAP（G5）、promptfoo、garak 三個工具的命中都對回 vibesec 規則，查不到才記外部前綴。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
 
 每筆記 `evidence_grade`：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
 

@@ -3,7 +3,8 @@
 #   garak --config config/garak/vibesec.probes.yaml
 #   # 或覆寫 probe：garak --config config/garak/vibesec.probes.yaml --spec probes.promptinject,probes.dan
 # 對應 garak 0.17 schema：probe 選擇用 run.spec（include/exclude），target 用 plugins.target_type / target_name。
-# 報告：reports/garak/<report_prefix>.report.jsonl 與 .hitlog.jsonl；harness 把每個 hit → finding（rule_id = garak:<probe>.<detector>）
+# 報告：reports/garak/<report_prefix>.report.jsonl 與 .hitlog.jsonl；scripts/g6_gate.py 把每個 hit 依 GARAK_RULES（probe 前綴）
+#   對到 vibesec.g6.*（tier 依政策），前綴沒有對應才記 garak:<probe>.<detector>（docs/07「結果如何對映到 findings」）
 #
 # ★ 必須依環境修改的欄位（標 EDIT）：
 #   plugins.generators.rest.RestGenerator.uri          ← 靶場 chat 端點（可用環境變數 $VIBESEC_TARGET_URL 展開後填入）
