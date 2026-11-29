@@ -117,9 +117,11 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 `review.min_families_for_high_risk: 2`。以下任一成立即為**高風險**，必須有至少兩個不同 family 的 round-1 意見才可離開 `pending`：
 
 - `policy_tier: blocking` 的發現（含 `tier_overrides` 升級後）。
-- 依 docs/10 §5 查表為 P0 / P1 候選者（例如 severity critical/high、KEV 命中、公開暴露）。
-- 所有 Authorization 類控制（BOLA/IDOR、跨租戶、單層 middleware、RLS、Agent 工具越權）。
-- 供應鏈「發布信任」類控制（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺 / 冷卻期套件）。
+- 依 docs/10 §5 查表為 P0 / P1 候選者（例如 severity critical/high、KEV 命中、公開暴露）。**尚未落實**：等 #347 的優先序查表。
+- 所有 Authorization 類控制（BOLA/IDOR、跨租戶、單層 middleware、RLS、Agent 工具越權）。判斷方式：規則在 cwe-map 的 `control_ids` 含 ASVS 授權章節（`ASVS5-V8.*`），或 Agent 工具越權的 `VS-G4-AGENT-TOOL-ALLOWLIST`（#407）。
+- 供應鏈「發布信任」類控制（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺 / 冷卻期套件）。**尚未落實**：這些規則都在 G1／G3，而審查紀錄（`schemas/g4-review.schema.json`）只收 `vibesec.g4.*`，見 #423。
+
+`scripts/g4_review.py` 判斷時，政策 tier 先算（blocking 優先），再看控制類別；cwe-map 讀不到 → 無法判斷類別，從嚴視為高風險。高風險的理由寫進錯誤訊息與有效發現的 `high_risk` 欄位，`check` 子指令逐筆列出。
 
 非高風險發現可只用一個 family，但角色提示相同、`prompt_version` 照記。
 
