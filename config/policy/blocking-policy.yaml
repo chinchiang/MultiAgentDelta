@@ -143,7 +143,8 @@ tier_overrides:
       - vibesec.g4.missing-owner-filter        # 個資系統不接受「等 G5 再驗」
       - vibesec.g4.agent-tool-overexposure     # 高權限 Agent 缺 allow-list 即為設計期不放行
       - vibesec.g4.supabase-rls-disabled       # 個資表無 RLS 等同全表暴露
-      - vibesec.g4.supabase-table-without-rls  # 建表沒開 RLS：經 G3（semgrep 對到 supabase-rls-disabled）已是 blocking，經 G4 也要一致（2026-11-29 人類決策，#401）
+      # --- 2026-11-29 人類決策（chinchiang，#401）：政策變嚴 ---
+      - vibesec.g4.supabase-table-without-rls  # 建表沒開 RLS：經 G3 回報（對到 supabase-rls-disabled）已是 blocking，經 G4 也要一致
       - vibesec.g6.direct-prompt-injection     # 高權限 Agent 被越獄即可能觸發高影響工具
       - vibesec.g6.stored-xss-via-ai-output    # 個資系統中 AI 輸出未編碼即為可利用 XSS 路徑
     demote_to_advisory: []

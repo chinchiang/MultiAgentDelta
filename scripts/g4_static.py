@@ -438,7 +438,7 @@ def selftest() -> list[str]:
         except (OSError, ValueError) as e:
             sarif, gate = {"runs": []}, {}
             fails.append(f"建表沒開 RLS：讀不到 g4_static 的輸出（exit {rc}，{type(e).__name__}）")
-        tiers = [r["properties"]["policy_tier"] for run_ in sarif["runs"] for r in run_.get("results", [])
+        tiers = [(r.get("properties") or {}).get("policy_tier") for run_ in sarif["runs"] for r in run_.get("results", [])
                  if r.get("ruleId") == "vibesec.g4.supabase-table-without-rls"]
         if tiers != ["blocking"] or gate.get("findings_count", {}).get("blocking") != 1:
             fails.append(f"L3 下建表沒開 RLS（supabase-table-without-rls）→ blocking 1 筆，與經 G3 回報的等級相同"
