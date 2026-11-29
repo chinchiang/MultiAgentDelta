@@ -4,14 +4,16 @@
 檢查：(1) 無已追蹤的 .env / .env.* 檔（.env.example / .env.sample 除外）；
       (2) .gitignore 含 .env 規則。
 用法：python3 scripts/env_guard.py [--target <dir>] [--json]（預設本 repo；scripts/g2_secrets.py 以 record() 檢查被測專案）
+      python3 scripts/env_guard.py selftest
   --json：印出 g2-envcheck.json（scripts/sarif_gate.py --envcheck 的輸入），三種結果分開記：
     env_gitignore_fail（.gitignore 少規則，RULE_IGNORE）、committed（已提交的機密檔，RULE_COMMITTED）、
     error（git 無法列出追蹤檔 → incomplete）。以前三種壓成同一個 0/1，已提交的 .env 也只記成 advisory 的
     「.gitignore 少一條規則」，G2 照樣 pass。
-退出碼：0 通過（--json 一律 0，結論在 JSON 裡）；1 阻擋。
+退出碼：0 通過（--json 一律 0，結論在 JSON 裡；--help 也是 0）；1 阻擋；2 命令列參數不認得或缺值（#417）。
+  參數錯誤時不做任何檢查：以前打錯的旗標（例如 --targt x）被忽略，改檢查本 repo，可能印出「通過」。
 """
 from __future__ import annotations
-import errno, json, stat, sys, re, subprocess, fnmatch
+import argparse, errno, json, stat, sys, re, subprocess, fnmatch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -166,17 +168,43 @@ def selftest():
                        (".env/\n", False), ("config/.env\n", False), ("# .env\n", False), ("", False)]:
         if ignores_env(text) != want:
             fails.append(f".gitignore {text!r} 應{'視為' if want else '不視為'}忽略 .env")
+    # 命令列參數（#417）：-h／--help 印用法、exit 0；打錯或不認得的參數 exit 2，不得改檢查 repo 根目錄、印出「通過」
+    # （以前 --targt x 被忽略，檢查的是本 repo，可能顯示 ✅；--target 少了值也一樣）
+    import contextlib, io
+    for argv, want_rc in ((["--help"], 0), (["-h"], 0), (["--targt", "x"], 2), (["--target"], 2), (["--bogus"], 2),
+                          (["--json", "extra"], 2), (["--js"], 2)):   # --js：不接受縮寫（allow_abbrev=False）
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = main(argv)
+        except SystemExit as e:   # 紅燈要是 FAIL、不是崩潰
+            rc = f"SystemExit {e.code}"
+        except Exception as e:
+            rc = f"{type(e).__name__}: {e}"
+        text = out.getvalue()
+        usage = "--target" in text and "--json" in text
+        if rc != want_rc or "防護通過" in text or (want_rc == 0 and not usage) or (want_rc == 2 and not err.getvalue().strip()):
+            fails.append(f"CLI {' '.join(argv)} → exit {want_rc}、不印出「防護通過」"
+                         f"{'、stdout 印出用法' if want_rc == 0 else '、stderr 寫明'}（得到 {rc}、stdout {text[:60]!r}）")
     return fails
 
 def main(argv):
-    if argv[:1] == ["selftest"]:
+    if argv == ["selftest"]:
         fails = selftest()
         for f in fails:
             print(f"FAIL {f}")
         print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
         return 1 if fails else 0
-    root = Path(argv[argv.index("--target") + 1]) if "--target" in argv[:-1] else ROOT
-    if "--json" in argv:
+    ap = argparse.ArgumentParser(prog="env_guard.py", description=__doc__, allow_abbrev=False,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--target", type=Path, default=ROOT, help="受驗的 git repo 根目錄（預設本 repo）")
+    ap.add_argument("--json", action="store_true", help="印出 g2-envcheck.json（一律 exit 0）")
+    try:
+        args = ap.parse_args(argv)   # 不認得的參數、--target 缺值 → stderr 寫明、exit 2，不做任何檢查
+    except SystemExit as e:
+        return e.code
+    root = args.target
+    if args.json:
         print(json.dumps(record(root), ensure_ascii=False))
         return 0
     errs = check(root)

@@ -9,7 +9,7 @@ reports/g5-zap.json，呼叫 run_probes 後寫出 reports/g5-api-probes.sarif（
 mode 與規則政策 tier 唯一取自受信任樹政策（ADR 0002）；所有 HTTP 請求經 target_guard.authorize_target 發送（AGENTS.md 規則 8）。
 """
 from __future__ import annotations
-import base64, contextlib, dataclasses, datetime, hashlib, hmac, json, os, pathlib, re, sys, types, typing, urllib.parse
+import argparse, base64, contextlib, dataclasses, datetime, hashlib, hmac, json, os, pathlib, re, sys, types, typing, urllib.parse
 
 # 自身所在的 scripts/ 放到 path 最前，不論 cwd 或 python3 -I 都能 import 同層模組
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -885,8 +885,16 @@ def _load_zap_file(path: pathlib.Path) -> typing.Mapping[str, typing.Any] | ZapU
         return ZapUnavailable(f"沒有 ZAP 彙整結果（{path}：{type(e).__name__}）")
 
 
-def main() -> int:
-    """命令列薄殼：讀環境變數與暫存檔 → run_probes → 寫出 g5-gate.json 與寫出／刪除 g5-api-probes.sarif。"""
+def main(argv: typing.Sequence[str] = ()) -> int:
+    """命令列薄殼：讀環境變數與暫存檔 → run_probes → 寫出 g5-gate.json 與寫出／刪除 g5-api-probes.sarif。
+    argv 預設為空（不讀 sys.argv：unittest 底下 sys.argv 是 unittest 自己的參數）；只有 __main__ 傳入 sys.argv[1:]。
+    -h／--help → 印用法、exit 0；不認得的參數 → exit 2。兩者都在任何副作用（建立 reports/、讀 token、送探針）之前結束（#417）。"""
+    ap = argparse.ArgumentParser(prog="g5_api_probes.py", description=__doc__, allow_abbrev=False,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    try:
+        ap.parse_args(list(argv))   # 不認得的參數 → stderr 寫明、exit 2
+    except SystemExit as e:         # 與 fetch_gitleaks、env_guard 相同：main 回傳退出碼，不拋出
+        return e.code
     started = datetime.datetime.now(datetime.timezone.utc)
     reports = pathlib.Path("reports")
     reports.mkdir(exist_ok=True)
@@ -995,14 +1003,54 @@ def selftest() -> list[str]:
         os.chdir(cwd0)
         os.environ.clear()
         os.environ.update(env0)
+
+    # 命令列參數（#417）：-h／--help 只印用法、exit 0；不認得的參數 exit 2。兩者都在任何副作用之前結束：
+    # main 第一步就建立 reports/、之後才送探針，所以「沒有 reports/」即「沒有寫檔、沒有送出探針」。
+    # 目標用 TEST-NET（192.0.2.1，不在允許清單）：紅燈時就算照常執行也送不出去
+    for argv, want_rc, want_usage in ((["--help"], 0, True), (["-h"], 0, True), (["--bogus"], 2, False)):
+        try:
+            with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                os.chdir(d)
+                os.environ.clear()   # 不沿用開發者環境的 VIBESEC_CONFIG、HAS_A、VIBESEC_TOKEN_DIR
+                os.environ["VIBESEC_TARGET_URL"] = "http://192.0.2.1:8000"
+                try:
+                    rc = main(argv)
+                except SystemExit as e:   # main 要回傳退出碼、不拋出（與 fetch_gitleaks、env_guard 相同）
+                    rc = f"SystemExit {e.code}"
+                made = (pathlib.Path(d) / "reports").exists()
+            usage = "VIBESEC_TARGET_URL" in out.getvalue() and "g5-gate.json" in out.getvalue()
+            if rc != want_rc or made or (want_usage and not usage) or (want_rc == 2 and not err.getvalue().strip()):
+                fails.append(f"CLI {' '.join(argv)} → exit {want_rc}、不建立 reports/（不寫檔、不送探針）"
+                             f"{'、stdout 印出用法' if want_usage else '、stderr 寫明'}（得到 exit {rc}、reports/ {'有' if made else '無'}"
+                             f"{'、用法 ' + ('有' if usage else '無') if want_usage else ''}）")
+        except Exception as ex:   # 紅燈要是 FAIL、不是崩潰（例如 main 還不收 argv）
+            fails.append(f"CLI {' '.join(argv)} 不得丟出例外：{type(ex).__name__}: {ex}")
+        finally:
+            os.chdir(cwd0)
+            os.environ.clear()
+            os.environ.update(env0)
+    # __main__ 要把 sys.argv[1:] 交給 main（程序內呼叫測不到這一段）：實際以子程序執行 --help。
+    # 環境只給 TEST-NET 目標與 PATH：就算 __main__ 漏傳參數、照常執行，也送不出去
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            r = subprocess.run([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--help"], cwd=d,
+                               env={"PATH": os.environ.get("PATH", ""), "VIBESEC_TARGET_URL": "http://192.0.2.1:8000"},
+                               capture_output=True, text=True, timeout=120)
+            rc, made = r.returncode, (pathlib.Path(d) / "reports").exists()
+        except Exception as ex:
+            rc, made = f"{type(ex).__name__}: {ex}", None
+        if rc != 0 or made:
+            fails.append(f"命令列執行 --help → exit 0、不建立 reports/（得到 exit {rc}、reports/ {made}）")
     return fails
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "selftest":
+    if sys.argv[1:] == ["selftest"]:   # selftest 帶多餘參數 → 交給 main，exit 2（#417）
         _fails = selftest()
         print("selftest 通過" if not _fails else f"selftest 失敗 {len(_fails)} 項")
         for _f in _fails:
             print("FAIL", _f)
         sys.exit(1 if _fails else 0)
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
