@@ -55,7 +55,7 @@ const { data: { user } } = await supabase.auth.getUser()
 const { data } = await supabase.from('todos').select('*').eq('id', id).eq('user_id', user.id)
 ```
 
-靜態規則 `vibesec.g4.missing-owner-filter`（py）/ `-supabase-js`（advisory，CWE-639）；黑箱證實由 G5 `vibesec.g5.bola-cross-account`。
+靜態規則 `vibesec.g4.missing-owner-filter`（py）/ `-supabase-js`（advisory（L3 升 blocking），CWE-639；`-supabase-js` 的 semgrep 規則 `vibesec_rule_id` 對到 `missing-owner-filter`，等級跟它相同）；黑箱證實由 G5 `vibesec.g5.bola-cross-account`。
 
 ### 2. Supabase Row Level Security（`supabase_rls`）
 
@@ -77,7 +77,7 @@ create policy "todos_delete_own" on public.todos
 -- 多租戶：改比 tenant_id = (auth.jwt() ->> 'tenant_id')::uuid
 ```
 
-規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（同一 migration 建表但無 enable，advisory）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
+規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（同一 migration 建表但無 enable，advisory（L3 升 blocking）；經 G3 回報時 semgrep 規則對到 `supabase-rls-disabled`，L3 同樣是 blocking，兩條路徑等級一致，#401）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
 
 ### 3. 單一 middleware 授權 → 資料層縱深防禦（`single_middleware_authz`）
 
