@@ -11,7 +11,7 @@ workflow 文件第 7 步要求推送前跑本機 gitleaks，版本與 SHA-256 �
 兩種 2 的 stdout 都是空白；呼叫端只看是否非 0。--help 與參數錯誤都在讀 workflow、下載、寫快取之前結束。
 """
 from __future__ import annotations
-import hashlib, os, pathlib, re, stat, sys, tarfile, tempfile
+import argparse, hashlib, os, pathlib, re, stat, sys, tarfile, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NIGHTLY = ROOT / ".github/workflows/nightly-full.yml"
@@ -356,15 +356,14 @@ def selftest() -> list[str]:
 
 def main(argv=None, *, workflow=NIGHTLY, environ=None, platform=None, download=None) -> int:
     """workflow、environ、platform、download 只給 selftest 注入；命令列沒有其他參數。"""
-    import argparse
     argv = sys.argv[1:] if argv is None else argv
-    ap = argparse.ArgumentParser(prog="fetch_gitleaks.py", description=__doc__,
+    ap = argparse.ArgumentParser(prog="fetch_gitleaks.py", description=__doc__, allow_abbrev=False,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", choices=["selftest"], help="執行自我測試")
     try:
         args = ap.parse_args(argv)   # 不認得的參數 → stderr 寫明、exit 2；stdout 保持空白（只放 binary 路徑）
     except SystemExit as e:
-        return e.code if isinstance(e.code, int) else 2
+        return e.code
     if args.command == "selftest":
         fails = selftest()
         print("\n".join(f"FAIL {x}" for x in fails) or "fetch_gitleaks selftest ok")

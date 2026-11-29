@@ -4,6 +4,7 @@
 檢查：(1) 無已追蹤的 .env / .env.* 檔（.env.example / .env.sample 除外）；
       (2) .gitignore 含 .env 規則。
 用法：python3 scripts/env_guard.py [--target <dir>] [--json]（預設本 repo；scripts/g2_secrets.py 以 record() 檢查被測專案）
+      python3 scripts/env_guard.py selftest
   --json：印出 g2-envcheck.json（scripts/sarif_gate.py --envcheck 的輸入），三種結果分開記：
     env_gitignore_fail（.gitignore 少規則，RULE_IGNORE）、committed（已提交的機密檔，RULE_COMMITTED）、
     error（git 無法列出追蹤檔 → incomplete）。以前三種壓成同一個 0/1，已提交的 .env 也只記成 advisory 的
@@ -12,7 +13,7 @@
   參數錯誤時不做任何檢查：以前打錯的旗標（例如 --targt x）被忽略，改檢查本 repo，可能印出「通過」。
 """
 from __future__ import annotations
-import errno, json, stat, sys, re, subprocess, fnmatch
+import argparse, errno, json, stat, sys, re, subprocess, fnmatch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -171,7 +172,7 @@ def selftest():
     # （以前 --targt x 被忽略，檢查的是本 repo，可能顯示 ✅；--target 少了值也一樣）
     import contextlib, io
     for argv, want_rc in ((["--help"], 0), (["-h"], 0), (["--targt", "x"], 2), (["--target"], 2), (["--bogus"], 2),
-                          (["--json", "extra"], 2)):
+                          (["--json", "extra"], 2), (["--js"], 2)):   # --js：不接受縮寫（allow_abbrev=False）
         out, err = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -194,15 +195,14 @@ def main(argv):
             print(f"FAIL {f}")
         print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
         return 1 if fails else 0
-    import argparse
-    ap = argparse.ArgumentParser(prog="env_guard.py", description=__doc__,
+    ap = argparse.ArgumentParser(prog="env_guard.py", description=__doc__, allow_abbrev=False,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--target", type=Path, default=ROOT, help="受驗的 git repo 根目錄（預設本 repo）")
     ap.add_argument("--json", action="store_true", help="印出 g2-envcheck.json（一律 exit 0）")
     try:
         args = ap.parse_args(argv)   # 不認得的參數、--target 缺值 → stderr 寫明、exit 2，不做任何檢查
     except SystemExit as e:
-        return e.code if isinstance(e.code, int) else 2
+        return e.code
     root = args.target
     if args.json:
         print(json.dumps(record(root), ensure_ascii=False))
