@@ -1016,8 +1016,8 @@ def selftest() -> list[str]:
                 os.environ["VIBESEC_TARGET_URL"] = "http://192.0.2.1:8000"
                 try:
                     rc = main(argv)
-                except SystemExit as e:
-                    rc = e.code
+                except SystemExit as e:   # main 要回傳退出碼、不拋出（與 fetch_gitleaks、env_guard 相同）
+                    rc = f"SystemExit {e.code}"
                 made = (pathlib.Path(d) / "reports").exists()
             usage = "VIBESEC_TARGET_URL" in out.getvalue() and "g5-gate.json" in out.getvalue()
             if rc != want_rc or made or (want_usage and not usage) or (want_rc == 2 and not err.getvalue().strip()):
