@@ -1026,6 +1026,19 @@ def selftest() -> list[str]:
             os.chdir(cwd0)
             os.environ.clear()
             os.environ.update(env0)
+    # __main__ 要把 sys.argv[1:] 交給 main（程序內呼叫測不到這一段）：實際以子程序執行 --help。
+    # 環境只給 TEST-NET 目標與 PATH：就算 __main__ 漏傳參數、照常執行，也送不出去
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            r = subprocess.run([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--help"], cwd=d,
+                               env={"PATH": os.environ.get("PATH", ""), "VIBESEC_TARGET_URL": "http://192.0.2.1:8000"},
+                               capture_output=True, text=True, timeout=120)
+            rc, made = r.returncode, (pathlib.Path(d) / "reports").exists()
+        except Exception as ex:
+            rc, made = f"{type(ex).__name__}: {ex}", None
+        if rc != 0 or made:
+            fails.append(f"命令列執行 --help → exit 0、不建立 reports/（得到 exit {rc}、reports/ {made}）")
     return fails
 
 
