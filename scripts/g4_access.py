@@ -322,9 +322,12 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         if g["commit"] != head or g["scope"] != "full":
             fails.append("gate JSON 的 commit 取目標 HEAD、scope full")
         llm = next((c for c in g["coverage"] if c["control_id"] == g4_review.LLM_CONTROL), {})
-        if g["status"] != "incomplete" or llm.get("state") != "pending" or "不得自證" not in (g["status_reason"] or "") \
-                or "審查紀錄 reviews/g4" in (g["status_reason"] or ""):
-            fails.append(f"外部目標不採信目標自己的 reviews/g4 → LLM 審查 pending、G4 incomplete（得到 {g['status']}：{g['status_reason']}）")
+        # 閘門是 fail：001.sql 建表沒開 RLS，L3 下是 blocking（#401；以前是 advisory，閘門 incomplete）。
+        # 「不採信自證紀錄」仍由 LLM 審查 pending 與原因中的「不得自證」守住，不依賴閘門狀態
+        if g["status"] != "fail" or g["findings_count"]["blocking"] != 1 or llm.get("state") != "pending" \
+                or "不得自證" not in (g["status_reason"] or "") or "審查紀錄 reviews/g4" in (g["status_reason"] or ""):
+            fails.append(f"外部目標不採信目標自己的 reviews/g4 → LLM 審查 pending、原因寫明不得自證；"
+                         f"RLS 發現（L3 blocking）讓 G4 fail（得到 {g['status']}、{g['findings_count']}：{g['status_reason']}）")
         # 高危工具名在執行期組出：字面值會讓本 repo 自己的 G4 靜態檢查命中這支測試（同 run_evals.py PLACEHOLDERS 的做法）
         dangerous = "execute" + "_sql"
         (repo / "agent.py").write_text(f"@tool\ndef {dangerous}(q):\n    return db.run(q)\n")

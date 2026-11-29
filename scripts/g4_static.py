@@ -423,6 +423,26 @@ def selftest() -> list[str]:
                     or (out / "g4-static.sarif").exists() or list(schema.iter_errors(g)):
                 fails.append(f"政策讀不到（{make_root.__name__}）→ G4 incomplete、寫明原因、mode 記 enforce、靜態控制 untested、"
                              f"LLM 審查 pending、tool error、不留 SARIF（得到 {g}）")
+    # 建表沒開 RLS（#401）：同一個缺陷經 G3（semgrep → supabase-rls-disabled）在 L3 是 blocking，
+    # 經 G4（g4_static 的 supabase-table-without-rls）也必須是 blocking，不因回報路徑不同而放行。
+    # 期望值寫死 blocking：依賴本 repo 是 L3（與 g6_gate 的 #405 測試相同）
+    with tempfile.TemporaryDirectory() as d:
+        t, out = pathlib.Path(d, "t"), pathlib.Path(d, "out")
+        (t / "supabase/migrations").mkdir(parents=True)
+        (t / "supabase/migrations/002_notes.sql").write_text(
+            "create table public.notes (id bigint primary key, owner_id uuid not null);\n", encoding="utf-8")
+        rc = run("--target", t, "--out", out, cwd=d)
+        try:
+            sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+            gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            sarif, gate = {"runs": []}, {}
+            fails.append(f"建表沒開 RLS：讀不到 g4_static 的輸出（exit {rc}，{type(e).__name__}）")
+        tiers = [r["properties"]["policy_tier"] for run_ in sarif["runs"] for r in run_.get("results", [])
+                 if r.get("ruleId") == "vibesec.g4.supabase-table-without-rls"]
+        if tiers != ["blocking"] or gate.get("findings_count", {}).get("blocking") != 1:
+            fails.append(f"L3 下建表沒開 RLS（supabase-table-without-rls）→ blocking 1 筆，與經 G3 回報的等級相同"
+                         f"（得到 tier {tiers}、findings_count {gate.get('findings_count')}）")
     trees.close()
     return fails
 
