@@ -168,7 +168,7 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 
 | `risk_tier` | 啟用閘門 | 深度要求 | 工具組合（docs/11） |
 |---|---|---|---|
-| **L1** 純內部、不含 LLM、不處理個資 | G1–G6 照樣執行；只有 G1、G2 的規則依政策阻擋，G3–G6 的規則降為 advisory、發現保留（`applies_only_to_gates`，見 docs/08 ApplyPolicy） | G1 冷卻期 + 黑名單；G2 全歷史 | 全開源：Semgrep CE + Trivy + Gitleaks |
+| **L1** 純內部、不含 LLM、不處理個資 | 閘門不因 L1 跳過；G1、G2 以外閘門（含 G0）的規則降為 advisory、發現保留（`applies_only_to_gates`，見 docs/08 ApplyPolicy） | G1 冷卻期 + 黑名單；G2 全歷史 | 全開源：Semgrep CE + Trivy + Gitleaks |
 | **L2** 對外或處理業務資料 | G1–G6 全開 | G3 需跨檔污點（Semgrep Pro 或夜間 CodeQL）；G5 需雙帳號 BOLA；G6 五項檢查 | 建議組合（非本 repo 現況，現況為 Semgrep CE、CodeQL、Checkov、Trivy、ZAP、promptfoo、garak）：Semgrep Pro / CodeQL + Socket / DevSentinel + Trivy + Burp Suite Pro + PyRIT / promptfoo |
 | **L3** 對外 + 個資 / 商業機密 + 高權限 Agent | G1–G6 全開且深度加倍 | 正式威脅建模（ASVS 5.0 L3 明列）；委外滲透；商用 AI 紅隊平台；沙箱隔離 + HITL 為必要；`review.min_families_for_high_risk` 建議提高到 3 | 建議組合（規劃，非現況）：Checkmarx / Snyk + SonarQube AI Code Assurance + 商用 DAST + 委外滲透；對齊 EU CRA / ISO 27001 |
 

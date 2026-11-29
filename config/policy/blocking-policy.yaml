@@ -130,7 +130,7 @@ advisory:
 # ----------------------------------------------------------------------------
 tier_overrides:
   L1:
-    # L1 純內部、不含 LLM、不處理個資：所有閘門照樣執行；G1、G2 以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋）。
+    # L1 純內部、不含 LLM、不處理個資：閘門不因此跳過；G1、G2 以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋；分不出閘門的規則不降級）。
     applies_only_to_gates: [G1, G2]
     promote_to_blocking: []
     demote_to_advisory: []
