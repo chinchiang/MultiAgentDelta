@@ -6,7 +6,9 @@ workflow 文件第 7 步要求推送前跑本機 gitleaks，版本與 SHA-256 �
 用法：
   VIBESEC_GITLEAKS="$(python3 -I scripts/fetch_gitleaks.py)"   # stdout 只印 binary 的絕對路徑；其他訊息在 stderr
   python3 scripts/fetch_gitleaks.py selftest
-退出碼：0 成功；2 無法取得（incomplete ≠ pass）。
+  python3 scripts/fetch_gitleaks.py --help
+退出碼：0 成功（--help 也是 0）；2 無法取得（incomplete ≠ pass），或命令列參數不認得（#417）。
+兩種 2 的 stdout 都是空白；呼叫端只看是否非 0。--help 與參數錯誤都在讀 workflow、下載、寫快取之前結束。
 """
 from __future__ import annotations
 import hashlib, os, pathlib, re, stat, sys, tarfile, tempfile
@@ -294,19 +296,22 @@ def selftest() -> list[str]:
     # ---- main：stdout 只印 binary 路徑，其餘在 stderr；無法取得 → 退出碼 2
     import contextlib
 
-    def run_main(*, workflow_text, platform=("linux", "x86_64"), data=GOOD, missing_workflow=False):
+    def run_main(*, workflow_text, platform=("linux", "x86_64"), data=GOOD, missing_workflow=False, argv=()):
         with tempfile.TemporaryDirectory() as d:
             wf = pathlib.Path(d, "nightly.yml")
             if not missing_workflow:
                 wf.write_text(workflow_text, encoding="utf-8")
             out, err, calls = io.StringIO(), io.StringIO(), []
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = main([], workflow=wf, environ={"XDG_CACHE_HOME": str(pathlib.Path(d, "cache")), "HOME": d},
-                          platform=platform, download=downloader(data, calls))
-            return rc, out.getvalue(), err.getvalue(), calls, d
+                try:
+                    rc = main(list(argv), workflow=wf, environ={"XDG_CACHE_HOME": str(pathlib.Path(d, "cache")), "HOME": d},
+                              platform=platform, download=downloader(data, calls))
+                except SystemExit as e:   # 紅燈要是 FAIL、不是崩潰
+                    rc = f"SystemExit {e.code}"
+            return rc, out.getvalue(), err.getvalue(), calls, (d, pathlib.Path(d, "cache").exists())
 
     def t_main_ok():
-        rc, out, err, calls, d = run_main(workflow_text=job("8.28.0", GOOD_SHA))
+        rc, out, err, calls, (d, _) = run_main(workflow_text=job("8.28.0", GOOD_SHA))
         want = str(pathlib.Path(d, "cache", "vibesec", "gitleaks-8.28.0", "gitleaks").resolve())
         if rc != 0 or out != want + "\n" or len(calls) != 1:
             return f"成功 → 退出碼 0、stdout 只有 $XDG_CACHE_HOME/vibesec/gitleaks-<版本>/gitleaks 的路徑（得到 {rc}、{out!r}、{err!r}）"
@@ -334,13 +339,33 @@ def selftest() -> list[str]:
             if rc != 0 or out.getvalue().strip() != want:
                 return f"沒有 XDG_CACHE_HOME → ~/.cache/vibesec/（得到 {rc}、{out.getvalue()!r}）"
     check("main：沒有 XDG_CACHE_HOME 時用 ~/.cache", t_main_home_fallback)
+
+    def t_main_args():
+        """-h／--help → 用法在 stdout、exit 0；不認得的參數 → exit 2、stdout 空白（呼叫端以 $(…) 取路徑）。
+        兩者都不下載、不建立快取目錄（#417；以前一律照常執行）。"""
+        for argv, want_rc in ((["--help"], 0), (["-h"], 0), (["--bogus"], 2), (["selftest", "x"], 2)):
+            rc, out, err, calls, (_, cached) = run_main(workflow_text=job("8.28.0", GOOD_SHA), argv=argv)
+            usage = "selftest" in out and "退出碼" in out
+            if rc != want_rc or calls or cached or (want_rc == 0 and not usage) or (want_rc == 2 and (out or not err.strip())):
+                return (f"{' '.join(argv)} → exit {want_rc}、不下載、不建快取、"
+                        f"{'stdout 印出用法' if want_rc == 0 else 'stdout 空白且 stderr 寫明'}"
+                        f"（得到 {rc}、下載 {len(calls)} 次、快取 {'有' if cached else '無'}、stdout {out[:60]!r}）")
+    check("main：--help 與不認得的參數沒有副作用", t_main_args)
     return fails
 
 
 def main(argv=None, *, workflow=NIGHTLY, environ=None, platform=None, download=None) -> int:
     """workflow、environ、platform、download 只給 selftest 注入；命令列沒有其他參數。"""
+    import argparse
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["selftest"]:
+    ap = argparse.ArgumentParser(prog="fetch_gitleaks.py", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", choices=["selftest"], help="執行自我測試")
+    try:
+        args = ap.parse_args(argv)   # 不認得的參數 → stderr 寫明、exit 2；stdout 保持空白（只放 binary 路徑）
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 2
+    if args.command == "selftest":
         fails = selftest()
         print("\n".join(f"FAIL {x}" for x in fails) or "fetch_gitleaks selftest ok")
         return 1 if fails else 0
