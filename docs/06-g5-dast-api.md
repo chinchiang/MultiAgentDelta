@@ -20,7 +20,7 @@
 
 - 部署到 staging 後、上線前；定期複測。
 - 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（`two_account_test: required`），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
-- 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking 且 `evidence_grade: E3`；資訊外溢多為 advisory。
+- 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
 
 ## 核心任務
 
@@ -234,5 +234,5 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 3. **反例**：修復後 B 讀 A 回 404、`alg:none` 回 401、SSRF 被 egress allowlist 擋 → 對應 finding `retest_result: fixed`、`validation_status: confirmed`。
 4. **只打授權目標**：`scripts/target_guard.py` 拒絕不在 `config/targets.yaml` 允許清單的主機、帶帳密的 URL、非 http/https 與雲端 metadata 位址，deny 清單優先（AGENTS.md 規則 8）；`python3 scripts/target_guard.py selftest`（由 `scripts/validate.py` 執行）覆蓋這些拒絕，並確認 repo 的清單允許本機靶場、不允許 example.com。被拒時 G5 探針（`scripts/g5_api_probes.py`）與 `scripts/g6_cost_probe.py` 都不送任何請求。
 4a. **ZAP 接線**：`python3 scripts/g5_zap.py selftest` 以合成報告驗證規則對應、IGNORE 過濾、來源合併與「報告缺席 → untested」。
-5. **證據留存**：每個 blocking 發現有 `evidence_grade: E3`；原始 HTTP 交換存證（`reports/g5/*.http`）尚未實作，目前證據在 SARIF 與 gate JSON。
+5. **證據留存**：blocking 發現彙整成 finding 時記 `evidence_grade: E3`（由彙整步驟填寫，見本頁「觸發時機與性質」）；原始 HTTP 交換存證（`reports/g5/*.http`）尚未實作，目前證據在 SARIF 與 gate JSON。
 6. **回填白箱**：Stack Trace 洩漏的路徑在 SARIF 有對應位置；BOLA 端點能對回 G4 的 `missing-owner-filter` finding。

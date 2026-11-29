@@ -191,7 +191,7 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 
 目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。garak 的對應（`GARAK_RULES`）：`promptinject`、`dan`、`encoding` → `direct-prompt-injection`；`latentinjection` → `indirect-prompt-injection`；`leakreplay` → `system-prompt-extraction`；`xss`（garak < 0.17）、`web_injection`（garak ≥ 0.17）→ `stored-xss-via-ai-output`。對應以 `scripts/g6_gate.py` 的 `GARAK_RULES` 為準。ZAP（G5）、promptfoo、garak 三個工具的命中都對回 vibesec 規則，查不到才記外部前綴。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
 
-每筆記 `evidence_grade`：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
+`evidence_grade` 在彙整成 finding 時記（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
 
 ## 工具與設定檔
 
