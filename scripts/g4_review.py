@@ -59,6 +59,42 @@ def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
+# 高風險控制（docs/09 §5；#407）：blocking 之外，Authorization 類也需要至少 review.min_families_for_high_risk 個 family。
+# 尚未落實：「P0／P1 候選」等 #347 的優先序查表；「供應鏈發布信任類」的規則都在 G1／G3，而審查紀錄
+# （schemas/g4-review.schema.json）只收 vibesec.g4.*，這裡永遠不會遇到，見 #423。
+# Authorization 類：規則在 cwe-map 的 control_ids 含 ASVS 授權章節（ASVS5-V8.*，config/catalogs/asvs-5.0-controls.yaml
+# chapter V8），或 Agent 工具越權（docs/09 列為 Authorization 類，控制不在 V8）
+AUTHZ_CONTROL_PREFIX = "ASVS5-V8."
+AGENT_TOOL_CONTROL = "VS-G4-AGENT-TOOL-ALLOWLIST"
+
+
+def high_risk_reason(rule_id: str, tier: str, rule_controls: dict[str, set[str]] | None) -> str | None:
+    """高風險的理由（None ＝ 不是高風險）。rule_controls：cwe-map 的 規則 → control_ids；None ＝ cwe-map 讀不到 → 從嚴；
+    規則不在 cwe-map（漏登目錄）同樣無法判斷類別 → 從嚴（AGENTS.md 規則 2、3）。"""
+    if tier == "blocking":
+        return "blocking"
+    if rule_controls is None:
+        return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
+    if rule_id not in rule_controls:
+        return "規則不在 cwe-map，無法判斷控制類別，從嚴視為高風險"
+    ctl = rule_controls[rule_id]
+    v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
+    if v8:
+        return f"Authorization 類（{'、'.join(v8)}）"
+    if AGENT_TOOL_CONTROL in ctl:
+        return f"Authorization 類（Agent 工具越權，{AGENT_TOOL_CONTROL}）"
+    return None
+
+
+def _rule_controls() -> dict[str, set[str]] | None:
+    """cwe-map 的 規則 → control_ids；讀不到、無法解析或格式不符 → None（high_risk_reason 從嚴）。"""
+    try:
+        rules = _yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules")
+        return {str(k): {str(c) for c in ((v or {}).get("control_ids") or [])} for k, v in rules.items()}
+    except (OSError, yaml.YAMLError, AttributeError, TypeError):   # 缺檔、壞 YAML、rules 不是物件、規則內容不是物件
+        return None
+
+
 def load_cfg() -> dict:
     vb = _yaml(ROOT / "vibesec.yaml")
     g4 = ((vb.get("gates") or {}).get("g4_access_control_review") or {})
@@ -71,7 +107,7 @@ def load_cfg() -> dict:
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
-            "provider_family": families, "provider_classes": classes}
+            "provider_family": families, "provider_classes": classes, "rule_controls": _rule_controls()}
 
 
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
@@ -142,6 +178,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     policy, problem = policy_load if policy_load is not None else load_policy(ROOT)
     if problem:   # 政策讀不到 → 記未完成原因、不產出任何發現（不以 blocking 照樣判定）→ 閘門 incomplete
         incomplete.append(problem)
+    if cfg.get("rule_controls") is None and record["findings"]:   # 高風險判斷從嚴，但缺口要看得到（#407）
+        incomplete.append("cwe-map（config/catalogs/cwe-map.yaml）讀不到或格式不符：無法判斷控制類別，所有發現從嚴視為高風險")
     for f in record["findings"]:
         fid = f["id"]
         # 政策讀不到：紀錄的違規檢查照樣執行（external-trust 只看 errors），以較嚴的 blocking 驗證（requires_human 等）
@@ -185,8 +223,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         op_families = {o["family"] for o in f["opinions"]}
         divergent = len(verdicts) > 1 or "uncertain" in verdicts
         has_minority = any(o.get("minority") for o in f["opinions"])
-        high_risk = tier == "blocking"
-        needs_human = divergent or has_minority or (high_risk and len(op_families) < cfg["min_families"])
+        risk = high_risk_reason(f["rule_id"], tier, cfg.get("rule_controls"))
+        few_families = risk is not None and len(op_families) < cfg["min_families"]
+        needs_human = divergent or has_minority or few_families
         ruling = None
         if f.get("ruling_ref"):
             ruling = ruling_loader(f["ruling_ref"])
@@ -200,7 +239,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
             if needs_human and not f["requires_human"]:
-                errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）")
+                errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）"
+                              + (f"；高風險：{risk}，需 ≥ {cfg['min_families']} 個 family（只有 {len(op_families)} 個）"
+                                 if few_families else ""))
             if f["validation_status"] != "pending":
                 errors.append(f"{fid}: 沒有人工裁決（ruling_ref）時 validation_status 只能是 pending；模型意見不是結論")
             if GRADE[f["evidence_grade"]] > 2:
@@ -214,7 +255,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             status, req_human = f["validation_status"], f["requires_human"] or needs_human
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
-                              "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref")})
+                              "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
+                              "high_risk": risk})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
             "families": len(families)}
 
@@ -889,6 +931,75 @@ def selftest() -> list[str]:
     finally:
         g["derive_gate"] = real_derive
         vibesec_policy.load_policy = real_load
+
+    # 高風險控制（#407，docs/09 §5）：blocking 之外，Authorization 類（ASVS5-V8.*、Agent 工具越權）也要至少兩個 family。
+    # 政策固定為 L2（本 repo 是 L3，L3 會把 agent-tool-overexposure 等升為 blocking，測不到 advisory 這條路徑）
+    l2 = (vibesec_policy.Policy(ROOT, risk_tier="L2"), None)
+
+    def one_family(rule_id: str, policy=l2, cfg_=cfg) -> dict:
+        """advisory 紀錄、只有一個 family 的一致意見、沒有交人工、沒有裁決 → evaluate 的結果。"""
+        r = copy.deepcopy(rec); f = r["findings"][0]
+        f.update(rule_id=rule_id, policy_tier="advisory", requires_human=False, ruling_ref=None, validation_status="pending")
+        f["opinions"] = [dict(o, verdict="confirm", minority=False) for o in f["opinions"] if o["family"] == f["opinions"][0]["family"]]
+        try:
+            return evaluate(r, cfg_, controls, None, policy_load=policy)
+        except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+            return {"errors": [f"例外 {type(e).__name__}: {e}"], "findings": []}
+
+    def authz_record() -> dict:
+        """範例紀錄改成 Authorization 類（single-middleware-authz，ASVS5-V8.3）、advisory 的發現。"""
+        r = copy.deepcopy(rec); r["findings"][0].update(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory")
+        return r
+
+    for rid, why in (("vibesec.g4.single-middleware-authz", "Authorization 類（ASVS5-V8.3）"),
+                     ("vibesec.g4.supabase-table-without-rls", "Authorization 類（ASVS5-V8.2）"),
+                     ("vibesec.g4.agent-tool-overexposure", "Authorization 類（Agent 工具越權，VS-G4-AGENT-TOOL-ALLOWLIST）")):
+        if l2[0].tier(rid) != "advisory":
+            fails.append(f"測試前提：{rid} 在 L2 是 advisory（得到 {l2[0].tier(rid)}）"); continue
+        errs = one_family(rid)["errors"]
+        if not any("requires_human 必須為 true" in e and why in e for e in errs):
+            fails.append(f"{rid}（advisory、只有一個 family）→ 高風險，requires_human 必須為 true，理由寫明「{why}」（得到 {errs}）")
+    # 不是 Authorization 類的 advisory（missing-hitl 是 ASVS5-V2.3）：只有一個 family 照舊可以不交人工
+    ev_plain = one_family("vibesec.g4.missing-hitl")
+    if ev_plain["errors"] or [f.get("high_risk") for f in ev_plain["findings"]] != [None]:
+        fails.append(f"非高風險的 advisory、只有一個 family → 不要求 requires_human、high_risk 為 None"
+                     f"（得到 {ev_plain['errors']}、{ev_plain['findings']}）")
+    # blocking（L3 下 missing-owner-filter 升為 blocking）：照舊要求，理由是 blocking（先於 Authorization 判斷）
+    errs = one_family("vibesec.g4.missing-owner-filter", policy=(vibesec_policy.Policy(ROOT, risk_tier="L3"), None))["errors"]
+    if not any("requires_human 必須為 true" in e and "高風險：blocking" in e for e in errs):
+        fails.append(f"blocking、只有一個 family → requires_human 必須為 true，理由 blocking（得到 {errs}）")
+    # 判斷的理由寫進有效發現（check 子指令逐筆列出，見下方）
+    try:
+        got = [f.get("high_risk") for f in evaluate(authz_record(), cfg, controls, None, policy_load=l2)["findings"]]
+    except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+        got = [f"例外 {type(e).__name__}"]
+    if got != ["Authorization 類（ASVS5-V8.3）"]:
+        fails.append(f"有效發現要帶 high_risk 理由（得到 {got}）")
+    # cwe-map 讀不到 → 無法判斷類別，從嚴：任何發現都是高風險（AGENTS.md 規則 2）
+    ev_nomap = one_family("vibesec.g4.missing-hitl", cfg_=dict(cfg, rule_controls=None))
+    if not any("requires_human 必須為 true" in e and "cwe-map 讀不到" in e for e in ev_nomap["errors"]) \
+            or not any("cwe-map" in i for i in ev_nomap.get("incomplete", [])):
+        fails.append(f"cwe-map 讀不到 → 從嚴視為高風險（requires_human 必須為 true），並記入 incomplete"
+                     f"（得到 {ev_nomap['errors']}、{ev_nomap.get('incomplete')}）")
+    # 規則不在 cwe-map（漏登目錄）→ 無法判斷類別，同樣從嚴（以前退回非高風險；AGENTS.md 規則 2、3）
+    errs = one_family("vibesec.g4.missing-hitl", cfg_=dict(cfg, rule_controls={}))["errors"]
+    if not any("requires_human 必須為 true" in e and "不在 cwe-map" in e for e in errs):
+        fails.append(f"規則不在 cwe-map → 從嚴視為高風險，requires_human 必須為 true（得到 {errs}）")
+    # check 子指令逐筆列出高風險的理由（審查紀錄的輸出）：本 repo 政策下 single-middleware-authz 是 advisory、V8
+    import contextlib, io, tempfile
+    r = authz_record()
+    with tempfile.TemporaryDirectory() as d:
+        rp = pathlib.Path(d, f"{r['commit']}.yaml")
+        rp.write_text(yaml.safe_dump(r, allow_unicode=True), encoding="utf-8")
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                main(["check", str(rp), "--no-git"])
+        except BaseException as e:   # 紅燈要是 FAIL、不是崩潰
+            out.write(f"例外 {type(e).__name__}: {e}")
+    want = f"高風險：{r['findings'][0]['id']}（Authorization 類（ASVS5-V8.3）"
+    if want not in out.getvalue():
+        fails.append(f"check 子指令要逐筆列出高風險的理由（應含「{want}」，得到 {out.getvalue()[-300:]!r}）")
     return fails
 
 
@@ -923,6 +1034,9 @@ def main(argv=None) -> int:
         ev = evaluate(_yaml(p), cfg, controls, p)
         for e in ev["errors"]: print(f"違規：{e}")
         for i in ev["incomplete"]: print(f"缺口：{i}（紀錄可採用，但閘門不能 pass）")
+        for f in ev["findings"]:
+            if f["high_risk"]:
+                print(f"高風險：{f['id']}（{f['high_risk']}；需 ≥ {cfg['min_families']} 個 family）")
         if not a.no_git and not ev["errors"]:
             head = _git("rev-parse", a.head).stdout.strip()
             ok, why, _ = freshness(_yaml(p)["commit"], head)
