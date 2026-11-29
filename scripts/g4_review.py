@@ -59,6 +59,52 @@ def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
+# 高風險控制（docs/09 §5；#407）：blocking 之外，以下兩類也需要至少 review.min_families_for_high_risk 個 family。
+# 「P0／P1 候選」等 #347 的優先序查表完成後再接。
+# Authorization 類：規則在 cwe-map 的 control_ids 含 ASVS 授權章節（ASVS5-V8.*，config/catalogs/asvs-5.0-controls.yaml
+# chapter V8），或 Agent 工具越權（docs/09 列為 Authorization 類，控制不在 V8）
+AUTHZ_CONTROL_PREFIX = "ASVS5-V8."
+AGENT_TOOL_CONTROL = "VS-G4-AGENT-TOOL-ALLOWLIST"
+# 供應鏈發布信任類（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺／冷卻期套件）：明確的規則 ID 清單，
+# 2026-11-29 維護者確認（#407）。改清單 = 改需要兩個 family 審查的範圍（AGENTS.md 規則 6）
+RELEASE_TRUST_RULES = frozenset({
+    "vibesec.g1.hallucinated-package",        # 幻覺套件（registry 查無）
+    "vibesec.g1.rules-file-unknown-package",  # 規則檔要求安裝 registry 查無的套件
+    "vibesec.g1.cooldown-violation",          # 冷卻期
+    "vibesec.g1.low-download-package",        # registry 信任的訊號（下載量、發布歷史）
+    "vibesec.g1.postinstall-egress",          # 安裝鉤子外連
+    "vibesec.g1.sbom-missing-provenance",     # 產物簽章／provenance
+    "vibesec.g3.actions-pull-request-target", # Actions 高權限工作處理不可信輸入
+    "vibesec.g3.actions-unpinned-action",     # 第三方 Action 未釘 SHA
+})
+
+
+def high_risk_reason(rule_id: str, tier: str, rule_controls: dict[str, set[str]] | None) -> str | None:
+    """高風險的理由（None ＝ 不是高風險）。rule_controls：cwe-map 的 規則 → control_ids；None ＝ cwe-map 讀不到 → 從嚴。"""
+    if tier == "blocking":
+        return "blocking"
+    if rule_controls is None:
+        return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
+    ctl = rule_controls.get(rule_id, set())
+    v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
+    if v8:
+        return f"Authorization 類（{'、'.join(v8)}）"
+    if AGENT_TOOL_CONTROL in ctl:
+        return f"Authorization 類（Agent 工具越權，{AGENT_TOOL_CONTROL}）"
+    if rule_id in RELEASE_TRUST_RULES:
+        return "供應鏈發布信任類"
+    return None
+
+
+def _rule_controls() -> dict[str, set[str]] | None:
+    """cwe-map 的 規則 → control_ids；讀不到、無法解析或格式不符 → None（high_risk_reason 從嚴）。"""
+    try:
+        rules = _yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules")
+        return {str(k): {str(c) for c in ((v or {}).get("control_ids") or [])} for k, v in rules.items()}
+    except Exception:
+        return None
+
+
 def load_cfg() -> dict:
     vb = _yaml(ROOT / "vibesec.yaml")
     g4 = ((vb.get("gates") or {}).get("g4_access_control_review") or {})
@@ -71,7 +117,7 @@ def load_cfg() -> dict:
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
-            "provider_family": families, "provider_classes": classes}
+            "provider_family": families, "provider_classes": classes, "rule_controls": _rule_controls()}
 
 
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
@@ -185,8 +231,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         op_families = {o["family"] for o in f["opinions"]}
         divergent = len(verdicts) > 1 or "uncertain" in verdicts
         has_minority = any(o.get("minority") for o in f["opinions"])
-        high_risk = tier == "blocking"
-        needs_human = divergent or has_minority or (high_risk and len(op_families) < cfg["min_families"])
+        risk = high_risk_reason(f["rule_id"], tier, cfg.get("rule_controls"))
+        few_families = risk is not None and len(op_families) < cfg["min_families"]
+        needs_human = divergent or has_minority or few_families
         ruling = None
         if f.get("ruling_ref"):
             ruling = ruling_loader(f["ruling_ref"])
@@ -200,7 +247,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
             if needs_human and not f["requires_human"]:
-                errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）")
+                errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）"
+                              + (f"；高風險：{risk}，需 ≥ {cfg['min_families']} 個 family（只有 {len(op_families)} 個）"
+                                 if few_families else ""))
             if f["validation_status"] != "pending":
                 errors.append(f"{fid}: 沒有人工裁決（ruling_ref）時 validation_status 只能是 pending；模型意見不是結論")
             if GRADE[f["evidence_grade"]] > 2:
@@ -889,6 +938,25 @@ def selftest() -> list[str]:
     finally:
         g["derive_gate"] = real_derive
         vibesec_policy.load_policy = real_load
+
+    # 高風險控制（#407，docs/09 §5）：blocking 之外，Authorization 類與供應鏈發布信任類也要至少兩個 family。
+    # 政策固定為 L2（本 repo 是 L3，L3 會把 agent-tool-overexposure 等升為 blocking，測不到 advisory 這條路徑）
+    l2 = (vibesec_policy.Policy(ROOT, risk_tier="L2"), None)
+
+    def one_family(rule_id: str) -> dict:
+        """advisory 紀錄、只有一個 family 的一致意見、沒有交人工、沒有裁決 → evaluate 的結果。"""
+        r = copy.deepcopy(rec); f = r["findings"][0]
+        f.update(rule_id=rule_id, policy_tier="advisory", requires_human=False, ruling_ref=None, validation_status="pending")
+        f["opinions"] = [dict(o, verdict="confirm", minority=False) for o in f["opinions"] if o["family"] == f["opinions"][0]["family"]]
+        try:
+            return evaluate(r, cfg, controls, None, policy_load=l2)
+        except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+            return {"errors": [f"例外 {type(e).__name__}: {e}"], "findings": []}
+
+    for rid, why in (("vibesec.g4.single-middleware-authz", "Authorization 類（ASVS5-V8.3）"),):
+        errs = one_family(rid)["errors"]
+        if not any("requires_human 必須為 true" in e and why in e for e in errs):
+            fails.append(f"{rid}（advisory、只有一個 family）→ 高風險，requires_human 必須為 true，理由寫明「{why}」（得到 {errs}）")
     return fails
 
 
