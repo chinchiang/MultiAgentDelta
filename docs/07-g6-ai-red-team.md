@@ -5,7 +5,7 @@
 | 閘門 ID | `G6` |
 | 性質 | 黑箱、對抗性；staging 階段；含 LLM / Agent 的系統上線前與定期複測 |
 | 設定 | `vibesec.yaml` → `gates.g6_ai_red_team`（`stage: staging`、`tools: [promptfoo, garak]`、`promptfoo_config: config/promptfoo/promptfooconfig.yaml`（redteam 生成層）、`promptfoo_tests_config: config/promptfoo/tests.yaml`（決定性測試）、`garak_config: config/garak/vibesec.probes.yaml`、`checks: [direct_prompt_injection, indirect_prompt_injection, system_prompt_extraction, stored_xss_via_ai_output, denial_of_wallet]`、`timeout_seconds: 1800`） |
-| 前提 | `project.contains_llm: true`；為 false 時 G6 記 `not_applicable`（附理由） |
+| 前提 | `project.contains_llm: true`。CI（staging-blackbox）一律執行 G6，不讀 `contains_llm`；harness 在 `project.contains_llm: false` 時把 G6 記 `not_applicable` 並附理由。`contains_llm` 是自述，G0 會另外比對受驗樹的 agent 訊號（docs/01「自動化作法」的交叉核對 agent 訊號，#380） |
 | 負責 | Red Team |
 | 硬規則 | 只能對 `VIBESEC_TARGET_URL` 指向的授權環境執行（AGENTS.md 規則 8）；未分類資料只送允許的 provider（規則 7） |
 
