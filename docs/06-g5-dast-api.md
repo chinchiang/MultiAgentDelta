@@ -80,7 +80,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$VIBESEC_TARGET_URL/api/admin/users" \
 
 `jwt_alg_confusion` 的四種狀態（incomplete ≠ pass）：探針讀登入 token 的 header `alg` →
 - 對稱演算法（`HS*`）：無公鑰可混淆 → `not_applicable`（附理由）。
-- 非對稱（`RS*`/`PS*`/`ES*`）：依序從 `/.well-known/jwks.json`、`/jwks.json`、`/.well-known/openid-configuration` 的 `jwks_uri` 取 `kid` 相符的 RSA 公鑰，以 stdlib 組出 SubjectPublicKeyInfo DER → PEM（須與伺服器公鑰逐位元組一致），再以 PEM 當 HMAC 金鑰、`alg=HS256` 重簽同一 payload 送至受保護端點：接受（200）→ `fail`（blocking）；明確 401/403 → `pass`；其餘 → `untested`。
+- 非對稱（`RS*`/`PS*`/`ES*`）：依序嘗試 `/.well-known/openid-configuration` 的 `jwks_uri`、`/.well-known/jwks.json`、`/jwks.json`；`jwks_uri` 只在通過授權目標的同源檢查時才排第一，不通過則記下原因、不抓取。在第一個含有 RSA 公鑰的來源取鑰：`kid` 相符的優先，沒有相符的就用該來源的第一把 RSA 公鑰（`scripts/g5_api_probes.py` 的 `_ProbeSession.fetch_pem`）。取得後以 stdlib 組出 SubjectPublicKeyInfo DER → PEM（須與伺服器公鑰逐位元組一致），再以 PEM 當 HMAC 金鑰、`alg=HS256` 重簽同一 payload 送至受保護端點：接受（200）→ `fail`（blocking）；明確 401/403 → `pass`；其餘 → `untested`。
 - 取不到公鑰 → `untested`，附 advisory note，建議人工／Burp 驗證。
 
 靶場 `examples/vulnapp` 預設以 RS256 簽發並於 `/.well-known/jwks.json` 公開公鑰；漏洞版驗章端接受 `HS256` 並拿公鑰 PEM 當 HMAC 金鑰（命中 `fail`），`VIBESEC_VULNAPP_MODE=patched` 則固定 `algorithms=[RS256]`（`pass`）。
@@ -146,7 +146,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射不帶 credentials 不判此規則（交 ZAP 40040 的較寬判定）。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
@@ -166,7 +166,7 @@ docker run --rm -v "$PWD:/zap/wrk:rw" -t ghcr.io/zaproxy/zaproxy:stable \
 
 ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`、`zap_baseline`）與 SARIF 結果，再併入 `reports/g5-gate.json`：
 - conf 為 IGNORE／OUTOFSCOPE 的警示略過；conf 沒列且 riskcode 0（Informational）略過。
-- rule_id 以 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 反查（`zap:10038` → `vibesec.g3.missing-csp`、`zap:40040` → `vibesec.g5.cors-reflect-origin`），查不到記 `zap:<pluginid>`（AGENTS.md 規則 3）；tier 一律查 `blocking-policy`，外部規則預設 advisory。其他 ZAP 規則要不要對到 vibesec 規則屬政策決定，由人類在獨立 PR 決定。
+- rule_id 以 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 反查（`zap:10038` → `vibesec.g3.missing-csp`、`zap:40040` → `vibesec.g5.cors-reflect-origin`，與 api-probes 的寬嚴差異見上方 CORS 段），查不到記 `zap:<pluginid>`（AGENTS.md 規則 3）；tier 一律查 `blocking-policy`，外部規則預設 advisory。其他 ZAP 規則要不要對到 vibesec 規則屬政策決定，由人類在獨立 PR 決定。
 - 報告缺席或無法解析 → 該掃描 `untested` → G5 `incomplete`（incomplete ≠ pass）。
 - 報告沒有任何 site（`site: []` 或缺 `site`：spider 沒掃到目標、目標不可達或 API 定義匯入失敗）→ 該掃描 `untested`；有 site 但零警示 → `pass`。
 - 只採計 origin 與授權目標（`--target`，即已通過 `target_guard` 的 `VIBESEC_TARGET_URL`）相同的 site：scheme、host 不分大小寫，port 依 scheme 補預設值（`https://x` 與 `https://x:443` 相同）。報告只有別的 origin（重新導向、舊報告、設定錯誤）→ 該掃描 `untested`，理由列出實際的 site；別的 origin 上的警示不列為發現。沒給 `--target` → 兩個掃描都 `untested`。
@@ -209,7 +209,7 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 | `vibesec.g5.jwt-alg-none`、`jwt-alg-confusion` | blocking（E3） | CWE-347 |
 | `vibesec.g5.ssrf-metadata` | advisory（E3） | CWE-918 |
 | `vibesec.g5.ssrf-internal-fetch`（能抓到 loopback canary） | blocking（E3） | CWE-918 |
-| `vibesec.g5.cors-reflect-origin`（反射 Origin + Allow-Credentials） | blocking | CWE-942 |
+| `vibesec.g5.cors-reflect-origin`（api-probes：反射 Origin + Allow-Credentials；ZAP 40040 判定較寬，見上方 CORS 段） | blocking | CWE-942 |
 | `vibesec.g5.swagger-exposed`、`graphql-introspection`、`debug-stacktrace` | advisory | CWE-200 / CWE-209 |
 | `vibesec.g5.missing-rate-limit` | advisory | CWE-770 |
 | 缺 Token / Target / staging 未啟動 / 目標不在 `config/targets.yaml` / ZAP 報告缺席 | `incomplete`（已有 blocking 發現時為 `fail`，`status_reason` 列出未完成項目） | — |
@@ -227,7 +227,8 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 
 ## 驗證方式
 
-- **失敗通知**：`staging-blackbox.yml` 的 notify job（僅 main）依 `.github/scripts/staging-issue.js` 判定：靶場上 G5／G6 應為 `fail` 且有 blocking，否則視為偵測退步；外部目標 G5／G6 非 `pass`（fail 或 incomplete）；job 失敗或缺閘門結果 → 開／更新追蹤 issue，恢復後自動關閉。
+- **失敗通知**：閘門的問題清單由 blackbox job 的 verdict 步驟，以受信任的 `scripts/gate_verdict.py blackbox` 算出（`blackbox_health`，GLOSSARY.md「黑箱健康」；條件以程式為準）。摘要是：靶場上 G5／G6 應為 `fail` 且有 blocking，必要工具也要有執行，否則視為偵測退步；外部目標上 G5／G6 應為 `pass` 或 `not_applicable`；閘門結果缺席或不合法也算問題。這支 CLI 執行失敗時，workflow 改寫入一個問題。
+  notify job（`staging-blackbox.yml`，僅 main）以 `.github/scripts/staging-issue.js` 直接使用這份清單，並另外檢查 blackbox job 的結果：失敗或取消也算有問題，清單缺席或無法解析同樣算有問題。有問題 → 開／更新追蹤 issue，恢復後自動關閉。`staging-issue.js` 不自行判定閘門狀態。
 
 1. **缺 Token 行為**：移除 `VIBESEC_TOKEN_B` → 沒有 blocking 發現時 G5 `incomplete`（`status_reason` 說明 `has_b=False`），絕不 pass；已有 blocking 發現時 G5 `fail`，`status_reason` 以「另有未完成項目」列出缺 token（`scripts/g5_api_probes.py selftest` 驗證）。
 2. **靶場正例**（`examples/vulnapp`）：bob 的 token 讀 alice 的 `/users/1/notes` 回 200 → `bola-cross-account`（修補版回 403）；`alg:none` 被接受；`/fetch?url=` 抓到 loopback canary → `ssrf-internal-fetch`（本機沒有雲端 metadata，`ssrf-metadata` 只在雲端環境可能命中；修補版在應用層回 400）；`/docs` 回 200。
