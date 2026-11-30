@@ -33,7 +33,12 @@ def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], 
     unread: list[str] = []   # 沒看到內容的候選檔（路徑與原因）：不得當成「沒有 MCP」（AGENTS.md 規則 2，#384）
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root).as_posix()
-        if f.is_symlink() or not f.is_file() or not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
+        if not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
+            continue
+        if f.is_symlink():   # 不跟隨（可能指向受驗樹之外，例如操作者本機的設定），但不得當成沒有：記為無法評估
+            unread.append(f"{rel}（symlink，不跟隨）")
+            continue
+        if not f.is_file():   # 例如目錄名剛好是 x.json：不是檔案，沒有內容可評估
             continue
         try:
             body = f.read_text(encoding="utf-8", errors="replace")
@@ -124,6 +129,29 @@ def selftest() -> list[str]:
     hits, cov = check_unreadable({"mcp-server.py": bad}, {"mcp-server.py"})
     if cov["state"] != "untested" or "mcp-server.py" not in (cov["reason"] or "") or "PermissionError" not in (cov["reason"] or ""):
         fails.append(f"唯一的 MCP 檔案讀不到 → untested，原因含路徑與例外類型（得到 {cov['state']}：{cov['reason']}）")
+
+    # symlink：不跟隨（避免讀到受驗樹之外的內容），符合 MCP_EXTS、不在 MCP_SKIP 的 → 無法評估、untested；
+    # 範圍外的 symlink（副檔名不符或在 MCP_SKIP 內）不影響結果。連結目標放在暫存樹外：跟隨了就會讀到樹外的檔案
+    def check_symlinks(links: dict[str, str], files: dict[str, str] | None = None):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+            target = pathlib.Path(outside, "real-mcp.py"); target.write_text(bad, encoding="utf-8")
+            for rel, body in (files or {}).items():
+                (pathlib.Path(d) / rel).parent.mkdir(parents=True, exist_ok=True)
+                (pathlib.Path(d) / rel).write_text(body, encoding="utf-8")
+            for rel in links:
+                (pathlib.Path(d) / rel).parent.mkdir(parents=True, exist_ok=True)
+                (pathlib.Path(d) / rel).symlink_to(target)
+            try:
+                return mcp_resource_check(pathlib.Path(d))
+            except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+                return [], {"state": f"例外 {type(e).__name__}", "reason": str(e)}
+
+    hits, cov = check_symlinks({"linked-server.py": ""})
+    if cov["state"] != "untested" or "linked-server.py" not in (cov["reason"] or "") or hits:
+        fails.append(f"唯一的 MCP 候選檔是 symlink → 不跟隨、untested，原因含路徑（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+    hits, cov = check_symlinks({"notes.txt": "", "evals/cases/g4/link.py": "", ".github/link.json": ""})
+    if cov["state"] != "not_applicable":
+        fails.append(f"範圍外的 symlink（副檔名不符、在 MCP_SKIP 內）不影響結果 → not_applicable（得到 {cov['state']}：{cov['reason']}）")
     return fails
 
 
