@@ -60,11 +60,12 @@ def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], 
             hits.append((rel, body.count("\n", 0, m.start()) + 1,
                          f"{rel}：MCP 程式碼有 OAuth／Token 流程，同檔案未見 RFC 8707 resource 參數或 aud／audience 驗證；"
                          "client 要 Token 時須帶 resource=<MCP server URI>，server 須驗 aud 等於自己（若綁定做在其他檔案，於 LLM 審查說明）"))
-    if hits:
-        cov = {"control_id": MCP_CONTROL, "state": "fail", "reason": f"{len(hits)} 個 MCP 檔案缺 resource／audience 綁定"}
+    not_seen = (f"{len(unread)} 個候選檔無法評估：" + "、".join(unread[:5]) + ("…" if len(unread) > 5 else "")) if unread else ""
+    if hits:   # 已有發現照樣 fail（同 g4_static）；沒看到的檔案寫進原因
+        cov = {"control_id": MCP_CONTROL, "state": "fail",
+               "reason": f"{len(hits)} 個 MCP 檔案缺 resource／audience 綁定" + (f"；另有 {not_seen}" if unread else "")}
     elif unread:
-        cov = {"control_id": MCP_CONTROL, "state": "untested",
-               "reason": f"{len(unread)} 個候選檔無法評估：" + "、".join(unread[:5]) + ("…" if len(unread) > 5 else "")}
+        cov = {"control_id": MCP_CONTROL, "state": "untested", "reason": not_seen}
     elif not mcp_files:
         cov = {"control_id": MCP_CONTROL, "state": "not_applicable", "reason": "未發現 MCP 程式碼或設定（mcp SDK import、mcpServers）"}
     elif not oauth_files:
@@ -152,6 +153,16 @@ def selftest() -> list[str]:
     hits, cov = check_symlinks({"notes.txt": "", "evals/cases/g4/link.py": "", ".github/link.json": ""})
     if cov["state"] != "not_applicable":
         fails.append(f"範圍外的 symlink（副檔名不符、在 MCP_SKIP 內）不影響結果 → not_applicable（得到 {cov['state']}：{cov['reason']}）")
+    # 已有 hits：照樣 fail（同 g4_static「已有 blocking 發現照樣 fail」），原因要提到未評估的檔案
+    hits, cov = check_unreadable({"server.py": bad, "other-server.py": bad}, {"other-server.py"})
+    if cov["state"] != "fail" or len(hits) != 1 or "1 個候選檔無法評估" not in (cov["reason"] or ""):
+        fails.append(f"可讀且有 hit 的檔案＋讀不到的檔案 → fail 1 筆，原因提到未評估的檔案（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+    # 目錄名剛好符合副檔名（x.json）：不是檔案、沒有內容，維持略過
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / "x.json").mkdir()
+        hits, cov = mcp_resource_check(pathlib.Path(d))
+    if cov["state"] != "not_applicable":
+        fails.append(f"目錄名為 x.json → 不是檔案，維持 not_applicable（得到 {cov['state']}：{cov['reason']}）")
     return fails
 
 
