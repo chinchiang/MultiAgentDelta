@@ -18,7 +18,7 @@
 
 | 時機 | 範圍 | 工具 | 時間目標 |
 |---|---|---|---|
-| 每次 PR（`diff_aware: true`） | 變更檔 + 其直接相依 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
+| 每次 PR（`diff_aware: true`） | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
 | 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量（夜間 workflow 目前沒有獨立 Checkov job） | 不限 |
 | PR、push 到 main、每週排程（Code scanning default setup） | 全 repo | CodeQL（跨檔跨函式；語言 python、actions，query suite default；repo 設定，不在任何 workflow 檔） | 不限 |
 | 手動 | 指定目錄 | 同上 | — |
@@ -95,21 +95,27 @@ USER app             # ← 最後一個 USER 不得為 root
 | `vibesec.g3.actions-unpinned-action` | `uses: owner/repo@ref`，ref 非 40 位 commit SHA（workflow 與 composite `action.yml`；`./` 與 `docker://` 除外） | CWE-829 | advisory |
 | `vibesec.g3.actions-pull-request-target` | `pull_request_target` 觸發卻引用 PR head／title／body／`head_ref` | CWE-94 | advisory |
 | `vibesec.g2.hardcoded-llm-key` | 同一規則檔內的 G2 第二道 | CWE-798 | blocking |
-| `vibesec.g4.*` | G4 的靜態部分（owner filter、RLS、agent tool）也由這支規則檔執行；本機版歸 G4，CI 內併入 G3 gate（G4 inline 步驟不吃 semgrep） | — | — |
+| `vibesec.g4.*` | G4 的靜態部分（owner filter、RLS、agent tool）也由這支規則檔執行；本機 `scripts/g3_sast.py` 與 CI 都併入 G3 gate，規則 ID 保留 `vibesec.g4.*`；`scripts/g4_static.py` 不讀 semgrep 的結果 | — | — |
 
 ## 自動化作法
 
 ```bash
-# ---- PR 階段（diff-aware）----
-# 方式 A：semgrep ci（自動取 PR base、只掃變更、產 SARIF；需 SEMGREP_APP_TOKEN 才能用 Pro 與 interfile）
-# CI 另加 --disable-nosem、--exclude _trusted，並以 `|| true` 吞退出碼（工具失敗改由 SARIF 缺席／自報失敗判 incomplete）
-semgrep ci --config config/semgrep/vibesec-rules.yaml --config p/owasp-top-ten --config p/security-audit \
-  --sarif --output reports/semgrep.sarif --metrics=off
-
-# 方式 B：純 CLI（無 App）
-BASE=$(git merge-base HEAD origin/main)
-semgrep --config config/semgrep/vibesec-rules.yaml --config p/owasp-top-ten --config p/security-audit \
-  --baseline-commit "$BASE" --sarif -o reports/semgrep.sarif --timeout 300 --max-memory 4000 .
+# ---- PR 階段（diff-aware；本機等價於 pr-gates.yml 的 G3 semgrep 步驟）----
+# registry 規則集不得以 --config p/<名稱> 交給 semgrep（scripts/ci_invariants.py 的 semgrep_registry_wiring 會擋 workflow）：
+# 先經 semgrep_registry.py fetch 下載、記 SHA-256，再以檔案路徑交給 --config（#374）。下載到工作區之外，避免被掃描
+# 以下是腳本片段：失敗時 exit 1 結束整個腳本（在互動 shell 直接貼上會關掉終端機）
+git fetch origin main   # --baseline-commit 需要 origin/main
+CONFIGS=$(python3 -I scripts/semgrep_registry.py fetch --out /tmp/semgrep-rules \
+  --record reports/semgrep-rulesets.json \
+  config/semgrep/vibesec-rules.yaml p/owasp-top-ten p/security-audit)
+# 與 CI 相同：取得失敗或沒有輸出 → 不執行 semgrep（G3 incomplete），不退回 --config p/<名稱>
+[ $? -eq 0 ] && [ -n "$CONFIGS" ] || { echo "registry 規則集取得失敗：不執行 semgrep" >&2; exit 1; }
+args=(); while IFS= read -r c; do args+=(--config "$c"); done <<< "$CONFIGS"
+# -j 4：與 scripts/g3_sast.py 的 SEMGREP_MAX_JOBS 一致。CI 另加 --exclude _trusted，並以 `|| true` 吞退出碼
+# （工具失敗改由 SARIF 缺席／自報失敗判 incomplete）
+semgrep ci --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
+  --sarif --output reports/semgrep.sarif --baseline-commit origin/main
+python3 -I scripts/semgrep_registry.py annotate --sarif reports/semgrep.sarif --record reports/semgrep-rulesets.json
 
 # Checkov：Terraform / Dockerfile / K8s / GitHub Actions（soft-fail 由 harness 決定 exit code）
 checkov -d . --config-file config/checkov/.checkov.yaml          # 輸出 reports/checkov/results_sarif.sarif
@@ -117,9 +123,9 @@ checkov -d . --config-file config/checkov/.checkov.yaml          # 輸出 report
 # Trivy misconfig（第二意見；與 Checkov 重疊處以 Checkov 為準）
 trivy config . --format sarif --output reports/trivy-config.sarif # 本機示意；CI 的 trivy config 未設 severity 過濾
 
-# ---- 夜間全量 ----
-semgrep --config config/semgrep/vibesec-rules.yaml --config p/owasp-top-ten --config p/security-audit \
-  --sarif -o reports/semgrep-full.sarif .
+# ---- 夜間全量（nightly-full.yml；規則集同樣先 fetch，args 的組法同上）----
+semgrep scan --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
+  --sarif --output reports/semgrep-full.sarif
 # CodeQL：CI 由 GitHub Code scanning default setup 執行（語言 python、actions；query suite default）。以下為本機等價。
 # .github/scripts/*.js 目前不在 default setup 的分析語言內；要掃 JS 另建 --language=javascript-typescript 的 database。
 codeql database create /tmp/codeql-python --language=python --source-root .
@@ -151,7 +157,7 @@ semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；
 
 外部專案也不套用本 repo blocking-policy 的 `exceptions`；`checkov:skip=`、`trivy:ignore` 行內註解工具一定會採信 → 列進 `status_reason`。`config/checkov/.checkov.yaml` 的 `skip-path`（含本 repo 靶場路徑）對所有目標相同。
 
-工作流對應：`pr-gates.yml`（方式 A 或 B + Checkov + Trivy）、`nightly-full.yml`（全量）；CodeQL 由 Code scanning default setup 執行。所有 SARIF 由 harness 合併進 `reports/vibesec.sarif`，`rule_id` 對 `config/catalogs/cwe-map.yaml` 補 CWE / control_id。
+工作流對應：`pr-gates.yml`（`semgrep ci` 加 `--baseline-commit`，再加 Checkov 與 Trivy config）、`nightly-full.yml`（全量）；CodeQL 由 Code scanning default setup 執行。所有 SARIF 由 harness 合併進 `reports/vibesec.sarif`，`rule_id` 對 `config/catalogs/cwe-map.yaml` 補 CWE / control_id。
 
 ## 工具與設定檔
 
