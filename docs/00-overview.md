@@ -57,7 +57,7 @@
 │ harness agent 彙整（.claude/skills/vibesec-harness；docs/08）                    │
 │  gate-result.json ×7 → 多模型審查（四角色、≥2 家族）→ E0–E3 證據分級               │
 │  → CVSS v4.0 / EPSS / KEV 分欄 → P0–P3 → reports/vibesec.sarif + findings.json    │
-│    + risk_register.json + summary.md → 上傳 GitHub Code Scanning                 │
+│    + risk_register.json + summary.md（本機 reports/，不上傳）                     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -90,7 +90,7 @@
 
 ### 5.2 輸出標準化（SARIF）
 
-- 所有程式位置類發現統一輸出 **SARIF 2.1.0**（`reports/vibesec.sarif`），上傳 GitHub Code Scanning / GitLab Security Dashboard，並以 `config/catalogs/cwe-map.yaml` 對照 CWE。
+- 所有程式位置類發現統一輸出 **SARIF 2.1.0**（`reports/vibesec.sarif`），並以 `config/catalogs/cwe-map.yaml` 對照 CWE。這份彙整 SARIF 由 harness 寫在本機 `reports/`，不會上傳。上傳 GitHub Code Scanning 的是 CI 各閘門的工具 SARIF，每個工具一個分類（例如 `vibesec-g1-grype`、`vibesec-g3-semgrep`）。目前沒有 GitLab 整合。
 - 架構類發現（沒有單一程式位置）進 `reports/risk_register.json`。
 - 每筆 finding 同時符合 `schemas/finding.schema.json`：`control_id`、`cwe`、`cve`、CVSS v4.0 向量、EPSS + 查詢日、KEV + 日期、`evidence_grade`、`validation_status`、`priority`、`owner`、`due_date`、`evidence_refs`、`retest_result` 分欄，**不混算**（AGENTS.md 規則 4、5）。
 - 工具原生規則保留原名並加前綴：`gitleaks:`、`semgrep:`、`trivy:`、`grype:`、`checkov:`、`zap:`、`promptfoo:`、`garak:`。
@@ -150,7 +150,7 @@
 6. **G4**：`vibesec.g4.missing-owner-filter`（advisory）→ identity-authz reviewer 確認這不是公開資源，升為待黑箱驗證（E2，pending）。
 7. **合併到 staging 後 G5**：雙帳號測試以 `VIBESEC_TOKEN_B` 讀 A 的 todo 得 200 → `vibesec.g5.bola-cross-account`（blocking，E3）；回填 G4 finding 的 `validation_status: confirmed`。
 8. **G6**：若此服務含聊天介面，promptfoo 誘導模型輸出 `<script>` 被前端渲染 → `vibesec.g6.stored-xss-via-ai-output`。
-9. **harness 彙整**：七份 gate-result → 多模型審查補架構意見 → E0–E3 → CVSS v4.0 / EPSS / KEV → P0–P3 → SARIF + findings.json + risk_register.json + summary.md，上傳 Code Scanning。
+9. **harness 彙整**：七份 gate-result → 多模型審查補架構意見 → E0–E3 → CVSS v4.0 / EPSS / KEV → P0–P3 → SARIF + findings.json + risk_register.json + summary.md，寫在本機 `reports/`，不上傳（見 §5.2）。
 
 shadow 模式下以上全部只報告並標「enforce 時會擋」；驗收後切 enforce，步驟 3/4/5/7 的 blocking 發現會讓 PR 檢查失敗。
 

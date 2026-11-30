@@ -51,11 +51,13 @@ role: harness
 |---|---|---|
 | G0 | 讀威脅模型 + schema 驗證 + 三要素計算 | 檔案缺席 / schema 不合 |
 | G1 | `syft` 產 SBOM → `grype` / `trivy` 比對 → registry 健康度與冷卻期查詢 → 名稱相似度比對 → 安裝腳本靜態掃描 → EPSS / KEV 補強 | syft+grype+trivy 全缺；registry API 失敗（部分套件查不到也算） |
-| G2 | `gitleaks detect --source . --config config/gitleaks.toml --report-format sarif --no-banner` | gitleaks 缺席 / 逾時 |
-| G3 | `semgrep scan --config <rules> --sarif`（diff 時加 `--baseline-commit <base>`）→ `checkov -d . -o sarif` → `trivy config . --format sarif` | semgrep 缺席（checkov / trivy-config 缺席只標 untested 對應控制） |
+| G2 | `python3 scripts/g2_secrets.py --target "$TARGET" --out-dir reports/raw/G2 --gate reports/gates/G2.json`（gitleaks `git` 掃全歷史 + .env 防護；gate 由 `sarif_gate.py` 的 `derive` 推導） | gitleaks 缺席、逾時或失敗；目標不是 git repo 根目錄；shallow clone（不是全歷史） |
+| G3 | `python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/raw/G3 --gate reports/gates/G3.json`（semgrep → checkov → trivy config；給 `--base` 時 semgrep 以 `--baseline-commit` 只報新增，checkov／trivy 仍全量） | semgrep、checkov、trivy 任一缺席、逾時或失敗；semgrep registry 規則集取得失敗；目標不是 git repo 根目錄 |
 | G4 | 六項靜態檢查（`static_checks`）+ LLM 審查（`roles: [architecture, identity-authz]`） | 靜態檢查腳本缺席；或審查 family < 2 |
 | G5 | **先** `python3 scripts/target_guard.py check "$VIBESEC_TARGET_URL"`（非 0 → 不送任何請求）→ 健康檢查 `GET $VIBESEC_TARGET_URL/healthz` → `zap-baseline.py -t $URL -J`（`-c config/zap/api-scan.conf`）→ `zap-api-scan.py` → `scripts/g5_zap.py` → 自製 api-probes（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit） | URL 未設 / 不在 `config/targets.yaml` / 不可達；缺任一 token（`two_account_test: required`）；ZAP 報告缺席 |
-| G6 | 同 G5 的目標授權檢查 → `promptfoo eval -c config/promptfoo/tests.yaml -o reports/raw/G6/promptfoo.json`（不需金鑰；redteam 生成層另用 `promptfooconfig.yaml`）→ `garak --config config/garak/vibesec.probes.yaml` → `python3 scripts/g6_cost_probe.py`（成本面）→ `python3 scripts/g6_gate.py --cost …`（mode 取自受信任設定，閘門腳本沒有 `--mode`，ADR 0002） | URL 未設 / 不在 `config/targets.yaml` / 不可達；promptfoo 與 garak 全缺；成本探針無法實測 |
+| G6 | 同 G5 的目標授權檢查 → `promptfoo eval -c config/promptfoo/tests.yaml -o reports/raw/G6/promptfoo.json`（不需金鑰；redteam 生成層另用 `promptfooconfig.yaml`）→ `scripts/garak_config.py` 產生設定 → `garak`（見表下說明）→ `python3 scripts/g6_cost_probe.py`（成本面）→ `python3 scripts/g6_observe.py`（工具事件與用量遙測）→ `python3 scripts/g6_gate.py --cost … --observations …`（mode 取自受信任設定，閘門腳本沒有 `--mode`，ADR 0002） | URL 未設 / 不在 `config/targets.yaml` / 不可達；promptfoo 與 garak 全缺；成本探針無法實測 |
+
+G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost:8000`），直接使用會打錯目標。`scripts/garak_config.py` 先換成授權目標；產生不了設定就不跑 garak，記為 untested。
 
 工具是否存在以 `command -v <bin>` 判定；缺席記 `state: missing`，**不要**嘗試安裝工具（安裝本身就是 G1 要防的事）。
 
@@ -116,10 +118,10 @@ role: harness
 
 ## 8. Exit code
 
-- `0`：`mode: shadow`；或 enforce 且無 blocking 發現、無 blocking 閘門 incomplete。
-- `1`：enforce 且存在 `policy_tier: blocking` 且 `validation_status != refuted` 的發現。
-- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce` 內閘門 incomplete；或主設定無法載入。
-- 同時符合 1 與 2 → 回 1，summary 兩者都列。（harness 本機規則；CI 的實際優先序見 docs/08 §8）
+- `0`：`mode: shadow`；靶場只報告（staging 目標為 `examples/vulnapp`）；或 enforce 且無 blocking 發現、沒有閘門 `fail`、無 blocking 閘門 incomplete。
+- `1`：enforce 且存在 `policy_tier: blocking` 且 `validation_status != refuted` 的發現，或閘門狀態為 `fail`。
+- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；或 mode／blocking-policy 無法載入。
+- 同時符合 1 與 2 → 回 2，summary 兩者都列。harness 本機與 CI 都交給 `scripts/gate_verdict.py enforce` 判定，同一份規則（docs/08 §8）。
 
 ## 9. 硬性禁止
 
@@ -129,7 +131,7 @@ role: harness
 4. 不得合成分數；不得把模型信心寫入任何欄位。
 5. 不得用多數決；不得刪除少數意見；不得在 family < 2 時放行高風險控制。
 6. 不得把 `confidential` / `pii` 內容送到 `allowed_data_classes` 不含該級別的 provider；不得為湊 family 而降級資料分類。
-7. 不得對 `VIBESEC_TARGET_URL` 以外的任何主機發送探針；發送前比對正式環境網域清單。
+7. 不得對 `VIBESEC_TARGET_URL` 以外的任何主機發送探針；發送前以 `scripts/target_guard.py check` 比對 `config/targets.yaml`，不通過就不送任何請求。
 8. 不得安裝任何套件或工具；不得在 G1 完成前執行安裝指令。
 9. 不得在報告中留下未遮罩的祕密。
 10. 不得把 `not_applicable` 用在「沒跑」的情況。

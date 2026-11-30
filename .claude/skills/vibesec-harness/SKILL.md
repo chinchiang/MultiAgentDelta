@@ -125,7 +125,7 @@ python3 scripts/g5_zap.py --report api=reports/raw/G5/zap-api.json --report base
 api-probes（用 `curl`，每個請求與回應存 `reports/raw/G5/api-probes/*.json`）：
 - `bola_idor`：以 A 建資源取 id，以 B 的 token `GET /…/<id>`；200 且含 A 的資料 → `vibesec.g5.bola-cross-account`。缺任一 token → 此控制 `untested`，G5 `incomplete`。
 - `jwt_alg_none`：把 A 的 JWT header 改 `{"alg":"none"}`、去簽章後請求；200 → `vibesec.g5.jwt-alg-none`。
-- `jwt_alg_confusion`：若有 `/.well-known/jwks.json`，以公鑰為 HS256 密鑰簽署；200 → `vibesec.g5.jwt-alg-confusion`。
+- `jwt_alg_confusion`：以公鑰 PEM 為 HS256 密鑰簽署；200 → `vibesec.g5.jwt-alg-confusion`。公鑰依序從三個來源取得：`/.well-known/openid-configuration` 的 `jwks_uri`、`/.well-known/jwks.json`、`/jwks.json`。`jwks_uri` 要通過授權目標的同源檢查才排第一，不通過就記下原因、不抓取。在第一個含有 RSA 公鑰的來源取鑰，`kid` 相符的優先；拿不到 RSA 公鑰 → `untested`。實作是 `scripts/g5_api_probes.py` 的 `_ProbeSession.fetch_pem`，細節見 docs/06。
 - `ssrf_metadata`：對 URL 匯入端點送 `http://169.254.169.254/latest/meta-data/`；回應含 metadata → `vibesec.g5.ssrf-metadata`。
 - `swagger_exposed` / `graphql_introspection` / `debug_stacktrace` / `rate_limit`：對應端點探測。
 
@@ -137,10 +137,18 @@ URL 未設、`TARGET_DENIED` 或 `UNREACHABLE` → G5 整體 `incomplete`，**�
 promptfoo eval -c config/promptfoo/tests.yaml -o reports/raw/G6/promptfoo.json --no-cache   # 不需金鑰；退出碼 100 = 有測試失敗（≠ incomplete）
 # 選用生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY；只允許 internal 資料可送的 provider）：
 # promptfoo redteam run -c config/promptfoo/promptfooconfig.yaml -o reports/raw/G6/promptfoo-redteam.json
-garak --config config/garak/vibesec.probes.yaml --report_prefix g6-garak
+# garak：repo 內設定的 uri 是佔位（localhost:8000），先換成授權目標；產生不了就不跑 garak（記為 untested）
+# 本機的 ~/.local/share/garak/ 可能留著以前的報告：先清掉 reports/raw/G6/ 的舊檔，只收這次執行之後寫出的報告
+mkdir -p reports/raw/G6 && rm -f reports/raw/G6/g6-garak*.jsonl reports/raw/G6/garak.log && touch reports/raw/G6/.garak-start
+if python3 scripts/garak_config.py --template config/garak/vibesec.probes.yaml --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/garak.yaml; then
+  garak --config reports/raw/G6/garak.yaml --report_prefix g6-garak > reports/raw/G6/garak.log 2>&1   # 非零 → 依報告內容判定
+  find "$HOME/.local/share/garak" -name 'g6-garak*.jsonl' -newer reports/raw/G6/.garak-start -exec cp {} reports/raw/G6/ \;
+fi
 python3 scripts/g6_cost_probe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-cost.json   # 成本面（LLM10）
+python3 scripts/g6_observe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-observations.json   # 工具事件與用量遙測（LLM06）
 python3 scripts/g6_gate.py --eval reports/raw/G6/promptfoo.json --redteam-skipped "<原因>" \
-  --garak-glob 'reports/raw/G6/g6-garak*.report.jsonl' --cost reports/raw/G6/g6-cost.json --gate reports/raw/G6/g6-gate.json   # mode 取自受信任設定（ADR 0002）
+  --garak-glob 'reports/raw/G6/g6-garak*.report.jsonl' --garak-log reports/raw/G6/garak.log --garak-config config/garak/vibesec.probes.yaml \
+  --cost reports/raw/G6/g6-cost.json --observations reports/raw/G6/g6-observations.json --gate reports/raw/G6/g6-gate.json   # mode 取自受信任設定（ADR 0002）
 # 目標被拒（TARGET_DENIED）時不跑上面任何工具，改用：
 # python3 scripts/g6_gate.py --target-denied "<target_guard 輸出>" --gate reports/raw/G6/g6-gate.json
 ```
