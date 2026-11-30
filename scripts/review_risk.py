@@ -35,17 +35,17 @@ RELEASE_TRUST_RULES = frozenset({
 })
 
 
-def high_risk_reason(rule_id: str, tier: str, rule_controls: dict[str, set[str]] | None) -> str | None:
+def high_risk_reason(rule_id: str, tier: str, controls_by_rule: dict[str, set[str]] | None) -> str | None:
     """高風險的理由（None ＝ 不是高風險）。依序：blocking → 無法判斷類別時從嚴 → Authorization 類 → 供應鏈發布信任類。
-    rule_controls：cwe-map 的 規則 → control_ids（rule_controls()）；None ＝ cwe-map 讀不到 → 從嚴；
+    controls_by_rule：cwe-map 的 規則 → control_ids（rule_controls()）；None ＝ cwe-map 讀不到 → 從嚴；
     規則不在 cwe-map（漏登目錄）同樣無法判斷類別 → 從嚴（AGENTS.md 規則 2、3）。"""
     if tier == "blocking":
         return "blocking"
-    if rule_controls is None:
+    if controls_by_rule is None:
         return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
-    if rule_id not in rule_controls:
+    if rule_id not in controls_by_rule:
         return "規則不在 cwe-map，無法判斷控制類別，從嚴視為高風險"
-    ctl = rule_controls[rule_id]
+    ctl = controls_by_rule[rule_id]
     v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
     if v8:
         return f"Authorization 類（{'、'.join(v8)}）"

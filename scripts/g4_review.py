@@ -53,15 +53,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import ruling as ruling_tool  # noqa: E402  人工裁決的規則（rulings/）與本工具共用同一份檢查
 import gate_result  # noqa: E402  G4 組裝經 GateRun（#213）：外層欄位、tool 列、時間戳與判定只有一份寫法
 from g4_static import LLM_CONTROL  # noqa: E402  LLM 審查控制 ID 的唯一來源（g4_static 不依賴 PyYAML）
+# 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）：G4 與 #318 的彙整程式共用一份（#423）
+from review_risk import high_risk_reason, rule_controls  # noqa: E402
 
 
 def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-
-
-# 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）在 scripts/review_risk.py，
-# 與 #318 的彙整程式共用（#423）
-from review_risk import high_risk_reason, rule_controls as _rule_controls  # noqa: E402
 
 
 def load_cfg() -> dict:
@@ -76,7 +73,7 @@ def load_cfg() -> dict:
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
-            "provider_family": families, "provider_classes": classes, "rule_controls": _rule_controls()}
+            "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls()}
 
 
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
