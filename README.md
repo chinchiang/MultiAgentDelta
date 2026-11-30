@@ -212,6 +212,7 @@ MultiAgentDelta/
 │   ├── g4_mcp.py                  # G4：MCP resource indicator 檢查
 │   ├── agent_signals.py           # agent 訊號的偵測樣式（工具註冊、MCP；G4 共用）
 │   ├── g4_review.py               # G4：紀錄驗證、閘門推導、外部紀錄信任檢查
+│   ├── review_risk.py             # 多模型審查的高風險分類（blocking、Authorization、發布信任；G4 與彙整共用）
 │   ├── g5_zap.py                  # G5：ZAP 警示 → 覆蓋與 SARIF（併入 api-probes）
 │   ├── g6_gate.py                 # G6：promptfoo / garak / 成本探針結果彙整
 │   ├── g6_cost_probe.py           # G6：成本面（Denial of Wallet）探針，只記狀態碼與耗時

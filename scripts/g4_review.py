@@ -59,40 +59,9 @@ def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
-# 高風險控制（docs/09 §5；#407）：blocking 之外，Authorization 類也需要至少 review.min_families_for_high_risk 個 family。
-# 尚未落實：「P0／P1 候選」等 #347 的優先序查表；「供應鏈發布信任類」的規則都在 G1／G3，而審查紀錄
-# （schemas/g4-review.schema.json）只收 vibesec.g4.*，這裡永遠不會遇到，見 #423。
-# Authorization 類：規則在 cwe-map 的 control_ids 含 ASVS 授權章節（ASVS5-V8.*，config/catalogs/asvs-5.0-controls.yaml
-# chapter V8），或 Agent 工具越權（docs/09 列為 Authorization 類，控制不在 V8）
-AUTHZ_CONTROL_PREFIX = "ASVS5-V8."
-AGENT_TOOL_CONTROL = "VS-G4-AGENT-TOOL-ALLOWLIST"
-
-
-def high_risk_reason(rule_id: str, tier: str, rule_controls: dict[str, set[str]] | None) -> str | None:
-    """高風險的理由（None ＝ 不是高風險）。rule_controls：cwe-map 的 規則 → control_ids；None ＝ cwe-map 讀不到 → 從嚴；
-    規則不在 cwe-map（漏登目錄）同樣無法判斷類別 → 從嚴（AGENTS.md 規則 2、3）。"""
-    if tier == "blocking":
-        return "blocking"
-    if rule_controls is None:
-        return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
-    if rule_id not in rule_controls:
-        return "規則不在 cwe-map，無法判斷控制類別，從嚴視為高風險"
-    ctl = rule_controls[rule_id]
-    v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
-    if v8:
-        return f"Authorization 類（{'、'.join(v8)}）"
-    if AGENT_TOOL_CONTROL in ctl:
-        return f"Authorization 類（Agent 工具越權，{AGENT_TOOL_CONTROL}）"
-    return None
-
-
-def _rule_controls() -> dict[str, set[str]] | None:
-    """cwe-map 的 規則 → control_ids；讀不到、無法解析或格式不符 → None（high_risk_reason 從嚴）。"""
-    try:
-        rules = _yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules")
-        return {str(k): {str(c) for c in ((v or {}).get("control_ids") or [])} for k, v in rules.items()}
-    except (OSError, yaml.YAMLError, AttributeError, TypeError):   # 缺檔、壞 YAML、rules 不是物件、規則內容不是物件
-        return None
+# 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）在 scripts/review_risk.py，
+# 與 #318 的彙整程式共用（#423）
+from review_risk import high_risk_reason, rule_controls as _rule_controls  # noqa: E402
 
 
 def load_cfg() -> dict:
