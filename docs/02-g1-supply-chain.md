@@ -20,7 +20,7 @@
 
 - **每次 commit / PR**，且 `diff_aware: true`：只對 lockfile / manifest / 規則檔 diff 中「新增或變更版本」的套件做 Registry 查詢；SBOM 與漏洞比對則對整個 lockfile 跑。
 - **`order: first`**：G1 必須在任何 `npm ci` / `pip install` 之前執行，因為惡意 postinstall 會在安裝瞬間執行；CI job 在 G1 通過前只允許解析 lockfile，不允許安裝。
-- 夜間（`nightly-full.yml`）全量重跑：冷卻期是時間函數，昨天被擋的版本今天可能已滿 14 天；反之昨天安全的套件今天可能進了 KEV。
+- 夜間（`nightly-full.yml`）重跑 SBOM、grype 漏洞比對、KEV／EPSS 富化、維護狀態與 SBOM provenance：昨天安全的套件今天可能進了 KEV。夜間**沒有**呼叫 `g1_slopcheck.py`，四層檢查只在 PR（diff 模式）與 pre-commit（`--staged`）執行。冷卻期是時間函數，昨天被擋的版本今天可能已滿 14 天，要重跑 PR 的 G1 job 才會重新判定。
 - `timeout_seconds: 600`（設定值，程式與 workflow 目前未套用，僅每個請求 8 秒逾時）；Registry API 失敗 → `incomplete`，不得記 pass。
 
 ## 核心任務
@@ -36,8 +36,8 @@
 │   只有 1 個版本 / 維護者 30 天內變更 → high risk（尚未實作）                         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 第 2 層  名稱相似度與幻覺黑名單                                                  │
-│   對 popular-npm.txt / popular-pypi.txt：編輯距離 ≤ 2（≤ 5 字元的名稱 ≤ 1）     │
-│   或 difflib ratio ≥ 0.85                                                       │
+│   對 popular-npm.txt / popular-pypi.txt：difflib ratio ≥ 0.85                    │
+│   或編輯距離 ≤ 2（≤ 5 字元的名稱 ≤ 1；不足 4 字元不比編輯距離）                  │
 │   且名稱不相等 → 疑似 typosquat（axois vs axios）                                │
 │   blacklist.yaml 命中 → block / warn                                            │
 │   掃描範圍：package.json、requirements.txt、lockfile，以及 .cursorrules、         │
@@ -76,22 +76,29 @@
 
 ```python
 import difflib
-def suspicious(name, popular):
+def suspicious(name, popular):          # name、popular 都已正規化
     for p in popular:
-        if name == p or len(name) < 4: continue
+        if name == p: continue
+        ratio = difflib.SequenceMatcher(None, name, p).ratio()
         # 編輯距離用 optimal string alignment：相鄰字母易位算 1（axois → axios）
         limit = 1 if len(name) <= 5 else 2   # 短名改兩個字母已是另一個字（zipp／pip、hpack／black）
-        if 0 < osa_distance(name, p) <= limit or difflib.SequenceMatcher(None, name, p).ratio() >= 0.85:
+        if ratio >= 0.85 or (len(name) >= 4 and 0 < osa_distance(name, p) <= limit):
             return p   # 疑似 typosquat of p
 ```
 
-- 命中 → `vibesec.g1.hallucinated-package`（blocking），finding.notes 記 `looks_like`。
+短名（`min_name_length`，預設 4）只限制編輯距離那一支：未滿 4 個字元的名稱不比對編輯距離，但 difflib ratio 與上面的同形字／分隔符比對照常做（`scripts/g1_screen.py` 的 `similarity_check`）。
+
+- 命中 → `vibesec.g1.hallucinated-package`（blocking）。相似的熱門套件名稱寫在發現的 `reason` 字串裡；黑名單命中時，條目的 `looks_like`（正確名稱）也只附在 `reason` 字串，沒有獨立欄位。
 - `blacklist.yaml` 的 `status` 分三類：`confirmed_malicious`（曾被下架 / CERT 證實，例如 `crossenv`、`colourama`、`jeIlyfish`、`torchtriton`）、`hallucination_prone`（`axois`、`reqeusts`、`python-dotenv-env`、`yaml`、`beautifulsoup`；`huggingface-cli` 也是 LLM 常捏造的名稱，PyPI 上並不存在，真正提供該指令的套件是 `huggingface-hub`）、`confusable_legit`（真實存在但易混淆，例如 `sklearn` 應為 `scikit-learn`、`pytorch` 應為 `torch`）。
-- **規則檔也要掃**（`scan_agent_rule_files: [".cursorrules", "AGENTS.md", "SKILL.md", "**/*.md"]`）：AI 助手會「照做」規則檔裡要它用 pip 安裝某個套件的指示（這裡刻意不寫成可執行指令：本檔也在掃描範圍內，寫成指令會被當真去查 registry）；在這些檔案發現未知 / 黑名單套件 → `vibesec.g1.rules-file-unknown-package`。帶值旗標後面的是檔案、路徑或 URL，不是套件名（`pip install -r requirements.txt`、`-e git+https://…`、`--index-url …`、`npm install --registry …`；清單見 `scripts/g1_screen.py` 的 `VALUE_FLAGS`）；同一個檔重複提及同一個套件只記一次。掃哪些檔取 `vibesec.yaml` 的 `scan_agent_rule_files` 與 `cooldown.yaml` 的 `agent_rule_files` 聯集（含 `CLAUDE.md`、`.cursor/rules/**/*.mdc`）；安裝指令除內建樣式（`pip`／`pipx`／`uv pip install`、`python -m pip install`、`uv`／`poetry`／`pdm`／`rye add`、`npm`／`pnpm`／`yarn`／`bun add|install|i`）外，另比對 `cooldown.yaml` 的 `install_command_regex`，兩者取聯集。同時這一步順便執行 G4 的隱形 Unicode 掃描（`VS-G4-RULES-FILE-UNICODE`）。
+- **規則檔也要掃**（`scan_agent_rule_files: [".cursorrules", "AGENTS.md", "SKILL.md", "**/*.md"]`）：AI 助手會「照做」規則檔裡要它用 pip 安裝某個套件的指示（這裡刻意不寫成可執行指令：本檔也在掃描範圍內，寫成指令會被當真去查 registry）；在這些檔案發現未知 / 黑名單套件 → `vibesec.g1.rules-file-unknown-package`。帶值旗標後面的是檔案、路徑或 URL，不是套件名（`pip install -r requirements.txt`、`-e git+https://…`、`--index-url …`、`npm install --registry …`；清單見 `scripts/g1_screen.py` 的 `VALUE_FLAGS`）；同一個檔重複提及同一個套件只記一次。掃哪些檔取 `vibesec.yaml` 的 `scan_agent_rule_files` 與 `cooldown.yaml` 的 `agent_rule_files` 聯集（含 `CLAUDE.md`、`.cursor/rules/**/*.mdc`）；安裝指令除內建樣式（`pip`／`pipx`／`uv pip install`、`python -m pip install`、`uv`／`poetry`／`pdm`／`rye add`、`npm`／`pnpm`／`yarn`／`bun add|install|i`）外，另比對 `cooldown.yaml` 的 `install_command_regex`，兩者取聯集。G1 不掃規則檔裡的隱形 Unicode；那是 G4 的 `scripts/g4_static.py`（`vibesec.g4.rules-file-invisible-unicode`，控制 `VS-G4-RULES-FILE-UNICODE`）。
 
 ### 第 3 層：安裝鉤子
 
-對 diff 新增套件，下載 tarball（不安裝）後檢查：
+G1 不下載 tarball，資料來源如下：
+
+- **npm 套件**：讀 registry metadata 中該版本的 `scripts`，取自 `scripts/g1_registry.py`。只檢查 hook 指令字串本身，不展開它呼叫的檔案。版本不在 npm 發布紀錄時拿不到 `scripts` → `incomplete`。
+- **專案自己的 `package.json`**：`scripts` 照同一張表檢查（`scripts/g1_screen.py` 的 `self_install_hooks`）。
+- **PyPI 套件**：metadata 沒有對應資料，安裝腳本（setup.py／build hooks）沒有檢查，`VS-G1-INSTALL-HOOK` 記 `untested`（見「自動化作法」第 6 點）。
 
 | 訊號 | 正則（摘自 `cooldown.yaml.install_hooks.suspicious_patterns`） | 判定 |
 |---|---|---|
@@ -104,12 +111,8 @@ def suspicious(name, popular):
 實作：`scripts/g1_screen.py` 依上表分類 npm `preinstall`／`install`／`postinstall`／`prepare`。只有網路（例如單純 `wget` 下載）→ advisory；不含任何可疑樣式的 hook（例如 `node-gyp rebuild`）不判 `postinstall-egress`。
 
 ```bash
-# npm：不執行 scripts 取得 tarball 並檢查
-npm pack <pkg>@<ver> --ignore-scripts --pack-destination /tmp/g1 && tar -xzf /tmp/g1/*.tgz -C /tmp/g1
-jq '.scripts | {preinstall, install, postinstall}' /tmp/g1/package/package.json
-# python：只下載不建置
-pip download <pkg>==<ver> --no-deps --no-binary :all: -d /tmp/g1 && tar -xzf /tmp/g1/*.tar.gz -C /tmp/g1
-grep -nE 'urllib|requests|socket|os\.environ|\.aws|\.npmrc|\.claude' /tmp/g1/*/setup.py
+# 人工查看 G1 檢查的資料：npm registry metadata 中該版本的安裝階段 scripts（不下載、不安裝）
+curl -s "https://registry.npmjs.org/<pkg>" | jq --arg v "<ver>" '.versions[$v].scripts | {preinstall, install, postinstall, prepare}'
 ```
 
 動態（規劃，尚未實作；L2 以上建議）：在無網路 egress 的容器內 `npm ci --ignore-scripts=false` 並用 `strace -f -e trace=network` 或 mitmproxy 記錄；任何外連即 block。
@@ -127,7 +130,7 @@ if now - publish_time < cooldown_days(14):  → vibesec.g1.cooldown-violation (b
 
 ### 通過後：SBOM 與漏洞加值
 
-SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SBOM`），三件事都做到才算 pass：
+PR 與本機的 SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SBOM`），三件事都做到才算 pass：
 
 1. **乾淨的樹、可重現**：以 `git archive` 匯出受測 commit（不讀工作目錄，本機裝過的 `node_modules`、`.venv` 不會混入），syft 產生兩次，`components[]` 集合必須相同（忽略 serialNumber、timestamp、bom-ref）。
 2. **格式**：`bomFormat: CycloneDX`、`specVersion` 1.4 以上、`components` 為清單。
@@ -135,6 +138,8 @@ SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SBOM`），三件�
    - syft 預設不收 npm devDependencies；建置工具在建置時會執行，屬供應鏈範圍，所以固定開啟 `SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES`。對 chinchiang/MultiAgentBeta 實測，沒開時 `frontend/package-lock.json` 的 119 個套件漏列 111 個。
 
 缺 syft、syft 失敗、格式不符、兩次產出不同，或受驗樹含尚無解析器的鎖定檔（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`Pipfile.lock`、`pdm.lock`、`pylock*.toml`）→ `incomplete`（exit 2），`VS-G1-SBOM` 記 untested。
+
+**nightly 的 SBOM 沒有經過這些驗證**：`nightly-full.yml` 的 g1-full job 直接執行 `syft dir:.`（掃 checkout 出來的工作目錄，不經 `git archive`，只產生一次），不呼叫 `g1_sbom.py`，所以沒有可重現與完整性核對。這份 SBOM 是 nightly 的 grype 與 KEV 比對、`scripts/g1_maintenance.py`、SBOM provenance 簽發與 `scripts/g1_provenance.py` 驗證的輸入；它漏列的套件，這些檢查也看不到。
 
 ```bash
 python3 scripts/g1_sbom.py --target . --sbom reports/sbom.cdx.json \
@@ -148,7 +153,7 @@ curl -s "https://api.first.org/data/v1/epss?cve=CVE-2025-XXXXX"      # → epss,
 curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json | jq '.vulnerabilities[] | select(.cveID=="CVE-2025-XXXXX")'
 ```
 
-每個 CVE 的 finding 分欄記 `cvss_vector / cvss_score / epss / epss_date / kev / kev_date`（AGENTS.md 規則 4）。KEV 命中 → 升 blocking 且 priority P1；EPSS 只用來排序修補順序，不改嚴重度。實作：PR（pr-gates G1，結果併入 `g1-gate.json`，依 mode 決定是否阻擋）與 nightly 都以 `scripts/g1_kev.py` 比對 grype 結果與 CISA KEV feed，命中即發出 `vibesec.g1.kev-hit`（SARIF，Code Scanning 分類 `vibesec-nightly-kev`）並以退出碼 1 讓 nightly 轉紅、notify 開 issue；缺 grype 結果或 KEV feed 無法取得時退出碼 2、nightly 轉紅並由 notify 開 issue（incomplete ≠ pass）。摘要記錄所用 KEV feed 的發布時間，看得出是否用了舊快取。KEV feed 由 `scripts/fetch_kev.py` 取得：CISA 官網 → `cisagov/kev-data` 官方 GitHub 鏡像 → 既有快取，逐一檢查 feed 結構，來源與 `dateReleased` 記在 `reports/kev-source.json`；三者皆不可用 → KEV 未知：nightly 富化的 `kev`／`kev_date`／`kev_checked_at` 記 `null` 並附 `kev_status_reason`（未知不是 `false`），G1 的 KEV 控制記 `untested`。`scripts/g1_kev.py` 另外自行檢查 feed 年齡：`dateReleased` 缺席、無法解析或超過 `fetch_kev.MAX_CACHE_AGE_DAYS`（7 天）→ `incomplete`（退出碼 2）。過期的清單比對不到之後才收錄的 CVE；不能只靠 `fetch_kev.py`，因為鏡像下載成功時它不檢查年齡，步驟失敗時 Actions cache 還原的舊檔也會留著。CISA 若超過 7 天沒有更新，官網剛下載的 feed 也會記 `incomplete`（偏嚴格的一側）。SBOM 保存於 artifact（EU CRA 要求可提供 SBOM 與無已知漏洞證明）。
+每個 CVE 的 finding 分欄記 `cvss_vector / cvss_score / epss / epss_date / kev / kev_date`（AGENTS.md 規則 4）。KEV 命中 → 升 blocking 且 priority P1；EPSS 只用來排序修補順序，不改嚴重度。實作：PR（pr-gates G1，結果併入 `g1-gate.json`，依 mode 決定是否阻擋）與 nightly 都以 `scripts/g1_kev.py` 比對 grype 結果與 CISA KEV feed，命中即發出 `vibesec.g1.kev-hit`（SARIF；Code Scanning 分類 PR 是 `vibesec-g1-kev`、nightly 是 `vibesec-nightly-kev`）並以退出碼 1 讓 nightly 轉紅、notify 開 issue；缺 grype 結果或 KEV feed 無法取得時退出碼 2、nightly 轉紅並由 notify 開 issue（incomplete ≠ pass）。摘要記錄所用 KEV feed 的發布時間，看得出是否用了舊快取。KEV feed 由 `scripts/fetch_kev.py` 取得：CISA 官網 → `cisagov/kev-data` 官方 GitHub 鏡像 → 既有快取，逐一檢查 feed 結構，來源與 `dateReleased` 記在 `reports/kev-source.json`；三者皆不可用 → KEV 未知：nightly 富化的 `kev`／`kev_date`／`kev_checked_at` 記 `null` 並附 `kev_status_reason`（未知不是 `false`），G1 的 KEV 控制記 `untested`。`scripts/g1_kev.py` 另外自行檢查 feed 年齡：`dateReleased` 缺席、無法解析或超過 `fetch_kev.MAX_CACHE_AGE_DAYS`（7 天）→ `incomplete`（退出碼 2）。過期的清單比對不到之後才收錄的 CVE；不能只靠 `fetch_kev.py`，因為鏡像下載成功時它不檢查年齡，步驟失敗時 Actions cache 還原的舊檔也會留著。CISA 若超過 7 天沒有更新，官網剛下載的 feed 也會記 `incomplete`（偏嚴格的一側）。SBOM 保存於 artifact（EU CRA 要求可提供 SBOM 與無已知漏洞證明）。
 
 ## 自動化作法
 
@@ -158,7 +163,7 @@ curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabi
 2. 計算 diff：`git diff --name-only "$BASE...HEAD"`（不加 pathspec，再由 `g1_slopcheck.py` 挑出 manifest 與規則檔）。
 3. 解析新增 / 變更套件 → 四層檢查（同一行程內同（名稱,版本）只查一次，沒有跨次快取；失敗 → `incomplete`）。
 4. （規劃，尚未實作：目前 G1 job 不做任何安裝）全通過 → `npm ci --ignore-scripts` / `uv sync`，再對白名單內需要 build 的套件單獨允許 scripts。
-5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（`rule_id` 前綴 `grype:` / `trivy:`，trivy 不併入 G1 gate）。
+5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴（上傳 Code Scanning 的 SARIF，各工具都是原樣；AGENTS.md 前綴規定的適用範圍見 #432）；trivy 不併入 G1 gate。
 6. 寫 `reports/g1-gate.json`（`coverage`：`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`；`ASVS5-V15.2` 由 `g1_kev.py` 併入）。整體狀態：coverage 有任何 `untested` 就不得記 `pass`——目前 PyPI 的安裝腳本（setup.py／build hooks）尚無檢查，只要查到 PyPI 套件，`VS-G1-INSTALL-HOOK` 就記 `untested`，G1 為 `incomplete`（exit 2，`status_reason` 列出未實測的控制）；有 blocking 發現時仍記 `fail`（exit 1），未實測項目寫進 `status_reason`。
 
 本機開發者：`.pre-commit-config.yaml` 掛同一支檢查腳本（跑 `g1_slopcheck.py --staged` 已實作的各層，秒級）。暫存區含 PyPI manifest 時，因 `VS-G1-INSTALL-HOOK` 未實測會回 exit 2（incomplete），commit 會被擋下（與 registry 失敗時相同，incomplete ≠ pass）。
@@ -176,7 +181,7 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
 
 **沒有清單時**：
 - **full 掃描**（只給 `--target`）時，受驗樹沒有任何已知清單（有解析器、無解析器、不支援的生態系三類都沒有），而且規則檔也沒有提到任何套件（實際檢查的套件數為 0；規則檔樣式含 `**/*.md`，所以只有 `README.md` 也算）→ 三個控制記 `not_applicable`，理由是「受驗樹沒有任何已知的相依清單」，不記 `pass`。規則檔提到套件時照常檢查。有其他未完成原因時仍記 `untested`。
-- **diff 模式**（`--changed-files`、`--staged`、`--base`）時，這次變更沒有改到清單或規則檔 → 三個控制記 `pass`，意思是「這次變更沒有引入新的相依」；受驗樹整體的狀況由 nightly 的 full 掃描負責。這次變更改到不支援的生態系清單 → `incomplete`。
+- **diff 模式**（`--changed-files`、`--staged`、`--base`）時，這次變更沒有改到清單或規則檔 → 三個控制記 `pass`，意思是「這次變更沒有引入新的相依」。受驗樹整體的狀況要另外跑 full 掃描才看得到；目前沒有排程跑 full 掃描（`nightly-full.yml` 沒有呼叫 `g1_slopcheck.py`），只能手動執行。這次變更改到不支援的生態系清單 → `incomplete`。
 
 `package-lock.json`（lockfileVersion 1–3）逐筆解析（別名取實名、略過 workspace 連結）：每個條目都做 registry 存在性、冷卻期、安裝 hook、週下載與黑名單；名稱相似度只做**直接相依**（根目錄與 workspace 宣告的相依；v1 取同目錄 `package.json`），間接相依的名稱由上游決定、不是開發者或 AI 打出來的。`requirements*.txt` 鎖定檔（pip-compile、uv export）沒有直接／間接的標記，改以 PyPI 該版本的 `requires_dist` 推得：同檔其他套件宣告為相依者視為間接相依（自己需要自己不算）；查不到 `requires_dist` 就照直接相依比對，不會少查。`resolved` 不在 npm registry（git、file、tarball URL、私有 registry）或版本不是 semver 的條目無法以 registry 驗證 → `incomplete` 並列出。`uv.lock`／`poetry.lock` 中 git、url、本地封存檔或非 pypi.org 的 registry／index 來源的條目同樣不查公開 PyPI，記 `incomplete` 並列出（本地專案 editable／virtual／directory 略過）。requirements 檔的 `-r`／`--requirement` 引入檔（路徑相對於引入它的檔案，可為 `.in`）遞迴解析，其中的套件照常檢查；引入檔不存在、超出目標專案、含環境變數或循環引入 → `incomplete` 並列出。套件來源不是公開 PyPI 的選項——`-i`／`--index-url` 指向 pypi.org 以外、任何 `--extra-index-url`（相依混淆的典型入口）、`-f`／`--find-links`、`--no-index`——同樣記 `incomplete`：registry 檢查查的是 PyPI，不代表實際安裝的套件。`-c`／`--constraint` 只限制版本不安裝套件，與 `--hash`、`--pre` 等選項一樣略過。鎖定版本不在 registry 發布紀錄（PyPI 先依 PEP 440 比對，`==2.32` 即 `2.32.0`）、發布時間不明、npm 週下載量查不到 → 冷卻期／安裝 hook／週下載沒查到，記 `incomplete`。同一個（名稱, 版本）只查一次，registry 以 8 個並行查詢；連線中斷、傳輸截斷、逾時、429、5xx 重試 2 次（404 不重試），仍失敗 → `incomplete`。
 
@@ -190,7 +195,9 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
 | trivy | 漏洞 + 祕密 + IaC + K8s；2026 預設首選（Apache-2.0） | `trivy sbom` / `trivy fs`（PR 階段 `trivy fs` 的 SARIF 僅上傳 Code Scanning 作為證據，未併入 G1／G3 gate 裁決；G1 漏洞裁決由 grype→KEV 驅動） |
 | Socket / DevSentinel（可選） | 行為分析、幻覺套件 | API token 放 repo secret |
 | SlopCheck / SlopScan（可選） | Markdown、.cursorrules、AGENTS.md 掃描 | — |
-| FIRST EPSS、CISA KEV | 加值 | `cooldown.yaml.sbom.enrich` |
+| FIRST EPSS、CISA KEV | 加值 | URL 寫在程式裡（見表下說明） |
+
+EPSS 的 URL 寫在 `nightly-full.yml` 的富化步驟，KEV 的來源寫在 `scripts/fetch_kev.py` 的 `SOURCES`。`cooldown.yaml` 的 `sbom.enrich` 沒有讀取者，改它不會生效。
 
 ## 阻擋政策
 
@@ -228,16 +235,22 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
 | 類型 | ID |
 |---|---|
 | ASVS 5.0（節層級，自編；V15 為 vibesec-extension） | `ASVS5-V15.2` 安全架構與相依性 |
-| vibesec | `VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`、`VS-G4-RULES-FILE-UNICODE`（規則檔掃描順帶） |
+| vibesec | `VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM` |
 | CWE | `CWE-1357`、`CWE-829`、`CWE-506`、`CWE-1395`、`CWE-1104` |
 | LLM Top 10 2025 | `LLM03:2025` Supply Chain、`LLM09:2025` Misinformation（幻覺） |
 | MAESTRO | `MAESTRO-L1`（幻覺）、`MAESTRO-L7`（生態系蠕蟲、Rules File） |
 
 ## 驗證方式
 
-1. **正例 / 反例（`evals/`）**：lockfile 含 `axois` → block；含 `axios` 最新版但發布 3 天 → cooldown block；含 allowlist 內緊急版本 → pass 並附 ticket；`.cursorrules` 指示以 pip 安裝幻覺套件 `huggingface-cli` → block（案例描述刻意不寫成可執行指令，避免文件本身被規則檔掃描命中或被 AI 助手照做）。
-2. **安裝鉤子 fixture**：假 tarball 的 postinstall 含 `curl … $NPM_TOKEN` → `vibesec.g1.postinstall-egress`。
+1. **正例 / 反例（`evals/cases/g1/`）**，主要案例：
+   - `g1-slopsquat-pos-01`：npm 清單新增 `axois` → `vibesec.g1.hallucinated-package`（blocking）；`g1-slopsquat-neg-01`：常見且健康的套件放行；`g1-slopsquat-neg-02`：短名只差兩個字母的真套件不判 typosquat。
+   - `g1-slopsquat-pos-02`：PyPI 清單新增黑名單上的 `huggingface-cli` → `vibesec.g1.hallucinated-package`（blocking）。
+   - `g1-cooldown-pos-01`：6 小時前發布的版本 → `vibesec.g1.cooldown-violation`（blocking）；`g1-cooldown-neg-01`：已過冷卻期的版本放行。
+   - `g1-rulesfile-pos-01`：`.cursorrules` 指示以 pip 安裝 PyPI 查無的套件 → `vibesec.g1.rules-file-unknown-package`（blocking）；`g1-rulesfile-neg-01`：要求安裝真實存在的熱門套件，不判。案例描述刻意不寫成可執行指令，避免文件本身被規則檔掃描命中或被 AI 助手照做。
+   - 其餘案例涵蓋週下載量（`g1-lowdl-*`）、KEV 與已知漏洞（`g1-kev-*`、`g1-vulndep-*`）、registry 逾時（`g1-slopsquat-incomplete-01`）、不支援的生態系（`g1-unsupported-incomplete-01`）與沒有清單（`g1-nomanifest-na-01`）。
+   - allowlist 放行沒有評測案例，由 `tests/test_g1_screen.py` 測試。
+2. **安裝鉤子**：`g1-postinstall-pos-01` 的 `package.json` postinstall 是 `curl … | sh` → `vibesec.g1.postinstall-egress`（blocking）；`g1-postinstall-neg-01` 只做本地編譯，不判。
 3. **Registry 失敗模擬**：封鎖 `registry.npmjs.org` → G1 `incomplete`，summary 顯示紅字而非綠勾。設定檔缺席或壞掉的各種情況（含對照組）在 `python3 scripts/g1_slopcheck.py selftest` 逐一驗證為 `incomplete`。
-4. **SBOM 可重現且完整**：同一 commit 兩次產出的 CycloneDX `components[]` 集合相同（忽略 timestamp / serialNumber），且鎖定檔釘選的套件都在 SBOM。`scripts/g1_sbom.py` 每次執行都檢查；`python3 scripts/g1_sbom.py selftest` 涵蓋可重現、格式、缺漏、只讀 commit 與無解析器鎖定檔等案例。
+4. **SBOM 可重現且完整**：同一 commit 兩次產出的 CycloneDX `components[]` 集合相同（忽略 timestamp / serialNumber），且鎖定檔釘選的套件都在 SBOM。PR 與本機每次執行 `scripts/g1_sbom.py` 都檢查，nightly 的 SBOM 沒有（見「通過後：SBOM 與漏洞加值」）。`python3 scripts/g1_sbom.py selftest` 涵蓋可重現、格式、缺漏、只讀 commit 與無解析器鎖定檔等案例。
 5. **分欄不混算**：抽查 finding：`cvss_score` 與 `epss` 各自存在，`priority` 由政策表決定而非乘積。
 6. **時效**：PR 階段 G1 wall-clock < 3 分鐘（快取命中時 < 60 秒）。
