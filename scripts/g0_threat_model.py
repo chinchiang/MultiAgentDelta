@@ -331,7 +331,8 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
         except ValueError:
             tm_rel = None
         # 政策例外綁定受驗樹本身（target），不綁暫存副本 copy：副本一定是外部專案，本 repo 的例外會全部失效
-        project = policy.for_project(target)
+        # G0 不是 diff 範圍的閘門（每次都讀整份威脅模型）：scope 只影響 G1／G2；G0 例外另比對 agent 條目（#163）
+        project = policy.for_project(target, scope="full")
         findings = trifecta_findings(tm, copy, tm_rel, project=project)
         # agent 訊號（#380）：受驗樹（副本）與模型自述比對；名單或檔案讀不到 → 交叉核對未完成（incomplete），其餘照常判定
         sdk, sdk_problem = load_sdk_list(SDK_LIST)
@@ -744,7 +745,10 @@ def selftest() -> list[str]:
                            dict(base, expires="2099-01-01"),
                            {"rule_id": "vibesec.g1.cooldown-violation", "path_glob": "x/**", "reason": "r", "approved_by": "o",
                             "expires": "2020-01-01"}]) as PR, tempfile.TemporaryDirectory() as d:
-        # 暫存政策檔與受驗樹（本 repo）分開：以 project_root 指出受驗樹，與 CI 的 _trusted/ 加 workspace 同一種情況
+        # 暫存政策檔與受驗樹（本 repo）分開：以 project_root 指出受驗樹，與 CI 的 _trusted/ 加 workspace 同一種情況。
+        # 政策樹也放一份同路徑的威脅模型（CI 的 repo-validate 以 sparse checkout 取出）：G0 例外要 agent 條目與它相同（#163）
+        (PR / "docs").mkdir(exist_ok=True)
+        (PR / "docs/threat-model.yaml").write_bytes((ROOT / "docs/threat-model.yaml").read_bytes())
         g = run(ROOT, pathlib.Path(d), policy_root=PR, project_root=ROOT)
         why = g["status_reason"] or ""
         fs = [f for f in json.loads((pathlib.Path(d) / "g0-findings.json").read_text())["findings"] if f["rule_id"] == rule]

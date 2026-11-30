@@ -1089,7 +1089,8 @@ def screen(request: Request, env: Env) -> Outcome:
     if unsupported:
         manifests = [m for m in manifests if m not in unsupported]
         pre_incomplete.append(UNSUPPORTED_PREFIX + "、".join(f"{kinds[m].ecosystem}（{rel_path(root, m)}）" for m in unsupported))
-    project = env.policy.for_project(root)
+    # scope 取自本次請求（diff：--staged／--base／--changed-files；full：只給 --target）：diff 範圍不套用路徑型例外（#163）
+    project = env.policy.for_project(root, scope=scope)
     if project.note:
         notes.append(project.note)
     ext_path = str(root) if is_external_project(env, root) else None

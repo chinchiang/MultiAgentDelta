@@ -14,14 +14,16 @@ base_tier；所有發出 finding 的元件（workflow 內嵌探針、scripts/*.p
   effective_mode(p)      # 閘門結果記錄的 mode：p.mode；p 是 None（政策讀不到）→ enforce
   p.mode, p.mode_note    # 執行模式：受信任 vibesec.yaml 的 mode，沒有預設值（缺席或不合法 → 讀不到）；
                          # load_policy(root, mode_override=…) 只能把 shadow 升為 enforce（只有阻擋判定會傳），忽略降級時附註
-  pp = p.for_project(project, today=None)       # 綁定受驗樹的政策例外（G0–G3 唯一的讀取與比對）；project 必填
-  pp.classify(rule_id, path, agent_id=None, requested=None)
+  pp = p.for_project(project, scope="diff"|"full", today=None)   # 綁定受驗樹的政策例外（G0–G3 唯一的讀取與比對）；project、scope 必填
+  pp.classify(rule_id, path, agent_id=None, requested=None, agent=None)
                          # {"policy_tier", "exception"}：tier 依 cap；命中例外 → advisory、發現保留，exception 為固定五欄
   pp.report(findings, gate, paths=())           # status_reason 的例外說明：命中筆數、本閘門忽略與缺 agent_id 而未套用的例外
   pp.note / pp.ignored                          # 外部專案的說明（本 repo → None）／全部被忽略的例外說明
 
 exceptions：欄位（rule_id、path_glob、reason、approved_by、expires）缺一、expires 格式無效、已過期（expires < today；
 到期當日仍有效）→ 不套用並列入 ignored；path_glob 以 fnmatch.fnmatchcase 比對（單一 * 也會跨越 /）。
+例外不放行本次變更引入的發現（#163）：scope 為 diff 時 DIFF_UNEXEMPT_GATES（G1、G2）與分不出閘門（trivy:）的例外不套用；AGENT_SCOPED_RULES（G0）
+的例外要 agent 條目與政策所在樹（CI：_trusted/）同一路徑威脅模型的同一條目完全相同。兩者都維持原 tier，原因由 report 列出。
 p.is_this_repo(project)：None、root，或 project_root（存在的目錄）→ 本 repo；其他 → 外部專案，例外全部不套用
 （例外只核准給本 repo 路徑）。project_root 是「判定程式與受驗樹分開」時的受驗樹（CI：_trusted/ 與 workspace），
 預設取環境變數 VIBESEC_PROJECT_ROOT（由受信任的 workflow 設定）；明確傳 None ＝ 沒有（selftest 用）。
@@ -45,6 +47,7 @@ except ImportError:
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vibesec_mode import apply_override, read_mode  # noqa: E402  mode 的合法值與解析只有一份（#200）；只用標準函式庫
+from gate_result import SCOPES  # noqa: E402  掃描範圍的合法值只有一份（閘門結果的 scope）
 # Policy(project_root=…) 的預設：取環境變數 VIBESEC_PROJECT_ROOT；明確傳 None ＝ 沒有 project_root（selftest 用，不受環境影響）
 FROM_ENV = object()
 TIERS = ("blocking", "advisory")
@@ -55,6 +58,9 @@ RISK_TIERS = ("L1", "L2", "L3")             # vibesec.yaml risk_tier（docs/01 �
 # 從規則 ID 分不出閘門 → 不列，不因 applies_only_to_gates 降級（fail closed）。
 # load_policy 讀不到政策時，未完成原因的開頭（各閘門相同的文字）
 POLICY_UNREADABLE = "blocking-policy 無法讀取"
+# diff 範圍不套用路徑型例外的閘門（#163）：PR 階段只掃本次變更（G1：新增或改版的套件；G2：PR 的 commit 範圍），
+# 每筆發現都是本次變更引入的，例外只核准給 default branch 原有的內容
+DIFF_UNEXEMPT_GATES = ("G1", "G2")
 # 例外必須寫明 agent_id 才命中的規則：G0 的致命三要素例外只寫 path_glob，會連同同一份威脅模型之後新增的 agent 一起放行
 AGENT_SCOPED_RULES = frozenset({"vibesec.g0.lethal-trifecta-open"})
 TOOL_GATE = {"gitleaks": "G2", "semgrep": "G3", "checkov": "G3", "zap": "G5", "promptfoo": "G6", "garak": "G6", "grype": "G1"}
@@ -162,14 +168,18 @@ class Policy:
         # project_root 必須是存在的目錄：打錯或未取出時不因此認定本 repo（fail closed）
         return self.project_root is not None and self.project_root.is_dir() and t == self.project_root.resolve()
 
-    def for_project(self, project, today=None) -> "ProjectPolicy":
+    def for_project(self, project, *, scope: str, today=None) -> "ProjectPolicy":
         """綁定受驗樹的政策例外。project 必填：None 不再代表本 repo（以前 exceptions_for(None) 是預設值，
-        外部專案忘了替換就套用本 repo 的例外）。today 只供測試注入日期。"""
+        外部專案忘了替換就套用本 repo 的例外）。scope 必填（diff／full）：本次掃描的範圍，由判定程式依自己的
+        參數決定（#163）；diff 範圍的 DIFF_UNEXEMPT_GATES 不套用路徑型例外。today 只供測試注入日期。"""
         if project is None:
             raise ValueError("for_project 需要受驗樹；None 不代表本 repo")
+        if scope not in SCOPES:
+            raise ValueError(f"for_project 的 scope 不合法：{scope!r}（須為 {'／'.join(SCOPES)}）")
         # 外部專案（受驗樹不是本 repo）：例外只核准給本 repo 路徑 → 全部不套用（fail closed）
         if not self.is_this_repo(project):
-            return ProjectPolicy(self, [], [], note=f"目標專案 {pathlib.Path(project).name}：blocking-policy exceptions 只核准給本 repo 路徑，未套用")
+            return ProjectPolicy(self, [], [], scope=scope,
+                                 note=f"目標專案 {pathlib.Path(project).name}：blocking-policy exceptions 只核准給本 repo 路徑，未套用")
         today = today or date.today()
         valid, ignored = [], []                   # ignored：(rule_id 或 None, 說明)；report 依 rule_id 分閘門
         for ex in self._exceptions:
@@ -189,21 +199,42 @@ class Policy:
                 ignored.append((ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：已於 {exp} 過期"))
                 continue
             valid.append(dict(ex, expires=str(exp)))
-        return ProjectPolicy(self, valid, ignored)
+        return ProjectPolicy(self, valid, ignored, scope=scope)
 
 
 class ProjectPolicy:
     """Policy.for_project 的結果：綁定受驗樹的政策例外。外部專案沒有任何有效例外，note 說明為何未套用。"""
-    def __init__(self, policy: Policy, valid: list[dict], ignored: list[tuple], note: str | None = None):
+    def __init__(self, policy: Policy, valid: list[dict], ignored: list[tuple], *, scope: str, note: str | None = None):
         self._policy, self._valid, self._ignored = policy, valid, ignored
         self.ignored = [text for _, text in ignored]     # 全部（G1 stdout 的 ignored_exceptions）
-        self.note = note
+        self.note, self.scope = note, scope
+        # 例外命中卻不套用（#163）：(rule_id, kind, 說明)；kind 是 "diff"（diff 範圍）或 "agent"（G0 條目不同），report 依閘門列出
+        self._refused: list[tuple[str, str, str]] = []
+        self._baseline_models: dict[str, dict | None] = {}  # 政策樹同一路徑的威脅模型（G0 條目比對），讀一次
+
+    def _baseline_entry(self, path: str, agent_id: str) -> tuple[dict | None, str | None]:
+        """政策所在樹（CI：_trusted/，即 default branch）同一路徑威脅模型中的 agent 條目 → (條目, None)；
+        讀不到或沒有這個 agent → (None, 原因)。本機 harness 的政策樹就是受驗樹，所以條目一定相同。"""
+        if path not in self._baseline_models:
+            try:
+                d = yaml.safe_load((self._policy.root / path).read_text(encoding="utf-8"))
+                self._baseline_models[path] = d if isinstance(d, dict) else None
+            except Exception:   # 缺席、無法解析、編碼錯誤：一律視為讀不到（fail closed）
+                self._baseline_models[path] = None
+        d = self._baseline_models[path]
+        if d is None:
+            return None, "讀不到 default branch 版本的威脅模型"
+        found = [a for a in (d.get("agents") or []) if isinstance(a, dict) and a.get("id") == agent_id]
+        return (found[0], None) if found else (None, "default branch 版本沒有這個 agent")
 
     def classify(self, rule_id: str, path: str | None, agent_id: str | None = None,
-                 requested: str | None = None) -> dict:
+                 requested: str | None = None, agent: dict | None = None) -> dict:
         """發現的政策 tier 與例外紀錄：{"policy_tier", "exception"}。tier 為 Policy.cap(rule_id, requested)
         （呼叫端只能先降級）；rule_id 相等且 fnmatchcase(path, path_glob) 的例外命中 → advisory，發現保留，
-        exception 為 finding.schema.json 的固定五欄；沒有命中 → None。AGENT_SCOPED_RULES 的例外另須 agent_id 相同。"""
+        exception 為 finding.schema.json 的固定五欄；沒有命中 → None。AGENT_SCOPED_RULES 的例外另須 agent_id 相同。
+        例外不放行本次變更引入的發現（#163），命中卻不套用時維持原 tier，原因由 report 列出：
+          - diff 範圍的 DIFF_UNEXEMPT_GATES：只掃本次變更，每筆發現都是本次引入的；
+          - AGENT_SCOPED_RULES：agent（受驗樹的條目）要與政策樹同一路徑威脅模型的同一條目完全相同。"""
         tier = self._policy.cap(rule_id, requested)
         scoped = rule_id in AGENT_SCOPED_RULES
         ex = None if path is None else next(
@@ -211,7 +242,25 @@ class ProjectPolicy:
              and (not scoped or (agent_id is not None and e.get("agent_id") == agent_id))), None)
         if ex is None:
             return {"policy_tier": tier, "exception": None}
+        # 分不出閘門的規則（trivy: 同時用於 G1／G3）可能屬於 G1 → diff 範圍同樣不套用（fail closed）
+        if self.scope == "diff" and rule_gate(rule_id) in (*DIFF_UNEXEMPT_GATES, None):
+            self._refused.append((rule_id, "diff", f"{rule_id} @ {path}"))
+            return {"policy_tier": tier, "exception": None}
+        if scoped:
+            baseline, why = self._baseline_entry(path, agent_id)
+            if why is None and agent is None:
+                why = "沒有可比對的 agent 條目"
+            elif why is None and agent != baseline:
+                why = "agent 條目與 default branch 版本不同"
+            if why is not None:
+                self._refused.append((rule_id, "agent", f"例外未套用：{rule_id} @ {path}（agent {agent_id}）：{why}"))
+                return {"policy_tier": tier, "exception": None}
         return {"policy_tier": "advisory", "exception": _record(ex)}
+
+    def refusals(self, gate: str) -> list[tuple[str, str]]:
+        """本閘門命中卻不套用的例外（#163）：[(kind, 說明)]，kind 是 "diff" 或 "agent"；分不出閘門的規則每個閘門都列。
+        依 classify 的呼叫累積，所以要在分類完本閘門的發現之後讀。"""
+        return [(kind, text) for rid, kind, text in self._refused if rule_gate(rid) in (None, gate)]
 
     def report(self, findings: list[dict], gate: str, paths=()) -> list[str]:
         """閘門 status_reason 的例外說明（各閘門相同的文字）：命中筆數、本閘門忽略的例外，以及缺 agent_id 而未套用的例外。
@@ -221,6 +270,13 @@ class ProjectPolicy:
         hits = sum(1 for f in findings if f.get("exception"))
         if hits:
             notes.append(f"{hits} 筆命中 blocking-policy 例外（blocking 降為 advisory，發現保留）")
+        # 只列本閘門的規則；分不出閘門（trivy:）→ 每個閘門都列，與忽略的例外相同。筆數不去重，列舉去重
+        mine_refused = self.refusals(gate)
+        diff_refused = [text for kind, text in mine_refused if kind == "diff"]
+        if diff_refused:
+            notes.append(f"{len(diff_refused)} 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）："
+                         + "、".join(dict.fromkeys(diff_refused)))
+        notes += list(dict.fromkeys(text for kind, text in mine_refused if kind == "agent"))
         # 只列本閘門的規則；分不出閘門（缺 rule_id、trivy: 同時用於 G1／G3）→ 每個閘門都列，寧可重複不可漏看
         unapplied = [(ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：{rule_gate(ex['rule_id'])} 例外缺 agent_id，未套用")
                      for ex in self._valid if ex["rule_id"] in AGENT_SCOPED_RULES and not ex.get("agent_id")
@@ -424,10 +480,10 @@ def selftest() -> list[str]:
         (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}]}))
         base_policy = Policy(root, risk_tier="L2", project_root=None)
 
-        def pps(entries, project=root, today=date(2026, 10, 13), project_root=None):
+        def pps(entries, project=root, today=date(2026, 10, 13), project_root=None, scope="full", blocking=("vibesec.g9.a",)):
             (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(
-                {"blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}], "exceptions": entries}))
-            return Policy(root, risk_tier="L2", project_root=project_root).for_project(project, today=today)
+                {"blocking": [{"rule_id": r, "why": "x"} for r in blocking], "exceptions": entries}))
+            return Policy(root, risk_tier="L2", project_root=project_root).for_project(project, scope=scope, today=today)
 
         pp = pps([ok_ex])
         got = pp.classify("vibesec.g9.a", "lab/app/main.py")
@@ -462,13 +518,16 @@ def selftest() -> list[str]:
         # 只寫 path_glob 的例外不放行任何 agent，並由 report 列為未套用。其他規則不看 agent_id
         g0r, x1, x2 = ("vibesec." + x for x in ("g0.lethal-trifecta-open", "g1.x", "g2.x"))   # 執行期組出：validate 會掃原文
         g0ex = dict(ok_ex, rule_id=g0r, path_glob="docs/tm.yaml")
+        # 政策樹同一路徑的威脅模型（#163：G0 例外另須 agent 條目與它相同）；這裡只測 agent_id，條目一律相同
+        (root / "docs").mkdir(exist_ok=True)
+        (root / "docs/tm.yaml").write_text(yaml.safe_dump({"agents": [{"id": "a"}, {"id": "b"}]}), encoding="utf-8")
         pp = pps([dict(g0ex, agent_id="a")])
-        if pp.classify(g0r, "docs/tm.yaml", agent_id="a")["exception"] != dict(want, path_glob="docs/tm.yaml", agent_id="a") \
-                or pp.classify(g0r, "docs/tm.yaml", agent_id="b")["exception"] \
+        if pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent={"id": "a"})["exception"] != dict(want, path_glob="docs/tm.yaml", agent_id="a") \
+                or pp.classify(g0r, "docs/tm.yaml", agent_id="b", agent={"id": "b"})["exception"] \
                 or pp.classify(g0r, "docs/tm.yaml")["exception"]:
             fails.append("agent_id 規則：agent_id 相同才命中（沒傳 agent_id 也不命中）")
         pp = pps([g0ex])
-        if pp.classify(g0r, "docs/tm.yaml", agent_id="a")["exception"]:
+        if pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent={"id": "a"})["exception"]:
             fails.append("agent_id 規則：未寫 agent_id 的例外不得命中")
         if pp.report([], "G0", paths=["docs/tm.yaml"]) != [f"忽略的例外：{g0r} @ docs/tm.yaml：G0 例外缺 agent_id，未套用"] \
                 or pp.report([], "G1", paths=["docs/tm.yaml"]) != [] or pp.ignored != []:
@@ -478,6 +537,82 @@ def selftest() -> list[str]:
             fails.append("agent_id 規則：缺 agent_id 的例外只列 path_glob 符合比對路徑的")
         if not pps([dict(ok_ex, agent_id="a")]).classify("vibesec.g9.a", "lab/x")["exception"]:
             fails.append("其他規則不看例外的 agent_id")
+        # #163：路徑型例外不放行本次變更引入的發現。diff 範圍的 G1／G2 只掃本次變更，所以每筆發現都是本次引入的 → 例外不套用、
+        # 維持原本的 tier，report 寫明；full 範圍照常套用；其他閘門的規則不看 scope
+        g1x, g2x = x1, x2
+        for rid in (g1x, g2x):
+            ex_ = dict(ok_ex, rule_id=rid)
+            pp = pps([ex_], scope="diff", blocking=(rid,))
+            got = pp.classify(rid, "lab/app/main.py")
+            if got != {"policy_tier": "blocking", "exception": None}:
+                fails.append(f"diff 範圍的 {rule_gate(rid)} → 例外不套用、維持原本的 tier（得到 {got!r}）")
+            want_note = (f"1 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）：{rid} @ lab/app/main.py")
+            if pp.report([got], rule_gate(rid)) != [want_note]:
+                fails.append(f"diff 範圍的 {rule_gate(rid)} → report 寫明未套用；得到 {pp.report([got], rule_gate(rid))!r}")
+            if pp.report([got], "G3") != []:
+                fails.append(f"diff 範圍未套用的說明只列在該閘門（{rule_gate(rid)}），不列在 G3")
+            if pps([ex_], scope="full", blocking=(rid,)).classify(rid, "lab/app/main.py")["policy_tier"] != "advisory":
+                fails.append(f"full 範圍的 {rule_gate(rid)} → 例外照常套用")
+        if not pps([ok_ex], scope="diff").classify("vibesec.g9.a", "lab/x")["exception"]:
+            fails.append("diff 範圍只影響 G1／G2 的規則：其他閘門的例外照常套用")
+        # 同一位置的多筆發現各算一筆（說明的列舉去重，筆數不去重）
+        pp = pps([dict(ok_ex, rule_id=g2x)], scope="diff")
+        got = [pp.classify(g2x, "lab/a.py") for _ in range(2)]
+        if pp.report(got, "G2") != [f"2 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）：{g2x} @ lab/a.py"]:
+            fails.append(f"diff 範圍：同一位置兩筆發現 → 計 2 筆、列舉去重；得到 {pp.report(got, 'G2')!r}")
+        # 分不出閘門的規則（trivy: 同時用於 G1／G3）：diff 範圍不套用（fail closed），說明列在每個閘門
+        pp = pps([dict(ok_ex, rule_id="trivy:AVD-1")], scope="diff")
+        got = pp.classify("trivy:AVD-1", "lab/x")
+        if got["exception"] is not None or not pp.report([got], "G1") or not pp.report([got], "G3"):
+            fails.append(f"diff 範圍：分不出閘門的規則（trivy:）例外不套用、每個閘門都列；得到 {got!r}、{pp.report([got], 'G1')!r}")
+        if not pps([dict(ok_ex, rule_id="trivy:AVD-1")], scope="full").classify("trivy:AVD-1", "lab/x")["exception"]:
+            fails.append("full 範圍：分不出閘門的規則例外照常套用")
+        try:
+            base_policy.for_project(root); fails.append("for_project 沒給 scope 應拋出例外（呼叫端必須說明掃描範圍）")
+        except TypeError:
+            pass
+        try:
+            base_policy.for_project(root, scope="all"); fails.append("for_project 的 scope 只接受 diff／full")
+        except ValueError:
+            pass
+        # G0（AGENT_SCOPED_RULES）：例外綁定的 agent 條目要與政策所在樹（CI：_trusted/）同一路徑威脅模型的同一條目完全相同；
+        # 不同、該樹沒有這個 agent、讀不到 → 不套用（fail closed），report 寫明原因
+        agent_a = {"id": "a", "tools": ["read"], "accesses_private_data": True}
+        (root / "docs").mkdir(exist_ok=True)
+        tm_file = root / "docs/tm.yaml"
+        tm_file.write_text(yaml.safe_dump({"agents": [agent_a, {"id": "z"}]}), encoding="utf-8")
+        g0a = dict(g0ex, agent_id="a")
+        pp = pps([g0a])
+        if not pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent=dict(agent_a))["exception"]:
+            fails.append("G0：agent 條目與政策樹的版本相同 → 套用例外")
+        for label, agent, why in (
+                ("工具不同", dict(agent_a, tools=["read", "http_fetch"]), "agent 條目與 default branch 版本不同"),
+                ("沒傳條目", None, "沒有可比對的 agent 條目"),
+                ("多了欄位", dict(agent_a, high_impact_tools=["x"]), "agent 條目與 default branch 版本不同")):
+            pp = pps([g0a])
+            got = pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent=agent)
+            if got["exception"] is not None or got["policy_tier"] != base_policy.tier(g0r):
+                fails.append(f"G0：{label} → 例外不套用、維持政策 tier（得到 {got!r}）")
+            note = f"例外未套用：{g0r} @ docs/tm.yaml（agent a）：{why}"
+            if note not in pp.report([got], "G0", paths=["docs/tm.yaml"]):
+                fails.append(f"G0：{label} → report 寫明「{why}」；得到 {pp.report([got], 'G0', paths=['docs/tm.yaml'])!r}")
+        tm_file.write_text(yaml.safe_dump({"agents": [{"id": "z"}]}), encoding="utf-8")
+        pp = pps([g0a])
+        got = pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent=dict(agent_a))
+        if got["exception"] or f"例外未套用：{g0r} @ docs/tm.yaml（agent a）：default branch 版本沒有這個 agent" \
+                not in pp.report([got], "G0", paths=["docs/tm.yaml"]):
+            fails.append(f"G0：政策樹的威脅模型沒有這個 agent → 不套用並寫明；得到 {pp.report([got], 'G0', paths=['docs/tm.yaml'])!r}")
+        for broken in ("agents: [", None):
+            if broken is None:
+                tm_file.unlink()
+            else:
+                tm_file.write_text(broken, encoding="utf-8")
+            pp = pps([g0a])
+            got = pp.classify(g0r, "docs/tm.yaml", agent_id="a", agent=dict(agent_a))
+            rep = pp.report([got], "G0", paths=["docs/tm.yaml"])
+            if got["exception"] or not any(n.startswith(f"例外未套用：{g0r} @ docs/tm.yaml（agent a）：讀不到 default branch 版本的威脅模型") for n in rep):
+                fails.append(f"G0：政策樹的威脅模型{'缺席' if broken is None else '無法解析'} → 不套用並寫明；得到 {rep!r}")
+        tm_file.write_text(yaml.safe_dump({"agents": [agent_a]}), encoding="utf-8")
         # report：閘門 status_reason 的例外說明（各閘門相同的文字）
         hit = {"exception": want}
         got = pps([ok_ex]).report([hit, {}, hit], "G9")

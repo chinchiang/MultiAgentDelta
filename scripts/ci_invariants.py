@@ -241,6 +241,44 @@ def _has_flag(text: str, flag: str) -> bool:
     return bool(re.search(rf"(?<![\w-]){re.escape(flag)}(?=[\s=]|$)", text))
 
 
+G1_SCREEN_STEP = "G1 四層快篩"
+SARIF_GATE_STEP = "推導 G2 / G3 gate JSON"
+SARIF_GATE_G2_CALL = "_trusted/scripts/sarif_gate.py --gate G2"
+
+
+_SCOPE_ARG = re.compile(r"(?<![\w-])--scope(?:=|\s+)(\S+)")
+
+
+def pr_scope_wiring(pr_gates: dict) -> list[str]:
+    """PR 的判定只能是 diff 範圍（#163）：diff 範圍的 G1／G2 不套用路徑型例外，因為 PR 只掃本次變更、每筆發現都是本次引入的。
+    full 範圍會套用例外，PR 把內容放進例外涵蓋的路徑就能借用。所以 pr-gates.yml 裡：
+      - 呼叫 sarif_gate.py 的步驟不得傳 diff 以外的 --scope（沒給就是 diff）；以變數傳也不行，看不出值；
+      - G1 快篩步驟必須呼叫 g1_slopcheck.py，且帶 --changed-files／--base／--staged（只給 --target 是 full 掃描）；
+      - G2 判定步驟必須直接呼叫受信任樹的 sarif_gate.py（以變數或 PR head 的 scripts/ 呼叫，上面的 --scope 檢查就看不到）。
+    PR head 的 workflow 本來就能整段改掉；這些檢查由受信任樹的 validate.py 對 PR head 執行，擋下改回 full 的寫法。"""
+    out = []
+    sg = _matching_steps(pr_gates, SARIF_GATE_STEP)
+    if len(sg) != 1:
+        out.append(f"pr-gates.yml 應恰有一個「{SARIF_GATE_STEP}」步驟（得到 {len(sg)} 個）")
+    elif SARIF_GATE_G2_CALL not in str(sg[0][1].get("run") or ""):
+        out.append(f"「{SARIF_GATE_STEP}」步驟沒有以 `{SARIF_GATE_G2_CALL}` 判定 G2")
+    for job in (pr_gates.get("jobs") or {}).values():
+        for st in ((job or {}).get("steps") or []):
+            run = str(st.get("run") or "")
+            if "sarif_gate.py" not in run:
+                continue
+            for m in _SCOPE_ARG.finditer(run):
+                if m.group(1).strip("\"'") != "diff":
+                    out.append(f"「{st.get('name', '?')}」以 --scope {m.group(1)} 呼叫 sarif_gate.py：PR 的判定只能是 diff 範圍")
+    matches = _matching_steps(pr_gates, G1_SCREEN_STEP)
+    if len(matches) != 1:
+        return out + [f"pr-gates.yml 應恰有一個「{G1_SCREEN_STEP}」步驟（得到 {len(matches)} 個）"]
+    run = str(matches[0][1].get("run") or "")
+    if "g1_slopcheck.py" not in run or not any(_has_flag(run, f) for f in ("--changed-files", "--base", "--staged")):
+        out.append(f"「{G1_SCREEN_STEP}」步驟必須以 diff 範圍呼叫 g1_slopcheck.py（--changed-files／--base／--staged）")
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -499,6 +537,26 @@ def selftest() -> list[str]:
     ]:
         if len(g4_static_wiring(wf)) != want:
             fails.append(f"g4_static_wiring「{label}」應回報 {want} 項（得到 {g4_static_wiring(wf)}）")
+    # pr_scope_wiring（#163）：PR 的判定只能是 diff 範圍（diff 範圍的 G1／G2 不套用路徑型例外）
+    g1_ok = "VIBESEC_PROJECT_ROOT=\"$GITHUB_WORKSPACE\" python3 _trusted/scripts/g1_slopcheck.py --target . \\\n  --changed-files reports/_changed-files.txt \\\n  --base \"$DIFF_BASE\" --gate reports/g1-gate.json\n"
+    sg = lambda extra="": f"python3 _trusted/scripts/sarif_gate.py --gate G2 --tool gitleaks=$A/g.sarif {extra}--out reports/g2-gate.json\n"
+    scope_wf = lambda g1=g1_ok, gate=sg(): {"jobs": {"g1": {"steps": [{"name": f"{G1_SCREEN_STEP}（scripts/g1_slopcheck.py）", "run": g1}]},
+                                                 "summary": {"steps": [{"name": f"{SARIF_GATE_STEP}（scripts/sarif_gate.py）", "run": gate}]}}}
+    for label, wf, want in [
+        ("現況：G1 diff、sarif_gate 沒給 --scope", scope_wf(), 0),
+        ("sarif_gate 明確傳 --scope diff", scope_wf(gate=sg("--scope diff ")), 0),
+        ("sarif_gate 傳 --scope full", scope_wf(gate=sg("--scope full ")), 1),
+        ("sarif_gate 傳 --scope=full", scope_wf(gate=sg("--scope=full ")), 1),
+        ("sarif_gate 以變數傳 scope", scope_wf(gate=sg("--scope \"$S\" ")), 1),
+        ("G1 只給 --target（full 掃描）", scope_wf(g1="python3 _trusted/scripts/g1_slopcheck.py --target . --gate reports/g1-gate.json\n"), 1),
+        ("G1 步驟缺席", {"jobs": {"summary": scope_wf()["jobs"]["summary"]}}, 1),
+        ("G1 步驟沒有呼叫 g1_slopcheck", scope_wf(g1="echo skip --changed-files x\n"), 1),
+        ("G2 判定改呼叫 PR head 的 scripts/", scope_wf(gate="python3 scripts/sarif_gate.py --gate G2 --out x\n"), 1),
+        ("G2 判定以變數間接呼叫", scope_wf(gate="S=_trusted/scripts/sarif_gate; python3 \"$S.py\" --gate G2 --scope full --out x\n"), 1),
+        ("G2 判定步驟缺席", {"jobs": {"g1": scope_wf()["jobs"]["g1"]}}, 1),
+    ]:
+        if len(pr_scope_wiring(wf)) != want:
+            fails.append(f"pr_scope_wiring「{label}」應回報 {want} 項（得到 {pr_scope_wiring(wf)}）")
     pc = ('        args:\n          - "--config=config/semgrep/vibesec-rules.yaml"\n'
           '          - "--config=p/owasp-top-ten"\n          - "--config=p/security-audit"   # 與 CI 一致\n          - "--error"\n')
     rules = ["config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten", "p/security-audit"]

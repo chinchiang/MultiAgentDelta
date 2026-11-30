@@ -394,6 +394,32 @@ class ScreenFailClosedAndWaivers(_ScreenCase):
                     self.assertTrue(any(broken in p for p in out.problems), (label, out.problems))
                     self.assertTrue(any(broken in x for x in (out.to_stdout().get("incomplete_checks") or ())), (label, out.to_stdout()))
 
+    def test_policy_exception_does_not_cover_packages_introduced_by_a_diff_scan(self):
+        """#163：diff 範圍（--staged／--base／--changed-files）只看本次變更，例外路徑上的發現都是本次引入的 → 例外不套用、
+        維持 blocking，status_reason 寫明；同一個檔案以 full 範圍掃描（只給 --target 與清單）→ 例外照常套用。"""
+        with temp_policy_root() as PR:
+            pol = yaml.safe_load((PR / "config/policy/blocking-policy.yaml").read_text(encoding="utf-8"))
+            pol["exceptions"] = [{"rule_id": "vibesec.g1.cooldown-violation", "path_glob": "examples/vulnapp/**",
+                                  "reason": "selftest", "approved_by": "selftest", "expires": "2099-12-31"}]
+            (PR / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(pol, allow_unicode=True), encoding="utf-8")
+            rel = "examples/vulnapp/requirements.txt"
+            self.write(rel, "requests==2.0.0\n")
+            reg = gr.FakeRegistry({("pypi", "requests", "2.0.0"): pypi_fresh("requests", "2.0.0")})
+            policy = Policy(PR, project_root=self.D)   # CI 形狀：判定程式的政策在別棵樹，受驗樹是本 repo
+
+            diff = gs.screen(gs.Request(target=self.D, staged=True),
+                             self.env(registry=reg, git=FakeGit(staged=[rel]), policy=policy))
+            cool = [f for f in diff.findings if f["rule_id"] == "vibesec.g1.cooldown-violation"]
+            self.assertEqual([(f["policy_tier"], f.get("exception")) for f in cool], [("blocking", None)], diff.findings)
+            self.assertEqual((diff.status, diff.exit_code), ("fail", 1))
+            self.assertIn("由本次變更引入，例外不套用（diff 範圍）", diff.status_reason or "")
+            self.assertIn(f"vibesec.g1.cooldown-violation @ {rel}", diff.status_reason or "")
+
+            full = gs.screen(gs.Request(target=self.D, manifests=(rel,)), self.env(registry=reg, policy=policy))
+            cool = [f for f in full.findings if f["rule_id"] == "vibesec.g1.cooldown-violation"]
+            self.assertEqual([f["policy_tier"] for f in cool], ["advisory"], full.findings)
+            self.assertNotIn("由本次變更引入", full.status_reason or "")
+
     def test_allowlist_and_policy_exceptions_lower_tier_with_proper_scope_and_pypi_hook_stays_untested(self):
         with temp_policy_root() as PR, tempfile.TemporaryDirectory() as cr_dir:
             CR = pathlib.Path(cr_dir).resolve()

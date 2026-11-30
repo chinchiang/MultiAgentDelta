@@ -258,7 +258,8 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
             return unreadable
     pol = dict(pol)
     external = not pol["policy"].is_this_repo(target)   # 與例外是否套用同一份判斷（Policy；含 VIBESEC_PROJECT_ROOT）
-    project = pol["policy"].for_project(target)          # 受驗樹的政策例外：外部專案 → 沒有任何例外，note 說明
+    # 受驗樹的政策例外：外部專案 → 沒有任何例外，note 說明。scope 與閘門結果一致（給 --base → diff）
+    project = pol["policy"].for_project(target, scope="diff" if base else "full")
     out_dir.mkdir(parents=True, exist_ok=True)
     sarifs = {t: out_dir / f"{t}.sarif" for t in TOOLS}
     rulesets = out_dir / "semgrep-rulesets.json"
@@ -363,7 +364,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
     notes = [r for r in reasons.values() if r] + notes
     if notes:
         gate["status_reason"] = "；".join(([gate["status_reason"]] if gate["status_reason"] else []) + notes)
-    gate.update(scope="diff" if base else "full", diff_base=base,
+    gate.update(diff_base=base,   # scope 由 project 決定（給 --base → diff）
                 commit=_git(target, "rev-parse", "HEAD") if not problem else None)
     return printable(gate)
 
