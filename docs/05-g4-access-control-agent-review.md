@@ -22,7 +22,7 @@
 
 - 每次 PR 跑靜態部分（設定為 `diff_aware: true`，但 CI 的靜態檢查（受信任樹的 `scripts/g4_static.py`）目前實際掃整棵樹，gate JSON 的 `scope` 為 `full`；秒–分級）。
 - **重大變更**（新端點、新資料表、新 Agent / 工具、新 MCP 伺服器）與 **AI 生成模組上線前**跑完整審查（靜態 + LLM 分流 + 人工）。
-- 性質：靜態高確定性項目（RLS 停用、工具清單含 `execute_sql`、missing-owner-filter）預設 advisory，**L3 才升為 blocking**（見 `config/policy/blocking-policy.yaml` 的 `tier_overrides`）；隱形 Unicode 任何 tier 皆為 advisory；架構判斷為 advisory 並進 `risk_register.json`。LLM 審查結果**永遠**只是 E0/E1 線索（VulDetectBench：定位根因 < 30%），升級需人工。
+- 性質：靜態高確定性項目（RLS 停用、工具清單含 `execute_sql`、missing-owner-filter）預設 advisory，**L3 才升為 blocking**（見 `config/policy/blocking-policy.yaml` 的 `tier_overrides`）；隱形 Unicode 任何 tier 皆為 advisory；架構判斷為 advisory 並進 `risk_register.json`。LLM 審查結果在人工裁決之前，`evidence_grade` 最高 E2（多模型一致、有直接支持時；docs/09 §4；由 `scripts/g4_review.py` 的 `evaluate` 檢查），要到 E3 必須可重現測試或人工核對（docs/10 §1）。模型定位根因的能力有限（VulDetectBench：< 30%），結論只來自人工裁決。
 
 ## 核心任務
 
@@ -137,11 +137,11 @@ allow if {
 
 高影響動作定義：刪除 / 不可逆變更、金流、對外送信 / 發布、部署、改權限、對正式 DB 寫入。要求：Agent 先產出「擬執行內容」→ 人工核准（含 diff 或 SQL 預覽）→ 才執行；核准票有時效；全部寫稽核日誌（`ASVS5-V16.1`、MAESTRO-L5）。缺 HITL → `vibesec.g4.missing-hitl`（advisory，CWE-250）。對應 threat-model 的 `agents[].high_impact_tools` 與 `mitigations: [human_in_the_loop]`。
 
-靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py / ts / js / yaml / json；略過 `.github/` 與 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`tools=[…]`／`tools:`、`register_tool`、`server.tool("…")`、`tool({name: …})`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
+靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py／ts／js／yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`tools=[…]`／`tools:`、`register_tool`、`server.tool("…")`、`tool({name: …})`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
 
 ### 6. Rules File Backdoor：隱形 Unicode 掃描（`rules_file_unicode`）
 
-掃描 `.cursorrules`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`、`.cursor/rules/**/*.mdc`、`**/*.md`，禁止下列字元：
+掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版）：
 
 | 類別 | 碼位 |
 |---|---|
@@ -171,7 +171,7 @@ EOF
 
 MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canonical URI>`；MCP server 驗證 `aud` 等於自己，拒絕為其他資源簽發的 Token（防 token passthrough / confused deputy）。檢查：授權請求與 token 請求含 `resource` 參數；server 端驗 `aud`；不把上游 Token 原樣轉給下游 API。缺失 → `vibesec.g4.mcp-missing-resource-indicator`（advisory，CWE-863，`ASVS5-V10.1`）。
 
-靜態規則（啟發式，判定在 `scripts/g4_mcp.py`，MCP 程式碼或設定的判定範圍與樣式在 `scripts/agent_signals.py`；由 `scripts/g4_static.py` 呼叫；CI、本機／harness 版 `scripts/g4_access.py` 與 `run_evals.py` 都執行這同一支腳本，CI 與本機的 G4 gate JSON 都含此控制；受信任樹缺這支模組或執行失敗 → `untested` 並寫進 `status_reason`）：py / ts / js / json / yaml / toml，略過 `.github/`、`evals/cases/`、`node_modules/`；檔案是 MCP 程式碼或設定（`from mcp…`／`import mcp`／`fastmcp`、`"@modelcontextprotocol/…"`、`mcpServers` 鍵），同檔案有 OAuth／Token 驗證脈絡（oauth、`grant_type`、`token_endpoint`、`jwt.decode`、`TokenVerifier`、`AuthSettings`、`Bearer`…），且看不到 `resource=`／`resource:`／`resource_server_url`／`audience`／`aud` 綁定，或明確關掉 `verify_aud` → 回報。coverage `VS-G4-MCP-RESOURCE-INDICATOR`：沒有 MCP 程式碼或設定、或 MCP 未見 OAuth 流程（例如 stdio server）→ `not_applicable`（附理由）；有命中 → `fail`；MCP OAuth 檔案皆見綁定 → `pass`（啟發式；token passthrough 與驗證順序仍由 LLM 審查確認）。只看單一檔案：綁定做在共用 auth 模組時會誤報。
+靜態規則（啟發式，判定在 `scripts/g4_mcp.py`，MCP 程式碼或設定的判定範圍與樣式在 `scripts/agent_signals.py`；由 `scripts/g4_static.py` 呼叫；CI、本機／harness 版 `scripts/g4_access.py` 與 `run_evals.py` 都執行這同一支腳本，CI 與本機的 G4 gate JSON 都含此控制；受信任樹缺這支模組或執行失敗 → `untested` 並寫進 `status_reason`）：py / ts / tsx / js / mjs / cjs / json / yaml / yml / toml（`MCP_EXTS`）；略過開頭為 `.git/`、`node_modules/`、`.github/`、`evals/cases/`、`_trusted/`、`reports/` 的路徑（`MCP_SKIP`），`scripts/g4_mcp.py` 另外略過任何層級的 `node_modules/`；清單以程式為準；檔案是 MCP 程式碼或設定（`from mcp…`／`import mcp`／`fastmcp`、`"@modelcontextprotocol/…"`、`mcpServers` 鍵），同檔案有 OAuth／Token 驗證脈絡（oauth、`grant_type`、`token_endpoint`、`jwt.decode`、`TokenVerifier`、`AuthSettings`、`Bearer`…），且看不到 `resource=`／`resource:`／`resource_server_url`／`audience`／`aud` 綁定，或明確關掉 `verify_aud` → 回報。coverage `VS-G4-MCP-RESOURCE-INDICATOR`：沒有 MCP 程式碼或設定、或 MCP 未見 OAuth 流程（例如 stdio server）→ `not_applicable`（附理由）；有命中 → `fail`；MCP OAuth 檔案皆見綁定 → `pass`（啟發式；token passthrough 與驗證順序仍由 LLM 審查確認）。只看單一檔案：綁定做在共用 auth 模組時會誤報。
 
 ## 自動化作法
 
@@ -179,7 +179,7 @@ MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canoni
 2. **LLM 輔助分流（handoff 到 reviewer）**：harness 把 diff、路由表、threat-model 的 `trust_boundaries` 與 `agents[]`、靜態結果打包，交給 `docs/09-multi-model-review.md` 定義的四角色中與 G4 相關的兩個（`roles: [architecture, identity-authz]`；`appsec` 與 `supplychain-cicd` 視變更範圍加入）。每個 reviewer 回答固定問題：
    - identity-authz：每個新 / 改端點的「主體 → 資源 → 操作」矩陣；哪裡只靠 middleware；哪裡缺 owner filter；跨租戶路徑。
    - architecture：Agent 工具清單 vs threat-model `agents[].tools`；高影響工具是否有 HITL；資料流是否新增跨邊界路徑；Lethal Trifecta 是否被重新打開。
-3. **規則**：高風險控制 ≥ 2 個不同 `family`；第一輪不交換結論；最多兩輪交叉；保留少數意見；不多數決；分歧 `requires_human: true`（AGENTS.md 規則 6）。模型意見記在 `finding.review.opinions[]`，`evidence_grade` 最高 E1，人工核對程式後才升 E2 / E3。
+3. **規則**：高風險控制 ≥ 2 個不同 `family`；第一輪不交換結論；最多兩輪交叉；保留少數意見；不多數決；分歧 `requires_human: true`（AGENTS.md 規則 6）。模型意見記在 `finding.review.opinions[]`，沒有人工裁決（`ruling_ref`）時 `evidence_grade` 最高 E2（多模型一致只能從 E1 升到 E2，docs/09 §4），要到 E3 必須可重現測試或人工核對（docs/10 §1）。
 4. **資料分級**：未分類程式碼只能送 `config/providers.yaml` 允許的 provider（規則 7）。
 
 本機 / harness：`python3 scripts/g4_access.py [--target <dir>] --out-dir reports/raw/G4 --gate reports/gates/G4.json`。
@@ -195,7 +195,7 @@ MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canoni
 | 靜態規則 | `config/semgrep/vibesec-rules.yaml`（`vibesec.g4.*`） |
 | Unicode 掃描 | 上述 grep / python 腳本（harness 內建） |
 | 本機 / harness 閘門 | `scripts/g4_access.py`（CI 同一段靜態檢查 + 審查紀錄；`--target` 掃其他專案） |
-| 工具白名單 | 目前由 `scripts/g4_access.py` 的靜態檢查（`vibesec.g4.agent-tool-overexposure`、`vibesec.g4.missing-hitl`）把關；OPA／Rego 政策為規劃項目（docs/13），尚未提供 |
+| 工具白名單 | 目前由 `scripts/g4_static.py` 的靜態檢查（`vibesec.g4.agent-tool-overexposure`、`vibesec.g4.missing-hitl`）把關，CI 與本機／harness 版 `scripts/g4_access.py` 都執行這支；OPA／Rego 政策為規劃項目（docs/13），尚未提供 |
 | 審查角色提示 | `config/harness/`、`.claude/agents/`（architecture、identity） |
 | 控制對照 | `config/catalogs/cwe-map.yaml`、`asvs-5.0-controls.yaml`、`llm-top10-2025.yaml`、`maestro-layers.yaml`；文件引用的 CVE 見 `config/catalogs/cve-references.yaml` |
 
@@ -217,9 +217,11 @@ CI（`pr-gates.yml` 的 G4 job）只跑靜態部分；LLM 審查由 `/vibesec-ha
 | 情況 | G4 狀態 |
 |---|---|
 | 靜態 blocking，或 LLM 發現屬 blocking 且經人工裁決（`rulings/`）confirm | `fail` |
-| 任一發現 `requires_human` 且無有效裁決 | `pending` |
-| 無紀錄、紀錄過期、實際執行的 family < `min_families_for_high_risk`、必要角色缺席、coverage 有 pending／untested | `incomplete` |
+| 無紀錄、紀錄過期、實際執行的 family < `min_families_for_high_risk`、必要角色缺席、`recorded_by.handle` 空白（紀錄未經人確認；信任上限也會因此降級，但 `incomplete` 優先）、coverage 有 pending／untested | `incomplete` |
+| 任一發現 `requires_human` 且無有效裁決；blocking 發現尚無人工裁決（即使模型一致 confirm，也不能自行 pass 或 fail）；紀錄未獲信任（見下方「信任上限」） | `pending` |
 | 其餘 | `pass` |
+
+多種情況同時成立時取最嚴者，順序見 docs/10 §9.1（`scripts/gate_verdict.py` 的 `verdict`）；G4 的推導在 `scripts/g4_review.py` 的 `derive_gate`。
 
 紀錄本身受規則約束（`g4_review.py check`，違規即 CI 失敗）：provider 名稱與 family 必須與 `config/providers.yaml` 一致；意見只能來自實際執行（`state: ran`）的 provider；分歧、少數意見、高風險發現 family 不足 → `requires_human` 必須為 true；沒有 `ruling_ref` 時 `validation_status` 只能是 `pending`、`evidence_grade` 最高 E2。也就是說，紀錄只能「誠實陳述審查發生了什麼」，不能自行宣告結論；結論只來自裁決。
 
