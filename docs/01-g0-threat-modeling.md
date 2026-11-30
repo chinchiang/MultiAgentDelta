@@ -28,7 +28,7 @@ G0 的角色是在寫第一行程式碼前，把這兩件事變成**明文**：�
 | `major_change` | 重大架構變更：新增對外介面、新增資料儲存、改變驗證方式、新增第三方整合 | 更新受影響的 flows / trust_boundaries / threats，重算 risk_tier |
 | `agent_introduction` | 導入 LLM Agent、MCP 伺服器、新工具，或既有 Agent 新增能力 | 更新 `agents[]`，重跑 Lethal Trifecta 檢驗 |
 
-性質：**阻擋性文件閘門**。`project.threat_model` 指向的檔案不存在或不符 schema → G0 狀態 `incomplete`（`status_reason: "threat model missing"`），harness 不得把 `risk_tier` 當成已決定；本機／harness 執行 `g0_threat_model.py` 時 incomplete 回傳 exit 2；CI 內 G0 由 `repo-validate`（`validate.py`）檢查（錯誤為 exit 1），G0 不在 `incomplete_gate_is_blocking_in_enforce`（目前僅 G1、G2）清單內。
+性質：**阻擋性文件閘門**。`project.threat_model` 指向的檔案不存在或不符 schema → G0 狀態 `incomplete`。檔案不存在時 `status_reason` 以 `threat model missing` 開頭並列出找過的路徑；不符 schema 時寫明第一個 schema 錯誤與位置。harness 不得把 `risk_tier` 當成已決定；本機／harness 執行 `g0_threat_model.py` 時 incomplete 回傳 exit 2；CI 內 G0 由 `repo-validate`（`validate.py`）檢查（錯誤為 exit 1），G0 不在 `incomplete_gate_is_blocking_in_enforce`（目前僅 G1、G2）清單內。
 
 ## 核心任務
 
@@ -80,7 +80,7 @@ START
  └─ 其餘（對外或處理業務資料的一般企業應用）──► L2
 ```
 
-決定後寫入 `threat-model.yaml.risk_tier` 與 `vibesec.yaml.risk_tier`，並填 `risk_tier_rationale`。兩處不一致 → G0 `fail`。
+決定後寫入 `threat-model.yaml.risk_tier` 與 `vibesec.yaml.risk_tier`，並填 `risk_tier_rationale`。本機或 harness 執行 `scripts/g0_threat_model.py` 時，兩處不一致（目標是本 repo 時才比對 `vibesec.yaml`）或宣告值低於推導值，G0 都是 `fail`。CI 的 `scripts/validate.py` 遇到兩處不一致只發警告，也不比對推導值。
 
 ### 5. 致命三要素（Lethal Trifecta）硬規則
 
@@ -92,7 +92,7 @@ Simon Willison 定義的三要素，對應 `agents[]` 三個布林欄位：
 | 暴露於不受信任外部內容 | `exposed_to_untrusted_content` | 網頁、Email、PDF、外部 JSON、使用者上傳、RAG 來源 |
 | 對外通訊或執行能力 | `can_communicate_externally` | 發 HTTP、寫 DB、呼叫外部 API、執行指令、送 Email |
 
-**硬規則**（`lethal_trifecta_check: required`）：三者皆 `true` 且 `mitigations` 為空 → G0 `fail`，設計不得放行；必須在設計期**切斷至少一隻腳**並記錄 `trifecta_leg_cut`：
+**硬規則**（`lethal_trifecta_check: required`）：三者皆 `true`，而且沒有切腳的 mitigation 通過驗證（`scripts/g0_trifecta.py` 的 `verify_mitigation`）→ G0 `fail`，設計不得放行；必須在設計期**切斷至少一隻腳**並記錄 `trifecta_leg_cut`：
 
 | 切哪隻腳 | `mitigations` 值 | 做法 |
 |---|---|---|
@@ -117,7 +117,7 @@ G0 本身是人工活動，但 harness 做四件確定性檢查：
 
 1. `project.threat_model` 存在且通過 `schemas/threat-model.schema.json` 驗證（`python3 scripts/validate.py`）。
 2. Lethal Trifecta：對每個 `agents[]` 計算三布林；全 true 且沒有任何「切腳」mitigation 通過驗證 → finding `rule_id: vibesec.g0.lethal-trifecta-open`（`control_id: VS-G0-LETHAL-TRIFECTA`，policy blocking）。**只宣告 mitigation 名稱不算數**：三要素全成立的 agent，mitigation 必須在 `mitigation_evidence` 附可驗證證據（目前支援 `claude_permission`：列出的規則必須出現在該 Claude Code 設定檔的 `permissions.ask`／`deny`；**切腳的 mitigation 只採信 `deny`**——`ask` 是執行前問人，本質上就是 `human_in_the_loop`，不算切腳），且至少一項**切腳**的 mitigation（§5 表格中 `human_in_the_loop` 以外者）通過驗證才不報——`human_in_the_loop` 不算切腳，只有它通過驗證仍報。`trifecta_leg_cut` 同樣只是宣告：宣告了哪隻腳，就必須有切該腳的 mitigation（對外通訊：`sandbox`／`egress_allowlist`／`tool_allowlist`；私有資料：`read_only_data`；不受信任內容：`no_untrusted_input`）通過驗證，否則照報。`human_in_the_loop` 另須以 `covers` 把 agent 的每個 `high_impact_tools` 對到至少一條規則（`covers` 的規則必須在 `rules` 內）；有工具未涵蓋即不算落實。這只保證「每個工具至少有一條規則」，不保證規則擋得住所有等價呼叫。決定性部分由 `scripts/g0_trifecta.py` 實作，`scripts/validate.py` 對 `project.threat_model` 執行（命中即錯誤、CI 失敗）；它只判斷模型的宣告，宣告是否屬實（mitigation 是否真的生效）仍屬人工／LLM 審查。G0 閘門結果中 `VS-G0-LETHAL-TRIFECTA` 的控制狀態：有未切斷的 agent → `fail`；`agents[]` 為空 → `not_applicable`（理由：威脅模型沒有宣告任何 agent），不記 `pass`，因為沒有可評估的對象不等於已確認切斷（#378）；其餘（每個 agent 都已切腳，或沒有一個三要素全成立）→ `pass`。
-3. `risk_tier` 一致性：threat-model 與 `vibesec.yaml` 相同；且決策樹推導值不低於宣告值（宣告 L1 但有 `public` 暴露 → fail，附推導路徑）。
+3. `risk_tier` 一致性：threat-model 與 `vibesec.yaml` 相同；且宣告值不得低於決策樹推導值（宣告 L1 但有 `public` 暴露 → fail，附推導路徑）。以上由 `scripts/g0_threat_model.py` 判定；CI 的 `scripts/validate.py` 只檢查兩處一致（不一致時警告），不比對推導值。
 4. 覆蓋對照：每條 `threats[].gate` 指向的閘門必須 `enabled: true`（否則 `vibesec.g0.threat-gate-disabled`；`gate: null` 不檢查）；`contains_llm: true` 但 methodologies（威脅模型的 `system.methodologies`；目標是本 repo 時另看 `vibesec.yaml` 的 `gates.g0_threat_model.methodologies`）無 MAESTRO → `vibesec.g0.maestro-missing`；`exposure: public` 但 `threats[]` 為空 → `vibesec.g0.threats-empty-public`。三者政策檔未列，依 `scripts/vibesec_policy.py` 的 `vibesec.*` 預設為 advisory（只計數、不擋）；control 為 `ASVS5-V15.1`。
 5. 交叉核對 agent 訊號（#380）：威脅模型的 `agents`、`components` 是自述；`scripts/g0_threat_model.py` 另外掃描受驗樹（追蹤中檔案的暫存副本），找出顯示系統含有 agent 或 LLM 的證據，也就是 **agent 訊號**：
    - **agent 工具註冊**：`@tool`、`register_tool`、`tools=[…]`、`server.tool("…")`、Vercel AI SDK 的 `tool({…})`、LangChain 的 `Tool(name=…)`。樣式在 `scripts/agent_signals.py`，跟 G4 的 allow-list 檢查是同一份；範圍是 `.py`／`.ts`／`.js`。
@@ -156,8 +156,8 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 | 條件 | 結果 |
 |---|---|
 | threat-model 缺失 / 不符 schema | `incomplete`（本機執行 exit 2；CI 由 validate.py 檢查，不在 enforce 擋 merge 清單） |
-| Lethal Trifecta 全 true 且無 mitigation | `fail`（blocking） |
-| `risk_tier` 兩處不一致或低於推導值 | `fail`（blocking） |
+| Lethal Trifecta 全 true，且沒有切腳的 mitigation 通過驗證 | `fail`（blocking） |
+| `risk_tier` 兩處不一致或低於推導值 | `fail`（`g0_threat_model.py`；CI 的 `validate.py` 只警告） |
 | `contains_llm: true` 但未用 MAESTRO（`vibesec.g0.maestro-missing`） | advisory |
 | `threats[]` 為空但 exposure 為 public（`vibesec.g0.threats-empty-public`） | advisory（要求至少列 STRIDE 六類各一） |
 | `threats[].gate` 指向未啟用的閘門（`vibesec.g0.threat-gate-disabled`） | advisory（政策檔未列，`vibesec.*` 預設） |
@@ -184,7 +184,7 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 | `MAESTRO-L6` | Security & Compliance | 前端防禦假象、單層授權繞過、合規證據缺失 | Base44 以 app_id 當校驗；CVE-2025-29927 middleware 繞過 | G4、G5 |
 | `MAESTRO-L7` | Agent Ecosystem | 過度信任 AI、Rules File Backdoor、供應鏈蠕蟲濫用本機 AI CLI | Nx s1ngularity / Shai-Hulud；`.cursorrules` 零寬字元；Perry et al. 的 automation bias | G0、G1 |
 
-機讀版：`config/catalogs/maestro-layers.yaml`。每個 `components[]` 可填 `maestro_layer`（1–7），harness 用它把 G4 / G6 發現對到層。
+機讀版：`config/catalogs/maestro-layers.yaml`。每個 `components[]` 可填 `maestro_layer`（1–7），標示元件所屬的 MAESTRO 層。目前沒有任何腳本讀取這個欄位，只供人工與 LLM 審查參考。
 
 ## 對應控制（ASVS、CWE、LLM Top 10、MAESTRO）
 
@@ -203,7 +203,7 @@ ASVS ID 為 vibesec 自編到節，非官方需求編號（見 `config/catalogs/
 ## 驗證方式
 
 1. **Schema 驗證**：`python3 scripts/validate.py` 對 `project.threat_model` 跑 `threat-model.schema.json`。
-2. **Trifecta 單元測試**：`evals/` 內含正例（三 true 無 mitigation → fail）與反例（三 true + `tool_allowlist` → pass）。
+2. **Trifecta 單元測試**：`evals/` 內含正例（三 true 無 mitigation → fail）與反例（三 true，且切腳的 mitigation 在 `mitigation_evidence` 附 `deny` 證據、以 `covers` 涵蓋每個高影響工具 → pass，見 `g0-trifecta-neg-02`）。
    agent 訊號另有 `evals/cases/g0/g0-modeltree-*`（`g0-model-tree` 執行器：工具註冊、LLM SDK、MCP 三個正例；模型已宣告 agent、只有開發用設定兩個反例）。
 3. **分級一致性**：以 `system.exposure × data_sensitivity × agents` 重算，與宣告值比對。
 4. **人工審查**：AppSec 與 Red Team 各一人簽核 g0-report.md；分歧記錄為少數意見，不多數決（AGENTS.md 規則 6）。
@@ -213,5 +213,5 @@ ASVS ID 為 vibesec 自編到節，非官方需求編號（見 `config/catalogs/
 
 - 把「有 HITL」當成已切斷三要素：HITL 是補償，不是切腳。
 - 把 LLM 輸出畫在信任邊界內：模型輸出必須視為不可信輸入（這也是 G3 污點來源包含 LLM 輸出的理由）。
-- `risk_tier` 只寫在 vibesec.yaml、threat-model 沒更新：G0 會 fail。
+- `risk_tier` 只寫在 vibesec.yaml、threat-model 沒更新：本機 G0 會 fail，CI 只警告。
 - 用模型自評信心當證據等級：模型提出的威脅一律 E0/E1，人工確認後才升級（AGENTS.md 規則 5）。
