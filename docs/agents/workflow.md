@@ -50,12 +50,12 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 逐
 - run_evals 會讀這些工具：`VIBESEC_GITLEAKS` 或 PATH 上的 `gitleaks`、`VIBESEC_CHECKOV` 或 PATH 上的 `checkov`，以及 PATH 上的 `semgrep`、`docker`、`uv`、`git`。缺的工具會讓對應的案例變成 untested。
 - **gitleaks**：版本和 SHA-256 要與 `.github/workflows/nightly-full.yml` 的 `GITLEAKS_VERSION`、`GITLEAKS_SHA256` 相同。用 `export VIBESEC_GITLEAKS="$(python3 -I scripts/fetch_gitleaks.py)"`：它從 nightly 讀出釘選值，下載後先核對雜湊才解壓縮，快取在 `$XDG_CACHE_HOME/vibesec/`（預設 `~/.cache/vibesec/`），第二次起不再下載。
 
-參考值（2026-10-17；本機有 gitleaks 8.28.0（`VIBESEC_GITLEAKS`）、`uv`、`docker`，沒有 semgrep、syft、grype、checkov；沒設 `VIBESEC_GITLEAKS` 時，G2 的 7 個案例會變成 untested）：
+參考值（2026-11-30，152 個案例；本機有 gitleaks 8.28.0（`VIBESEC_GITLEAKS`）、`uv`、`docker`，沒有 semgrep、syft、grype、checkov；沒設 `VIBESEC_GITLEAKS` 時，G2 的 7 個案例會變成 untested）：
 
 | 參數 | TP | TN | STATUS_OK | untested |
 | --- | --- | --- | --- | --- |
-| `--no-network --no-target` | 28 | 25 | 6 | 86 |
-| `--no-network`（接 vulnapp） | 47 | 44 | 6 | 48 |
+| `--no-network --no-target` | 31 | 27 | 8 | 86 |
+| `--no-network`（接 vulnapp） | 50 | 46 | 8 | 48 |
 
 數字對不上時，先比對工具組合，再懷疑程式。
 
@@ -154,12 +154,12 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 ide
 - run_evals uses these tools: `VIBESEC_GITLEAKS` or `gitleaks` on PATH, `VIBESEC_CHECKOV` or `checkov` on PATH, and `semgrep`, `docker`, `uv`, and `git` on PATH. A missing tool turns its cases into untested.
 - **gitleaks**: the version and SHA-256 must match `GITLEAKS_VERSION` and `GITLEAKS_SHA256` in `.github/workflows/nightly-full.yml`. Use `export VIBESEC_GITLEAKS="$(python3 -I scripts/fetch_gitleaks.py)"`: it reads the pinned values from nightly, verifies the hash before extracting the download, and caches the binary under `$XDG_CACHE_HOME/vibesec/` (default `~/.cache/vibesec/`), so later runs do not download again.
 
-Reference values (2026-10-17; this machine has gitleaks 8.28.0 (`VIBESEC_GITLEAKS`), `uv`, and `docker`, but not semgrep, syft, grype, or checkov; without `VIBESEC_GITLEAKS`, 7 G2 cases become untested):
+Reference values (2026-11-30, 152 cases; this machine has gitleaks 8.28.0 (`VIBESEC_GITLEAKS`), `uv`, and `docker`, but not semgrep, syft, grype, or checkov; without `VIBESEC_GITLEAKS`, 7 G2 cases become untested):
 
 | Flags | TP | TN | STATUS_OK | untested |
 | --- | --- | --- | --- | --- |
-| `--no-network --no-target` | 28 | 25 | 6 | 86 |
-| `--no-network` (with vulnapp) | 47 | 44 | 6 | 48 |
+| `--no-network --no-target` | 31 | 27 | 8 | 86 |
+| `--no-network` (with vulnapp) | 50 | 46 | 8 | 48 |
 
 When the numbers disagree, compare the tool sets before suspecting the code.
 

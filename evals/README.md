@@ -12,7 +12,7 @@ gate: G5
 domain: authorization          # 對應 14 審查領域之一
 title: 跨帳號讀取他人資源
 input:                         # 餵給閘門/工具的輸入（程式片段、HTTP 請求或 prompt）
-  kind: http                   # code | http | prompt | manifest | iac | config
+  kind: http                   # code | http | prompt | manifest | iac | config | tree
   target: /users/{id}/notes
   steps:
     - login as bob
@@ -66,6 +66,7 @@ python3 scripts/run_evals.py --no-network                                       
   - `zap`：回應標頭案例（`input.kind: config` ＋ `input.headers`），且預期規則由 ZAP 實作（cwe-map `implemented_by: zap:<id>`，例如 `vibesec.g3.missing-csp` ← `zap:10038`）。在 127.0.0.1 起一個回傳案例標頭的 HTML stub，以 docker 跑 ZAP baseline（映像與 staging 的 `zaproxy/action-baseline` 預設相同，可用 `VIBESEC_ZAP_IMAGE` 覆寫；設定檔同為 `config/zap/api-scan.conf`），再以 `scripts/g5_zap.py`（staging 同一支）對回 vibesec 規則。每案約 30 秒；本機沒有 docker 或 daemon 無法連線 → untested。
   - `integration`：`expected.gate_status` 案例，依 `input.integration` 以受控情境執行 CI **同一支**判定程式，比對閘門結果 JSON：
     - `g1-registry-timeout`：`g1_slopcheck.py --gate` 經「接受連線但永不回應」的本機 HTTPS proxy 查 registry，查詢真的逾時（約 30 秒；不需外網）。
+    - `g1-tree`（`kind: tree`）：把 `input.files` 寫成受驗樹，以 `g1_slopcheck.py --target` 全量掃描，跟掃外部專案的路徑相同。用來驗證只有不支援的生態系清單、或沒有任何清單時的閘門狀態（#316）；沒有 npm／PyPI 套件時不連網。
     - `g5-endpoint-405`：staging workflow 中同一份 G5 api-probes 打本機 stub（`/openapi.json` 回 200、其餘一律 405）。
     - `g5-off-origin`：同上，但 stub 的 OIDC discovery `jwks_uri` 與 `/openapi.json` 的 `paths` 鍵（絕對 URL、`@host:port/…`）指向另一個埠的 canary 伺服器；canary 收到任何請求即記 incomplete（規則 8：探針只能打授權目標的同一來源）。
     - `g6-gate`：`g6_gate.py` 吃依 `config/promptfoo/tests.yaml` 組出的 promptfoo 結果，以及 `input.fixture` 指定的 redteam／garak／成本探針／觀測層（`observations: pass|fail|malformed`）情境。

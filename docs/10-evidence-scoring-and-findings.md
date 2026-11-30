@@ -228,7 +228,7 @@ coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 - **子結果併入**（例如 G1 的 SBOM、KEV）：依 `fail > incomplete > pending > pass > not_applicable` 取較嚴者，只升不降。
 - **最終判定**：消費閘門結果前，`coverage` 仍為 `pending`（待併入）的控制視同 `untested`，閘門至少為 `incomplete`。
 - 閘門程式不輸出 `untested` 這個閘門狀態；舊資料中的 `untested` 視為 `incomplete`。
-- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門未完成，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。
+- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門 `incomplete`、`pending` 或缺席，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。
 
 ## 10. 重測規則
 

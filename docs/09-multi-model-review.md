@@ -127,7 +127,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 ## 6. 輪替與成本政策
 
-- 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai]`、`supplychain-cicd: [openai, deepseek]`）。第一個可用且資料分級允許者為主、第二個為第二 family。
+- 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai, …]`、`supplychain-cicd: [openai, google, deepseek, …]`）。第一個可用且資料分級允許者為主、第二個為第二 family。
 - **資料外傳雙重防線**（`scripts/review_provider.py`）：送出前除了檢查 provider 的 `allowed_data_classes` 是否涵蓋該分級，`confidential`／`pii` 另要求 provider 必須列於 `rotation.sensitive_data_providers`，否則 `state=refused`、不送出任何內容。即使有人誤把某雲端 provider 的 `allowed_data_classes` 開到 `pii`，這道防線仍會擋下（AGENTS.md 規則 7）。
 - **審查包的來源標記**（#329、ADR 0004）：上面兩道防線只看分級，而分級來自呼叫端。所以在判斷分級之前，`review_provider.py` 先驗證審查包的來源標記：只送出 `review_packet.py`（`kind: review-packet`，已遮罩）或 `prepare_comparison.py`（`kind: eval-fixture`，合成評測案例）產生、之後沒被改過的審查包。標記是用指紋金鑰對整份審查包計算的 HMAC。缺少、另一把金鑰、內容被改過或拿不到金鑰 → `state=refused`，`note` 寫明原因，不送出任何內容；驗證通過後，標記不會送給模型。**限制**：金鑰在本機，讀得到金鑰的人或 agent 可以自己算出標記，所以這道防線只防意外與被誘導（手組審查包、填錯分級、跳過遮罩），不防刻意偽造。產生後任何修改都會讓標記失效，審查包必須重新產生。
 - 每個發現的審查呼叫上限：`角色數 × 2 family × 3 round`。超過預算（設定於 `config/providers.yaml` 的 `rotation.budget`，**目前只是設定，沒有程式強制執行**）→ 剩餘發現 `pending`，`notes` 記 `review budget exhausted`，**不得**為省錢改用單 family 放行高風險控制。
