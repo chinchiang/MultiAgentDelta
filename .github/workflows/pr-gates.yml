@@ -656,13 +656,17 @@ jobs:
           path: _trusted
           persist-credentials: false
           # validate.py 只從受信任樹 import 判定模組（g4_review 等以自己所在的樹讀 config／schemas），tests/ 用來核對
-          # PR 沒有刪掉或清空既有測試；cone mode 也會帶進根目錄的 vibesec.yaml
+          # PR 沒有刪掉或清空既有測試；cone mode 也會帶進根目錄的 vibesec.yaml。
+          # docs/threat-model.yaml：G0 例外比對 default branch 版本的 agent 條目（#163）。cone mode 只認目錄，所以會一併帶進
+          # docs/ 這一層的檔案（不含子目錄）；只供比對，不會被執行。前提是 actions/checkout 先設定 sparse 再 checkout：
+          # index 已經有這個檔案時再設定，git 會拒絕把檔案路徑當成 cone 目錄。
           sparse-checkout: |
             scripts
             .github/scripts
             config
             schemas
             tests
+            docs/threat-model.yaml
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
