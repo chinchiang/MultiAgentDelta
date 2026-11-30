@@ -6,6 +6,9 @@
 在 scripts/agent_signals.py（#379）。只用標準函式庫：CI 的靜態步驟在安裝 PyYAML／jsonschema 之前執行，
 不能 import g4_access（它載入 g4_review，缺套件時直接結束）。
 
+範圍內（MCP_EXTS、不在 MCP_SKIP）讀不到的檔案與 symlink（不跟隨）記為無法評估：沒有命中時控制記 untested，
+有命中時照樣 fail 並在原因寫出（沒看到內容不等於沒有 MCP，AGENTS.md 規則 2；#384）。目錄名剛好符合副檔名者略過。
+
 用法：python3 scripts/g4_mcp.py selftest
 """
 from __future__ import annotations
