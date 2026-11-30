@@ -23,7 +23,7 @@
 |---|---|---|---|
 | 本機 pre-commit | `gitleaks protect --staged --config config/gitleaks.toml --redact` | 暫存區 | 阻止 commit（開發者可修正後重試；**不可** `--no-verify` 繞過，CI 會再擋一次） |
 | CI 每次 push / PR（`pr-gates.yml` 的「Gitleaks（PR 範圍的 commit）」） | 驗過 SHA-256 的 gitleaks 二進位執行 `gitleaks git`（config 取自 default branch 的 `_trusted/config/gitleaks.toml`） | 本 PR 新增的 commit | blocking（push protection） |
-| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
+| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2 --scope full` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
 
 性質：確定性、低誤報（熵值 + 關鍵字 + allowlist），因此屬 **blocking**。工具缺席或逾時 → `incomplete`。
 
@@ -82,8 +82,9 @@ gitleaks git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gi
 gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
   --ignore-gitleaks-allow --log-opts="--text --all --full-history" \
   --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .
+# --scope full：全歷史掃描（沒給時預設 diff，PR 的變更）
 python3 scripts/sarif_gate.py --gate G2 --tool gitleaks=reports/g2-history.sarif \
-  --envcheck reports/g2-envcheck.json --out reports/g2-history-gate.json
+  --envcheck reports/g2-envcheck.json --scope full --out reports/g2-history-gate.json
 
 # 5) .env 檢查（與 nightly 等價；PR 另加 --target .）：.gitignore 少規則、已提交的 .env、git 失敗分開記
 python3 -I scripts/env_guard.py --json > reports/g2-envcheck.json

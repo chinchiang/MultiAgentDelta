@@ -4,8 +4,11 @@
 用法：
   python3 scripts/sarif_gate.py --gate G3 \
       --tool semgrep=_artifacts/x/semgrep.sarif --tool checkov=_artifacts/y/results_sarif.sarif \
-      [--envcheck reports/g2-envcheck.json] --out reports/g3-gate.json
+      [--envcheck reports/g2-envcheck.json] [--scope diff|full] --out reports/g3-gate.json
   python3 scripts/sarif_gate.py selftest
+
+--scope：工具掃描的範圍，寫進閘門結果的 scope。PR 只掃本次變更 → diff（預設，沒給就是 diff）；
+  nightly 掃全歷史 → full。目前只記錄、不影響判定（#163 之後的 PR 會依它決定是否套用路徑型例外）。
 
 規則對應：
   - SARIF rule／result properties 帶 vibesec_rule_id（或 properties.metadata.vibesec_rule_id）且在 cwe-map → 該規則
@@ -40,7 +43,7 @@ except ImportError:
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from vibesec_policy import Policy, ProjectPolicy, load_policy  # noqa: E402  tier 的唯一來源
-from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#180）
+from gate_result import SCOPES, GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#180）
 
 # 政策讀不到時閘門自己的 tool 列名稱：正常路徑只列外部工具（gitleaks、semgrep…），這一列代表產出結果的本程式
 SELF_TOOL = "vibesec-sarif-gate"
@@ -250,9 +253,10 @@ def main_with_policy(gate_module, policy_root: pathlib.Path, d: pathlib.Path, *t
 
 
 def derive(gate: str, tools: dict[str, pathlib.Path], envcheck: pathlib.Path | None, pol: dict,
-           project: ProjectPolicy, started: str | None = None) -> dict:
-    """project：受驗樹的政策例外（Policy.for_project），必填；外部專案的 project 沒有任何例外。"""
-    run = GateRun(gate, controls=list(GATE_CONTROLS[gate]), mode=pol["mode"], scope="diff",
+           project: ProjectPolicy, started: str | None = None, scope: str = "diff") -> dict:
+    """project：受驗樹的政策例外（Policy.for_project），必填；外部專案的 project 沒有任何例外。
+    scope：工具掃描的範圍（diff：PR 的變更；full：全樹或全歷史），寫進閘門結果；不影響判定。"""
+    run = GateRun(gate, controls=list(GATE_CONTROLS[gate]), mode=pol["mode"], scope=scope,
                   risk_tier=pol["risk_tier"], started_at=started)
     findings = []
     ran: set[str] = set()
@@ -311,6 +315,21 @@ def derive(gate: str, tools: dict[str, pathlib.Path], envcheck: pathlib.Path | N
 
 
 # ------------------------------------------------------------------ selftest
+def _cli(argv: list[str], out: pathlib.Path, **kw) -> tuple[int, dict]:
+    """selftest 用：執行命令列，回傳 (退出碼, 寫出的閘門結果；沒寫出 → {})。用法錯誤（argparse 的 SystemExit）記成退出碼；
+    其他例外記成退出碼 -1 與 {"_error": …}，讓斷言回報 FAIL，不讓 selftest 中斷。"""
+    import contextlib, io
+    out.unlink(missing_ok=True)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            rc = main([*argv, "--out", str(out)], **kw)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 2
+        except Exception as e:   # noqa: BLE001  被測的程式崩潰也要記成 FAIL
+            return -1, {"_error": f"{type(e).__name__}: {e}"}
+    return rc, (json.loads(out.read_text(encoding="utf-8")) if out.exists() else {})
+
+
 def selftest() -> list[str]:
     from jsonschema import Draft202012Validator
     fails: list[str] = []
@@ -473,23 +492,40 @@ def selftest() -> list[str]:
         if g["status"] != "incomplete":
             fails.append("G2 未提供 envcheck → incomplete")
     # 政策檔讀不到 → 命令列不推導：G2／G3 incomplete、控制 untested 並寫明未完成原因、沒有任何發現
-    import contextlib, io
-    from vibesec_policy import POLICY_UNREADABLE, broken_policy_root
+    from vibesec_policy import POLICY_UNREADABLE, broken_policy_root, mode_policy_root
     from gate_result import tool
     UNREADABLE_TOOLS = [tool(SELF_TOOL, "error")]
-    with broken_policy_root() as pr, tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+    with broken_policy_root() as pr, tempfile.TemporaryDirectory() as d:
         for gate in ("G2", "G3"):
-            o = pathlib.Path(d, f"{gate}.json")
-            rc = main(["--gate", gate, "--out", str(o)], policy_root=pr)
-            g = json.loads(o.read_text(encoding="utf-8"))
+            rc, g = _cli(["--gate", gate], pathlib.Path(d, f"{gate}.json"), policy_root=pr)
+            if not g:
+                fails.append(f"政策檔讀不到 → {gate} 仍要寫出閘門結果（得到 {rc}、沒有輸出）")
+                continue
             if rc != 0 or g["status"] != "incomplete" or POLICY_UNREADABLE + "（" not in (g["status_reason"] or "") \
                     or {c["state"] for c in g["coverage"]} != {"untested"} or g["findings_count"] != {"blocking": 0, "advisory": 0} \
                     or [c["control_id"] for c in g["coverage"]] != list(GATE_CONTROLS[gate]) \
                     or g["tools"] != UNREADABLE_TOOLS or list(schema.iter_errors(g)):
                 fails.append(f"政策檔讀不到 → {gate} incomplete、宣告的控制全部 untested、寫明原因、沒有發現、"
                              f"只有 vibesec-sarif-gate 一列 error（得到 {rc}、{g}）")
+        # --scope（#163）：只決定閘門結果的 scope；沒給 → diff（PR 只掃本次變更）；nightly 全歷史傳 full
+        for args, want in (([], "diff"), (["--scope", "full"], "full"), (["--scope", "diff"], "diff")):
+            rc, g = _cli(["--gate", "G2", *args], pathlib.Path(d, "scope.json"), policy_root=pr)
+            if rc != 0 or g.get("scope") != want:
+                fails.append(f"政策讀不到時 --scope {args or '（未給）'} → scope {want}（得到 {rc}、{g.get('scope')}）")
+    # 固定 mode 的政策副本（沒有政策例外）：不依賴 repo 目前的 vibesec.yaml（docs/agents/workflow.md「selftest 的 mode」）
+    with mode_policy_root("mode: shadow") as pr, tempfile.TemporaryDirectory() as d:
+        D = pathlib.Path(d)
+        (D / "g.sarif").write_text(json.dumps(sarif()), encoding="utf-8")
+        (D / "e.json").write_text(json.dumps({"env_gitignore_fail": False}), encoding="utf-8")
+        for args, want in (([], "diff"), (["--scope", "full"], "full")):
+            rc, g = _cli(["--gate", "G2", "--tool", f"gitleaks={D / 'g.sarif'}", "--envcheck", str(D / "e.json"), *args],
+                         D / "scope.json", policy_root=pr)
+            if rc != 0 or g.get("scope") != want or g.get("status") != "pass" or list(schema.iter_errors(g)):
+                fails.append(f"--scope {args or '（未給）'} → scope {want}、判定不變（得到 {rc}、{g.get('scope')}、{g.get('status')}）")
+        rc, g = _cli(["--gate", "G2", "--scope", "all"], D / "x.json", policy_root=pr)
+        if rc != 2 or g:
+            fails.append(f"--scope 只接受 diff／full：all → 用法錯誤 exit 2、不寫出結果（得到 {rc}、{g}）")
     # mode 取自政策（#201）：load_context 記 policy.mode，不再自己讀 ROOT 的 vibesec.yaml（以前缺席時預設 shadow）
-    from vibesec_policy import mode_policy_root
     for m in ("enforce", "shadow"):   # ROOT 的 vibesec.yaml 是 shadow：enforce 那一輪才分得出來源
         with mode_policy_root(f"mode: {m}") as pr:
             pol, _ = load_policy(pr, project_root=None)
@@ -555,6 +591,9 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     ap.add_argument("--tool", action="append", default=[], help="<name>=<sarif path>")
     ap.add_argument("--envcheck")
     ap.add_argument("--out", required=True)
+    # 工具掃描的範圍：PR 只掃本次變更（diff）；nightly 全歷史傳 full。沒給 → diff：預設較窄的範圍，
+    # #163 之後才不會把只該給全樹掃描的例外套到 PR 的變更上
+    ap.add_argument("--scope", choices=SCOPES, default="diff")
     a = ap.parse_args(argv)
     tools = {}
     for spec in a.tool:
@@ -562,11 +601,11 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
         tools[name] = pathlib.Path(path)
     policy, problem = load_policy(policy_root)   # 只建立一次；讀不到 → 不推導，閘門 incomplete
     if problem:
-        g = unreadable_gate(a.gate, problem, scope="diff")   # 與 derive 相同：命令列推導的是 PR 的變更
+        g = unreadable_gate(a.gate, problem, scope=a.scope)
     else:
         # 命令列只用於本 repo 的 CI：SARIF 來自本 repo 的受驗樹 → 綁定政策所在的 repo（G2／G3 掃其他專案走 g2_secrets／g3_sast）
         g = derive(a.gate, tools, pathlib.Path(a.envcheck) if a.envcheck else None, load_context(policy),
-                   policy.for_project(policy.root))
+                   policy.for_project(policy.root), scope=a.scope)
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.out).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{a.gate} {g['status']}：blocking={g['findings_count']['blocking']} advisory={g['findings_count']['advisory']}"

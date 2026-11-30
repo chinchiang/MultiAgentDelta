@@ -457,7 +457,7 @@ jobs:
         shell: bash
         run: |
           python3 scripts/sarif_gate.py --gate G2 --tool gitleaks=reports/g2-history.sarif \
-            --envcheck reports/g2-envcheck.json --out reports/g2-history-gate.json
+            --envcheck reports/g2-envcheck.json --scope full --out reports/g2-history-gate.json
           python3 -I - <<'EOF'
           import json, os, sys
           sys.path.insert(0, "scripts")
