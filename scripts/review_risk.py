@@ -112,6 +112,13 @@ def selftest() -> list[str]:
                 got = f"例外 {type(e).__name__}"
             if got is not None:
                 fails.append(f"rule_controls「{label}」→ None（得到 {got!r}）")
+    # 命令列只有 selftest：其他參數（含 selftest 帶多餘參數）exit 2、不執行任何東西（#417）
+    import contextlib, io
+    for argv in (["--bogus"], ["selftest", "x"], []):
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = main(argv)
+        if rc != 2:
+            fails.append(f"命令列 {argv} → exit 2（得到 {rc}）")
     return fails
 
 
