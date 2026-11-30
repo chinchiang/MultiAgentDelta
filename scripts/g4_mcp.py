@@ -6,10 +6,13 @@
 在 scripts/agent_signals.py（#379）。只用標準函式庫：CI 的靜態步驟在安裝 PyYAML／jsonschema 之前執行，
 不能 import g4_access（它載入 g4_review，缺套件時直接結束）。
 
+範圍內（MCP_EXTS、不在 MCP_SKIP）讀不到的檔案與 symlink（不跟隨）記為無法評估：沒有命中時控制記 untested，
+有命中時照樣 fail 並在原因寫出（沒看到內容不等於沒有 MCP，AGENTS.md 規則 2；#384）。目錄名剛好符合副檔名者略過。
+
 用法：python3 scripts/g4_mcp.py selftest
 """
 from __future__ import annotations
-import pathlib, re, sys, tempfile
+import contextlib, pathlib, re, sys, tempfile
 
 # mcp_resource_indicator（docs/05 §7）：MCP client 要 Token 時帶 resource=<MCP server URI>（RFC 8707），server 驗 aud 等於自己。
 # 啟發式、只看單一檔案：檔案是 MCP 程式碼或設定（mcp SDK import、mcpServers），同檔案有 OAuth／Token 驗證脈絡，
@@ -30,13 +33,20 @@ AUD_OFF = re.compile(r'["\']?verify_aud["\']?\s*[:=]\s*(?:False|false|0)\b|\bign
 def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], dict]:
     """掃 root 下的 MCP 程式碼／設定。回傳 ([(路徑, 行號, 訊息)], VS-G4-MCP-RESOURCE-INDICATOR 的 coverage)。"""
     hits, mcp_files, oauth_files = [], 0, 0
+    unassessed: list[str] = []   # 沒看到內容的候選檔（路徑與原因）：不得當成「沒有 MCP」（AGENTS.md 規則 2，#384）
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root).as_posix()
-        if f.is_symlink() or not f.is_file() or not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
+        if not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
             continue
+        if f.is_symlink():   # 不跟隨（可能指向受驗樹之外，例如操作者本機的設定），但不得當成沒有：記為無法評估
+            unassessed.append(f"{rel}（symlink，不跟隨）")
+            continue
+        if not f.is_file():   # 例如目錄名剛好是 x.json：不是檔案，沒有內容可評估，略過
+            continue      # （g4_static 的 _read 把目錄名 x.sql 記 untested：它是先列出路徑再讀；這裡只評估檔案內容）
         try:
             body = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except Exception as e:   # 任何讀取失敗都記下（同 g4_static 的 _read）
+            unassessed.append(f"{rel}（{type(e).__name__}）")
             continue
         if not MCP_CTX.search(body):
             continue
@@ -53,8 +63,13 @@ def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], 
             hits.append((rel, body.count("\n", 0, m.start()) + 1,
                          f"{rel}：MCP 程式碼有 OAuth／Token 流程，同檔案未見 RFC 8707 resource 參數或 aud／audience 驗證；"
                          "client 要 Token 時須帶 resource=<MCP server URI>，server 須驗 aud 等於自己（若綁定做在其他檔案，於 LLM 審查說明）"))
-    if hits:
-        cov = {"control_id": MCP_CONTROL, "state": "fail", "reason": f"{len(hits)} 個 MCP 檔案缺 resource／audience 綁定"}
+    unassessed_reason = (f"{len(unassessed)} 個候選檔無法評估：" + "、".join(unassessed[:5])
+                         + ("…" if len(unassessed) > 5 else "")) if unassessed else ""
+    if hits:   # 已有發現照樣 fail（同 g4_static）；沒看到的檔案寫進原因
+        cov = {"control_id": MCP_CONTROL, "state": "fail",
+               "reason": f"{len(hits)} 個 MCP 檔案缺 resource／audience 綁定" + (f"；另有 {unassessed_reason}" if unassessed else "")}
+    elif unassessed:
+        cov = {"control_id": MCP_CONTROL, "state": "untested", "reason": unassessed_reason}
     elif not mcp_files:
         cov = {"control_id": MCP_CONTROL, "state": "not_applicable", "reason": "未發現 MCP 程式碼或設定（mcp SDK import、mcpServers）"}
     elif not oauth_files:
@@ -92,6 +107,63 @@ def selftest() -> list[str]:
             hits, cov = mcp_resource_check(pathlib.Path(d))
             if cov["state"] != state or len(hits) != n or (state == "not_applicable" and not cov["reason"]):
                 fails.append(f"mcp_resource_indicator「{label}」→ {state}、{n} 筆（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+
+    # 讀不到的檔案與 symlink（#384；AGENTS.md 規則 2）：沒看到內容不等於沒有 MCP，不得記 not_applicable。
+    # 讀檔失敗以 monkeypatch 讓 Path.read_text 拋 PermissionError：權限 000 在 root 底下照樣讀得到（CI runner）。
+    # symlink 一律指向暫存樹外的檔案：跟隨了就會讀到樹外的內容（並產生 hit）
+    mcp_fixture_without_aud = imp + srv + "claims = jwt.decode(tok, key, algorithms=['RS256'])\n"   # 可讀時會 fail 的 MCP OAuth 檔案
+
+    @contextlib.contextmanager
+    def unreadable(names: set[str]):
+        real = pathlib.Path.read_text
+
+        def flaky(self, *a, **k):
+            if self.name in names:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real(self, *a, **k)
+        pathlib.Path.read_text = flaky
+        try:
+            yield
+        finally:
+            pathlib.Path.read_text = real
+
+    def scan(files: dict[str, str], links: tuple[str, ...] = (), unreadable_names: set[str] = frozenset(),
+             dirs: tuple[str, ...] = ()):
+        """暫存樹：files 寫成檔案、links 建成指向樹外檔案的 symlink、dirs 建成目錄；unreadable_names 讀取時拋例外。"""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+            root, target = pathlib.Path(d), pathlib.Path(outside, "real-mcp.py")
+            target.write_text(mcp_fixture_without_aud, encoding="utf-8")
+            for rel, body in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(body, encoding="utf-8")
+            for rel in links:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).symlink_to(target)
+            for rel in dirs:
+                (root / rel).mkdir(parents=True)
+            try:
+                with unreadable(set(unreadable_names)):
+                    return mcp_resource_check(root)
+            except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+                return [], {"state": f"例外 {type(e).__name__}", "reason": str(e)}
+
+    hits, cov = scan({"mcp-server.py": mcp_fixture_without_aud}, unreadable_names={"mcp-server.py"})
+    if cov["state"] != "untested" or "mcp-server.py" not in (cov["reason"] or "") or "PermissionError" not in (cov["reason"] or ""):
+        fails.append(f"唯一的 MCP 檔案讀不到 → untested，原因含路徑與例外類型（得到 {cov['state']}：{cov['reason']}）")
+    hits, cov = scan({}, links=("linked-server.py",))
+    if cov["state"] != "untested" or "linked-server.py" not in (cov["reason"] or "") or hits:
+        fails.append(f"唯一的 MCP 候選檔是 symlink → 不跟隨、untested，原因含路徑（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+    hits, cov = scan({}, links=("notes.txt", "evals/cases/g4/link.py", ".github/link.json"))
+    if cov["state"] != "not_applicable":
+        fails.append(f"範圍外的 symlink（副檔名不符、在 MCP_SKIP 內）不影響結果 → not_applicable（得到 {cov['state']}：{cov['reason']}）")
+    # 已有 hits：照樣 fail（同 g4_static「已有 blocking 發現照樣 fail」），原因要提到未評估的檔案
+    hits, cov = scan({"server.py": mcp_fixture_without_aud, "other-server.py": mcp_fixture_without_aud}, unreadable_names={"other-server.py"})
+    if cov["state"] != "fail" or len(hits) != 1 or "1 個候選檔無法評估" not in (cov["reason"] or ""):
+        fails.append(f"可讀且有 hit 的檔案＋讀不到的檔案 → fail 1 筆，原因提到未評估的檔案（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+    # 目錄名剛好符合副檔名（x.json）：不是檔案、沒有內容，維持略過
+    hits, cov = scan({}, dirs=("x.json",))
+    if cov["state"] != "not_applicable":
+        fails.append(f"目錄名為 x.json → 不是檔案，維持 not_applicable（得到 {cov['state']}：{cov['reason']}）")
     return fails
 
 
