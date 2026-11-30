@@ -146,7 +146,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射不帶 credentials 不判此規則（交 ZAP 40040 的較寬判定）。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
@@ -166,7 +166,7 @@ docker run --rm -v "$PWD:/zap/wrk:rw" -t ghcr.io/zaproxy/zaproxy:stable \
 
 ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`、`zap_baseline`）與 SARIF 結果，再併入 `reports/g5-gate.json`：
 - conf 為 IGNORE／OUTOFSCOPE 的警示略過；conf 沒列且 riskcode 0（Informational）略過。
-- rule_id 以 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 反查（`zap:10038` → `vibesec.g3.missing-csp`、`zap:40040` → `vibesec.g5.cors-reflect-origin`），查不到記 `zap:<pluginid>`（AGENTS.md 規則 3）；tier 一律查 `blocking-policy`，外部規則預設 advisory。其他 ZAP 規則要不要對到 vibesec 規則屬政策決定，由人類在獨立 PR 決定。
+- rule_id 以 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 反查（`zap:10038` → `vibesec.g3.missing-csp`、`zap:40040` → `vibesec.g5.cors-reflect-origin`，與 api-probes 的寬嚴差異見上方 CORS 段），查不到記 `zap:<pluginid>`（AGENTS.md 規則 3）；tier 一律查 `blocking-policy`，外部規則預設 advisory。其他 ZAP 規則要不要對到 vibesec 規則屬政策決定，由人類在獨立 PR 決定。
 - 報告缺席或無法解析 → 該掃描 `untested` → G5 `incomplete`（incomplete ≠ pass）。
 - 報告沒有任何 site（`site: []` 或缺 `site`：spider 沒掃到目標、目標不可達或 API 定義匯入失敗）→ 該掃描 `untested`；有 site 但零警示 → `pass`。
 - 只採計 origin 與授權目標（`--target`，即已通過 `target_guard` 的 `VIBESEC_TARGET_URL`）相同的 site：scheme、host 不分大小寫，port 依 scheme 補預設值（`https://x` 與 `https://x:443` 相同）。報告只有別的 origin（重新導向、舊報告、設定錯誤）→ 該掃描 `untested`，理由列出實際的 site；別的 origin 上的警示不列為發現。沒給 `--target` → 兩個掃描都 `untested`。
@@ -209,7 +209,7 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 | `vibesec.g5.jwt-alg-none`、`jwt-alg-confusion` | blocking（E3） | CWE-347 |
 | `vibesec.g5.ssrf-metadata` | advisory（E3） | CWE-918 |
 | `vibesec.g5.ssrf-internal-fetch`（能抓到 loopback canary） | blocking（E3） | CWE-918 |
-| `vibesec.g5.cors-reflect-origin`（反射 Origin + Allow-Credentials） | blocking | CWE-942 |
+| `vibesec.g5.cors-reflect-origin`（api-probes：反射 Origin + Allow-Credentials；ZAP 40040 判定較寬，見上方 CORS 段） | blocking | CWE-942 |
 | `vibesec.g5.swagger-exposed`、`graphql-introspection`、`debug-stacktrace` | advisory | CWE-200 / CWE-209 |
 | `vibesec.g5.missing-rate-limit` | advisory | CWE-770 |
 | 缺 Token / Target / staging 未啟動 / 目標不在 `config/targets.yaml` / ZAP 報告缺席 | `incomplete`（已有 blocking 發現時為 `fail`，`status_reason` 列出未完成項目） | — |
