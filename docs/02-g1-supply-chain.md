@@ -163,7 +163,7 @@ curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabi
 2. 計算 diff：`git diff --name-only "$BASE...HEAD"`（不加 pathspec，再由 `g1_slopcheck.py` 挑出 manifest 與規則檔）。
 3. 解析新增 / 變更套件 → 四層檢查（同一行程內同（名稱,版本）只查一次，沒有跨次快取；失敗 → `incomplete`）。
 4. （規劃，尚未實作：目前 G1 job 不做任何安裝）全通過 → `npm ci --ignore-scripts` / `uv sync`，再對白名單內需要 build 的套件單獨允許 scripts。
-5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴，跟 AGENTS.md「命名與格式慣例」的外部工具前綴規定不一致；trivy 不併入 G1 gate。
+5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴（上傳 Code Scanning 的 SARIF，各工具都是原樣；AGENTS.md 前綴規定的適用範圍見 #432）；trivy 不併入 G1 gate。
 6. 寫 `reports/g1-gate.json`（`coverage`：`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`；`ASVS5-V15.2` 由 `g1_kev.py` 併入）。整體狀態：coverage 有任何 `untested` 就不得記 `pass`——目前 PyPI 的安裝腳本（setup.py／build hooks）尚無檢查，只要查到 PyPI 套件，`VS-G1-INSTALL-HOOK` 就記 `untested`，G1 為 `incomplete`（exit 2，`status_reason` 列出未實測的控制）；有 blocking 發現時仍記 `fail`（exit 1），未實測項目寫進 `status_reason`。
 
 本機開發者：`.pre-commit-config.yaml` 掛同一支檢查腳本（跑 `g1_slopcheck.py --staged` 已實作的各層，秒級）。暫存區含 PyPI manifest 時，因 `VS-G1-INSTALL-HOOK` 未實測會回 exit 2（incomplete），commit 會被擋下（與 registry 失敗時相同，incomplete ≠ pass）。
