@@ -117,7 +117,7 @@ flowchart LR
 ## 快速上手
 
 1. 複製 `docs/templates/threat-model.yaml` 填寫 G0，決定 `risk_tier`（L1 / L2 / L3）並寫入 `vibesec.yaml`。
-2. 把 `.github/workflows/` 四條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`vibesec.yaml`、`.pre-commit-config.yaml`、`config/` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
+2. 把 `.github/workflows/` 的五條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
 3. 在 Claude Code 中執行 `/vibesec-harness`：harness agent 會依 `vibesec.yaml` 執行閘門、呼叫四個 reviewer sub-agent，並把報告寫到 `reports/`。
 4. 試點期維持 `mode: shadow`（只報告）；驗收後改 `mode: enforce`，命中 `config/policy/blocking-policy.yaml` 的發現即擋 PR。
 5. 要驗證黑箱閘門，先啟動靶場：`uv run --project examples/vulnapp uvicorn app.main:app --port 8000`。
@@ -157,7 +157,7 @@ MultiAgentDelta/
 ├── .pre-commit-config.yaml        # 本機：gitleaks / semgrep / g1_slopcheck / env_guard
 ├── .semgrepignore
 ├── .claude/
-│   ├── settings.json              # Claude Code 權限（危險操作列為 ask / deny）
+│   ├── settings.json              # Claude Code 權限（危險操作列為 ask；驗證、selftest 與查詢指令列為 allow；沒有 deny）
 │   ├── skills/vibesec-harness/
 │   │   └── SKILL.md               # /vibesec-harness：步驟 0–5 操作流程
 │   └── agents/                    # 4 個 reviewer sub-agents
@@ -167,13 +167,16 @@ MultiAgentDelta/
 │       └── vibesec-supplychain.md
 ├── .github/
 │   ├── CODEOWNERS                 # reviews/、rulings/、政策檔需指定審核者
-│   ├── actions/vibesec-trusted/   # composite action：取出 default branch 的判定程式與設定到 _trusted/
+│   ├── actions/
+│   │   ├── vibesec-trusted/       # composite action：取出 default branch 的判定程式與設定到 _trusted/
+│   │   └── vibesec-pip-install/   # composite action：以 requirements-*.txt 安裝釘選相依（強制 SHA-256）
 │   ├── dependabot.yml
 │   ├── scripts/                   # 失敗通知開 issue（nightly-issue.js、staging-issue.js + 測試）
 │   └── workflows/
 │       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate、summary
 │       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、evals、notify
 │       ├── staging-blackbox.yml   # 每週：G5 DAST/API + G6 AI 紅隊、notify
+│       ├── pr-base-changed.yml    # PR 改了目標分支時標示 pr-gates 結果作廢、須重跑（#368）
 │       └── review-record-trust.yml# 外部 G4 紀錄須由非作者 approve
 ├── config/
 │   ├── catalogs/                  # ID 唯一來源：ASVS 5.0、CWE 對應、LLM Top 10 2025、MAESTRO、CVE 參考（cve-references.yaml）

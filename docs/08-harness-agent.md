@@ -14,7 +14,7 @@ harness agent 做五件事，順序固定：
 4. **證據分級與評分**：E0–E3、validation_status、CVSS v4.0 / EPSS / KEV 分欄、P0–P3。
 5. **產出報告與 exit code**：`output.*` 四個檔案，並依 `mode` 與 blocking 政策決定 0 / 1 / 2。
 
-harness agent **不做**的事：不寫修補程式碼、不改任何設定讓檢查通過、不跳過閘門、不猜 ID、不把模型信心當證據（見 §10）。
+harness agent **不做**的事：不寫修補程式碼、不改任何設定讓檢查通過、不跳過閘門、不猜 ID、不把模型信心當證據（見 §11）。
 
 ## 2. 輸入
 
@@ -196,7 +196,7 @@ shadow 下（靶場只報告除外），同一份規則再算一次假設判定�
 
 判定行一律寫實際結果：只有實際退出碼不是 `0` 時才寫「**判定：阻擋**」。實際不擋（shadow 或靶場只報告）卻有設定錯誤時（shadow 下是 blocking-policy 讀不到；靶場只報告時也可能是 mode 讀不到或 `--mode` 不合法），判定行仍寫「**判定：不阻擋**」，但會在它前面另印一行 `⚠ 設定錯誤：<原因>`，讓「讀不到」不會看起來像正常通過（incomplete ≠ pass）；enforce 下原因已經寫在判定行裡，不另印（#336）。
 
-staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定：同一步驟以 `scripts/gate_verdict.py blackbox` 計算黑箱健康問題清單，寫入 job output `blackbox_problems`（JSON 字串陣列，空陣列＝健康），notify 照用。靶場看靶場驗收：G5／G6 都要 `fail` 且有 blocking，且 `vibesec.yaml` 列出的工具都有執行；外部目標看是否乾淨（`pass` 或 `not_applicable`）。
+staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定：同一步驟以 `scripts/gate_verdict.py blackbox` 計算黑箱健康問題清單，寫入 job output `blackbox_problems`（JSON 字串陣列，空陣列＝健康），notify 照用。blackbox job 本身的結果（失敗或取消）由 `staging-issue.js` 另外檢查：workflow 沒有傳 `--job-result` 給 `gate_verdict.py blackbox`，所以這一項不在 `gate_verdict.py` 裡判定。靶場看靶場驗收：G5／G6 都要 `fail` 且有 blocking，且 `vibesec.yaml` 列出的工具都有執行；外部目標看是否乾淨（`pass` 或 `not_applicable`）。
 
 ## 9. 報告產物
 
@@ -227,7 +227,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 > ⚠ G0: threat model file missing — risk_tier L2 未經核對
 
 ## 3. 致命三要素（G0）
-agent `support-bot`: private_data ✓ / untrusted_content ✓ / external_comms ✓ → **三要素成立**，leg_cut: egress_allowlist（已緩解）
+agent `support-bot`: private_data ✓ / untrusted_content ✓ / external_comms ✓ → **三要素成立**，leg_cut: external_comms（以 mitigation `egress_allowlist` 切斷，附 `deny` 證據；已緩解）
 
 ## 4. 發現（依 priority 排序）
 | ID | Gate | Rule | Priority | Tier | E | Status | Location |
@@ -260,7 +260,7 @@ CI 的閘門狀態摘要（`reports/gate-status.md`，由 `gate_verdict.py enfor
 
 ### (b) GitHub Actions
 
-四條工作流：`pr-gates.yml`（G1–G4；Semgrep 與 G1 diff-aware，其餘全樹）、`nightly-full.yml`（Semgrep 全量、G1、G2 歷史、evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6）、`review-record-trust.yml`（外部 G4 紀錄不得自證）。G4 靜態檢查由受信任樹的 `scripts/g4_static.py` 執行（`python3 -I`，本機 `scripts/g4_access.py` 與 `run_evals.py` 執行同一支），`scripts/ci_invariants.py` 擋下改回 workflow 內 inline 的寫法。Actions 以確定性工具為主；唯一例外是 staging 的選用 promptfoo redteam 會用模型金鑰呼叫 LLM（評分／攻擊生成）。SARIF 上傳 Code Scanning、各 `reports/*-gate.json` 當 artifact 保留；`findings.json`、`risk_register.json`、`summary.md`、`vibesec.sarif` 目前不是 CI 產物，而是由 harness agent（skill）彙整產生。LLM 審查由 (a) 或 (c) 讀取 artifact 後執行。Actions 自身也是被審對象：第三方 Action 必須固定完整 SHA、`permissions:` 最小化、`pull_request_target` 需追查完整路徑（docs/09 §9 原則 2）。
+五條工作流：`pr-gates.yml`（G1–G4；Semgrep 與 G1 diff-aware，其餘全樹）、`nightly-full.yml`（Semgrep 全量、G1、G2 歷史、evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6）、`review-record-trust.yml`（外部 G4 紀錄不得自證）、`pr-base-changed.yml`（PR 改了目標分支時標示 pr-gates 結果作廢，#368）。G4 靜態檢查由受信任樹的 `scripts/g4_static.py` 執行（`python3 -I`，本機 `scripts/g4_access.py` 與 `run_evals.py` 執行同一支），`scripts/ci_invariants.py` 擋下改回 workflow 內 inline 的寫法。Actions 以確定性工具為主；唯一例外是 staging 的選用 promptfoo redteam 會用模型金鑰呼叫 LLM（評分／攻擊生成）。SARIF 上傳 Code Scanning、各 `reports/*-gate.json` 當 artifact 保留；`findings.json`、`risk_register.json`、`summary.md`、`vibesec.sarif` 目前不是 CI 產物，而是由 harness agent（skill）彙整產生。LLM 審查由 (a) 或 (c) 讀取 artifact 後執行。Actions 自身也是被審對象：第三方 Action 必須固定完整 SHA、`permissions:` 最小化、`pull_request_target` 需追查完整路徑（docs/09 §9 原則 2）。
 
 ### (c) 未來 Python CLI（僅規格）
 
