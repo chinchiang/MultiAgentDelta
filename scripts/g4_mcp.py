@@ -30,13 +30,15 @@ AUD_OFF = re.compile(r'["\']?verify_aud["\']?\s*[:=]\s*(?:False|false|0)\b|\bign
 def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], dict]:
     """掃 root 下的 MCP 程式碼／設定。回傳 ([(路徑, 行號, 訊息)], VS-G4-MCP-RESOURCE-INDICATOR 的 coverage)。"""
     hits, mcp_files, oauth_files = [], 0, 0
+    unread: list[str] = []   # 沒看到內容的候選檔（路徑與原因）：不得當成「沒有 MCP」（AGENTS.md 規則 2，#384）
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root).as_posix()
         if f.is_symlink() or not f.is_file() or not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
             continue
         try:
             body = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as e:
+            unread.append(f"{rel}（{type(e).__name__}）")
             continue
         if not MCP_CTX.search(body):
             continue
@@ -55,6 +57,9 @@ def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], 
                          "client 要 Token 時須帶 resource=<MCP server URI>，server 須驗 aud 等於自己（若綁定做在其他檔案，於 LLM 審查說明）"))
     if hits:
         cov = {"control_id": MCP_CONTROL, "state": "fail", "reason": f"{len(hits)} 個 MCP 檔案缺 resource／audience 綁定"}
+    elif unread:
+        cov = {"control_id": MCP_CONTROL, "state": "untested",
+               "reason": f"{len(unread)} 個候選檔無法評估：" + "、".join(unread[:5]) + ("…" if len(unread) > 5 else "")}
     elif not mcp_files:
         cov = {"control_id": MCP_CONTROL, "state": "not_applicable", "reason": "未發現 MCP 程式碼或設定（mcp SDK import、mcpServers）"}
     elif not oauth_files:
@@ -92,6 +97,33 @@ def selftest() -> list[str]:
             hits, cov = mcp_resource_check(pathlib.Path(d))
             if cov["state"] != state or len(hits) != n or (state == "not_applicable" and not cov["reason"]):
                 fails.append(f"mcp_resource_indicator「{label}」→ {state}、{n} 筆（得到 {cov['state']}、{len(hits)} 筆：{cov['reason']}）")
+
+    # 讀不到的檔案（#384；AGENTS.md 規則 2）：沒看到內容不等於沒有 MCP，不得記 not_applicable。
+    # 用 monkeypatch 讓 Path.read_text 對指定檔案拋 PermissionError：權限 000 在 root 底下照樣讀得到（CI runner）
+    bad = imp + srv + "claims = jwt.decode(tok, key, algorithms=['RS256'])\n"   # 可讀時會 fail 的 MCP OAuth 檔案
+
+    def check_unreadable(files: dict[str, str], unreadable: set[str]):
+        real = pathlib.Path.read_text
+
+        def fake(self, *a, **k):
+            if self.name in unreadable:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real(self, *a, **k)
+        with tempfile.TemporaryDirectory() as d:
+            for rel, body in files.items():
+                (pathlib.Path(d) / rel).parent.mkdir(parents=True, exist_ok=True)
+                (pathlib.Path(d) / rel).write_text(body, encoding="utf-8")
+            pathlib.Path.read_text = fake
+            try:
+                return mcp_resource_check(pathlib.Path(d))
+            except Exception as e:   # 紅燈要是 FAIL、不是崩潰
+                return [], {"state": f"例外 {type(e).__name__}", "reason": str(e)}
+            finally:
+                pathlib.Path.read_text = real
+
+    hits, cov = check_unreadable({"mcp-server.py": bad}, {"mcp-server.py"})
+    if cov["state"] != "untested" or "mcp-server.py" not in (cov["reason"] or "") or "PermissionError" not in (cov["reason"] or ""):
+        fails.append(f"唯一的 MCP 檔案讀不到 → untested，原因含路徑與例外類型（得到 {cov['state']}：{cov['reason']}）")
     return fails
 
 
