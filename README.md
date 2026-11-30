@@ -33,7 +33,7 @@ AI 生成程式碼有四大典型病徵：**幻覺套件（Slopsquatting）**、
 
 ### 整體架構
 
-四個執行入口（本機 pre-commit、`/vibesec-harness`、三條 CI 工作流、審查紀錄信任檢查）共用同一套設定與判定程式；tier 一律由 `scripts/vibesec_policy.py` 從 blocking policy 計算，各閘門腳本不自行寫死。
+四個執行入口（本機 pre-commit、`/vibesec-harness`、三條 CI 工作流、審查紀錄信任檢查）共用同一套設定與判定程式。另有 `pr-base-changed.yml`：PR 的目標分支改變時，標示 pr-gates 結果作廢；它不讀 repo 內的設定，也不執行 repo 內的程式（#368）。tier 一律由 `scripts/vibesec_policy.py` 從 blocking policy 計算，各閘門腳本不自行寫死。
 
 ```mermaid
 flowchart TB
@@ -63,6 +63,8 @@ flowchart TB
     SB["staging-blackbox.yml（每週）<br/>G5：ZAP + api-probes（雙帳號 BOLA、JWT、SSRF…）<br/>G6：promptfoo eval/redteam + garak + 成本探針 → g6_gate"]
   end
 
+  PBC["pr-base-changed.yml（不讀 repo）<br/>PR 的目標分支改變 → pr-gates 結果作廢、須重跑"]
+
   TARGET["已授權測試目標<br/>vars.VIBESEC_TARGET_URL ∈ config/targets.yaml 允許清單（scripts/target_guard.py）<br/>未設定 → examples/vulnapp 靶場"]
 
   subgraph OUT["輸出"]
@@ -86,6 +88,7 @@ flowchart TB
   REP -- "requires_human 發現" --> RU
   RV & RU -- "g4_review.py gate（以 default branch 的判定程式，取到 _trusted/）" --> PRG
   RV --> RRT
+  PBC -. "結果作廢" .-> PRG
 ```
 
 ### harness 執行流程（`/vibesec-harness`）
@@ -112,7 +115,7 @@ flowchart LR
   S0 --> S1 --> S2 --> S3 --> S4 --> S5
 ```
 
-閘門狀態為 `pass` / `fail` / `incomplete` / `pending` / `untested` / `not_applicable`（`schemas/gate-result.schema.json`）：工具缺席、逾時、缺金鑰、資料分級不允許送出 → `incomplete` 或 `pending`，絕不視為通過。`mode: shadow` 與 `enforce` 執行完全相同的閘門與審查，差別只在 exit code（docs/08 §5）。
+閘門狀態為 `pass` / `fail` / `incomplete` / `pending` / `not_applicable`（`schemas/gate-result.schema.json`）：工具缺席、逾時、缺金鑰、資料分級不允許送出 → `incomplete` 或 `pending`，絕不視為通過。`mode: shadow` 與 `enforce` 執行完全相同的閘門與審查，差別只在 exit code（docs/08 §5）。schema 另有舊值 `untested`：閘門程式不會輸出，舊資料中的 `untested` 由 `scripts/gate_verdict.py` 視為 `incomplete`。
 
 ## 快速上手
 
@@ -140,7 +143,7 @@ flowchart LR
 | `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示 |
 | `.claude/skills/vibesec-harness/` | `/vibesec-harness` skill：harness agent 的操作流程 |
 | `.claude/agents/` | 四個 reviewer sub-agent：architecture、appsec、identity、supplychain |
-| `.github/workflows/` | `pr-gates.yml`（G1–G4 diff-aware）、`nightly-full.yml`（全量 + evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6，打已授權目標；未設定則打內建靶場）、`review-record-trust.yml`（外部 G4 紀錄不得自證） |
+| `.github/workflows/` | `pr-gates.yml`（G1–G4 diff-aware）、`nightly-full.yml`（全量 + evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6，打已授權目標；未設定則打內建靶場）、`review-record-trust.yml`（外部 G4 紀錄不得自證）、`pr-base-changed.yml`（PR 的目標分支改變時標示 pr-gates 結果作廢，#368） |
 | `examples/vulnapp/` | 刻意有漏洞的 FastAPI 靶場（BOLA、JWT alg:none、SSRF、Prompt Injection、Stored XSS、Denial of Wallet） |
 | `evals/` | 評測案例格式與種子案例（正例 / 反例、held_out） |
 | `scripts/` | 各閘門的判定程式（`g0_*`–`g6_*`）、多模型審查（`review_packet.py`、`review_provider.py`）、人工裁決（`ruling.py`）、評測（`run_evals.py`）、政策查詢（`vibesec_policy.py`）、KEV 取得（`fetch_kev.py`）、目標與環境把關（`target_guard.py`、`env_guard.py`）、SARIF 判定（`sarif_gate.py`）與自我驗證（`validate.py`） |
@@ -176,7 +179,7 @@ MultiAgentDelta/
 │       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate、summary
 │       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、evals、notify
 │       ├── staging-blackbox.yml   # 每週：G5 DAST/API + G6 AI 紅隊、notify
-│       ├── pr-base-changed.yml    # PR 改了目標分支時標示 pr-gates 結果作廢、須重跑（#368）
+│       ├── pr-base-changed.yml    # PR 的目標分支改變時標示 pr-gates 結果作廢、須重跑（#368）
 │       └── review-record-trust.yml# 外部 G4 紀錄須由非作者 approve
 ├── config/
 │   ├── catalogs/                  # ID 唯一來源：ASVS 5.0、CWE 對應、LLM Top 10 2025、MAESTRO、CVE 參考（cve-references.yaml）
