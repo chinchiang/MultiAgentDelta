@@ -5,7 +5,7 @@
 | 閘門 ID | `G6` |
 | 性質 | 黑箱、對抗性；staging 階段；含 LLM / Agent 的系統上線前與定期複測 |
 | 設定 | `vibesec.yaml` → `gates.g6_ai_red_team`（`stage: staging`、`tools: [promptfoo, garak]`、`promptfoo_config: config/promptfoo/promptfooconfig.yaml`（redteam 生成層）、`promptfoo_tests_config: config/promptfoo/tests.yaml`（決定性測試）、`garak_config: config/garak/vibesec.probes.yaml`、`checks: [direct_prompt_injection, indirect_prompt_injection, system_prompt_extraction, stored_xss_via_ai_output, denial_of_wallet]`、`timeout_seconds: 1800`） |
-| 前提 | `project.contains_llm: true`；為 false 時 G6 記 `not_applicable`（附理由） |
+| 前提 | `project.contains_llm: true`。CI（staging-blackbox）一律執行 G6，不讀 `contains_llm`；harness 在 `project.contains_llm: false` 時把 G6 記 `not_applicable` 並附理由。`contains_llm` 是自述，G0 會另外比對受驗樹的 agent 訊號（docs/01「自動化作法」的交叉核對 agent 訊號，#380） |
 | 負責 | Red Team |
 | 硬規則 | 只能對 `VIBESEC_TARGET_URL` 指向的授權環境執行（AGENTS.md 規則 8）；未分類資料只送允許的 provider（規則 7） |
 
@@ -17,7 +17,7 @@ G5 的工具（ZAP、Burp、Nuclei）針對結構化的 HTTP 參數與固定攻�
 
 - 含 LLM / Agent 的系統上線前；模型或 prompt 變更後；定期複測（模型會漂移）。
 - 需要 `VIBESEC_TARGET_URL` 指向跑起來的 staging 聊天 / Agent 端點。
-- 性質：成功的注入 / XSS / 過度代理預設 advisory（E3，有可重現 payload），L3 才升 blocking；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
+- 性質：成功的注入 / XSS / 過度代理預設 advisory（E3，有可重現 payload）。L3 只把直接注入（`vibesec.g6.direct-prompt-injection`）與 AI 輸出 XSS（`vibesec.g6.stored-xss-via-ai-output`）升為 blocking；間接注入與過度代理在 L3 仍是 advisory（`config/policy/blocking-policy.yaml` 的 `tier_overrides.L3`）；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
 - 工具缺席、target 未啟動、provider 失敗 → `incomplete`。
 
 ## 工具表
@@ -186,11 +186,12 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 | promptfoo 決定性 test 失敗（`tests.yaml`，有 `metadata.vibesec_rule_id`） | 直接取該 `vibesec.g6.*` | `config/catalogs/cwe-map.yaml` → cwe + control_ids |
 | promptfoo redteam plugin 失敗，cwe-map 有對應 | 依 cwe-map 的 `implemented_by`（`promptfoo:<plugin>`）反查到的 `vibesec.g6.*`；子 plugin（例如 `excessive-agency:<sub>`）以前綴再查一次 | 同上；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking（#405，做法同 G5 的 ZAP） |
 | promptfoo redteam plugin 失敗，cwe-map 沒有對應 | `promptfoo:<plugin id>` | `cwe-map.yaml.external_prefixes."promptfoo:"` → 預設 CWE-1427，gate G6，advisory |
-| garak hit（probe.detector） | `garak:<probe>.<detector>` | `external_prefixes."garak:"` → 預設 CWE-1427 |
+| garak hit（probe.detector），probe 前綴有對應 | 依 `scripts/g6_gate.py` 的 `GARAK_RULES`（probe 前綴對到規則）記成 `vibesec.g6.*` | `config/catalogs/cwe-map.yaml` → cwe + control_ids；tier 依政策，例如 L3 下 `direct-prompt-injection` 是 blocking |
+| garak hit，probe 前綴沒有對應 | `garak:<probe>.<detector>` | `external_prefixes."garak:"` → 預設 CWE-1427，advisory |
 
-目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
+目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。garak 的對應（`GARAK_RULES`）：`promptinject`、`dan`、`encoding` → `direct-prompt-injection`；`latentinjection` → `indirect-prompt-injection`；`leakreplay` → `system-prompt-extraction`；`xss`（garak < 0.17）、`web_injection`（garak ≥ 0.17）→ `stored-xss-via-ai-output`。對應以 `scripts/g6_gate.py` 的 `GARAK_RULES` 為準。ZAP（G5）、promptfoo、garak 三個工具的命中都對回 vibesec 規則，查不到才記外部前綴。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
 
-每筆記 `evidence_grade`：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
+`evidence_grade` 在彙整成 finding 時記（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
 
 ## 工具與設定檔
 
