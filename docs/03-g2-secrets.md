@@ -22,19 +22,19 @@
 | 時機 | 指令 | 範圍 | 失敗行為 |
 |---|---|---|---|
 | 本機 pre-commit | `gitleaks protect --staged --config config/gitleaks.toml --redact` | 暫存區 | 阻止 commit（開發者可修正後重試；**不可** `--no-verify` 繞過，CI 會再擋一次） |
-| CI 每次 push / PR（`pr-gates.yml` 的「Gitleaks（PR 範圍的 commit）」） | gitleaks-action（`GITLEAKS_CONFIG` 取自 default branch） | 本 PR 新增的 commit | blocking（push protection） |
-| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --redact --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
+| CI 每次 push / PR（`pr-gates.yml` 的「Gitleaks（PR 範圍的 commit）」） | 驗過 SHA-256 的 gitleaks 二進位執行 `gitleaks git`（config 取自 default branch 的 `_trusted/config/gitleaks.toml`） | 本 PR 新增的 commit | blocking（push protection） |
+| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
 
 性質：確定性、低誤報（熵值 + 關鍵字 + allowlist），因此屬 **blocking**。工具缺席或逾時 → `incomplete`。
 
 ## 核心任務
 
-1. **全 Git 歷史掃描 + Shannon 熵值**：gitleaks 對每個 commit 的 diff 套用正則，再以 `entropy` 門檻過濾低熵的假值（`vibesec-generic-high-entropy` 門檻 4.0；供應商規則 3.0–3.5）。
+1. **全 Git 歷史掃描 + Shannon 熵值**：gitleaks 對每個 commit 的 diff 套用正則，再以 `entropy` 門檻過濾低熵的假值（`vibesec-generic-high-entropy` 門檻 4.0；部分供應商規則設 3.0–3.5，deepseek、google-ai-studio、huggingface 與兩條 supabase 規則未設門檻，只靠樣式與關鍵字。各規則的值以 `config/gitleaks.toml` 為準）。
 2. **本機 pre-commit**：`gitleaks protect --staged`，在祕密離開開發機前攔截。
 3. **CI push protection**：PR 檢查失敗，並在 enforce 模式下拒絕合併。
 4. **`.env` 檢查**（`require_env_in_gitignore: true`）：
-   - 工作樹存在 `.env*`（不含 `.env.example`）但 `.gitignore` 無對應規則 → `vibesec.g2.env-not-ignored`（CWE-538，advisory；enforce 下是否擋依 blocking-policy）。
-   - `git ls-files | grep -E '^\.env($|\.)'` 有結果（`.env` 已被追蹤）→ `vibesec.g2.env-committed`（CWE-538，每個檔一筆，位置是該檔）+ 事故 SOP。以前與上一條共用 `env-not-ignored`，已提交的 `.env` 只記成「`.gitignore` 少一條規則」；目前未列入 blocking-policy（default_tier advisory），要升 blocking 由人類在獨立 PR 修改政策。
+   - 根目錄的 `.gitignore` 沒有真的忽略 `.env` → `vibesec.g2.env-not-ignored`。判斷依 git 語意：最後一條相符的規則勝出，`!` 規則是反向；不看工作樹有沒有 `.env`（`scripts/env_guard.py` 的 `ignores_env`；CWE-538，advisory；enforce 下是否擋依 blocking-policy）。
+   - 已追蹤檔案中有路徑符合 `(^|/)\.env(\.[^/]*)?$`，而且不是 `.env.example`／`.env.sample`／`.env.template`（`scripts/env_guard.py` 的 `ENV_RE`、`ALLOW`）→ `vibesec.g2.env-committed`（CWE-538，每個檔一筆，位置是該檔）+ 事故 SOP。以前與上一條共用 `env-not-ignored`，已提交的 `.env` 只記成「`.gitignore` 少一條規則」；目前未列入 blocking-policy（default_tier advisory），要升 blocking 由人類在獨立 PR 修改政策。
    - `git ls-files` 失敗（無法確認有沒有追蹤 `.env`）→ `.env` 檢查記 error，G2 `incomplete`（不是 pass）。
 5. **LLM 供應商金鑰專用規則**（gitleaks 預設沒有或較舊）：見下表。
 6. **報告只保留遮罩與指紋**（AGENTS.md 規則 7）：`--redact`；finding 不記原值；指紋目前只用在審查包遮罩：`[masked hmac-sha256:<12 hex>]`，金鑰不在審查包內，收到審查包的一方無法由指紋反推原文（以前是未加鹽的 `sha256(secret)[:12]`，短祕密可以暴力反推；#230）（`review_packet.py`，用沒有 allowlist 的 `config/gitleaks-packet.toml`，見 docs/09 §6），G2 finding 的指紋欄位尚未實作。
@@ -71,23 +71,22 @@ pre-commit install --hook-type pre-commit
 # hook 內容等同：
 gitleaks protect --staged --config config/gitleaks.toml --redact --verbose
 
-# 3) CI：新 commit 範圍（PR）
-gitleaks detect --source . --config config/gitleaks.toml \
-  --log-opts="${BASE_SHA}..${HEAD_SHA}" --redact \
-  --report-format sarif --report-path reports/gitleaks.sarif
+# 3) CI：新 commit 範圍（PR；與 pr-gates.yml 相同。RANGE 為 ${BASE_SHA}..HEAD，沒有 base 時為 -1 HEAD）
+gitleaks git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+  --ignore-gitleaks-allow --log-opts="--text ${RANGE}" \
+  --redact --no-banner --exit-code 0 --report-format sarif --report-path results.sarif
 
 # 4) 夜間全歷史（diff_aware: false；nightly-full.yml 的 g2-history job）
 #    --exit-code 0：命中由 sarif_gate.py 判定；gitleaks 非 0 退出 = 工具錯誤 → 刪掉 SARIF，G2 incomplete
-gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --redact --exit-code 0 \
-  --report-format sarif --report-path reports/g2-history.sarif .
+#    --ignore-gitleaks-allow：不採信程式碼裡的 gitleaks:allow；--text：不受 .gitattributes 的 binary／-diff 影響
+gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+  --ignore-gitleaks-allow --log-opts="--text --all --full-history" \
+  --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .
 python3 scripts/sarif_gate.py --gate G2 --tool gitleaks=reports/g2-history.sarif \
   --envcheck reports/g2-envcheck.json --out reports/g2-history-gate.json
 
-# 5) .env 檢查
-test -z "$(git ls-files | grep -E '^(.*/)?\.env($|\.(local|dev|prod|staging)$)')" || echo "FAIL: .env tracked"
-for f in $(find . -name '.env*' -not -name '.env.example' -not -path './node_modules/*'); do
-  git check-ignore -q "$f" || echo "FAIL: $f not ignored"
-done
+# 5) .env 檢查（與 nightly 等價；PR 另加 --target .）：.gitignore 少規則、已提交的 .env、git 失敗分開記
+python3 -I scripts/env_guard.py --json > reports/g2-envcheck.json
 
 # 6) PR diff 第二道（Semgrep；涵蓋 gitleaks 未啟動的情境）
 semgrep --config config/semgrep/vibesec-rules.yaml --include '*.py' --include '*.js' --include '*.ts' \
@@ -149,7 +148,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
    git push --force --all && git push --force --tags
    ```
    通知所有協作者重新 clone；處理 fork、CI 快取、artifact、IDE / 搜尋索引。
-5. **驗證**：重跑全歷史 `gitleaks detect`，確認指紋不再出現；finding `retest_result: fixed`，`validation_status: confirmed`，記錄撤銷時間與新金鑰指紋（遮罩）。
+5. **驗證**：照上方第 4) 段重跑全歷史 `gitleaks git`，確認指紋不再出現；finding `retest_result: fixed`，`validation_status: confirmed`，記錄撤銷時間與新金鑰指紋（遮罩）。
 6. **根因**：若來源是 AI 生成的 prompt 模板或範例檔，補 G4 審查項與 `.gitignore` 範本；若是 `.env`，確認 `require_env_in_gitignore` 為何沒擋到（通常是 hook 未安裝）。
 
 ## 對應控制（ASVS、CWE、LLM Top 10、MAESTRO）
