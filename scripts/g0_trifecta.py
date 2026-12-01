@@ -104,6 +104,14 @@ def policy_notes(findings: list[dict], tm_rel: str | None, project: "ProjectPoli
     return project.report(findings, "G0", paths=[tm_rel]) if tm_rel else []
 
 
+def blocking_reason(finding: dict, project: "ProjectPolicy") -> str:
+    """validate.py 的 ERR 訊息：發現理由，後面附上這個 agent 的例外為何沒套用（例如 agent 條目與 default branch 版本不同，#163），
+    PR 作者才看得出例外為何失效。finding.reason 本身不附（#158：例外說明寫進閘門說明）。project 要先經 trifecta_findings 分類。
+    寫在這裡而不是 validate.py：validate.py 的模組頂層程式碼再多，semgrep 的污點規則就會逾時（#163 的 CI）。"""
+    why = [t for k, t in project.refusals("G0") if k == "agent" and f"（agent {finding.get('agent')}）" in t]
+    return "；".join([finding["reason"], *why])
+
+
 def trifecta_findings(threat_model: dict, root: Path | None = None, tm_rel: str | None = None, *, project: "ProjectPolicy") -> list[dict]:
     """三要素皆成立，且沒有任何「切腳」mitigation 有可驗證證據 → 發現。
     只宣告 mitigation 名稱不算數（第二次 harness 審查發現 A：宣告與落實不符時 fail-open）；同理：
@@ -261,6 +269,13 @@ def selftest() -> list[str]:
         if [f["policy_tier"] for f in got] != [T] or got[0].get("exception") \
                 or f"例外未套用：{RULE} @ docs/threat-model.yaml（agent a）：agent 條目與 default branch 版本不同" not in notes:
             fails.append(f"agent 條目與政策樹不同 → 不套用例外、閘門說明寫明：{got}；{notes}")
+        # validate.py 的 ERR 訊息：發現理由後面附上例外為何沒套用（finding.reason 本身不附，#158）
+        refused = f"例外未套用：{RULE} @ docs/threat-model.yaml（agent a）：agent 條目與 default branch 版本不同"
+        if blocking_reason(got[0], cp) != f"{got[0]['reason']}；{refused}" or refused in got[0]["reason"]:
+            fails.append(f"blocking_reason：理由後附例外未套用的原因、finding.reason 不變：{blocking_reason(got[0], cp)!r}")
+        plain = trifecta_findings(tm_open, tm_rel="other/tm.yaml", project=(cp2 := pp()))
+        if blocking_reason(plain[0], cp2) != plain[0]["reason"]:
+            fails.append("blocking_reason：沒有未套用的例外 → 就是 finding.reason")
         # 接線：tm_rel 就是比對例外的路徑（閘門把路徑寫死時，上一項照樣通過、這一項會失敗）
         if [f["policy_tier"] for f in trifecta_findings(tm_open, tm_rel="other/tm.yaml", project=pp())] != [T]:
             fails.append("path_glob 不符 → 不套用例外（tm_rel 是比對路徑）")

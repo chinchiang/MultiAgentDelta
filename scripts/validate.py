@@ -570,7 +570,7 @@ try:
                 err(f"{_tm_rel} 仍是範本內容（system.name: example-project）")
             else:
                 ok(f"威脅模型 ok: {_tm_rel}")
-                from g0_trifecta import trifecta_findings
+                from g0_trifecta import blocking_reason, trifecta_findings
                 from vibesec_policy import load_policy as _load_policy
                 # 政策取自本腳本所在的樹（CI 為 default branch），綁定受驗樹 ROOT（CI 以 VIBESEC_PROJECT_ROOT 認出是本 repo）
                 _g0_policy, _g0_policy_problem = _load_policy(CODE.parent)
@@ -578,10 +578,8 @@ try:
                     err(f"{_tm_rel}：G0 致命三要素無法判定（incomplete ≠ pass）：{_g0_policy_problem}")
                 _g0_project = _g0_policy.for_project(ROOT, scope="full") if _g0_policy else None
                 for f in trifecta_findings(_d, ROOT, str(_tm_rel), project=_g0_project) if _g0_project else []:
-                    if f["policy_tier"] == "blocking":
-                        # 例外命中卻不套用時寫明原因（例如 agent 條目與 default branch 版本不同，#163），PR 作者才看得出例外為何失效
-                        _why = [t for k, t in _g0_project.refusals("G0") if k == "agent" and f"（agent {f['agent']}）" in t]
-                        err(f"{_tm_rel}：{f['rule_id']}（blocking）— {f['reason']}" + ("；" + "；".join(_why) if _why else ""))
+                    if f["policy_tier"] == "blocking":   # 例外沒套用的原因由 blocking_reason 附上（#163）
+                        err(f"{_tm_rel}：{f['rule_id']}（blocking）— {blocking_reason(f, _g0_project)}")
                     else:   # blocking-policy 例外（已接受風險、有到期日）：不擋，但每次都看得到
                         warn(f"{_tm_rel}：{f['rule_id']}（advisory，例外）— {f['reason']}")
                 _order = {"L1": 1, "L2": 2, "L3": 3}
