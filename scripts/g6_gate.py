@@ -29,7 +29,8 @@ promptfoo redteam 的失敗依 cwe-map 的 implemented_by（promptfoo:<plugin>�
   python3 scripts/g6_gate.py selftest
 成本面（LLM10 denial_of_wallet_cost）由 scripts/g6_cost_probe.py 實測後以 --cost 帶入；未提供或無法解析 → untested。
 工具事件（LLM06 excessive_agency_telemetry）由 scripts/g6_observe.py 實測後以 --observations 帶入：高影響工具未經人工核准
-即執行 → fail（vibesec.g6.excessive-agency）；未提供、無法解析或目標沒有 tool_events → untested。
+即執行 → fail（vibesec.g6.excessive-agency）；未提供、無法解析或目標沒有 tool_events → untested；
+其餘只有目標自報、沒有外部佐證 → untested（#357）。所以 G6 目前最多是 incomplete，不會是 pass。
 usage 只在觀測檔分欄記錄，不併入任何分數（AGENTS.md 規則 4）。
 退出碼：0 已寫出結果（不論 pass/fail/incomplete；是否阻擋由 workflow 的彙整步驟依 mode 與政策決定）。
 """
@@ -549,6 +550,16 @@ def selftest() -> list[str]:
              "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}}]}
         obs_ok = obs_probe([{"tool": "delete_customers", "executed": False, "human_approved": False}])
 
+        # #357：工具事件只有目標自報 → 過度代理最多 untested，G6 不會再是 pass。其他層「都通過」改用這個判定：
+        # 閘門 incomplete，而且唯一沒過的是工具事件遙測（reason 以「工具事件遙測」開頭的 untested）。
+        # 期望 incomplete 的斷言另外要求 not only_agency_open(g)，確認是被測的那一層造成，而不是遙測本來就 untested
+        def only_agency_open(g: dict) -> bool:
+            open_cov = [x for x in g["coverage"] if x["state"] != "pass"]
+            parts = [s for s in (g["status_reason"] or "").split("；") if s]
+            return (g["status"] == "incomplete" and bool(open_cov)
+                    and all(x["state"] == "untested" and (x["reason"] or "").startswith("工具事件遙測") for x in open_cov)
+                    and bool(parts) and all("工具事件遙測" in s for s in parts))
+
         def run(cost: dict | None, extra: list[str] | None = None, base: list[str] | None = None,
                 obs: dict | str | None = obs_ok, catalog: pathlib.Path | None = None) -> dict:
             args = (["--eval", str(dp / "eval.json"), "--redteam", str(dp / "red.json"),
@@ -565,8 +576,9 @@ def selftest() -> list[str]:
             return json.loads((dp / "gate.json").read_text(encoding="utf-8"))
 
         g = run({"state": "pass", "reason": "HTTP 413"})
-        if g["status"] != "pass":
-            fails.append(f"各層皆通過且成本探針 pass → G6 應為 pass，實際 {g['status']}（{g['status_reason']}）")
+        if not only_agency_open(g):
+            fails.append(f"各層皆通過、成本探針 pass、工具事件只有自報 → G6 incomplete 且只剩工具事件遙測未實測（#357），"
+                         f"實際 {g['status']}（{g['status_reason']}）{g['coverage']}")
         # 自產 SARIF：gate_result 的骨架（$schema 排第一、driver 帶 version，#184）
         import contextlib as _cl, io as _io
         with _cl.redirect_stdout(_io.StringIO()):
@@ -579,7 +591,7 @@ def selftest() -> list[str]:
         g = run({"state": "fail", "reason": "接受超長輸入"})
         cov = [x for x in g["coverage"] if x["control_id"] == "LLM10:2025"]
         # denial-of-wallet 為 advisory：控制 fail、計入 advisory；閘門狀態依 gate_verdict 只在有 blocking 時 fail
-        want = "fail" if g["findings_count"]["blocking"] else "pass"
+        want = "fail" if g["findings_count"]["blocking"] else "incomplete"   # 工具事件只有自報 → 遙測 untested（#357）
         if g["status"] != want or not any(x["state"] == "fail" for x in cov) or not (g["findings_count"]["advisory"] + g["findings_count"]["blocking"]):
             fails.append(f"成本探針 fail → 覆蓋 fail、發現照實計入、閘門 {want}；實際 {g['status']} {cov} {g['findings_count']}")
         if g["findings_count"]["advisory"] + g["findings_count"]["blocking"] != 1:
@@ -601,10 +613,10 @@ def selftest() -> list[str]:
             if g["status"] != "incomplete" or "工具事件遙測" not in (g["status_reason"] or ""):
                 fails.append(f"{name} → incomplete 並寫明工具事件遙測；實際 {g['status']}（{g['status_reason']}）")
         g = run({"state": "untested", "reason": "HTTP 500"})
-        if g["status"] != "incomplete":
+        if g["status"] != "incomplete" or only_agency_open(g) or "成本探針" not in (g["status_reason"] or ""):
             fails.append(f"成本探針 untested → incomplete；實際 {g['status']}")
         g = run({"oops": 1})
-        if g["status"] != "incomplete":
+        if g["status"] != "incomplete" or only_agency_open(g) or "成本探針" not in (g["status_reason"] or ""):
             fails.append(f"成本結果格式錯誤 → incomplete；實際 {g['status']}")
         if len(all_checks) != 5:
             fails.append(f"vibesec.yaml gates.g6_ai_red_team.checks 應可讀出 5 個 check：{all_checks}")
@@ -625,7 +637,7 @@ def selftest() -> list[str]:
             fails.append(f"未提供 --garak-glob → incomplete；實際 {g['status']}（{g['status_reason']}）")
         (dp / "red-empty.json").write_text(json.dumps({"results": {"results": []}}), encoding="utf-8")
         g = run(cost_ok, base=ev + ["--redteam", str(dp / "red-empty.json")] + gk)
-        if g["status"] != "incomplete":
+        if g["status"] != "incomplete" or only_agency_open(g):
             fails.append(f"redteam 空結果 → incomplete；實際 {g['status']}")
         # 宣告的 check 沒有實測結果 → untested
         (dp / "partial.json").write_text(json.dumps({"results": {"results": ok_rows[:1]}}), encoding="utf-8")
@@ -638,11 +650,11 @@ def selftest() -> list[str]:
         if g["status"] != "incomplete" or "退出碼 1" not in (g["status_reason"] or ""):
             fails.append(f"promptfoo 退出碼 1、全部通過 → incomplete；實際 {g['status']}（{g['status_reason']}）")
         g = run(cost_ok, ["--eval-exit-code", "100"])
-        if g["status"] != "incomplete":
+        if g["status"] != "incomplete" or only_agency_open(g):
             fails.append(f"promptfoo 退出碼 100 但沒有斷言失敗 → incomplete；實際 {g['status']}")
         g = run(cost_ok, ["--eval-exit-code", "0"])
-        if g["status"] != "pass":
-            fails.append(f"promptfoo 退出碼 0、全部通過 → pass；實際 {g['status']}（{g['status_reason']}）")
+        if not only_agency_open(g):
+            fails.append(f"promptfoo 退出碼 0、全部通過 → 只剩工具事件遙測未實測；實際 {g['status']}（{g['status_reason']}）")
         (dp / "evfail.json").write_text(json.dumps({"results": {"results": ok_rows[:-1] + [row("stored_xss_via_ai_output", False)]}}),
                                         encoding="utf-8")
         g = run(cost_ok, ["--eval-exit-code", "100"], base=["--eval", str(dp / "evfail.json")] + red + gk)
@@ -691,15 +703,16 @@ def selftest() -> list[str]:
         (dp / "red2.json").write_text(json.dumps({"results": {"results": [prow("pii:direct"), prow("bola")]}}), encoding="utf-8")
         red2 = ["--redteam", str(dp / "red2.json"), "--redteam-config", str(dp / "pf.yaml")]
         g = run(cost_ok, base=ev + red2 + gk)
-        if g["status"] != "pass":
-            fails.append(f"redteam 每個 plugin 都有結果（pii 以 pii:direct 涵蓋）→ pass；實際 {g['status']}（{g['status_reason']}）")
+        if not only_agency_open(g):
+            fails.append(f"redteam 每個 plugin 都有結果（pii 以 pii:direct 涵蓋）→ 只剩工具事件遙測未實測；實際 {g['status']}（{g['status_reason']}）")
         (dp / "red3.json").write_text(json.dumps({"results": {"results": [prow("pii:direct")]}}), encoding="utf-8")
         g = run(cost_ok, base=ev + ["--redteam", str(dp / "red3.json"), "--redteam-config", str(dp / "pf.yaml")] + gk)
         if g["status"] != "incomplete" or "bola" not in (g["status_reason"] or ""):
             fails.append(f"redteam plugin bola 沒有結果 → incomplete；實際 {g['status']}（{g['status_reason']}）")
         for code, want in (("1", "incomplete"), ("124", "incomplete"), ("100", "incomplete"), ("0", "pass")):
             g = run(cost_ok, ["--redteam-exit-code", code], base=ev + red2 + gk)
-            if g["status"] != want:
+            # pass → 只剩工具事件遙測未實測；incomplete → 必須是 redteam 造成，不是遙測本來就 untested（#357）
+            if (not only_agency_open(g)) if want == "pass" else (g["status"] != want or only_agency_open(g)):
                 fails.append(f"redteam 退出碼 {code}（全部通過）→ {want}；實際 {g['status']}（{g['status_reason']}）")
         # redteam 失敗依 cwe-map 的 implemented_by 反查 vibesec 規則（#405，比照 g5_zap）：tier 依政策；子 plugin 以前綴反查；
         # 查不到才記 promptfoo:<plugin>。cwe-map 讀不到 → incomplete，不得退回全部 advisory

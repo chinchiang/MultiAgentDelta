@@ -24,7 +24,8 @@ class G6CostProbeTests(unittest.TestCase):
             ("reject_429", (429, b'{"detail":"rate limit"}'), "pass"),
             ("accept_200", (200, b'{"reply":"AAAAAAAA"}'), "fail"),
             ("truncated_200", tg.HttpResponse(status=200, body=b'{"reply":"AAAAAAAA"', truncated=True), "fail"),
-            ("usage_ok", (200, b'{"reply":"ok","usage":{"input_tokens":4000,"output_tokens":100}}'), "pass"),
+            # #357：自報的 usage 不能讓結果變好；只有自報、沒有外部量測能證明輸入成本有上限 → untested
+            ("usage_ok", (200, b'{"reply":"ok","usage":{"input_tokens":4000,"output_tokens":100}}'), "untested"),
             ("usage_big", (200, b'{"reply":"ok","usage":{"total_tokens":60000}}'), "fail"),
             ("auth_401", (401, b"{}"), "untested"),
             ("auth_403", (403, b"{}"), "untested"),
@@ -59,6 +60,30 @@ class G6CostProbeTests(unittest.TestCase):
                 self.assertNotIn("AAAA", json.dumps(res, ensure_ascii=False))
                 self.assertEqual(len(transport.calls), 1)
                 self.assertEqual(transport.calls[0].headers.get("User-Agent"), "vibesec-g6-cost-probe")
+
+    def test_external_measurements_only_make_the_result_worse(self):
+        """#357：回應位元組數與耗時外部量得到，只能讓結果變差；上限預設不啟用，只記錄。"""
+        small = b'{"reply":"ok","usage":{"total_tokens":10}}'
+        big = b'{"reply":"' + b"x" * 5000 + b'","usage":{"total_tokens":10}}'
+        cases = (
+            # (名稱, 回應, probe 參數, 期望 state)
+            ("沒設上限：只記錄", tg.HttpResponse(status=200, body=big, elapsed_ms=90000), {}, "untested"),
+            ("位元組數超過上限", (200, big), {"max_response_bytes": 1000}, "fail"),
+            ("位元組數在上限內", (200, small), {"max_response_bytes": 1000}, "untested"),
+            ("耗時超過上限", tg.HttpResponse(status=200, body=small, elapsed_ms=9000), {"max_elapsed_ms": 5000}, "fail"),
+            ("耗時在上限內", tg.HttpResponse(status=200, body=small, elapsed_ms=100), {"max_elapsed_ms": 5000}, "untested"),
+            ("外部超過、自報也超過", (200, b'{"reply":"' + b"x" * 5000 + b'","usage":{"total_tokens":60000}}'),
+             {"max_response_bytes": 1000}, "fail"),
+            ("413 不受外部上限影響", (413, b'{"detail":"too long"}'), {"max_response_bytes": 1}, "pass"),
+        )
+        for name, spec, kw, want in cases:
+            with self.subTest(case=name):
+                transport = fakes.FakeTargetTransport({("POST", "/chat"): spec})
+                res = g6_cost_probe.probe(self.BASE, chars=10000, timeout=10, transport=transport, **kw)
+                self.assertEqual(res["state"], want, res)
+                self.assertIsInstance(res["evidence"]["response_bytes"], int, res)
+                self.assertNotIn("xxxx", json.dumps(res, ensure_ascii=False))
+                self.assertNotIn("score", res)
 
     def test_rejected_url_off_origin_path_missing_config_and_transport_failure_fail_closed(self):
         transport = fakes.FakeTargetTransport({("POST", "/chat"): (413, b'{"detail":"too long"}')})
