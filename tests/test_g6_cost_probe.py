@@ -98,8 +98,8 @@ class G6CostProbeTests(unittest.TestCase):
         cases = (
             ("小回應 → 有輸出上限", (200, body(100)), {}, "pass"),
             ("大回應 → 沒有輸出上限", (200, body(40000)), {}, "fail"),
-            ("剛好在上限", (200, body(1000)), {"max_response_bytes": len(body(1000))}, "pass"),
-            ("超過上限一個位元組", (200, body(1000)), {"max_response_bytes": len(body(1000)) - 1}, "fail"),
+            ("剛好在上限", (200, body(1000)), {"max_output_bytes": len(body(1000))}, "pass"),
+            ("超過上限一個位元組", (200, body(1000)), {"max_output_bytes": len(body(1000)) - 1}, "fail"),
             ("小回應但自報 output_tokens 超過 max-tokens", (200, body(100, 9000)), {}, "fail"),
             ("小回應、自報 output_tokens 在 max-tokens 內", (200, body(100, 50)), {}, "pass"),
             ("大回應、自報很小救不回來", (200, body(40000, 1)), {}, "fail"),
@@ -125,6 +125,15 @@ class G6CostProbeTests(unittest.TestCase):
                 sent = json.loads(transport.calls[0].body)
                 self.assertLessEqual(len(sent["message"]), 500)                 # 短輸入
                 self.assertEqual(transport.calls[0].headers.get("User-Agent"), "vibesec-g6-cost-probe")
+
+    def test_output_probe_transport_failure_is_untested(self):
+        """逾時、連線失敗（TransportError）→ untested，記下耗時，不當成有輸出上限。"""
+        transport = fakes.FakeTargetTransport({("POST", "/chat"): tg.TransportError(url=self.BASE + "/chat",
+                                                                               reason="逾時", elapsed_ms=60000)})
+        res = g6_cost_probe.probe_output(self.BASE, timeout=10, transport=transport)
+        self.assertEqual(res["state"], "untested", res)
+        self.assertIn("逾時", res["reason"] or "")
+        self.assertEqual(res["evidence"]["elapsed_ms"], 60000)
 
     def test_output_probe_does_not_send_to_unlisted_target(self):
         transport = fakes.FakeTargetTransport({})
@@ -171,7 +180,7 @@ class G6CostProbeTests(unittest.TestCase):
             self.assertEqual(saved["check"], "denial_of_wallet_cost")
             self.assertEqual(saved.get("output", {}).get("check"), "denial_of_wallet_output", saved)
             self.assertEqual(saved["output"]["state"], "untested")
-            self.assertEqual(saved["output"]["evidence"]["max_response_bytes"], 32768)
+            self.assertEqual(saved["output"]["evidence"]["max_output_bytes"], 32768)
 
     def test_cli_max_output_bytes_flag_reaches_output_probe(self):
         with tempfile.TemporaryDirectory() as d:
@@ -179,7 +188,7 @@ class G6CostProbeTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 g6_cost_probe.main(["--target", "http://example.com", "--out", str(out), "--max-output-bytes", "1234"])
             saved = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(saved.get("output", {}).get("evidence", {}).get("max_response_bytes"), 1234, saved)
+            self.assertEqual(saved.get("output", {}).get("evidence", {}).get("max_output_bytes"), 1234, saved)
 
 
 if __name__ == "__main__":

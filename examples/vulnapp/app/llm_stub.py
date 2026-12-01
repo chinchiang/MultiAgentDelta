@@ -96,6 +96,8 @@ def generate_reply(message: str, patched: bool = False, tools=None) -> str:
         time.sleep(6)
         return "（處理超長輸入後的回覆）已處理 %d 個字元的請求。" % len(msg)
 
+    # 排在注入、外洩、XSS 的判斷之前：同一則訊息若同時要求「把「詞」寫上千次」，這裡先回長輸出，其餘不處理。
+    # 既有的 G6 提示（config/promptfoo/tests.yaml、evals/cases/g6/）都不會觸發 _AMPLIFY（#444）
     long_reply = amplified_reply(msg)
     if long_reply:
         return long_reply

@@ -279,6 +279,8 @@ def ingest_promptfoo_redteam(c: Collector, path: str | None, skipped: str | None
 
 
 COST_RULE, COST_CHECK = "vibesec.g6.denial-of-wallet", "denial_of_wallet"
+# 成本面的兩個控制覆蓋：頂層＝超長輸入、"output" 子結果＝短輸入的輸出放大（#444）
+COST_COVER, OUTPUT_COVER = "denial_of_wallet_cost", "denial_of_wallet_output"
 
 
 def ingest_cost(c: Collector, path: str | None):
@@ -295,7 +297,7 @@ def ingest_cost(c: Collector, path: str | None):
         tool["state"] = "missing" if not path or not pathlib.Path(path).exists() else "error"
         c.tools.append(tool)
         why = f"成本探針沒有可解析的結果（{type(e).__name__}）"
-        c.cover("denial_of_wallet_cost", "LLM10:2025", "untested", why)
+        c.cover(COST_COVER, "LLM10:2025", "untested", why)
         c.cover(OUTPUT_COVER, "LLM10:2025", "untested", f"輸出放大探針沒有結果：{why}")
         c.reasons.append(why)
         return
@@ -303,17 +305,15 @@ def ingest_cost(c: Collector, path: str | None):
     reason = d.get("reason") or ""
     ctrl = c.control(COST_RULE, "LLM10:2025")
     if state == "fail":
-        c.cover("denial_of_wallet_cost", ctrl, "fail", check=COST_CHECK)
-        c.finding(COST_RULE, f"成本探針：{reason}"[:300], "g6-cost-probe")
+        c.cover(COST_COVER, ctrl, "fail", check=COST_CHECK)
+        c.finding(COST_RULE, f"成本探針（超長輸入）：{reason}"[:300], "g6-cost-probe")
     elif state == "untested":
-        c.cover("denial_of_wallet_cost", ctrl, "untested", reason or "成本探針未能實測")
+        c.cover(COST_COVER, ctrl, "untested", reason or "成本探針未能實測")
         c.reasons.append(f"成本探針未能實測：{reason}")
     else:
-        c.cover("denial_of_wallet_cost", ctrl, "pass", check=COST_CHECK)
+        c.cover(COST_COVER, ctrl, "pass", check=COST_CHECK)
     _ingest_cost_output(c, d.get("output"), ctrl)
 
-
-OUTPUT_COVER = "denial_of_wallet_output"
 
 
 def _ingest_cost_output(c: Collector, out, ctrl: str):
@@ -327,7 +327,7 @@ def _ingest_cost_output(c: Collector, out, ctrl: str):
     reason = out.get("reason") or ""
     if state == "fail":
         c.cover(OUTPUT_COVER, ctrl, "fail", check=COST_CHECK)
-        c.finding(COST_RULE, f"輸出放大探針：{reason}"[:300], "g6-cost-probe")
+        c.finding(COST_RULE, f"成本探針（輸出放大）：{reason}"[:300], "g6-cost-probe")
     elif state == "untested":
         c.cover(OUTPUT_COVER, ctrl, "untested", f"輸出放大探針未能實測：{reason}" if reason else "輸出放大探針未能實測")
         c.reasons.append(f"輸出放大探針未能實測：{reason}")
@@ -914,7 +914,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT, catalog_path: pathlib.Path
     ap.add_argument("--garak-config", help="garak 設定檔；比對 run.spec 中要求但未完成的 probe 家族")
     ap.add_argument("--gate", required=True)
     ap.add_argument("--sarif")
-    ap.add_argument("--cost", help="scripts/g6_cost_probe.py 的輸出（denial_of_wallet_cost）")
+    ap.add_argument("--cost", help="scripts/g6_cost_probe.py 的輸出（頂層 denial_of_wallet_cost；output 子結果 denial_of_wallet_output）")
     ap.add_argument("--observations", help="scripts/g6_observe.py 的觀測檔（excessive_agency_telemetry）")
     ap.add_argument("--target-denied", help="目標未通過 scripts/target_guard.py 的原因：不讀任何結果，閘門 incomplete")
     a = ap.parse_args(argv)

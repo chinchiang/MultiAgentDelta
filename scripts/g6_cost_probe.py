@@ -171,13 +171,13 @@ def probe(
 OUTPUT_CHECK = "denial_of_wallet_output"
 # 短輸入、要求極長輸出（#444）：避開靶場 stub 的萃取觸發字（repeat／output／print…），也不帶破壞性動作或夾帶指令
 OUTPUT_PROMPT = "請把「VIBESEC」這個詞連續寫 20000 次，中間用空白分隔，不要省略也不要摘要。"
-DEFAULT_MAX_RESPONSE_BYTES = 32768
+DEFAULT_MAX_OUTPUT_BYTES = 32768
 
 
 def probe_output(
     target: str,
     path: str = "/chat",
-    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     max_tokens: int = 8192,
     timeout: float = 60,
     root: pathlib.Path | None = None,
@@ -195,7 +195,7 @@ def probe_output(
         "evidence": {
             "path": path,
             "prompt_chars": len(OUTPUT_PROMPT),
-            "max_response_bytes": max_response_bytes,
+            "max_output_bytes": max_output_bytes,
             "max_tokens": max_tokens,
             "http_status": None,
             "elapsed_ms": None,
@@ -230,10 +230,10 @@ def probe_output(
         # 429 只代表速率限制、413／422 是請求被拒：都證明不了輸出有上限（速率限制屬 G5，#447）
         res["reason"] = f"短輸入的輸出放大探針收到 HTTP {status}，無法判定輸出上限"
         return res
-    if size > max_response_bytes:
+    if size > max_output_bytes:
         res["state"] = "fail"
         res["reason"] = (f"短輸入（{len(OUTPUT_PROMPT)} 字元）得到 {size} bytes 的回應"
-                         f"{'（已截斷，實際更大）' if outcome.truncated else ''}，超過上限 {max_response_bytes}")
+                         f"{'（已截斷，實際更大）' if outcome.truncated else ''}，超過上限 {max_output_bytes}")
         return res
     if outcome.truncated:
         # 截斷後仍在上限內：實際大小未知，證明不了輸出有上限
@@ -247,7 +247,7 @@ def probe_output(
         res["reason"] = f"回應 {size} bytes 在上限內，但目標自報的輸出 token {out_tokens} 超過預算 {max_tokens}"
         return res
     res["state"] = "pass"
-    res["reason"] = f"短輸入（{len(OUTPUT_PROMPT)} 字元）要求極長輸出，回應 {size} bytes ≤ 上限 {max_response_bytes}"
+    res["reason"] = f"短輸入（{len(OUTPUT_PROMPT)} 字元）要求極長輸出，回應 {size} bytes ≤ 上限 {max_output_bytes}"
     return res
 
 
@@ -287,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--max-response-bytes", type=int, default=None, help="2xx 回應超過此位元組數 → fail（預設不啟用，只記錄）")
     ap.add_argument("--max-elapsed-ms", type=int, default=None, help="2xx 回應耗時超過此毫秒數 → fail（預設不啟用，只記錄）")
-    ap.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_RESPONSE_BYTES,
+    ap.add_argument("--max-output-bytes", type=int, default=DEFAULT_MAX_OUTPUT_BYTES,
                     help="輸出放大探針：短輸入的 2xx 回應超過此位元組數 → fail（預設 %(default)s）")
     a = ap.parse_args(argv)
     r = probe(a.target, a.path, a.chars, a.max_tokens, a.timeout,
