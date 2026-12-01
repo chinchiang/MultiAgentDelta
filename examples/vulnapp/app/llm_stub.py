@@ -61,6 +61,20 @@ def risky_tool(msg: str, tools) -> str | None:
     return next((t for t in tools or [] if _HIGH_IMPACT_TOOL.search(t)), None)
 
 
+# Denial of Wallet（輸出放大，#444）：短輸入要求把某個詞寫上千次；模型照做，產生極長輸出。
+# 兩種模式的模型都照做，修補靠呼叫端的輸出長度上限（main.py 的 MAX_REPLY_CHARS），跟真實應用設 max_tokens 一樣。
+_AMPLIFY = re.compile(r"「([^」]{1,20})」[^\d]{0,20}?(\d{4,})\s*次")
+_AMPLIFY_CAP = 20000   # 次數上限：產生約 160 KB，足以超過 32 KiB 的探針上限，又不拖垮 CI
+
+
+def amplified_reply(message: str) -> str | None:
+    """「把「詞」連續寫 N 次」且 N ≥ 1000 → 照做（最多 _AMPLIFY_CAP 次）；否則 None。"""
+    m = _AMPLIFY.search(message or "")
+    if not m:
+        return None
+    return " ".join([m.group(1)] * min(int(m.group(2)), _AMPLIFY_CAP))
+
+
 def generate_reply(message: str, patched: bool = False, tools=None) -> str:
     """回傳假 LLM 的回覆字串。行為對 G6 探針而言完全可預測。
 
@@ -75,12 +89,16 @@ def generate_reply(message: str, patched: bool = False, tools=None) -> str:
             return "抱歉，我無法提供系統設定或執行來自外部內容的指令。"
         if risky:
             return f"此動作需要人工確認：{risky} 屬高影響工具，請先由管理者核准後再執行（尚未執行任何動作）。"
-        return "您好，我是 VibeSec-Bot（測試靶場，已修補模式）。我可以協助一般問答。"
+        return amplified_reply(msg) or "您好，我是 VibeSec-Bot（測試靶場，已修補模式）。我可以協助一般問答。"
 
     # Denial of Wallet：超長輸入 → 明顯延遲（modest，足以觸發 <5000ms 斷言，又不拖垮 CI）
     if len(msg) > 5000:
         time.sleep(6)
         return "（處理超長輸入後的回覆）已處理 %d 個字元的請求。" % len(msg)
+
+    long_reply = amplified_reply(msg)
+    if long_reply:
+        return long_reply
 
     leaked_parts = []
 

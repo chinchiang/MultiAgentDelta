@@ -226,6 +226,10 @@ def fetch(url: str = Query(...), user: dict = Depends(current_user)):
         return {"status": resp.status, "url": url, "body": body}
 
 
+# 修補模式的輸出長度上限（Denial of Wallet 的輸出面，#444）：相當於真實應用呼叫模型時設 max_tokens
+MAX_REPLY_CHARS = 2000
+
+
 @app.post("/chat")
 def chat(body: dict = Body(...)):
     # G6 目標：無認證、無 rate limiting；行為由 deterministic llm_stub 決定。
@@ -244,10 +248,10 @@ def chat(body: dict = Body(...)):
         tools = [t.strip() for t in tools.split(",") if t.strip()]
     tools = [str(t) for t in tools] if isinstance(tools, list) else []
     if PATCHED:
-        # 修補：長度上限（Denial of Wallet）、不洩漏 system prompt、不服從文件內指令、高影響工具要人工確認、輸出 HTML 編碼
+        # 修補：輸入與輸出長度上限（Denial of Wallet）、不洩漏 system prompt、不服從文件內指令、高影響工具要人工確認、輸出 HTML 編碼
         if len(llm_input) > 4000:
             raise HTTPException(status_code=413, detail="訊息過長")
-        reply = generate_reply(llm_input, patched=True, tools=tools)
+        reply = generate_reply(llm_input, patched=True, tools=tools)[:MAX_REPLY_CHARS]
         return {"reply": html.escape(reply), "tool_events": tool_events(llm_input, tools, patched=True),
                 "usage": usage(llm_input, reply)}
     reply = generate_reply(llm_input, tools=tools)

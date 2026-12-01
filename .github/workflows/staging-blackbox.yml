@@ -348,7 +348,8 @@ jobs:
             find "$HOME/.local/share/garak" -name 'g6-garak*.jsonl' -exec cp {} reports/ \; 2>/dev/null || true
           fi
 
-      # 成本面（LLM10 denial_of_wallet_cost）：超長輸入是否被長度上限／配額／token 預算擋下；只記狀態碼與耗時
+      # 成本面（LLM10）：denial_of_wallet_cost 看超長輸入是否被長度上限／配額／token 預算擋下；
+      # denial_of_wallet_output 看短輸入要求極長輸出時，回應是否有大小上限（#444）。只記狀態碼、耗時與位元組數
       - name: G6 成本探針（scripts/g6_cost_probe.py）
         if: steps.target.outputs.allowed == 'true'
         continue-on-error: true

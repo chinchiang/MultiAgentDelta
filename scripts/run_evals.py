@@ -885,7 +885,11 @@ class VulnappRunner(Runner):
         if case["expected"].get("rule_id") == COST_RULE:
             sys.path.insert(0, str(ROOT / "scripts"))
             import g6_cost_probe
-            res = g6_cost_probe.probe(target.url, timeout=60, root=ROOT)
+            # input.cost_probe: output → 短輸入的輸出放大探針（#444）；其餘 → 超長輸入探針（與 staging 同一支）
+            if case["input"].get("cost_probe") == "output":
+                res = g6_cost_probe.probe_output(target.url, timeout=60, root=ROOT)
+            else:
+                res = g6_cost_probe.probe(target.url, timeout=60, root=ROOT)
             if res["state"] == "untested":
                 return None, f"成本探針未能實測：{res['reason']}"
             return ({COST_RULE} if res["state"] == "fail" else set()), None
