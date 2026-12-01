@@ -13,6 +13,7 @@ ROOT = pathlib.Path(os.environ.get("VIBESEC_PROJECT_ROOT") or pathlib.Path(__fil
 # 判定模組（g4_review、g0_trifecta、vibesec_policy）一律從「本腳本所在的樹」import：CI 跑的是 default branch 的 validate.py，
 # 以前卻 sys.path.insert(ROOT/scripts) 去 import PR head 的模組，PR 改 scripts/g4_review.py 在 import 時把
 # __main__.err 換掉，「受信任版本」那一步就轉綠了（第二輪審查 M3）。資料（受驗的檔案）仍讀 ROOT。
+# 例外：selftest 與 tests/ 的 unittest 執行的是受驗樹（ROOT）的程式，見 _check_rulings_and_selftests 的說明。
 CODE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(CODE))
 errors: list[str] = []
@@ -534,6 +535,13 @@ def _check_rulings_and_selftests():
             import subprocess
             # 有 selftest 的腳本：自動偵測（以前是手寫清單，新增腳本的 selftest 沒加進清單就永遠不會跑）。
             # 本腳本所在樹（CI 為 default branch）有 selftest 的腳本，受驗樹不得刪掉該腳本或它的 selftest。
+            # 執行的是受驗樹的程式（ROOT/scripts，下方 tests/ 的 unittest 也一樣）：要驗的就是受驗樹的 selftest。
+            # 受信任的只有檢查邏輯（本函式與「不得刪掉」的比對），不包括 selftest 的內容。這樣沒有多出風險：
+            # CI 的 repo-validate job 權限唯讀、checkout 不保留憑證、不使用 secrets，而且同一個 job 第 1 次執行
+            # （PR 版本的 validate.py）本來就會跑受驗樹的程式。
+            # semgrep 的 dangerous-subprocess-use-tainted-env-args 因 ROOT 可取自 VIBESEC_PROJECT_ROOT 而報在這裡：
+            # 參數以 list 傳入、不經 shell，_tool 是 glob 得到的檔名，判斷為誤報（false positive，#441）。
+            # CI 的 semgrep 帶 --disable-nosem，所以不用 # nosemgrep 壓掉；不為了讓掃描器安靜而改寫。
             _has_st = lambda d: {q.name for q in d.glob("*.py") if re.search(r"^def selftest\(", q.read_text(encoding="utf-8"), re.M)}
             _selftest_tools = sorted(_has_st(ROOT / "scripts"))
             for _gone in sorted(_has_st(CODE) - set(_selftest_tools)):
