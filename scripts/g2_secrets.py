@@ -129,7 +129,8 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, binary: str | None, timeou
             return unreadable
     pol = dict(pol)
     external = not pol["policy"].is_this_repo(target)   # 與例外是否套用同一份判斷（Policy；含 VIBESEC_PROJECT_ROOT）
-    project = pol["policy"].for_project(target)          # 受驗樹的政策例外：外部專案 → 沒有任何例外，note 說明
+    # 受驗樹的政策例外：外部專案 → 沒有任何例外，note 說明。本機版掃全歷史 → full（例外照常套用，#163）
+    project = pol["policy"].for_project(target, scope="full")
     notes = []
     if external:
         notes.append(f"{project.note}；目標專案的 gitleaks:allow 註解不採信；未套用本 repo 的路徑 allowlist")
@@ -160,7 +161,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, binary: str | None, timeou
         notes.insert(0, reason)
     if notes:
         gate["status_reason"] = "；".join(([gate["status_reason"]] if gate["status_reason"] else []) + notes)
-    gate.update(scope="full", diff_base=None, commit=_git(target, "rev-parse", "HEAD") if not problem else None)
+    gate.update(diff_base=None, commit=_git(target, "rev-parse", "HEAD") if not problem else None)   # scope 由 project 決定（full）
     return gate
 
 

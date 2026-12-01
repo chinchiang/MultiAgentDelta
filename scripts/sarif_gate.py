@@ -8,7 +8,7 @@
   python3 scripts/sarif_gate.py selftest
 
 --scope：工具掃描的範圍，寫進閘門結果的 scope。PR 只掃本次變更 → diff（預設，沒給就是 diff）；
-  nightly 掃全歷史 → full。目前只記錄、不影響判定（#163 之後的 PR 會依它決定是否套用路徑型例外）。
+  nightly 掃全歷史 → full。diff 範圍的 G2 不套用路徑型例外：PR 的每筆發現都是本次變更引入的（#163）。
 
 規則對應：
   - SARIF rule／result properties 帶 vibesec_rule_id（或 properties.metadata.vibesec_rule_id）且在 cwe-map → 該規則
@@ -253,10 +253,10 @@ def main_with_policy(gate_module, policy_root: pathlib.Path, d: pathlib.Path, *t
 
 
 def derive(gate: str, tools: dict[str, pathlib.Path], envcheck: pathlib.Path | None, pol: dict,
-           project: ProjectPolicy, started: str | None = None, scope: str = "diff") -> dict:
+           project: ProjectPolicy, started: str | None = None) -> dict:
     """project：受驗樹的政策例外（Policy.for_project），必填；外部專案的 project 沒有任何例外。
-    scope：工具掃描的範圍（diff：PR 的變更；full：全樹或全歷史），寫進閘門結果；不影響判定。"""
-    run = GateRun(gate, controls=list(GATE_CONTROLS[gate]), mode=pol["mode"], scope=scope,
+    閘門結果的 scope 取自 project.scope（建立 project 時決定的掃描範圍）：只有一份，例外的套用與記錄的範圍不會不一致。"""
+    run = GateRun(gate, controls=list(GATE_CONTROLS[gate]), mode=pol["mode"], scope=project.scope,
                   risk_tier=pol["risk_tier"], started_at=started)
     findings = []
     ran: set[str] = set()
@@ -340,7 +340,7 @@ def selftest() -> list[str]:
     res = lambda rid, uri="app/x.py": {"ruleId": rid, "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
     with tempfile.TemporaryDirectory() as d:
         D = pathlib.Path(d)
-        def run(gate, files: dict, env=None):
+        def run(gate, files: dict, env=None, scope="full"):
             tools = {}
             for name, content in files.items():
                 p = D / f"{gate}-{name}.sarif"
@@ -352,7 +352,7 @@ def selftest() -> list[str]:
             e = None
             if env is not None:
                 e = D / "env.json"; e.write_text(json.dumps(env), encoding="utf-8")
-            g = derive(gate, tools, e, pol, pol["policy"].for_project(ROOT))
+            g = derive(gate, tools, e, pol, pol["policy"].for_project(ROOT, scope=scope))
             errs = sorted(schema.iter_errors(g), key=str)
             if errs:
                 fails.append(f"{gate} gate JSON 不符 schema：{errs[0].message}")
@@ -435,7 +435,7 @@ def selftest() -> list[str]:
                 "checkov": sarif(), "trivy": sarif()})
         l3 = Policy(ROOT, risk_tier="L3")
         g = derive("G3", {k: D / f"G3-{k}.sarif" for k in ("semgrep", "checkov", "trivy")}, None,
-                   dict(pol, policy=l3), l3.for_project(ROOT))
+                   dict(pol, policy=l3), l3.for_project(ROOT, scope="diff"))
         if g["status"] != "fail" or g["findings_count"]["blocking"] != 1:
             fails.append(f"L3 下 supabase-table-without-rls → supabase-rls-disabled blocking → fail（得到 {g['status']}）")
         g = run("G2", {"gitleaks": sarif()}, env={"rule_id": "vibesec.g2.env-not-ignored", "env_gitignore_fail": 0})
@@ -448,9 +448,16 @@ def selftest() -> list[str]:
         if g["status"] != "fail" or g["findings_count"]["blocking"] != 2:
             fails.append("gitleaks 內建規則（aws-access-token、private-key）經 gitleaks:* 對到 hardcoded-secret → blocking fail")
         g = run("G2", {"gitleaks": sarif(res("vibesec-openai-api-key", "examples/vulnapp/app/main.py"))}, env={"env_gitignore_fail": 0})
-        if g["status"] != "pass" or g["findings_count"]["advisory"] < 1 or "例外" not in (g["status_reason"] or ""):
-            fails.append("blocking-policy 例外 → 降為 advisory、發現保留、理由註明")
-        hits = to_findings("gitleaks", [res("vibesec-openai-api-key", "examples/vulnapp/app/main.py")], pol, pol["policy"].for_project(ROOT))
+        if g["status"] != "pass" or g["findings_count"]["advisory"] < 1 or "例外" not in (g["status_reason"] or "") or g["scope"] != "full":
+            fails.append("full 範圍：blocking-policy 例外 → 降為 advisory、發現保留、理由註明")
+        # #163：diff 範圍（PR 只掃本次變更）→ 例外不放行本次引入的發現：維持 blocking、status_reason 寫明
+        g = run("G2", {"gitleaks": sarif(res("vibesec-openai-api-key", "examples/vulnapp/app/main.py"))}, env={"env_gitignore_fail": 0},
+                scope="diff")
+        if g["status"] != "fail" or g["findings_count"]["blocking"] < 1 or g["scope"] != "diff" \
+                or "由本次變更引入，例外不套用（diff 範圍）" not in (g["status_reason"] or ""):
+            fails.append(f"diff 範圍：例外路徑上的發現維持 blocking、status_reason 寫明未套用（得到 {g['status']}、{g['status_reason']}）")
+        hits = to_findings("gitleaks", [res("vibesec-openai-api-key", "examples/vulnapp/app/main.py")], pol,
+                           pol["policy"].for_project(ROOT, scope="full"))
         if not hits or any(f["policy_tier"] != "advisory" or sorted(f.get("exception") or {}) !=
                            ["agent_id", "approved_by", "expires", "path_glob", "reason"] for f in hits):
             fails.append(f"命中例外的發現帶 exception 紀錄（固定 5 欄，finding.schema.json）：{hits}")
@@ -458,7 +465,7 @@ def selftest() -> list[str]:
         e = D / "env.json"; e.write_text(json.dumps({"env_gitignore_fail": 0}), encoding="utf-8")
         (D / "G2-gitleaks.sarif").write_text(json.dumps(sarif()), encoding="utf-8")
         ignored = ProjectPolicy(pol["policy"], [], [("vibesec.g1.cooldown-violation", "G1 的過期例外"),
-                                                    ("vibesec.g2.hardcoded-secret", "G2 的過期例外")])
+                                                    ("vibesec.g2.hardcoded-secret", "G2 的過期例外")], scope="diff")
         why = derive("G2", {"gitleaks": D / "G2-gitleaks.sarif"}, e, pol, ignored)["status_reason"] or ""
         if "忽略的例外：G2 的過期例外" not in why or "G1 的過期例外" in why:
             fails.append(f"G2 只列本閘門忽略的例外（不列 G1 的）：{why}")
@@ -525,6 +532,11 @@ def selftest() -> list[str]:
         rc, g = _cli(["--gate", "G2", "--scope", "all"], D / "x.json", policy_root=pr)
         if rc != 2 or g:
             fails.append(f"--scope 只接受 diff／full：all → 用法錯誤 exit 2、不寫出結果（得到 {rc}、{g}）")
+        # 縮寫的參數不接受（#163）：--sco full 會被 argparse 預設當成 --scope full，繞過 ci_invariants 對 --scope 的檢查
+        rc, g = _cli(["--gate", "G2", "--tool", f"gitleaks={D / 'g.sarif'}", "--envcheck", str(D / "e.json"), "--sco", "full"],
+                     D / "abbrev.json", policy_root=pr)
+        if rc != 2 or g:
+            fails.append(f"縮寫的參數（--sco full）→ 用法錯誤 exit 2、不寫出結果（得到 {rc}、{g.get('scope')}）")
     # mode 取自政策（#201）：load_context 記 policy.mode，不再自己讀 ROOT 的 vibesec.yaml（以前缺席時預設 shadow）
     for m in ("enforce", "shadow"):   # ROOT 的 vibesec.yaml 是 shadow：enforce 那一輪才分得出來源
         with mode_policy_root(f"mode: {m}") as pr:
@@ -586,13 +598,13 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
         for f in fails: print(f"FAIL {f}")
         print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
         return 1 if fails else 0
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)   # 縮寫會繞過 --scope 的檢查（#163）
     ap.add_argument("--gate", required=True, choices=sorted(GATE_CONTROLS))
     ap.add_argument("--tool", action="append", default=[], help="<name>=<sarif path>")
     ap.add_argument("--envcheck")
     ap.add_argument("--out", required=True)
     # 工具掃描的範圍：PR 只掃本次變更（diff）；nightly 全歷史傳 full。沒給 → diff：預設較窄的範圍，
-    # #163 之後才不會把只該給全樹掃描的例外套到 PR 的變更上
+    # 不會把只該給全樹掃描的路徑型例外套到 PR 的變更上（#163：diff 範圍的 G2 不套用）
     ap.add_argument("--scope", choices=SCOPES, default="diff")
     a = ap.parse_args(argv)
     tools = {}
@@ -605,7 +617,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     else:
         # 命令列只用於本 repo 的 CI：SARIF 來自本 repo 的受驗樹 → 綁定政策所在的 repo（G2／G3 掃其他專案走 g2_secrets／g3_sast）
         g = derive(a.gate, tools, pathlib.Path(a.envcheck) if a.envcheck else None, load_context(policy),
-                   policy.for_project(policy.root), scope=a.scope)
+                   policy.for_project(policy.root, scope=a.scope))
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.out).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{a.gate} {g['status']}：blocking={g['findings_count']['blocking']} advisory={g['findings_count']['advisory']}"

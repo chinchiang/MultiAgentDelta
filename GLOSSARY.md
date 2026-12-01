@@ -158,7 +158,7 @@ _避免_：目標、target（target 專指 G5／G6 的受測服務）
 _避免_：與 `contains_llm` 混用（那是 `vibesec.yaml` 的自述欄位）；把開發用的 agent 設定（例如 Claude Code、Cursor 的設定）當成訊號，因為它們描述的是誰在寫這份程式，不是系統裡有沒有 agent
 
 **政策例外（exception）**：
-阻擋政策中經人類核准、附到期日的一筆豁免：指定規則在指定路徑上的發現由 blocking 降為 advisory，發現本身保留；只對本 repo 的受驗樹生效。
+阻擋政策中經人類核准、附到期日的一筆豁免：指定規則在指定路徑上的發現由 blocking 降為 advisory，發現本身保留；只對本 repo 的受驗樹生效，而且只放行 default branch 原有的發現，不放行本次變更引入的發現（diff 範圍的 G1、G2 不套用；G0 要 agent 條目與 default branch 版本相同）。
 _避免_：allowlist（專指 G1 的套件允許清單）、抑制註解、suppression（受驗方自己寫的抑制註解不採信）
 
 **外部專案（external project）**：
@@ -341,7 +341,7 @@ Evidence in the project tree that the system contains an agent or an LLM: tools 
 _Avoid_: mixing it up with `contains_llm` (a self-described field in `vibesec.yaml`); treating developer agent settings (for example Claude Code or Cursor settings) as signals, because they describe who writes the code, not whether the system has an agent
 
 **Exception**:
-A human-approved, expiring waiver in the blocking policy: findings of a given rule on a given path are lowered from blocking to advisory and the findings themselves are kept; it applies only to this repo's project tree.
+A human-approved, expiring waiver in the blocking policy: findings of a given rule on a given path are lowered from blocking to advisory and the findings themselves are kept; it applies only to this repo's project tree, and only to findings that already exist on the default branch, not to findings introduced by the current change (it does not apply to diff-scoped G1 and G2; for G0 the agent entry must match the default-branch version).
 _Avoid_: allowlist (that means G1's package allowlist), suppression comment (suppression comments written by the project under test are not trusted)
 
 **External project**:

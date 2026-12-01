@@ -104,6 +104,14 @@ def policy_notes(findings: list[dict], tm_rel: str | None, project: "ProjectPoli
     return project.report(findings, "G0", paths=[tm_rel]) if tm_rel else []
 
 
+def blocking_reason(finding: dict, project: "ProjectPolicy") -> str:
+    """validate.py 的 ERR 訊息：發現理由，後面附上這個 agent 的例外為何沒套用（例如 agent 條目與 default branch 版本不同，#163），
+    PR 作者才看得出例外為何失效。finding.reason 本身不附（#158：例外說明寫進閘門說明）。project 要先經 trifecta_findings 分類。
+    寫在這裡而不是 validate.py：validate.py 的模組頂層程式碼再多，semgrep 的污點規則就會逾時（#163 的 CI）。"""
+    why = [t for k, t in project.refusals("G0") if k == "agent" and f"（agent {finding.get('agent')}）" in t]
+    return "；".join([finding["reason"], *why])
+
+
 def trifecta_findings(threat_model: dict, root: Path | None = None, tm_rel: str | None = None, *, project: "ProjectPolicy") -> list[dict]:
     """三要素皆成立，且沒有任何「切腳」mitigation 有可驗證證據 → 發現。
     只宣告 mitigation 名稱不算數（第二次 harness 審查發現 A：宣告與落實不符時 fail-open）；同理：
@@ -132,7 +140,8 @@ def trifecta_findings(threat_model: dict, root: Path | None = None, tm_rel: str 
             why.append(f"宣告 trifecta_leg_cut: {leg}，但 mitigations 沒有切這隻腳的項目（{'、'.join(cutters) or '無'}）")
         head = (f"宣告切斷 {leg}，但沒有切該腳且可驗證的 mitigation" if leg is not None
                 else "未切斷任何一腳，且沒有可驗證的切腳 mitigation")
-        c = project.classify(RULE, tm_rel, agent_id=a.get("id"))
+        # agent：受驗樹的條目；例外只在它與政策樹（CI：default branch）同一條目完全相同時套用（#163）
+        c = project.classify(RULE, tm_rel, agent_id=a.get("id"), agent=a)
         f = {"rule_id": RULE, "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": c["policy_tier"],
              "agent": a.get("id"), "reason": f"agent {a.get('id')!r} 三要素皆成立、{head}（{'；'.join(why)}）"}
         ex = c["exception"]
@@ -153,7 +162,7 @@ def selftest() -> list[str]:
                                                              "rules": rules, "covers": covers}]}
     sys.path.insert(0, str(ROOT / "scripts"))
     from vibesec_policy import Policy
-    P = Policy(ROOT).for_project(ROOT)   # 呼叫端（g0_threat_model、validate）以本 repo 的政策綁定受驗樹
+    P = Policy(ROOT).for_project(ROOT, scope="full")   # 呼叫端（g0_threat_model、validate）以本 repo 的政策綁定受驗樹
     T = Policy(ROOT).tier(RULE)          # 本 repo 政策的 tier
     with tempfile.TemporaryDirectory() as d:
         root = Path(d); (root / ".claude").mkdir()
@@ -243,13 +252,30 @@ def selftest() -> list[str]:
             write_exceptions(PD, entries)
 
         def pp():
-            return Policy(PD, project_root=None).for_project(PD)
+            return Policy(PD, project_root=None).for_project(PD, scope="full")
 
+        # 政策樹同一路徑的威脅模型（#163：G0 例外另須 agent 條目與它完全相同）
+        (PD / "docs").mkdir(exist_ok=True)
+        (PD / "docs/threat-model.yaml").write_text(json.dumps(tm_open), encoding="utf-8")   # JSON 是合法的 YAML
         with_exceptions(ex)
         got = trifecta_findings(tm_open, tm_rel="docs/threat-model.yaml", project=pp())
         if [(f["policy_tier"], f.get("exception")) for f in got] != [("advisory", {"path_glob": "docs/threat-model.yaml", "reason": "t", "approved_by": "o", "expires": "2099-01-01", "agent_id": "a"})] \
                 or "依 blocking-policy 例外降為 advisory（核准：o，到期：2099-01-01）" not in got[0]["reason"]:
             fails.append(f"符合的例外 → advisory、發現保留並註明核准者與到期日：{got}")
+        # #163：受驗樹的 agent 條目與政策樹不同（例如 PR 改了工具）→ 不套用、維持政策 tier，閘門說明寫明
+        changed = agent(mitigations=[], tools=["read", "http_fetch", "shell"])
+        got = trifecta_findings(changed, tm_rel="docs/threat-model.yaml", project=(cp := pp()))
+        notes = policy_notes(got, "docs/threat-model.yaml", cp)
+        if [f["policy_tier"] for f in got] != [T] or got[0].get("exception") \
+                or f"例外未套用：{RULE} @ docs/threat-model.yaml（agent a）：agent 條目與 default branch 版本不同" not in notes:
+            fails.append(f"agent 條目與政策樹不同 → 不套用例外、閘門說明寫明：{got}；{notes}")
+        # validate.py 的 ERR 訊息：發現理由後面附上例外為何沒套用（finding.reason 本身不附，#158）
+        refused = f"例外未套用：{RULE} @ docs/threat-model.yaml（agent a）：agent 條目與 default branch 版本不同"
+        if blocking_reason(got[0], cp) != f"{got[0]['reason']}；{refused}" or refused in got[0]["reason"]:
+            fails.append(f"blocking_reason：理由後附例外未套用的原因、finding.reason 不變：{blocking_reason(got[0], cp)!r}")
+        plain = trifecta_findings(tm_open, tm_rel="other/tm.yaml", project=(cp2 := pp()))
+        if blocking_reason(plain[0], cp2) != plain[0]["reason"]:
+            fails.append("blocking_reason：沒有未套用的例外 → 就是 finding.reason")
         # 接線：tm_rel 就是比對例外的路徑（閘門把路徑寫死時，上一項照樣通過、這一項會失敗）
         if [f["policy_tier"] for f in trifecta_findings(tm_open, tm_rel="other/tm.yaml", project=pp())] != [T]:
             fails.append("path_glob 不符 → 不套用例外（tm_rel 是比對路徑）")
@@ -302,7 +328,7 @@ def main(argv: list[str], policy_root: Path = ROOT) -> int:
     tm, err = load_threat_model(path)
     if err:
         return incomplete(err)
-    findings = trifecta_findings(tm, project=policy.for_project(ROOT))   # 沒有 tm_rel → 不比對例外
+    findings = trifecta_findings(tm, project=policy.for_project(ROOT, scope="full"))   # 沒有 tm_rel → 不比對例外
     print(json.dumps({"gate": "G0", "findings": findings}, ensure_ascii=False, indent=2))
     return 1 if findings else 0
 

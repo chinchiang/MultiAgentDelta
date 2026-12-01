@@ -150,6 +150,12 @@
 
 已接受風險（blocking-policy 例外）範例差異：`policy_tier` 為 `advisory`（閘門已降級，harness 不得升回），另帶選填欄位 `exception`，固定五欄：`{"path_glob": "examples/vulnapp/**", "reason": "…", "approved_by": "…", "expires": "2027-03-31", "agent_id": null}`（`agent_id` 只有 G0 的例外會寫）。沒有命中例外的發現省略此欄。各閘門的 `status_reason` 另以相同文字註明「N 筆命中 blocking-policy 例外」與「忽略的例外：…」（只列該閘門的規則；分不出閘門者每個閘門都列）。
 
+例外不放行本次變更引入的發現（#163）：
+
+- **diff 範圍的 G1、G2**（PR、`--staged`、`--base`、`--changed-files`）：只掃本次變更，每筆發現都是本次引入的，路徑型例外不套用，發現維持原本的 tier；`status_reason` 註明「N 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）」並列出規則與路徑。full 範圍（nightly、只給 `--target` 的全量掃描）照常套用。
+- **G0**：例外綁定的 agent 條目，要與政策所在樹同一路徑威脅模型的同一條目完全相同才套用。CI 的受信任版 validate 比對 `_trusted/`（default branch）的版本；本機 harness 的政策樹就是受驗樹，所以一定相同。條目不同、該樹沒有這個 agent，或讀不到該樹的威脅模型 → 不套用，`status_reason` 註明「例外未套用：…：原因」。
+- 掃描範圍由判定程式依自己的參數決定（`Policy.for_project(受驗樹, scope=…)`），PR CI 的判定程式取自受信任樹；`scripts/ci_invariants.py` 的 `pr_scope_wiring` 擋下 `pr-gates.yml` 以 full 範圍判定 G1、G2。
+
 ## 7. SARIF 2.1.0 對映
 
 只有 `location.kind ∈ {code, dependency, config}` 的發現匯出 SARIF；每個工具一個 `run`。

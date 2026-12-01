@@ -570,15 +570,16 @@ try:
                 err(f"{_tm_rel} 仍是範本內容（system.name: example-project）")
             else:
                 ok(f"威脅模型 ok: {_tm_rel}")
-                from g0_trifecta import trifecta_findings
+                from g0_trifecta import blocking_reason, trifecta_findings
                 from vibesec_policy import load_policy as _load_policy
                 # 政策取自本腳本所在的樹（CI 為 default branch），綁定受驗樹 ROOT（CI 以 VIBESEC_PROJECT_ROOT 認出是本 repo）
                 _g0_policy, _g0_policy_problem = _load_policy(CODE.parent)
                 if _g0_policy_problem:
                     err(f"{_tm_rel}：G0 致命三要素無法判定（incomplete ≠ pass）：{_g0_policy_problem}")
-                for f in trifecta_findings(_d, ROOT, str(_tm_rel), project=_g0_policy.for_project(ROOT)) if _g0_policy else []:
-                    if f["policy_tier"] == "blocking":
-                        err(f"{_tm_rel}：{f['rule_id']}（blocking）— {f['reason']}")
+                _g0_project = _g0_policy.for_project(ROOT, scope="full") if _g0_policy else None
+                for f in trifecta_findings(_d, ROOT, str(_tm_rel), project=_g0_project) if _g0_project else []:
+                    if f["policy_tier"] == "blocking":   # 例外沒套用的原因由 blocking_reason 附上（#163）
+                        err(f"{_tm_rel}：{f['rule_id']}（blocking）— {blocking_reason(f, _g0_project)}")
                     else:   # blocking-policy 例外（已接受風險、有到期日）：不擋，但每次都看得到
                         warn(f"{_tm_rel}：{f['rule_id']}（advisory，例外）— {f['reason']}")
                 _order = {"L1": 1, "L2": 2, "L3": 3}
@@ -828,6 +829,9 @@ if "pr-gates.yml" in _wf and "staging-blackbox.yml" in _wf:
 if "pr-gates.yml" in _wf:
     for _m in _ci.g4_static_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
         err(f".github/workflows/pr-gates.yml：{_m}（#152）"); _n_ci += 1
+    # PR 的判定只能是 diff 範圍：diff 範圍的 G1／G2 不套用路徑型例外，full 會讓 PR 借用例外（#163）
+    for _m in _ci.pr_scope_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+        err(f".github/workflows/pr-gates.yml：{_m}（#163）"); _n_ci += 1
     # 改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 提醒（#368）
     _bc = _wf.get("pr-base-changed.yml")
     for _m in _ci.base_change_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}, (yaml.safe_load(_bc) or {}) if _bc else None):

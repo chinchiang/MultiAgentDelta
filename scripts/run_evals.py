@@ -309,7 +309,7 @@ class G0TrifectaRunner(Runner):
         sys.path.insert(0, str(ROOT / "scripts"))
         from vibesec_policy import load_policy
         policy, self.problem = load_policy(ROOT)
-        self.project = policy.for_project(ROOT) if policy else None
+        self.project = policy.for_project(ROOT, scope="full") if policy else None
 
     def handles(self, case):
         if case.get("gate") != "G0" or case["expected"].get("rule_id") != self.mod.RULE:
