@@ -6,6 +6,7 @@ PR CI 跑三次 validate：
   2. 受信任樹版本驗受驗樹：    VIBESEC_PROJECT_ROOT=<受驗樹> python3 <受信任樹>/scripts/validate.py（抓版本錯開，#207、#235）
   3. PR 版本、mode 改成 enforce 的副本（抓依賴 repo 目前 mode 的 selftest，#223）
 workflow 文件第 5 步要求三次都 0 錯誤；以前本機只跑第 1 種。
+第 2 次受信任的只有檢查邏輯：validate 執行的 selftest 與 tests/ 的 unittest 一律是受驗樹的程式（#441）。
 
 用法：
   python3 -I scripts/ci_validate.py --trusted /tmp/wt-main     # --trusted：受信任樹，通常是 workflow 第 0 步的 main worktree
