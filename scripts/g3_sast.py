@@ -5,13 +5,15 @@
 （本 repo 規則 + p/owasp-top-ten + p/security-audit）；checkov 用 config/checkov/.checkov.yaml（check allow-list 與
 custom 檢查）；trivy config；gate JSON 由 scripts/sarif_gate.py 的 derive() 推導（同一份規則對應、tier 與 coverage）。
 
+`# nosemgrep` 一律不採信：semgrep 不論掃本 repo 或外部專案都帶 --disable-nosem，與 PR 閘門、nightly、pre-commit 一致
+（#442；理由見 docs/04-g3-sast-iac.md，例外只能經 blocking-policy 核准）。
+
 --target <dir>：被掃描的 git repo 根目錄（預設本 repo）。設定與阻擋政策一律取自本 repo，輸出寫在本 repo
   （不寫進被測專案）。被測專案自己的抑制設定不採信：
   - semgrep 的 registry 規則集（p/…、r/…）：只下載一次、記 SHA-256，再以檔案交給 --config（scripts/semgrep_registry.py，
     #374）；名稱、SHA-256、位元組數、下載時間寫到 <out-dir>/semgrep-rulesets.json 並印到 stderr。任一份取得失敗 →
     semgrep error、G3 incomplete，不退回 --config p/<名稱>。
-  - semgrep：--disable-nosem（`# nosemgrep` 不採信；本 repo 也一樣，與 PR 閘門、nightly、pre-commit 一致，#442）。
-    semgrep 沒有選項可關掉 .semgrepignore，所以外部受驗樹掃的是副本（#317，
+  - semgrep：沒有選項可關掉 .semgrepignore，所以掃的是副本（#317，
     semgrep_tree）：副本中任何深度的 .semgrepignore 都刪除、根目錄放一份空的（一併停用 tests/、vendor/ 等預設忽略）；
     diff 模式以 git clone 建副本、刪除後 commit，--baseline-commit 傳在受驗樹解析出的 SHA。副本建不出來 → semgrep error。
   - checkov：會自動載入被掃目錄的 .checkov.yaml（可停用檢查，或以 external-checks-dir 執行目標的 Python 程式碼），
@@ -287,8 +289,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
         # --max-target-bytes=0：semgrep 預設靜默跳過 >1 MB 的檔案；改成照掃，逾時由 sarif_gate 記 incomplete
         cmd += ["--sarif", "--output", str(sarifs["semgrep"]), "--metrics=off", "--disable-version-check", "--quiet",
                 "--max-target-bytes=0", "-j", str(semgrep_jobs(os.cpu_count())),
-                # `# nosemgrep` 寫在一般程式碼裡、不受 CODEOWNERS 把關，加一行就能讓發現消失：本 repo 與外部受驗樹一律不採信，
-                # 與 PR 閘門、nightly、pre-commit 一致（#442；例外只能經 blocking-policy 核准）
+                # 本 repo 與外部專案一律不採信 `# nosemgrep`（#442；理由見模組 docstring 與 docs/04）
                 "--disable-nosem"]
         with tempfile.TemporaryDirectory(prefix="vibesec-g3-") as tmp:
             tmp = pathlib.Path(tmp)
@@ -543,7 +544,7 @@ def _selftest() -> list[str]:
         finally:
             pol = pol_ext
         # #317：本 repo 照舊在受驗樹裡執行、--baseline-commit 原樣傳 base；
-        # #442：本 repo 也帶 --disable-nosem（# nosemgrep 在所有掃描路徑都不採信，與 CI、nightly、pre-commit 一致）
+        # #442：本 repo 也帶 --disable-nosem（`# nosemgrep` 一律不採信）
         for label, c, want_tail in (("full", calls.get("semgrep", {}), ["."]),
                                     ("diff", calls_diff.get("semgrep", {}), ["--baseline-commit", "HEAD", "."])):
             if c.get("cwd") != str(repo.resolve()) or c.get("argv", [])[-len(want_tail):] != want_tail:
