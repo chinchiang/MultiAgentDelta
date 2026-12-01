@@ -188,6 +188,7 @@ distribution:
   - g1-unsupported-incomplete-01
   - g5-jwksorigin-incomplete-01
   - g5-ssrf-incomplete-01
+  - g6-agency-telemetry-neg-01
   - g6-noprovider-incomplete-01
   - g6-obsmalformed-incomplete-01
   note: 14 審查領域皆有正例與反例；incomplete_cases 驗證 incomplete ≠ pass。

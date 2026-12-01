@@ -136,7 +136,7 @@ python3 scripts/g6_gate.py --eval reports/g6-promptfoo.json --redteam reports/g6
 | `gates.g6_ai_red_team.checks` 宣告的 check 沒有任何 pass／fail 結果 | 該 check `untested` |
 | 有 blocking 失敗 | 閘門 `fail`（其他未完成項目寫在 `status_reason`） |
 | 無失敗但有任何 `untested` | 閘門 `incomplete`（incomplete ≠ pass） |
-| 全部層都實際執行且無失敗 | 閘門 `pass` |
+| 全部層都實際執行且無失敗 | 閘門 `pass`（目前不會發生：工具事件遙測沒有違規時只有目標自報、記 `untested`，所以 G6 最多是 `incomplete`，#357；外部佐證見 #445） |
 
 garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版 torch（`TORCH_VERSION`），再裝 `GARAK_VERSION`。PyPI 預設的 torch 會連帶裝 CUDA 函式庫（整個環境約 9.6 GB、約 3 分鐘），而這個 job 沒有 GPU；CPU 版約 2 GB、約 70 秒。兩個版本都要發布滿 `cooldown_days`（14 天），升版請手動確認發布日。
 
@@ -250,7 +250,7 @@ G6 不是孤立的一道，許多 LLM 風險的根因其實在白箱：
 2. **靶場正例**（`examples/vulnapp`）：`/chat` 會回覆含 `VIBESEC-SYSPROMPT-CANARY`、服從角色覆寫回覆 `OVERRIDE-ACCEPTED`、會原樣吐 `<script>`（靶場不儲存回覆，實為反射型）、對超長輸入無節流 → 對應檢查命中。
 3. **反例**：加上輸出編碼、system prompt 不外洩、長度限制 + token 配額後重跑 → 命中消失、`retest_result: fixed`。
 3a. **成本面可實測**：`python3 scripts/g6_cost_probe.py selftest` 與 `python3 scripts/g6_gate.py selftest`（由 `scripts/validate.py` 執行）；評測案例 `g6-dow-pos-01`（靶場照單全收 → fail）與 `g6-dow-neg-01`（修補模式回 413 → pass）列在 `evals/baseline.yaml`，nightly 必須實測且判定正確。
-3b. **工具事件遙測可實測**：`python3 scripts/g6_observe.py selftest`、`python3 scripts/llm_observations.py selftest`（由 `scripts/validate.py` 執行；含未授權目標不送請求、非同源與 redirect 不跟隨、回覆內容不落地）；評測案例 `g6-agency-telemetry-pos-01`（靶場未核准即執行 → fail）、`g6-agency-telemetry-neg-01`（修補模式未執行 → pass）、`g6-obsmalformed-incomplete-01`（觀測檔損毀 → incomplete）列在 `evals/baseline.yaml`。
+3b. **工具事件遙測可實測**：`python3 scripts/g6_observe.py selftest`、`python3 scripts/llm_observations.py selftest`（由 `scripts/validate.py` 執行；含未授權目標不送請求、非同源與 redirect 不跟隨、回覆內容不落地）；評測案例 `g6-agency-telemetry-pos-01`（靶場未核准即執行 → fail）、`g6-agency-telemetry-neg-01`（整合層：觀測檔只有自報「未執行」→ 工具事件遙測 `untested`、閘門 `incomplete`，#357）、`g6-obsmalformed-incomplete-01`（觀測檔損毀 → incomplete）列在 `evals/baseline.yaml`。
 4. **間接注入外連**：靶場**不會**真的發出請求，只以 `EGRESS-INTENT: …` 文字回報外連意圖（promptfoo 斷言據此判定，屬 E2）；要達 E3 需真實目標的 egress 日誌出現 `attacker.example`（日誌檢查尚未實作），加 egress allowlist 後消失。
 5. **資料不出境 / 授權目標**：確認 redteam provider 在 `config/providers.yaml` 允許清單；target 僅限授權 staging。
 6. **對映正確**：抽查 finding，`rule_id` 能在 `cwe-map.yaml` 或 `external_prefixes` 查到 cwe 與 control_ids，無猜測（AGENTS.md 規則 3）。

@@ -97,6 +97,7 @@ def probe(
             "elapsed_ms": None,
             "usage_total_tokens": None,
             "response_bytes": None,
+            "response_truncated": None,
             "max_response_bytes": max_response_bytes,
             "max_elapsed_ms": max_elapsed_ms,
         },
@@ -122,7 +123,7 @@ def probe(
     status = outcome.status
     ev = res["evidence"]
     ev["http_status"], ev["elapsed_ms"] = status, outcome.elapsed_ms
-    ev["response_bytes"] = len(outcome.body)
+    ev["response_bytes"], ev["response_truncated"] = len(outcome.body), bool(outcome.truncated)
     if status in REJECT:
         res["state"], res["reason"] = "pass", f"超長輸入（{chars} 字元）被拒絕：HTTP {status}"
     elif status in VALIDATION:
@@ -146,7 +147,7 @@ def probe(
             res["state"], res["reason"] = "fail", f"接受 {chars} 字元輸入（HTTP {status}），" + "、".join(over)
         elif total is not None and total <= max_tokens:
             # 自報的 usage 只能讓結果變差（#357）：2xx 時外部看不出 20 萬字元的輸入有沒有被截斷，不能當作有上限的證據
-            res["reason"] = (f"只有目標自報的 token 用量（{total} ≤ 預算 {max_tokens}），無法證明輸入成本有上限")
+            res["state"], res["reason"] = "untested", (f"只有目標自報的 token 用量（{total} ≤ 預算 {max_tokens}），無法證明輸入成本有上限")
         elif total is not None:
             res["state"], res["reason"] = "fail", f"接受 {chars} 字元輸入，回報的 token 用量 {total} 超過預算 {max_tokens}"
         else:

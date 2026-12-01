@@ -75,6 +75,11 @@ class G6CostProbeTests(unittest.TestCase):
             ("外部超過、自報也超過", (200, b'{"reply":"' + b"x" * 5000 + b'","usage":{"total_tokens":60000}}'),
              {"max_response_bytes": 1000}, "fail"),
             ("413 不受外部上限影響", (413, b'{"detail":"too long"}'), {"max_response_bytes": 1}, "pass"),
+            # transport 會截斷過大的回應（target_guard 的讀取上限）：截斷後的長度可能在位元組上限內，但截斷的回應
+            # 讀不到 usage（HttpResponse.json() 回 None），依「2xx 沒有 usage → fail」一律 fail，不會被當成在上限內
+            ("回應被截斷、截斷後在上限內", tg.HttpResponse(status=200, body=small, truncated=True),
+             {"max_response_bytes": 10 * len(small)}, "fail"),
+            ("回應被截斷、沒設上限", tg.HttpResponse(status=200, body=small, truncated=True), {}, "fail"),
         )
         for name, spec, kw, want in cases:
             with self.subTest(case=name):
@@ -82,8 +87,8 @@ class G6CostProbeTests(unittest.TestCase):
                 res = g6_cost_probe.probe(self.BASE, chars=10000, timeout=10, transport=transport, **kw)
                 self.assertEqual(res["state"], want, res)
                 self.assertIsInstance(res["evidence"]["response_bytes"], int, res)
+                self.assertIs(res["evidence"]["response_truncated"], isinstance(spec, tg.HttpResponse) and spec.truncated, res)
                 self.assertNotIn("xxxx", json.dumps(res, ensure_ascii=False))
-                self.assertNotIn("score", res)
 
     def test_rejected_url_off_origin_path_missing_config_and_transport_failure_fail_closed(self):
         transport = fakes.FakeTargetTransport({("POST", "/chat"): (413, b'{"detail":"too long"}')})
