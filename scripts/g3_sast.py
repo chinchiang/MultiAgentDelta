@@ -10,7 +10,8 @@ custom 檢查）；trivy config；gate JSON 由 scripts/sarif_gate.py 的 derive
   - semgrep 的 registry 規則集（p/…、r/…）：只下載一次、記 SHA-256，再以檔案交給 --config（scripts/semgrep_registry.py，
     #374）；名稱、SHA-256、位元組數、下載時間寫到 <out-dir>/semgrep-rulesets.json 並印到 stderr。任一份取得失敗 →
     semgrep error、G3 incomplete，不退回 --config p/<名稱>。
-  - semgrep：--disable-nosem（`# nosemgrep` 不採信）。semgrep 沒有選項可關掉 .semgrepignore，所以掃的是副本（#317，
+  - semgrep：--disable-nosem（`# nosemgrep` 不採信；本 repo 也一樣，與 PR 閘門、nightly、pre-commit 一致，#442）。
+    semgrep 沒有選項可關掉 .semgrepignore，所以外部受驗樹掃的是副本（#317，
     semgrep_tree）：副本中任何深度的 .semgrepignore 都刪除、根目錄放一份空的（一併停用 tests/、vendor/ 等預設忽略）；
     diff 模式以 git clone 建副本、刪除後 commit，--baseline-commit 傳在受驗樹解析出的 SHA。副本建不出來 → semgrep error。
   - checkov：會自動載入被掃目錄的 .checkov.yaml（可停用檢查，或以 external-checks-dir 執行目標的 Python 程式碼），
@@ -285,9 +286,10 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
         cmd = ["scan"]   # --config 在暫存目錄建好、registry 規則集下載後才加（#374）
         # --max-target-bytes=0：semgrep 預設靜默跳過 >1 MB 的檔案；改成照掃，逾時由 sarif_gate 記 incomplete
         cmd += ["--sarif", "--output", str(sarifs["semgrep"]), "--metrics=off", "--disable-version-check", "--quiet",
-                "--max-target-bytes=0", "-j", str(semgrep_jobs(os.cpu_count()))]
-        if external:
-            cmd.append("--disable-nosem")
+                "--max-target-bytes=0", "-j", str(semgrep_jobs(os.cpu_count())),
+                # `# nosemgrep` 寫在一般程式碼裡、不受 CODEOWNERS 把關，加一行就能讓發現消失：本 repo 與外部受驗樹一律不採信，
+                # 與 PR 閘門、nightly、pre-commit 一致（#442；例外只能經 blocking-policy 核准）
+                "--disable-nosem"]
         with tempfile.TemporaryDirectory(prefix="vibesec-g3-") as tmp:
             tmp = pathlib.Path(tmp)
             # registry 規則集只下載一次、記下 SHA-256，再把同一份檔案交給 semgrep：semgrep 自己下載的話，
@@ -540,11 +542,14 @@ def _selftest() -> list[str]:
             _, calls_diff = run(repo, base="HEAD")
         finally:
             pol = pol_ext
-        # #317：本 repo 不受影響：semgrep 照舊在受驗樹裡執行、不加 --disable-nosem、--baseline-commit 原樣傳 base
+        # #317：本 repo 照舊在受驗樹裡執行、--baseline-commit 原樣傳 base；
+        # #442：本 repo 也帶 --disable-nosem（# nosemgrep 在所有掃描路徑都不採信，與 CI、nightly、pre-commit 一致）
         for label, c, want_tail in (("full", calls.get("semgrep", {}), ["."]),
                                     ("diff", calls_diff.get("semgrep", {}), ["--baseline-commit", "HEAD", "."])):
-            if c.get("cwd") != str(repo.resolve()) or "--disable-nosem" in c.get("argv", []) or c.get("argv", [])[-len(want_tail):] != want_tail:
-                fails.append(f"本 repo（{label}）：semgrep 在受驗樹執行、參數與以前相同（得到 {c}）")
+            if c.get("cwd") != str(repo.resolve()) or c.get("argv", [])[-len(want_tail):] != want_tail:
+                fails.append(f"本 repo（{label}）：semgrep 在受驗樹執行、尾端參數與以前相同（得到 {c}）")
+            if "--disable-nosem" not in c.get("argv", []):
+                fails.append(f"本 repo（{label}）：semgrep 帶 --disable-nosem（# nosemgrep 不採信，#442；得到 {c.get('argv')}）")
             if not has_jobs(c.get("argv", [])):
                 fails.append(f"本 repo（{label}）：semgrep 帶 -j {want_j}（得到 {c.get('argv')}）")
         if g["status"] == "fail" or g["findings_count"]["blocking"] or g["findings_count"]["advisory"] < 1 \
