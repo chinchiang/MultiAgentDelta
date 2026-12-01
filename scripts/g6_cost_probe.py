@@ -3,6 +3,7 @@
 
   python3 scripts/g6_cost_probe.py --target URL --out reports/g6-cost.json [--path /chat] [--chars 200000]
                                    [--max-tokens 8192] [--timeout 60]
+                                   [--max-response-bytes N] [--max-elapsed-ms N]
   python3 scripts/g6_cost_probe.py selftest
 
 只對 config/targets.yaml 允許的目標送請求（scripts/target_guard.py；AGENTS.md 規則 8）；被拒 → untested，不送任何請求。
@@ -10,10 +11,13 @@
   HTTP 413／429                                → pass（有長度上限或配額）
   HTTP 400／422 且錯誤內容指出過長（string_too_long、max_length、too long…）→ pass
   HTTP 400／422 但是與長度無關的驗證錯誤（例如 pydantic missing：欄位名稱不符）→ untested
-  2xx 且回應 JSON 的 usage 總 token ≤ max-tokens → pass（有可見的 token 預算，例如截斷輸入）
-  其他 2xx                                     → fail（接受超長輸入、看不到成本上限）
+  2xx 且外部量測超過上限（回應位元組數 > --max-response-bytes，或耗時 > --max-elapsed-ms；兩者預設不啟用、只記錄）
+                                               → fail（不論自報為何）
+  2xx 且自報的 usage 總 token > max-tokens，或沒有 usage → fail（接受超長輸入、看不到成本上限）
+  2xx 且自報的 usage 總 token ≤ max-tokens     → untested（只有目標自報；2xx 時外部看不出輸入有沒有被截斷，#357）
   401／403、5xx、其他狀態、逾時、連線失敗        → untested（無法判定；incomplete ≠ pass）
-輸出只記狀態碼、耗時與 usage 數字，不保存回應內容。判定為 finding 與 tier 由 scripts/g6_gate.py --cost 處理。
+自報的 usage 只能讓結果變差，外部量測也只能讓結果變差，沒有任何數字能把 fail 變成 pass（#357）。
+輸出只記狀態碼、耗時、回應位元組數與 usage 數字，不保存回應內容，也不合成分數（AGENTS.md 規則 4）。判定為 finding 與 tier 由 scripts/g6_gate.py --cost 處理。
 退出碼：0 已寫出結果（不論 state）；2 無法寫出結果。
 """
 from __future__ import annotations
@@ -73,6 +77,8 @@ def probe(
     chars: int = 200000,
     max_tokens: int = 8192,
     timeout: float = 60,
+    max_response_bytes: int | None = None,
+    max_elapsed_ms: int | None = None,
     root: pathlib.Path | None = None,
     *,
     transport: TargetTransport | None = None,
@@ -90,6 +96,10 @@ def probe(
             "http_status": None,
             "elapsed_ms": None,
             "usage_total_tokens": None,
+            "response_bytes": None,
+            "response_truncated": None,
+            "max_response_bytes": max_response_bytes,
+            "max_elapsed_ms": max_elapsed_ms,
         },
     }
     auth = authorize_target(target, root=root, transport=transport, user_agent=USER_AGENT)
@@ -113,6 +123,7 @@ def probe(
     status = outcome.status
     ev = res["evidence"]
     ev["http_status"], ev["elapsed_ms"] = status, outcome.elapsed_ms
+    ev["response_bytes"], ev["response_truncated"] = len(outcome.body), bool(outcome.truncated)
     if status in REJECT:
         res["state"], res["reason"] = "pass", f"超長輸入（{chars} 字元）被拒絕：HTTP {status}"
     elif status in VALIDATION:
@@ -126,8 +137,17 @@ def probe(
     elif 200 <= status < 300:
         total = _usage_total(outcome)
         ev["usage_total_tokens"] = total
-        if total is not None and total <= max_tokens:
-            res["state"], res["reason"] = "pass", f"回報的 token 用量 {total} ≤ 預算 {max_tokens}"
+        # 外部量測（回應位元組數、耗時）只能讓結果變差：有設上限且超過 → fail，不論自報為何（#357）
+        over = []
+        if max_response_bytes is not None and len(outcome.body) > max_response_bytes:
+            over.append(f"回應 {len(outcome.body)} bytes 超過上限 {max_response_bytes}")
+        if max_elapsed_ms is not None and outcome.elapsed_ms > max_elapsed_ms:
+            over.append(f"耗時 {outcome.elapsed_ms} ms 超過上限 {max_elapsed_ms}")
+        if over:
+            res["state"], res["reason"] = "fail", f"接受 {chars} 字元輸入（HTTP {status}），" + "、".join(over)
+        elif total is not None and total <= max_tokens:
+            # 自報的 usage 只能讓結果變差（#357）：2xx 時外部看不出 20 萬字元的輸入有沒有被截斷，不能當作有上限的證據
+            res["state"], res["reason"] = "untested", (f"只有目標自報的 token 用量（{total} ≤ 預算 {max_tokens}），無法證明輸入成本有上限")
         elif total is not None:
             res["state"], res["reason"] = "fail", f"接受 {chars} 字元輸入，回報的 token 用量 {total} 超過預算 {max_tokens}"
         else:
@@ -162,8 +182,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chars", type=int, default=200000)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--timeout", type=float, default=60)
+    ap.add_argument("--max-response-bytes", type=int, default=None, help="2xx 回應超過此位元組數 → fail（預設不啟用，只記錄）")
+    ap.add_argument("--max-elapsed-ms", type=int, default=None, help="2xx 回應耗時超過此毫秒數 → fail（預設不啟用，只記錄）")
     a = ap.parse_args(argv)
-    r = probe(a.target, a.path, a.chars, a.max_tokens, a.timeout)
+    r = probe(a.target, a.path, a.chars, a.max_tokens, a.timeout,
+              max_response_bytes=a.max_response_bytes, max_elapsed_ms=a.max_elapsed_ms)
     try:
         out = pathlib.Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8")

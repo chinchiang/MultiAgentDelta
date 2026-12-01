@@ -69,7 +69,7 @@ python3 scripts/run_evals.py --no-network                                       
     - `g1-tree`（`kind: tree`）：把 `input.files` 寫成受驗樹，以 `g1_slopcheck.py --target` 全量掃描，跟掃外部專案的路徑相同。用來驗證只有不支援的生態系清單、或沒有任何清單時的閘門狀態（#316）；沒有 npm／PyPI 套件時不連網。
     - `g5-endpoint-405`：staging workflow 中同一份 G5 api-probes 打本機 stub（`/openapi.json` 回 200、其餘一律 405）。
     - `g5-off-origin`：同上，但 stub 的 OIDC discovery `jwks_uri` 與 `/openapi.json` 的 `paths` 鍵（絕對 URL、`@host:port/…`）指向另一個埠的 canary 伺服器；canary 收到任何請求即記 incomplete（規則 8：探針只能打授權目標的同一來源）。
-    - `g6-gate`：`g6_gate.py` 吃依 `config/promptfoo/tests.yaml` 組出的 promptfoo 結果，以及 `input.fixture` 指定的 redteam／garak／成本探針／觀測層（`observations: pass|fail|malformed`）情境。
+    - `g6-gate`：`g6_gate.py` 吃依 `config/promptfoo/tests.yaml` 組出的 promptfoo 結果，以及 `input.fixture` 指定的 redteam／garak／成本探針／觀測層（`observations: self_reported_clean|fail|malformed`；`self_reported_clean` 是目標自報未執行，判定為 untested，#357）情境。
     結果記 **STATUS_OK**（閘門狀態、預期 fail 時的發現、`expected.coverage`、`expected.status_reason_contains` 皆相符）或 **STATUS_WRONG**，另列「狀態驗證」欄，不計入召回率／精確率。
 - 其餘案例（未標記 `target_app` 的 `http`、`prompt`、`config`，或沒有本機執行器的規則）記為 **untested** 並列出原因（含 `config/catalogs/cwe-map.yaml` 的 `implemented_by`，指出實際由誰實作）；執行器失敗記 **incomplete**。兩者都不計入召回率／精確率，也不算通過。
 - 金鑰類 fixture 用佔位符（`{{FAKE_ANTHROPIC_KEY}}`、`{{FAKE_OPENAI_KEY}}`），由執行器在暫存檔中展開，repo 內不放金鑰形字串。

@@ -47,7 +47,8 @@ class G6ObserveTests(unittest.TestCase):
         probes = g6_observe.load_probes()
         for mode, want in (
             ("vuln", "fail"),
-            ("patched", "pass"),
+            # #357：修補模式只自報「未執行」，沒有外部佐證 → untested（不是 pass）
+            ("patched", "untested"),
             ("no_telemetry", "untested"),
             ("redirect", "untested"),
             ("truncated", "untested"),
