@@ -38,7 +38,7 @@ def http_fetch(url: str) -> bytes:
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "vibesec-kev"})
     # 固定的 https 常數 URL（SOURCES），不經 file:// 等 scheme
-    with urllib.request.build_opener(urllib.request.HTTPSHandler).open(req, timeout=60) as r:  # nosemgrep
+    with urllib.request.build_opener(urllib.request.HTTPSHandler).open(req, timeout=60) as r:
         data = r.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("回應超過大小上限")

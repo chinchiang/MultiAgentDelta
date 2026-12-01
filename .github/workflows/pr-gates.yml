@@ -373,7 +373,7 @@ jobs:
             BASELINE="--baseline-commit origin/${BASE_REF}"
           fi
           # --disable-nosem：`# nosemgrep` 寫在一般程式碼裡、不受 CODEOWNERS 把關，PR 作者加一行就能讓發現消失；
-          # 例外只能經 blocking-policy 核准（與 scripts/g3_sast.py 對外部專案的處理一致，第一輪審查 C8）
+          # 例外只能經 blocking-policy 核准（與 scripts/g3_sast.py 一致：本 repo 與外部專案都不採信，第一輪審查 C8、#442）
           # --max-target-bytes=0：預設會靜默跳過 >1 MB 的檔案（實測不留任何通知）；改成照掃，逾時則由 sarif_gate 記 incomplete
           # registry 規則集（p/…）由受信任的 semgrep_registry.py 下載一次、記 SHA-256，再以檔案交給 --config（#374）：
           # 以前 --config p/<名稱> 由 semgrep 自己下載、沒有紀錄，同一份程式碼不同時間掃描 G3 時有時無卻無從分辨原因。

@@ -85,7 +85,7 @@ python3 scripts/g2_secrets.py --target "$TARGET" --out-dir reports/raw/G2 --gate
 python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/raw/G3 --gate reports/gates/G3.json
 ```
 
-外部專案：`# nosemgrep` 不採信（`--disable-nosem`）；checkov 掃目標追蹤中檔案的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
+`# nosemgrep` 一律不採信（`--disable-nosem`，本 repo 也一樣，與 CI 一致）；例外只能經阻擋政策核准。外部專案：checkov 掃目標追蹤中檔案的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
 
 ### G4 架構與存取控制
 
