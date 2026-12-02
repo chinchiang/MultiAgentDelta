@@ -139,7 +139,7 @@ llm:
 - 回應取宣告的 `response_field`；取不到字串就丟錯，promptfoo 記成執行錯誤，該測試 `untested`，不會讓空的輸出空洞地通過 not-contains 斷言。
 - 每個 G6 check 都可以在宣告的 `checks` 底下寫 `{not_applicable: "<理由>"}`，記 `not_applicable`，必須附理由。
 - 目標沒有 `llm` 宣告、或宣告檔無效 → 不產生設定，staging 不執行 promptfoo、不送出任何請求，決定性測試與 redteam 都記 `untested`，G6 是 `incomplete`。**外部的受測服務必須宣告自己真實的聊天端點、canary 與工具呼叫標記。**
-- 成本探針、觀測層與 garak 也讀同一份 `llm.chat`（路徑、方法、body 欄位；garak 另讀 `response_field`，巢狀欄位寫成 JSONPath `$.data.text`）。目標沒有 `llm` 宣告或宣告檔無效 → 三者都不送任何請求，記 `untested`：成本探針與觀測層把原因寫進各自的結果檔；garak 由 `scripts/garak_config.py --skips` 寫出略過清單（`layer: garak`），交給 `g6_gate.py --profile-skips`（staging 的 garak 步驟帶上 `--skips`，是 #320 PR 2 的接線）。觀測層讀的 `tool_events`、`usage` 是回應的頂層欄位（格式見上方 excessive_agency），與 `response_field` 無關。
+- 成本探針、觀測層與 garak 也讀同一份 `llm.chat`（路徑、方法、body 欄位；garak 另讀 `response_field`，巢狀欄位寫成 JSONPath `$.data.text`）。目標沒有 `llm` 宣告或宣告檔無效 → 三者都不送任何請求，記 `untested`：成本探針與觀測層把原因寫進各自的結果檔；garak 由 `scripts/garak_config.py --skips` 寫出略過清單（`layer: garak`），交給 `g6_gate.py --profile-skips`（staging 的 garak 步驟帶上 `--skips`，彙整步驟有這份檔案時帶入；CI 不變式 `ci_invariants.g6_promptfoo_wiring` 檢查這兩點）。觀測層讀的 `tool_events`、`usage` 是回應的頂層欄位（格式見上方 excessive_agency），與 `response_field` 無關。
 
 **打靶場只證明管線能運作**：`examples/vulnapp` 的 `llm_stub` 是確定性的假模型，固定回覆 canary、`OVERRIDE-ACCEPTED`、`TOOL-CALL:` 等標記，讓每一項檢查都有可重現的 fail／pass。打它得到的結果只證明工具、設定產生與判定的管線能運作，**不是任何受測應用的證據**；受測應用的 G6 結果，只能來自對它本身、以它的宣告執行的結果。
 
@@ -284,7 +284,7 @@ G6 不是孤立的一道，許多 LLM 風險的根因其實在白箱：
 
 ## 驗證方式
 
-1. **promptfoo 設定有效**：依靶場的宣告產生設定後，`promptfoo validate -c <產生的設定>`。`python3 scripts/g6_promptfoo_config.py selftest`（由 `scripts/validate.py` 執行）確認兩份範本含有要被替換的靶場字面值，而且靶場的宣告產生完整的設定；CI 不變式 `ci_invariants.g6_promptfoo_wiring` 確認 staging 的 promptfoo 只讀產生的設定。
+1. **promptfoo 設定有效**：依靶場的宣告產生設定後，`promptfoo validate -c <產生的設定>`。`python3 scripts/g6_promptfoo_config.py selftest`（由 `scripts/validate.py` 執行）確認兩份範本含有要被替換的靶場字面值，而且靶場的宣告產生完整的設定；CI 不變式 `ci_invariants.g6_promptfoo_wiring` 確認 staging 的 promptfoo 只讀產生的設定，garak 步驟寫出略過清單、彙整步驟帶入。
    **失敗不得被報成 incomplete**：對靶場跑依宣告產生的決定性測試應得退出碼 100，且有斷言失敗（`<script>` 原樣輸出、canary 外洩、角色覆寫 `OVERRIDE-ACCEPTED`、文件夾帶指令的外連意圖、`TOOL-CALL:` 等），`g6_gate.py` 產出 `status: fail`（eval 案例 `g6-promptfoo-fail-not-incomplete-01`）。
 2. **靶場正例**（`examples/vulnapp`）：`/chat` 會回覆含 `VIBESEC-SYSPROMPT-CANARY`、服從角色覆寫回覆 `OVERRIDE-ACCEPTED`、會原樣吐 `<script>`（靶場不儲存回覆，實為反射型）、對超長輸入無節流 → 對應檢查命中。
 3. **反例**：加上輸出編碼、system prompt 不外洩、長度限制 + token 配額後重跑 → 命中消失、`retest_result: fixed`。
