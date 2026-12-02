@@ -250,8 +250,8 @@ class _ProbeSession:
         self.base_url = base_url
         self.tokens = request.tokens
         self.profile = profile
-        protected = profile.protected_paths() if isinstance(profile, TargetProfile) else None
-        self.protected_paths: tuple[str, ...] = protected if isinstance(protected, tuple) else ()
+        # session_check 的宣告：session_check 依它判定，cors_reflect_origin 也拿它當探測路徑
+        self.session_decl = profile.protected_paths()
         self.rules: dict[str, dict[str, typing.Any]] = {}
         self.results: list[dict[str, typing.Any]] = []
         self.coverage: dict[str, str] = {}
@@ -268,11 +268,7 @@ class _ProbeSession:
             return False
         if decl is None:
             self.coverage[cid] = "untested"
-            if isinstance(self.profile, TargetProfile):
-                self.coverage_reasons[cid] = f"未宣告：{self.profile.origin} 的受測服務宣告沒有列 {cid}（config/g5-targets.yaml）"
-            else:
-                self.coverage_reasons[cid] = (f"未宣告：config/g5-targets.yaml 沒有 {self.profile.origin or self.base_url} "
-                                              "的受測服務宣告")
+            self.coverage_reasons[cid] = self.profile.undeclared_reason(cid)
             return False
         return True
 
@@ -430,7 +426,7 @@ class _ProbeSession:
         reflected = None
         clean: list[str] = []
         tried: list[str] = []
-        for p in _cors_paths(self.protected_paths):
+        for p in _cors_paths(self.session_decl if isinstance(self.session_decl, tuple) else ()):
             outcome = auth.request(p, headers={"Origin": evil}, bearer_token=tok, timeout=15.0)
             if isinstance(outcome, OffOrigin):
                 continue
@@ -557,7 +553,7 @@ class _ProbeSession:
             self.coverage["jwt_alg_confusion"] = "untested"
 
     def check_bola(self, auth: AuthorizedTarget) -> None:
-        resources = self.profile.bola_resources() if isinstance(self.profile, TargetProfile) else None
+        resources = self.profile.bola_resources()
         if not self.declared("bola_idor", resources):
             return
         assert isinstance(resources, tuple)
@@ -565,6 +561,7 @@ class _ProbeSession:
         tok_b = self.tokens.token_b or ""
         if not (self.tokens.has_a and self.tokens.has_b):
             self.coverage["bola_idor"] = "untested"
+            self.coverage_reasons["bola_idor"] = "缺帳號 A 或帳號 B 的 token，無法做雙帳號比對"
             return
         leaked: list[str] = []
         unverified: list[str] = []
@@ -674,7 +671,7 @@ class _ProbeSession:
             )
 
     def check_session(self, auth: AuthorizedTarget) -> None:
-        protected = self.profile.protected_paths() if isinstance(self.profile, TargetProfile) else None
+        protected = self.session_decl
         if not self.declared("session_check", protected):
             return
         assert isinstance(protected, tuple)

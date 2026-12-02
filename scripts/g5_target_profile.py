@@ -61,11 +61,27 @@ class TargetProfile:
             return decl
         return tuple(decl["protected_paths"])
 
+    def undeclared_reason(self, check: str) -> str:
+        return f"未宣告：{self.origin} 的受測服務宣告沒有列 {check}（{PROFILE_REL}）"
+
 
 @dataclasses.dataclass(frozen=True)
 class NoProfile:
-    """目標沒有宣告；origin 是正規化後的目標 origin（目標 URL 無法解析時為 None）。"""
+    """目標沒有宣告；origin 是正規化後的目標 origin（目標 URL 無法解析時為 None）。
+    與 TargetProfile 有同名的查詢方法，一律回傳 None（未宣告），呼叫端不必分辨兩者。"""
     origin: str | None
+
+    def declaration(self, check: str) -> None:
+        return None
+
+    def bola_resources(self) -> None:
+        return None
+
+    def protected_paths(self) -> None:
+        return None
+
+    def undeclared_reason(self, check: str) -> str:
+        return f"未宣告：{PROFILE_REL} 沒有 {self.origin or '（無法解析的目標 URL）'} 的受測服務宣告"
 
 
 @dataclasses.dataclass(frozen=True)

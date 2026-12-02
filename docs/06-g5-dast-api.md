@@ -190,6 +190,8 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 3. 取得雙帳號 token（缺 → `incomplete`；已有 blocking 發現則 `fail`）。
 4. 依序：ZAP api-scan → ZAP baseline（各自把 `report_json.json` 搬到 `reports/zap-*.json`）→ `scripts/g5_zap.py` → `api-probes`（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit；腳本內再查一次授權，並合併 `reports/g5-zap.json`）。`api-probes` 的 mode 取自受信任政策（`VIBESEC_CONFIG` 所在的受信任樹的 `vibesec.yaml`，ADR 0002）：mode 缺席或不是 `shadow`／`enforce` → 政策讀不到，照樣寫出 `incomplete` 的 `reports/g5-gate.json`（mode 記 `enforce`、未送出任何探針）。`api-probes` 不讀環境變數 `VIBESEC_MODE`（#203 移除；以前必填，#186）。
 5. 產出 `reports/g5-gate.json` 與 `reports/g5-api-probes.sarif`。
+6. 「黑箱彙整與判定」：shadow 或目標是靶場 → 只報告；enforce 且外部目標 → G5／G6 有 blocking 發現（或政策列為 enforce 下 incomplete 也擋的閘門 incomplete）就讓 job 失敗。
+7. harness 把每筆黑箱發現嘗試回填白箱位置（docs/00 §4）。
 
 ### 受測服務宣告（target profile）
 
@@ -201,13 +203,11 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 - **沒有宣告，或宣告裡沒列某一項**：依賴宣告的檢查記 `untested`，原因寫「未宣告」，不退回內建的猜測路徑。
 - **宣告檔讀不到、無法解析或不符 schema**：所有檢查記 `untested`，G5 `incomplete`，api-probes 不送出任何請求。壞的是別的目標那一筆也一樣。
 - **不適用**：每個檢查都可以寫成 `{not_applicable: "<理由>"}`，記 `not_applicable`，原因是宣告裡的理由；沒附理由就是 schema 錯誤。
-- **外部目標必須先新增宣告**：在獨立 PR 新增該目標的一筆（同時把網域加進 `config/targets.yaml`）。沒有宣告時大多數檢查是 `untested`、G5 是 `incomplete`，blackbox 的失敗通知會回報。
+- **外部的受測服務必須先新增宣告**：在獨立 PR 新增該目標的一筆（同時把網域加進 `config/targets.yaml`）。沒有宣告時大多數檢查是 `untested`、G5 是 `incomplete`，blackbox 的失敗通知會回報。
 
 目前改讀宣告的檢查是 `bola_idor`、`session_check`，以及沿用 `session_check.protected_paths` 當探測路徑的 `cors_reflect_origin`；其餘檢查（`ssrf_metadata`、`rate_limit`、`graphql_introspection`、`swagger_exposed`、`debug_stacktrace`、`jwt_*`）的宣告在 #319 的第二個 PR。
 
 靶場 `examples/vulnapp` 的宣告是 `http://127.0.0.1:8000` 那一筆（staging-blackbox 在 job 內以這個位址啟動）。`run_evals.py` 在隨機埠啟動靶場，origin 對不上，所以載入這一筆、明確傳給探針（`G5Request.profile`）。
-6. 「黑箱彙整與判定」：shadow 或目標是靶場 → 只報告；enforce 且外部目標 → G5／G6 有 blocking 發現（或政策列為 enforce 下 incomplete 也擋的閘門 incomplete）就讓 job 失敗。
-7. harness 把每筆黑箱發現嘗試回填白箱位置（docs/00 §4）。
 
 ## 工具與設定檔
 

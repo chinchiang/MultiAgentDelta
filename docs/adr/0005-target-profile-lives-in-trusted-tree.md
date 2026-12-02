@@ -11,7 +11,7 @@
 
 G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他受測服務時，探針會出現假 `pass`：例如 `bola_idor` 只從 `/api/items`、`/orders`、`/me` 等固定路徑找資源，任一資源對帳號 B 回 401/403/404 就記 `pass`；帳號 A 拿到 200 時，也不檢查內容是不是 A 的資料。探針從外部推斷不出「哪些資源屬於誰」「哪些端點該受保護」，這些只有應用擁有者知道，必須由人宣告。
 
-問題是宣告放在哪裡。選項有兩個：受測方提供（例如目標上的 `/.well-known/` 文件，或受測 repo 裡的設定檔），或放在本 repo 的受信任樹。#293 的 `protected_paths` 讀的是受信任樹的 `vibesec.yaml`，但靶場和所有外部目標共用同一份清單。
+問題是宣告放在哪裡。選項有兩個：受測方提供（例如目標上的 `/.well-known/` 文件，或受測 repo 裡的設定檔），或放在本 repo 的受信任樹。#293 的 `protected_paths` 讀的是受信任樹的 `vibesec.yaml`，但靶場和所有外部的受測服務共用同一份清單。
 
 ## 決定
 
@@ -24,11 +24,11 @@ G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他
 
 ## 後果
 
-- 代價：外部團隊每次新增資源、或新增一個受測服務，都要對本 repo 開 PR，並經 code owner 審查。沒有宣告的外部目標，G5 大多數檢查是 `untested`，閘門是 `incomplete`。
+- 代價：外部團隊每次新增資源、或新增一個受測服務，都要對本 repo 開 PR，並經 code owner 審查。沒有宣告的外部受測服務，G5 大多數檢查是 `untested`，閘門是 `incomplete`。
 - 換來的是：受測方無法宣告「全部不適用」來繞過檢查，也無法把宣告指向自己挑選、必定會拒絕 B 的資源。改宣告與改政策一樣，要經過受信任樹的審查。
 - 靶場的宣告綁在 `http://127.0.0.1:8000`（staging-blackbox 在 job 內以這個位址啟動）。`run_evals.py` 在隨機埠啟動靶場，所以載入這一筆、明確傳給探針（`G5Request.profile`）。這是評測 harness 的例外，正式路徑仍依目標 origin 完全比對。
 - 只支援帳號 A 擁有的資源與兩個帳號；帳號 B 擁有的資源、多帳號情境要另開 issue。
-- 宣告機制分兩個 PR 落地：第一個 PR 涵蓋 `bola_idor`、`session_check`，其餘檢查（`ssrf_metadata`、`rate_limit`、`graphql_introspection`、`swagger_exposed`、`cors_reflect_origin`、`debug_stacktrace`、`jwt_*`）在第二個 PR 改讀宣告。
+- 宣告機制分兩個 PR 落地：第一個 PR 涵蓋 `bola_idor`、`session_check`，`cors_reflect_origin` 暫時沿用 `session_check` 宣告的 `protected_paths` 當探測路徑；其餘檢查（`ssrf_metadata`、`rate_limit`、`graphql_introspection`、`swagger_exposed`、`debug_stacktrace`、`jwt_*`）與 `cors_reflect_origin` 自己的 `api_paths`，在第二個 PR 改讀宣告。
 
 ---
 
@@ -43,7 +43,7 @@ G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他
 
 The G5 api-probes hard-code the lab's paths and response shapes. Against any other target they produce false `pass` results. For example, `bola_idor` only looks for resources on fixed paths such as `/api/items`, `/orders`, and `/me`, and records `pass` as soon as any resource returns 401/403/404 to account B; when account A gets 200, it does not check that the content is actually A's data. A probe cannot infer from the outside which resources belong to whom or which endpoints should be protected. Only the application owner knows that, so a human has to declare it.
 
-The question is where that declaration lives. There are two options: supplied by the target (for example a `/.well-known/` document on the target, or a config file in the repo under test), or kept in this repo's trusted tree. The `protected_paths` from #293 is read from the trusted tree's `vibesec.yaml`, but the lab and every external target share that one list.
+The question is where that declaration lives. There are two options: supplied by the target (for example a `/.well-known/` document on the target, or a config file in the repo under test), or kept in this repo's trusted tree. The `protected_paths` from #293 is read from the trusted tree's `vibesec.yaml`, but the lab and every external service under test share that one list.
 
 ## Decision
 
@@ -56,8 +56,8 @@ The question is where that declaration lives. There are two options: supplied by
 
 ## Consequences
 
-- The cost: an external team has to open a PR against this repo, reviewed by a code owner, every time it adds a resource or a new target. For an external target without a profile, most G5 checks are `untested` and the gate is `incomplete`.
+- The cost: an external team has to open a PR against this repo, reviewed by a code owner, every time it adds a resource or a new target. For an external service under test without a profile, most G5 checks are `untested` and the gate is `incomplete`.
 - What it buys: the target cannot declare "everything is not applicable" to get around the checks, nor point the profile at resources of its own choosing that always reject B. Changing a profile goes through the same trusted-tree review as changing policy.
 - The lab profile is bound to `http://127.0.0.1:8000` (staging-blackbox starts the lab at that address inside the job). `run_evals.py` starts the lab on a random port, so it loads that entry and passes it to the probes explicitly (`G5Request.profile`). This is an exception for the eval harness only; the production path still matches the target origin exactly.
 - Only resources owned by account A and two accounts are supported; resources owned by account B and multi-account scenarios need a separate issue.
-- The profile mechanism lands in two PRs: the first covers `bola_idor` and `session_check`; the other checks (`ssrf_metadata`, `rate_limit`, `graphql_introspection`, `swagger_exposed`, `cors_reflect_origin`, `debug_stacktrace`, `jwt_*`) switch to reading the profile in the second PR.
+- The profile mechanism lands in two PRs: the first covers `bola_idor` and `session_check`, and `cors_reflect_origin` meanwhile reuses the `protected_paths` declared for `session_check` as its probe paths; the other checks (`ssrf_metadata`, `rate_limit`, `graphql_introspection`, `swagger_exposed`, `debug_stacktrace`, `jwt_*`) and `cors_reflect_origin`'s own `api_paths` switch to reading the profile in the second PR.
