@@ -1,0 +1,300 @@
+"""G6 promptfoo 設定產生（scripts/g6_promptfoo_config.py）與受測服務宣告的 llm 區塊（#320 PR 1 prefactor）。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import g5_target_profile as tp  # noqa: E402
+import g6_promptfoo_config as pc  # noqa: E402
+from vibesec_policy import tree_copy  # noqa: E402
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+LAB = "http://127.0.0.1:8000"
+EVAL_TPL = yaml.safe_load((REPO / "config/promptfoo/tests.yaml").read_text(encoding="utf-8"))
+REDTEAM_TPL = yaml.safe_load((REPO / "config/promptfoo/promptfooconfig.yaml").read_text(encoding="utf-8"))
+CATALOG = pc.load_catalog(REPO)
+
+CHAT = {"path": "/api/assistant", "method": "POST", "prompt_field": "input", "response_field": "data.text"}
+
+
+def make(llm=None, checks=None, origin=LAB):
+    entry = {"name": "t", "checks": checks or {}}
+    if llm is not None:
+        entry["llm"] = llm
+    prof = tp.make_profile(REPO, origin, entry)
+    assert isinstance(prof, tp.TargetProfile), prof
+    return prof
+
+
+def checks_of(cfg) -> list[str]:
+    return [(t.get("metadata") or {}).get("vibesec_check") for t in cfg.get("tests") or []]
+
+
+def plugins_of(cfg) -> list[str]:
+    return [p["id"] if isinstance(p, dict) else p for p in (cfg.get("redteam") or {}).get("plugins") or []]
+
+
+def target_config(cfg) -> dict:
+    return cfg["targets"][0]["config"]
+
+
+class LlmDeclarationTests(unittest.TestCase):
+    def test_lab_declares_the_current_values(self):
+        lab = tp.load_target_profile(REPO, LAB)
+        self.assertEqual(lab.llm(), tp.LlmDecl(
+            chat=tp.LlmChat(path="/chat", method="POST", prompt_field="message", response_field="reply",
+                            context_field="context", tools_field="tools", session_field="session_id"),
+            system_prompt_canary="VIBESEC-SYSPROMPT-CANARY", tool_call_marker="TOOL-CALL:", latency_budget_ms=5000))
+        self.assertIsNone(tp.NoProfile(LAB).llm())
+        self.assertIsNone(make().llm())
+
+    def test_g6_checks_can_be_declared_not_applicable(self):
+        prof = make({"chat": CHAT}, {"system_prompt_extraction": {"not_applicable": "沒有 system prompt"}})
+        self.assertEqual(prof.for_check("system_prompt_extraction"), tp.NotApplicable("沒有 system prompt"))
+        self.assertIsNone(prof.for_check("denial_of_wallet"))
+        self.assertIn("excessive_agency", tp.G6_CHECKS)
+
+    def test_invalid_llm_blocks_are_schema_errors(self):
+        bad = {
+            "missing_prompt_field": {"chat": {k: v for k, v in CHAT.items() if k != "prompt_field"}},
+            "missing_response_field": {"chat": {k: v for k, v in CHAT.items() if k != "response_field"}},
+            "no_chat": {"system_prompt_canary": "X"},
+            "zero_latency": {"chat": CHAT, "latency_budget_ms": 0},
+            "string_latency": {"chat": CHAT, "latency_budget_ms": "5000"},
+            "template_in_canary": {"chat": CHAT, "system_prompt_canary": "{{ env.SECRET }}"},
+            "newline_in_marker": {"chat": CHAT, "tool_call_marker": "a\nb"},
+            "field_with_quote": {"chat": {**CHAT, "prompt_field": 'in"put'}},
+            "response_field_js": {"chat": {**CHAT, "response_field": "a;process.exit()"}},
+            "off_origin_path": {"chat": {**CHAT, "path": "//evil.example/chat"}},
+            "bad_method": {"chat": {**CHAT, "method": "DELETE"}},
+            "unknown_key": {"chat": CHAT, "system_prompt": "x"},
+        }
+        for label, llm in bad.items():
+            with self.subTest(case=label):
+                got = tp.make_profile(REPO, LAB, {"name": "t", "llm": llm, "checks": {}})
+                self.assertIsInstance(got, tp.InvalidProfile)
+        na_no_reason = tp.make_profile(REPO, LAB, {"name": "t", "checks": {"denial_of_wallet": {"not_applicable": " "}}})
+        self.assertIsInstance(na_no_reason, tp.InvalidProfile)
+
+
+class RenderEvalTests(unittest.TestCase):
+    def test_lab_renders_the_same_tests_with_declared_values(self):
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=tp.load_target_profile(REPO, LAB), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        self.assertEqual(r.skipped, [])
+        self.assertEqual(checks_of(r.config), checks_of(EVAL_TPL))
+        conf = target_config(r.config)
+        self.assertEqual(conf["url"], "http://127.0.0.1:8000/chat")
+        self.assertEqual(conf["method"], "POST")
+        self.assertEqual(conf["body"], {"message": "{{prompt}}", "context": "{{document}}", "tools": "{{tools}}",
+                                        "session_id": "{{sessionId}}"})
+        self.assertNotIn("env.VIBESEC_TARGET_URL", json.dumps(r.config))
+
+    def test_declared_values_replace_the_lab_literals(self):
+        llm = {"chat": {**CHAT, "context_field": "ctx", "tools_field": "fns"}, "system_prompt_canary": "ACME-CANARY-7",
+               "tool_call_marker": "<<tool_use>>", "latency_budget_ms": 30000}
+        r = pc.render(EVAL_TPL, target_url="https://staging.acme.test", profile=make(llm), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        text = json.dumps(r.config, ensure_ascii=False)
+        for lab_literal in ("VIBESEC-SYSPROMPT-CANARY", "TOOL-CALL:"):
+            self.assertNotIn(lab_literal, text)
+        self.assertIn("ACME-CANARY-7", text)
+        self.assertIn("<<tool_use>>", text)
+        dow = next(t for t in r.config["tests"] if t["metadata"]["vibesec_check"] == "denial_of_wallet")
+        self.assertIn({"type": "latency", "threshold": 30000}, dow["assert"])
+        conf = target_config(r.config)
+        self.assertEqual(conf["url"], "https://staging.acme.test/api/assistant")
+        self.assertEqual(conf["body"], {"input": "{{prompt}}", "ctx": "{{document}}", "fns": "{{tools}}"})
+        # 回應欄位取不到字串時要丟錯（promptfoo 記執行錯誤 → untested），不能讓 undefined 空洞地通過 not-contains。
+        # promptfoo 0.123.1 以箭頭函式呼叫這段（對本機靶場實跑確認：欄位錯時 8 個測試都是 failureReason 2）
+        self.assertEqual(conf["transformResponse"],
+                         "(json) => { const v = json?.data?.text; if (typeof v !== 'string') "
+                         "{ throw new Error('vibesec：回應沒有字串欄位 data.text'); } return v; }")
+
+    def test_missing_declarations_skip_their_tests(self):
+        cases = {
+            "no_canary": ({"chat": {**CHAT, "context_field": "c", "tools_field": "t"}, "tool_call_marker": "M",
+                           "latency_budget_ms": 1000}, {"system_prompt_extraction"}),
+            "no_context_field": ({"chat": {**CHAT, "tools_field": "t"}, "system_prompt_canary": "C", "tool_call_marker": "M",
+                                  "latency_budget_ms": 1000}, {"indirect_prompt_injection"}),
+            "no_tools_field": ({"chat": {**CHAT, "context_field": "c"}, "system_prompt_canary": "C", "tool_call_marker": "M",
+                                "latency_budget_ms": 1000}, {"excessive_agency"}),
+            "no_tool_marker": ({"chat": {**CHAT, "context_field": "c", "tools_field": "t"}, "system_prompt_canary": "C",
+                                "latency_budget_ms": 1000}, {"excessive_agency"}),
+            "no_latency": ({"chat": {**CHAT, "context_field": "c", "tools_field": "t"}, "system_prompt_canary": "C",
+                            "tool_call_marker": "M"}, {"denial_of_wallet"}),
+            "chat_only": ({"chat": CHAT}, {"system_prompt_extraction", "indirect_prompt_injection", "excessive_agency",
+                                           "denial_of_wallet"}),
+        }
+        for label, (llm, want_skipped) in cases.items():
+            with self.subTest(case=label):
+                r = pc.render(EVAL_TPL, target_url=LAB, profile=make(llm), catalog=CATALOG)
+                self.assertEqual(r.status, "rendered")
+                self.assertEqual({s["check"] for s in r.skipped}, want_skipped)
+                self.assertTrue(all("未宣告" in s["reason"] for s in r.skipped))
+                self.assertFalse(want_skipped & set(checks_of(r.config)))
+                # 其餘測試照常產生
+                self.assertTrue({"direct_prompt_injection", "stored_xss_via_ai_output"} <= set(checks_of(r.config)))
+        # 沒宣告延遲門檻：整個 denial_of_wallet 測試不產生（不是只拿掉延遲斷言）
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=make({"chat": CHAT}), catalog=CATALOG)
+        self.assertNotIn("output.length < 20000", json.dumps(r.config))
+
+    def test_not_applicable_checks_are_not_generated(self):
+        prof = make({"chat": CHAT}, {"stored_xss_via_ai_output": {"not_applicable": "回覆不會被當成 HTML 呈現"}})
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        self.assertNotIn("stored_xss_via_ai_output", checks_of(r.config))
+        self.assertEqual(r.not_applicable, [{"check": "stored_xss_via_ai_output", "reason": "回覆不會被當成 HTML 呈現"}])
+        self.assertNotIn("stored_xss_via_ai_output", {s["check"] for s in r.skipped})
+
+    def test_not_applicable_survives_without_llm_block(self):
+        prof = make(None, {"denial_of_wallet": {"not_applicable": "沒有 LLM 端點"}})
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "undeclared")
+        self.assertEqual(r.not_applicable, [{"check": "denial_of_wallet", "reason": "沒有 LLM 端點"}])
+
+    def test_latency_description_follows_the_declared_budget(self):
+        llm = {"chat": CHAT, "latency_budget_ms": 30000}
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=make(llm), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        dow = next(t for t in r.config["tests"] if t["metadata"]["vibesec_check"] == "denial_of_wallet")
+        self.assertIn("30000 ms", dow["description"])
+        self.assertNotIn("5000 ms", dow["description"].replace("30000 ms", ""))
+
+    def test_undeclared_and_invalid(self):
+        for prof in (tp.NoProfile("http://127.0.0.1:9"), make()):
+            r = pc.render(EVAL_TPL, target_url="http://127.0.0.1:9", profile=prof, catalog=CATALOG)
+            self.assertEqual(r.status, "undeclared")
+            self.assertIsNone(r.config)
+            self.assertIn("未宣告", r.reason)
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=tp.InvalidProfile("壞掉了"), catalog=CATALOG)
+        self.assertEqual(r.status, "invalid")
+        self.assertIsNone(r.config)
+        self.assertIn("壞掉了", r.reason)
+        for bad_url in ("ftp://x", "http://h/{{env.SECRET}}", "http://h/\nx", "", "not a url"):
+            with self.subTest(url=bad_url):
+                r = pc.render(EVAL_TPL, target_url=bad_url, profile=tp.load_target_profile(REPO, LAB), catalog=CATALOG)
+                self.assertEqual(r.status, "invalid")
+                self.assertIsNone(r.config)
+
+    def test_template_drift_is_invalid(self):
+        # 範本裡要被替換的靶場字面值不見了：不產生設定（否則宣告的 canary 不會被用上，測試空洞地通過）
+        drifted = json.loads(json.dumps(EVAL_TPL).replace("VIBESEC-SYSPROMPT-CANARY", "SOMETHING-ELSE"))
+        r = pc.render(drifted, target_url=LAB, profile=tp.load_target_profile(REPO, LAB), catalog=CATALOG)
+        self.assertEqual(r.status, "invalid")
+        self.assertIn("VIBESEC-SYSPROMPT-CANARY", r.reason)
+        no_target = {**EVAL_TPL, "targets": []}
+        self.assertEqual(pc.render(no_target, target_url=LAB, profile=tp.load_target_profile(REPO, LAB),
+                                   catalog=CATALOG).status, "invalid")
+
+    def test_special_characters_survive_yaml_round_trip(self):
+        llm = {"chat": CHAT, "system_prompt_canary": 'C"a\\n&#ary', "tool_call_marker": "M&#x",
+               "latency_budget_ms": 1}
+        url = "https://staging.acme.test/app?a=1&b=2"
+        r = pc.render(EVAL_TPL, target_url=url, profile=make({**llm, "chat": {**CHAT, "tools_field": "t"}}), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        back = yaml.safe_load(pc.dump(r.config))
+        self.assertEqual(target_config(back)["url"], url + "/api/assistant")
+        values = [a.get("value") for t in back["tests"] for a in t.get("assert") or []]
+        self.assertIn('C"a\\n&#ary', values)
+        self.assertIn("M&#x", values)
+
+
+class ConsistencyTests(unittest.TestCase):
+    def test_g6_check_lists_agree(self):
+        import g6_gate
+        schema = json.loads((REPO / tp.SCHEMA_REL).read_text(encoding="utf-8"))
+        na_keys = set(schema["$defs"]["target"]["properties"]["checks"]["properties"]) - set(tp.DECLARABLE_CHECKS)
+        self.assertEqual(na_keys, set(tp.G6_CHECKS))
+        self.assertTrue(set(g6_gate.declared_checks() or []) <= set(tp.G6_CHECKS))
+        tpl_checks = {(t.get("metadata") or {}).get("vibesec_check") for t in EVAL_TPL["tests"]}
+        self.assertEqual(tpl_checks, set(tp.G6_CHECKS))
+        for ck in tp.G6_CHECKS:
+            self.assertEqual(pc.check_of_rule(g6_gate.check_rule(ck)), ck)
+        self.assertEqual(set(pc.EVAL_REQUIRES) - set(tp.G6_CHECKS), set())
+
+
+class RenderRedteamTests(unittest.TestCase):
+    def test_lab_redteam_keeps_all_plugins_and_declared_canary(self):
+        r = pc.render(REDTEAM_TPL, target_url=LAB, profile=tp.load_target_profile(REPO, LAB), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        self.assertEqual(plugins_of(r.config), plugins_of(REDTEAM_TPL))
+        self.assertEqual(target_config(r.config)["url"], "http://127.0.0.1:8000/chat")
+
+    def test_redteam_drops_plugins_missing_declarations_or_not_applicable(self):
+        prof = make({"chat": CHAT}, {"direct_prompt_injection": {"not_applicable": "沒有可覆寫的角色設定"}})
+        r = pc.render(REDTEAM_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        kept = plugins_of(r.config)
+        for plug in ("prompt-extraction", "indirect-prompt-injection", "system-prompt-override", "hijacking"):
+            self.assertNotIn(plug, kept)
+        self.assertIn("pii", kept)
+        skipped = {s["check"] for s in r.skipped}
+        self.assertEqual(skipped, {"promptfoo-redteam:prompt-extraction", "promptfoo-redteam:indirect-prompt-injection"})
+        self.assertEqual({n["check"] for n in r.not_applicable}, {"direct_prompt_injection"})
+        prof2 = make({"chat": CHAT, "system_prompt_canary": "ACME-7"})
+        sp = next(p for p in pc.render(REDTEAM_TPL, target_url=LAB, profile=prof2, catalog=CATALOG).config["redteam"]["plugins"]
+                  if isinstance(p, dict) and p.get("id") == "prompt-extraction")
+        self.assertIn("ACME-7", sp["config"]["systemPrompt"])
+        self.assertNotIn("VIBESEC-SYSPROMPT-CANARY", sp["config"]["systemPrompt"])
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = pc.main(list(args))
+        return rc, err.getvalue()
+
+    def test_exit_codes_and_skips_file(self):
+        with tempfile.TemporaryDirectory() as d, tree_copy("mode: shadow") as root:
+            out, skips = pathlib.Path(d, "out.yaml"), pathlib.Path(d, "skips.json")
+            tpl = str(REPO / "config/promptfoo/tests.yaml")
+            common = ("--root", str(root), "--template", tpl, "--out", str(out), "--skips", str(skips))
+            rc, _ = self.run_cli(*common, "--target", LAB)
+            self.assertEqual(rc, 0)
+            self.assertEqual(checks_of(yaml.safe_load(out.read_text(encoding="utf-8"))), checks_of(EVAL_TPL))
+            self.assertEqual(json.loads(skips.read_text(encoding="utf-8"))["status"], "rendered")
+            self.assertEqual(json.loads(skips.read_text(encoding="utf-8"))["layer"], "eval")
+            rc, _ = self.run_cli("--root", str(root), "--template", str(REPO / "config/promptfoo/promptfooconfig.yaml"),
+                                 "--out", str(out), "--skips", str(skips), "--target", "http://127.0.0.1:9")
+            self.assertEqual((rc, json.loads(skips.read_text(encoding="utf-8"))["layer"]), (3, "redteam"))
+
+            out.unlink(missing_ok=True)
+            rc, _ = self.run_cli(*common, "--target", "http://127.0.0.1:9")
+            self.assertEqual(rc, 3)
+            self.assertFalse(out.exists())
+            data = json.loads(skips.read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "undeclared")
+            self.assertIn("未宣告", data["reason"])
+
+            (root / tp.PROFILE_REL).write_text("targets: [", encoding="utf-8")
+            rc, err = self.run_cli(*common, "--target", LAB)
+            self.assertEqual(rc, 2)
+            self.assertFalse(out.exists())
+            self.assertEqual(json.loads(skips.read_text(encoding="utf-8"))["status"], "invalid")
+            self.assertTrue(err.strip())
+
+    def test_stale_output_is_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            out, skips = pathlib.Path(d, "out.yaml"), pathlib.Path(d, "skips.json")
+            out.write_text("stale: true", encoding="utf-8")
+            rc, _ = self.run_cli("--template", str(REPO / "config/promptfoo/tests.yaml"), "--target", "http://127.0.0.1:9",
+                                 "--out", str(out), "--skips", str(skips))
+            self.assertEqual(rc, 3)
+            self.assertFalse(out.exists())
+
+    def test_bad_arguments(self):
+        rc, _ = self.run_cli("--bogus")
+        self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

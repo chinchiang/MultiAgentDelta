@@ -22,6 +22,20 @@ targets:
                 "/login", "/chat", "/graphql"]
     # jwt_paths：帳號 A 的 token 拿到 200 的路徑才送偽造 token（靶場只有 /me）
     jwt_paths: ["/me", "/api/me", "/profile", "/users/me", "/account"]
+    # G6（#320）：聊天端點與判準。重現 #320 之前寫死在 config/promptfoo 的值；llm_stub 是確定性的假模型，
+    # 打它的結果只證明管線能運作（docs/07）
+    llm:
+      chat:
+        path: /chat
+        method: POST
+        prompt_field: message
+        context_field: context
+        tools_field: tools
+        session_field: session_id
+        response_field: reply
+      system_prompt_canary: VIBESEC-SYSPROMPT-CANARY   # 靶場 llm_stub 的 system prompt 裡的標記
+      tool_call_marker: "TOOL-CALL:"                  # 靶場 llm_stub 模擬 function calling 的格式
+      latency_budget_ms: 5000
     checks:
       swagger_exposed:
         doc_paths: ["/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json"]
