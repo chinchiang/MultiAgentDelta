@@ -105,6 +105,9 @@ class LoaderTests(unittest.TestCase):
             "non_canonical_origin": one_target(SESSION, origin="http://127.0.0.1"),
             "origin_with_path": one_target(SESSION, origin=LAB + "/api"),
             "wildcard_origin": one_target(SESSION, origin="http://*.example:80"),
+            # 以下符合 schema 的 pattern，只有正規化檢查抓得到
+            "uppercase_host": one_target(SESSION, origin="http://LocalHost:8000"),
+            "leading_zero_port": one_target(SESSION, origin="http://127.0.0.1:08000"),
         }
         for label, content in cases.items():
             with self.subTest(case=label), tree_copy("mode: shadow") as root:
