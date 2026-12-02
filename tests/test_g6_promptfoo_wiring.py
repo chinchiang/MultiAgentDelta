@@ -61,6 +61,14 @@ class G6PromptfooWiringTests(unittest.TestCase):
                 ci.G6_GARAK_STEP, "python3 -I _trusted/scripts/garak_config.py", "python3 _trusted/scripts/garak_config.py"),
             "garak renderer from the branch": (
                 ci.G6_GARAK_STEP, "python3 -I _trusted/scripts/garak_config.py", "python3 -I scripts/garak_config.py"),
+            "garak renderer without --root": (ci.G6_GARAK_STEP, "--root _trusted ", ""),
+            "garak runs another config": (
+                ci.G6_GARAK_STEP, 'garak --config "$RUNNER_TEMP/garak.yaml"', "garak --config _trusted/config/garak/vibesec.probes.yaml"),
+            "gate echoes garak skips instead of passing them": (
+                GATE, "&& args+=(--profile-skips reports/g6-profile-skips-garak.json)",
+                '&& echo "--profile-skips reports/g6-profile-skips-garak.json"'),
+            "gate passes another garak skips file": (
+                GATE, "args+=(--profile-skips reports/g6-profile-skips-garak.json)", "args+=(--profile-skips reports/g6-profile-skips-garak.json.bak)"),
             "gate without garak skips": (
                 GATE, "[ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)", ""),
             "gate compares against the trusted redteam template": (

@@ -238,6 +238,10 @@ G6_GATE_STEP = "G6 彙整"
 G6_RENDER_CALL = "python3 -I _trusted/scripts/g6_promptfoo_config.py"
 G6_GARAK_STEP = "G6 garak"
 G6_GARAK_CALL = "python3 -I _trusted/scripts/garak_config.py"
+G6_GARAK_SKIPS = "reports/g6-profile-skips-garak.json"
+# 彙整步驟帶入 garak 略過清單的那一行，整行完全比對（寫進 echo、換成別的檔名都不算）
+G6_GARAK_GATE_ARG = re.compile(rf"^\s*\[ -f {re.escape(G6_GARAK_SKIPS)} \] && "
+                               rf"args\+=\(--profile-skips {re.escape(G6_GARAK_SKIPS)}\)\s*$", re.M)
 G6_EVAL_TEMPLATE = "_trusted/config/promptfoo/tests.yaml"
 
 
@@ -279,8 +283,9 @@ def g6_promptfoo_wiring(staging: dict) -> list[str]:
     - 決定性測試與 redteam 步驟都以 `python3 -I _trusted/scripts/g6_promptfoo_config.py` 產生設定，以 case "$prc" 判斷退出碼
       （只有 `0)` 可以往下執行 promptfoo，其餘分支都先 exit），promptfoo 的 -c 必須是產生程式的 --out，步驟不含 inline 程式碼；
     - 決定性測試的範本是受信任樹的 tests.yaml；redteam 的範本是 g6_redteam_provider.py 挑好 provider 的臨時設定；
-    - garak 步驟以 `python3 -I _trusted/scripts/garak_config.py` 依宣告產生設定，寫出略過清單（#320 PR 2）；
-    - 彙整步驟帶 --profile-skips（決定性測試、garak），--redteam-config 是產生的 redteam 設定（不是受信任樹的範本）。註解不算。"""
+    - garak 步驟以 `python3 -I _trusted/scripts/garak_config.py --root _trusted` 依宣告產生設定、寫出略過清單，
+      garak 的 --config 必須是產生程式的 --out（#320 PR 2）；
+    - 彙整步驟帶 --profile-skips（決定性測試；garak 那份以 `[ -f … ] && args+=(…)` 整行帶入），--redteam-config 是產生的 redteam 設定（不是受信任樹的範本）。註解不算。"""
     out: list[str] = []
     steps: dict[str, str] = {}
     for prefix in (G6_EVAL_STEP, G6_REDTEAM_STEP, G6_GARAK_STEP, G6_GATE_STEP):
@@ -315,13 +320,24 @@ def g6_promptfoo_wiring(staging: dict) -> list[str]:
         if not template or template != want:
             out.append(f"「{prefix}」步驟的產生程式範本（{template}）應為 {want}")
     garak = steps.get(G6_GARAK_STEP)
-    if garak is not None and _flag_value_on_line(garak, G6_GARAK_CALL, "--skips") != "reports/g6-profile-skips-garak.json":
-        out.append(f"「{G6_GARAK_STEP}」步驟沒有以 `{G6_GARAK_CALL}` 產生設定並寫出略過清單"
-                   "（--skips reports/g6-profile-skips-garak.json）")
+    if garak is not None:
+        if G6_GARAK_CALL not in garak:
+            out.append(f"「{G6_GARAK_STEP}」步驟沒有以 `{G6_GARAK_CALL}` 依受測服務宣告產生 garak 設定")
+        else:
+            if _flag_value_on_line(garak, G6_GARAK_CALL, "--root") != "_trusted":
+                out.append(f"「{G6_GARAK_STEP}」步驟的產生程式沒有以 --root _trusted 讀受信任樹的宣告")
+            if _flag_value_on_line(garak, G6_GARAK_CALL, "--skips") != G6_GARAK_SKIPS:
+                out.append(f"「{G6_GARAK_STEP}」步驟的產生程式沒有寫出略過清單（--skips {G6_GARAK_SKIPS}）")
+            garak_out = _flag_value_on_line(garak, G6_GARAK_CALL, "--out")
+            m = re.search(r'^\s*garak\s+--config\s+("[^"]*"|[^\s;)]+)', garak, re.M)
+            garak_cfg = m.group(1).strip('"') if m else None
+            if not garak_out or garak_cfg != garak_out:
+                out.append(f"「{G6_GARAK_STEP}」步驟的 garak --config（{garak_cfg}）不是產生程式的 --out（{garak_out}）")
     gate = steps.get(G6_GATE_STEP)
     if gate is not None:
-        if "--profile-skips reports/g6-profile-skips-garak.json" not in gate:
-            out.append(f"「{G6_GATE_STEP}」步驟沒有帶入 garak 的略過清單（--profile-skips reports/g6-profile-skips-garak.json）")
+        if not G6_GARAK_GATE_ARG.search(gate):
+            out.append(f"「{G6_GATE_STEP}」步驟沒有帶入 garak 的略過清單"
+                       f"（[ -f {G6_GARAK_SKIPS} ] && args+=(--profile-skips {G6_GARAK_SKIPS})）")
         if "--profile-skips reports/g6-profile-skips-eval.json" not in gate:
             out.append(f"「{G6_GATE_STEP}」步驟沒有以 --profile-skips 帶入決定性測試的略過清單")
         red_cfg = _flag_value_on_line(gate, "--redteam-config", "--redteam-config")
@@ -967,9 +983,10 @@ def selftest() -> list[str]:
     red_ok = ('DECISION=$(python3 -I _trusted/scripts/g6_redteam_provider.py --target-kind lab --out p.yaml); rc=$?\n' +
               render.format(tpl="p.yaml", out="r.yaml", kind="redteam") + 'npx --yes "promptfoo@${V}" redteam run -c r.yaml\n')
     gate_ok = ("args=(--eval e.json --profile-skips reports/g6-profile-skips-eval.json --redteam-config r.yaml)\n"
-               "args+=(--profile-skips reports/g6-profile-skips-garak.json)\n")
-    garak_ok = ("python3 -I _trusted/scripts/garak_config.py --root _trusted --template t --target \"$U\" --out g.yaml "
-                "--skips reports/g6-profile-skips-garak.json\n")
+               "[ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)\n")
+    garak_ok = ("if python3 -I _trusted/scripts/garak_config.py --root _trusted --template t --target \"$U\" --out g.yaml \\\n"
+                "     --skips reports/g6-profile-skips-garak.json; then config_ok=1; fi\n"
+                "  garak --config g.yaml --report_prefix g6-garak\n")
 
     def pf_wf(eval_run=eval_ok, red_run=red_ok, gate_run=gate_ok, garak_run=garak_ok):
         return {"jobs": {"blackbox": {"steps": [{"name": "G6 promptfoo eval（決定性測試）", "run": eval_run},
@@ -987,9 +1004,16 @@ def selftest() -> list[str]:
         ("redteam 讀 provider 的原始輸出", pf_wf(red_run=red_ok.replace("redteam run -c r.yaml", "redteam run -c p.yaml")), "-c"),
         ("彙整步驟沒有略過清單", pf_wf(gate_run="args=(--eval e.json --redteam-config r.yaml)\n"), "--profile-skips"),
         ("garak 沒有寫出略過清單", pf_wf(garak_run=garak_ok.replace(" --skips reports/g6-profile-skips-garak.json", "")), "--skips"),
-        ("garak 產生程式沒有 -I", pf_wf(garak_run=garak_ok.replace("python3 -I ", "python3 ")), "--skips"),
+        ("garak 產生程式沒有 -I", pf_wf(garak_run=garak_ok.replace("python3 -I ", "python3 ")), "依受測服務宣告產生 garak 設定"),
+        ("garak 產生程式沒有 --root _trusted", pf_wf(garak_run=garak_ok.replace("--root _trusted ", "")), "--root"),
+        ("garak 讀的不是產生的設定", pf_wf(garak_run=garak_ok.replace("garak --config g.yaml", "garak --config t")), "--config"),
         ("彙整步驟沒有 garak 的略過清單",
-         pf_wf(gate_run=gate_ok.replace("args+=(--profile-skips reports/g6-profile-skips-garak.json)\n", "")), "garak"),
+         pf_wf(gate_run=gate_ok.replace("[ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)\n", "")),
+         "garak 的略過清單"),
+        ("彙整步驟只把 garak 的略過清單寫在 echo",
+         pf_wf(gate_run=gate_ok.replace("&& args+=(--profile-skips reports/g6-profile-skips-garak.json)",
+                                        "&& echo args+=(--profile-skips reports/g6-profile-skips-garak.json)")),
+         "garak 的略過清單"),
         ("彙整步驟比對受信任樹的 redteam 範本",
          pf_wf(gate_run=gate_ok.replace("--redteam-config r.yaml", "--redteam-config _trusted/config/promptfoo/promptfooconfig.yaml")),
          "--redteam-config"),
