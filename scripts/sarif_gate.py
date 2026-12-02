@@ -19,7 +19,8 @@
 tier：blocking-policy.yaml 的 blocking 清單 + tier_overrides[risk_tier]；exceptions（未過期）把 blocking 降為 advisory，發現保留。
 狀態（incomplete ≠ pass，AGENTS.md #2）：
   有 blocking → fail；否則任一工具輸出缺席、無法解析或自報執行失敗（invocations executionSuccessful=false、
-  toolExecutionNotifications 有 level error）→ incomplete；否則 → pass。
+  toolExecutionNotifications 有 warning 以上的通知，見 sarif_notifications.py，#456）→ incomplete；否則 → pass。
+印出：閘門狀態一行，之後是各工具的執行通知清單（sarif_notifications 的格式；compare_ci 讀取）。
 退出碼：0（寫出 gate JSON；狀態由 summary 依 mode 決定是否阻擋）；2 = 缺 PyYAML（無法判定）。
 """
 from __future__ import annotations
@@ -44,6 +45,7 @@ except ImportError:
 sys.path.insert(0, str(ROOT / "scripts"))
 from vibesec_policy import Policy, ProjectPolicy, load_policy  # noqa: E402  tier 的唯一來源
 from gate_result import SCOPES, GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#180）
+import sarif_notifications  # noqa: E402  哪些執行通知算未完成（#456；nightly 也直接呼叫它的 CLI）
 
 # 政策讀不到時閘門自己的 tool 列名稱：正常路徑只列外部工具（gitleaks、semgrep…），這一列代表產出結果的本程式
 SELF_TOOL = "vibesec-sarif-gate"
@@ -72,17 +74,9 @@ def load_context(policy: Policy) -> dict:
             "semgrep_aliases": load_semgrep_aliases()}   # 政策例外不在這裡：呼叫端以 Policy.for_project(受驗樹) 傳入
 
 
-_TIMEOUT_RE = re.compile(r"\btime(?:d)?\s?out\b", re.I)
-
-
-def _note_text(n: dict) -> str:
-    m = n.get("message")
-    return (m.get("text") or "") if isinstance(m, dict) else ""
-
-
 def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
     """回傳 (results, 錯誤)。檔案缺席或無法解析 → (None, 原因)。
-    工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 level error）
+    工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 warning 以上的通知）
     → (results, 原因)：結果可能不完整，發現照算，但該工具不算跑完（incomplete ≠ pass）。
     每筆 result 附 `_vibesec_rule_id`：取自 SARIF rule／result 的 properties.vibesec_rule_id（或 properties.metadata.vibesec_rule_id）。"""
     if not path.is_file():
@@ -104,13 +98,6 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
                 continue
             if inv.get("executionSuccessful") is False:
                 failed.append("executionSuccessful=false")
-            # error 等級一律算未完成；semgrep 1.179 的規則逾時只發 warning（實測 "Timeout when running <rule> on <file>"），
-            # 該檔該規則沒有被分析，同樣不能當成 pass
-            errs = [n for n in inv.get("toolExecutionNotifications") or [] if isinstance(n, dict)
-                    and (n.get("level") == "error" or _TIMEOUT_RE.search(_note_text(n)))]
-            if errs:
-                msg = ((errs[0].get("message") or {}).get("text") or "") if isinstance(errs[0].get("message"), dict) else ""
-                failed.append(f"{len(errs)} 個 error 等級或逾時的 toolExecutionNotifications" + (f"（{msg[:120]}）" if msg else ""))
         rules = ((run.get("tool") or {}).get("driver") or {}).get("rules") if isinstance(run.get("tool"), dict) else None
         rules = [x for x in rules or [] if isinstance(x, dict)] if isinstance(rules, list) else []
         by_id = {x.get("id"): x for x in rules if x.get("id")}
@@ -133,6 +120,11 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
                     md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
                     vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
             out.append(dict(r, _vibesec_rule_id=vid if isinstance(vid, str) else None))
+    # warning 以上的執行通知一律算未完成（#456，fail-closed）：工具剖析失敗、規則逾時、不認得的通知，都代表有規則
+    # 在某個檔案上沒有實際跑完。以前只認 error 等級與「文字含 timeout」，被引用的 shell 內容會誤判成逾時
+    notes = sarif_notifications.incomplete_notifications(data)
+    if notes:
+        failed.append(sarif_notifications.summarize(notes))
     if failed:
         return out, f"{path.name} 回報工具執行未成功：" + "；".join(dict.fromkeys(failed))
     return out, None
@@ -396,10 +388,30 @@ def selftest() -> list[str]:
             {"level": "error", "message": {"text": "Timeout when running rule"}}]}), "checkov": sarif(), "trivy": sarif()})
         if g["status"] != "incomplete":
             fails.append(f"toolExecutionNotifications level error → incomplete（得到 {g['status']}）")
+        # #456：warning 以上的通知一律算未完成（fail-closed）；note 以下不算
         g = run("G3", {"semgrep": bad_run({"executionSuccessful": True, "toolExecutionNotifications": [
             {"level": "warning", "message": {"text": "x"}}]}), "checkov": sarif(), "trivy": sarif()})
+        if g["status"] != "incomplete" or "其他通知" not in (g["status_reason"] or ""):
+            fails.append(f"不認得的 warning 等級通知 → incomplete，原因寫其他通知（得到 {g['status']}：{g['status_reason']}）")
+        g = run("G3", {"semgrep": bad_run({"executionSuccessful": True, "toolExecutionNotifications": [
+            {"level": "note", "message": {"text": "x"}}]}), "checkov": sarif(), "trivy": sarif()})
         if g["status"] != "pass":
-            fails.append(f"只有 warning 等級的通知 → 仍可 pass（得到 {g['status']}）")
+            fails.append(f"只有 note 等級的通知 → 仍可 pass（得到 {g['status']}）")
+        ime = lambda f, body="": {"level": "warning", "descriptor": {"id": "Internal matching error"}, "message": {
+            "text": f"Internal matching error when running r.gha-curl-pipe-shell on {f}:\n An error occurred{body}"}}
+        g = run("G3", {"semgrep": bad_run({"executionSuccessful": True, "toolExecutionNotifications": [
+            ime(".github/workflows/a.yml", "\nset +e\ntimeout 1800 npx promptfoo"), ime(".github/workflows/a.yml"),
+            ime(".github/workflows/b.yml"),
+            {"level": "warning", "descriptor": {"id": "Syntax error"}, "message": {
+                "text": "Syntax error at line .github/workflows/c.yml:457:\n When parsing a snippet as Bash in rule 'r.x'"}}]}),
+            "checkov": sarif(), "trivy": sarif()})
+        why = g["status_reason"] or ""
+        if g["status"] != "incomplete" or "逾時" in why or "Internal matching error 3" not in why \
+                or ".github/workflows/a.yml、.github/workflows/b.yml" not in why or "Syntax error 1" not in why \
+                or ".github/workflows/c.yml" not in why:
+            fails.append(f"引用 timeout 的 Internal matching error 不算逾時，原因依種類與檔案彙整（得到 {g['status']}：{why}）")
+        if next(c for c in g["coverage"] if c["control_id"] == "ASVS5-V1.2")["state"] != "untested":
+            fails.append("工具通知 → 負責的控制 untested（工具層級，#456）")
         g = run("G3", {"semgrep": bad_run({"executionSuccessful": True, "toolExecutionNotifications": [
             {"level": "warning", "message": {"text": "Timeout when running vibesec.g3.command-injection on big.py"}}]}),
             "checkov": sarif(), "trivy": sarif()})
@@ -622,6 +634,9 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     pathlib.Path(a.out).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{a.gate} {g['status']}：blocking={g['findings_count']['blocking']} advisory={g['findings_count']['advisory']}"
           + (f"；{g['status_reason']}" if g["status_reason"] else ""))
+    # 各工具算未完成的執行通知（#456）：compare_ci 從這裡讀，和 nightly 以同一個 CLI 印出的清單比對
+    for name, path in tools.items():
+        print("\n".join(sarif_notifications.list_lines(name, path)[0]))
     return 0
 
 
