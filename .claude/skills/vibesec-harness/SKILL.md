@@ -149,14 +149,15 @@ fi
 # garak：repo 內設定的 uri 是佔位（localhost:8000），先換成授權目標；產生不了就不跑 garak（記為 untested）
 # 本機的 ~/.local/share/garak/ 可能留著以前的報告：先清掉 reports/raw/G6/ 的舊檔，只收這次執行之後寫出的報告
 mkdir -p reports/raw/G6 && rm -f reports/raw/G6/g6-garak*.jsonl reports/raw/G6/garak.log && touch reports/raw/G6/.garak-start
-if python3 scripts/garak_config.py --template config/garak/vibesec.probes.yaml --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/garak.yaml; then
+if python3 scripts/garak_config.py --template config/garak/vibesec.probes.yaml --target "$VIBESEC_TARGET_URL" \
+     --out reports/raw/G6/garak.yaml --skips reports/raw/G6/profile-skips-garak.json; then   # 依宣告的 llm.chat 產生
   garak --config reports/raw/G6/garak.yaml --report_prefix g6-garak > reports/raw/G6/garak.log 2>&1   # 非零 → 依報告內容判定
   find "$HOME/.local/share/garak" -name 'g6-garak*.jsonl' -newer reports/raw/G6/.garak-start -exec cp {} reports/raw/G6/ \;
 fi
 python3 scripts/g6_cost_probe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-cost.json   # 成本面（LLM10）
 python3 scripts/g6_observe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-observations.json   # 工具事件與用量遙測（LLM06）
 python3 scripts/g6_gate.py --eval reports/raw/G6/promptfoo.json --redteam-skipped "<原因>" \
-  --profile-skips reports/raw/G6/profile-skips-eval.json \
+  --profile-skips reports/raw/G6/profile-skips-eval.json --profile-skips reports/raw/G6/profile-skips-garak.json \
   --garak-glob 'reports/raw/G6/g6-garak*.report.jsonl' --garak-log reports/raw/G6/garak.log --garak-config config/garak/vibesec.probes.yaml \
   --cost reports/raw/G6/g6-cost.json --observations reports/raw/G6/g6-observations.json --gate reports/raw/G6/g6-gate.json   # mode 取自受信任設定（ADR 0002）
 # 目標被拒（TARGET_DENIED）時不跑上面任何工具，改用：

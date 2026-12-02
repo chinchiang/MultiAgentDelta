@@ -85,6 +85,36 @@ class LlmDeclarationTests(unittest.TestCase):
         self.assertIsInstance(na_no_reason, tp.InvalidProfile)
 
 
+class LlmChatBodyTests(unittest.TestCase):
+    def test_body_uses_declared_field_names_and_skips_undeclared(self):
+        full = tp.LlmChat(path="/c", method="POST", prompt_field="input", response_field="r",
+                          context_field="ctx", tools_field="fns", session_field="sid")
+        self.assertEqual(full.body("hi", context="doc", tools=["t"], session="s1"),
+                         {"input": "hi", "ctx": "doc", "fns": ["t"], "sid": "s1"})
+        self.assertEqual(full.body("hi"), {"input": "hi"})   # 沒給的值不放
+        minimal = tp.LlmChat(path="/c", method="POST", prompt_field="q", response_field="r")
+        self.assertEqual(minimal.body("hi", context="doc", tools=["t"], session="s1"), {"q": "hi"})   # 沒宣告的欄位不放
+        self.assertEqual(full.body("hi", context=""), {"input": "hi", "ctx": ""})   # 空字串照樣送
+
+    def test_resolve_chat(self):
+        lab = tp.resolve_chat(REPO, LAB)
+        self.assertIsInstance(lab, tp.LlmChat)
+        self.assertEqual(getattr(lab, "path", None), "/chat")
+        explicit = tp.LlmChat(path="/x", method="POST", prompt_field="q", response_field="a")
+        self.assertIs(tp.resolve_chat(REPO, "http://127.0.0.1:9", explicit), explicit)   # 明確傳入的優先
+        for url in ("http://127.0.0.1:9", "http://localhost:8000"):
+            got = tp.resolve_chat(REPO, url)
+            self.assertIsInstance(got, tp.ChatUnavailable)
+            self.assertIn("未宣告", getattr(got, "reason", ""))
+            self.assertFalse(getattr(got, "invalid", True))
+        with tree_copy("mode: shadow") as root:
+            (root / tp.PROFILE_REL).write_text("targets: [", encoding="utf-8")
+            got = tp.resolve_chat(root, LAB)
+            self.assertIsInstance(got, tp.ChatUnavailable)
+            self.assertIn("受測服務宣告無效", getattr(got, "reason", ""))
+            self.assertTrue(getattr(got, "invalid", False))
+
+
 class RenderEvalTests(unittest.TestCase):
     def test_lab_renders_the_same_tests_with_declared_values(self):
         r = pc.render(EVAL_TPL, target_url=LAB, profile=tp.load_target_profile(REPO, LAB), catalog=CATALOG)

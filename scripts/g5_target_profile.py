@@ -85,6 +85,21 @@ class LlmChat:
     tools_field: str | None = None
     session_field: str | None = None
 
+    def body(self, prompt: str, *, context: str | None = None, tools: object = None, session: str | None = None) -> dict:
+        """依宣告的欄位名稱產生 JSON body：沒宣告的欄位、或值是 None 的欄位不放（#320）。"""
+        out: dict = {self.prompt_field: prompt}
+        for field, value in ((self.context_field, context), (self.tools_field, tools), (self.session_field, session)):
+            if field and value is not None:
+                out[field] = value
+        return out
+
+
+@dataclasses.dataclass(frozen=True)
+class ChatUnavailable:
+    """沒有可用的聊天端點宣告：不能送請求的原因。invalid ＝ 宣告檔無效（讀不到、無法解析、不符 schema）。"""
+    reason: str
+    invalid: bool = False
+
 
 @dataclasses.dataclass(frozen=True)
 class LlmDecl:
@@ -268,3 +283,16 @@ def make_profile(root: pathlib.Path, origin: str, entry: object) -> ProfileLooku
         return InvalidProfile("；".join(problems))
     assert isinstance(entry, dict)
     return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)))
+
+
+def resolve_chat(root: pathlib.Path, target_url: str | None, chat: LlmChat | None = None) -> LlmChat | ChatUnavailable:
+    """目標的聊天端點宣告（G6 的成本探針、結構化觀測、garak 共用，#320）。
+    chat：明確傳入的宣告（評測：靶場在隨機埠），直接採用；否則依目標 origin 從 root 的宣告檔查。
+    查不到 → ChatUnavailable（reason；invalid ＝ 宣告檔無效，否則是沒有宣告或沒有 llm 區塊）。"""
+    if chat is not None:
+        return chat
+    profile = load_target_profile(root, target_url)
+    if isinstance(profile, InvalidProfile):
+        return ChatUnavailable(reason=f"受測服務宣告無效（{profile.reason}）", invalid=True)
+    llm = profile.llm()
+    return llm.chat if llm is not None else ChatUnavailable(reason=profile.undeclared_reason("llm"))
