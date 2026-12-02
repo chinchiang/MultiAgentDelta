@@ -45,9 +45,25 @@ class LoaderTests(unittest.TestCase):
         lab = tp.load_target_profile(REPO_ROOT, LAB)
         self.assertIsInstance(lab, tp.TargetProfile)
         self.assertEqual(lab.origin, LAB)
-        self.assertEqual(lab.protected_paths(), ("/me", "/users", "/admin/users"))
-        self.assertEqual(lab.bola_resources(),
+        self.assertEqual(lab.for_check("session_check"), ("/me", "/users", "/admin/users"))
+        self.assertEqual(lab.for_check("bola_idor"),
                          (tp.BolaResource(path="/users/1/notes", owner="account_a", owner_marker="SECRET-ALICE-NOTE"),))
+        # 靶場的宣告要重現 PR 前探針實際打的路徑（#319）
+        self.assertEqual(lab.for_check("swagger_exposed"), ("/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json"))
+        self.assertEqual(lab.for_check("graphql_introspection"), "/graphql")
+        self.assertEqual(lab.for_check("ssrf_metadata"), (tp.SsrfCandidate(path="/fetch", method="GET", param="url"),))
+        self.assertEqual(lab.for_check("rate_limit"),
+                         tp.LoginEndpoint(path="/login", method="POST", format="json",
+                                          username_field="username", password_field="password"))
+        self.assertEqual(lab.for_check("jwt_alg_none"), ("/me", "/api/me", "/profile", "/users/me", "/account"))
+        self.assertEqual(lab.for_check("jwt_alg_confusion"), lab.for_check("jwt_alg_none"))
+        api = lab.for_check("cors_reflect_origin")
+        self.assertEqual(api, lab.for_check("debug_stacktrace"))
+        for p in ("/me", "/users", "/admin/users", "/api/me", "/profile", "/users/me", "/account", "/openapi.json", "/",
+                  "/login", "/chat", "/graphql"):
+            self.assertIn(p, api)
+        for cid in tp.DECLARABLE_CHECKS:
+            self.assertIsNotNone(lab.for_check(cid), cid)
 
     def test_origin_must_match_exactly(self):
         with tree_copy("mode: shadow") as root:
@@ -69,14 +85,53 @@ class LoaderTests(unittest.TestCase):
             }))
             prof = tp.load_target_profile(root, LAB)
             self.assertIsInstance(prof, tp.TargetProfile)
-            self.assertEqual(prof.protected_paths(), tp.NotApplicable("沒有需要登入的端點"))
-            self.assertEqual(prof.declaration("session_check"), tp.NotApplicable("沒有需要登入的端點"))
-            self.assertEqual(prof.bola_resources(), (tp.BolaResource("/a/1", "account_a", None),))
+            self.assertEqual(prof.for_check("session_check"), tp.NotApplicable("沒有需要登入的端點"))
+            self.assertEqual(prof.for_check("bola_idor"), (tp.BolaResource("/a/1", "account_a", None),))
             write_profiles(root, one_target({}))
             empty = tp.load_target_profile(root, LAB)
-            self.assertIsNone(empty.protected_paths())
-            self.assertIsNone(empty.bola_resources())
-            self.assertIsNone(empty.declaration("bola_idor"))
+            for cid in tp.DECLARABLE_CHECKS:
+                self.assertIsNone(empty.for_check(cid), cid)
+                self.assertIn("未宣告", empty.undeclared_reason(cid))
+            self.assertIsNone(tp.NoProfile("http://x:1").for_check("bola_idor"))
+
+    def test_shared_path_lists_and_per_check_declarations(self):
+        with tree_copy("mode: shadow") as root:
+            doc = {"targets": {LAB: {
+                "name": "t",
+                "api_paths": ["/a", "/b"],
+                "jwt_paths": ["/me"],
+                "checks": {
+                    "debug_stacktrace": {"not_applicable": "錯誤頁由閘道統一處理"},
+                    "jwt_alg_confusion": {"not_applicable": "只用 HS256"},
+                    "ssrf_metadata": {"candidates": [{"path": "/f", "method": "POST", "param": "src"}]},
+                    "rate_limit": {"path": "/auth", "method": "POST", "format": "form",
+                                   "username_field": "user", "password_field": "pw"},
+                    "graphql_introspection": {"path": "/gql"},
+                    "swagger_exposed": {"doc_paths": ["/api-docs"]},
+                },
+            }}}
+            write_profiles(root, None, raw=yaml.safe_dump(doc, allow_unicode=True))
+            self.assertEqual(tp.file_problems(root), [])
+            prof = tp.load_target_profile(root, LAB)
+            self.assertEqual(prof.for_check("cors_reflect_origin"), ("/a", "/b"))
+            self.assertEqual(prof.for_check("debug_stacktrace"), tp.NotApplicable("錯誤頁由閘道統一處理"))
+            self.assertEqual(prof.for_check("jwt_alg_none"), ("/me",))
+            self.assertEqual(prof.for_check("jwt_alg_confusion"), tp.NotApplicable("只用 HS256"))
+            self.assertEqual(prof.for_check("ssrf_metadata"), (tp.SsrfCandidate("/f", "POST", "src"),))
+            self.assertEqual(prof.for_check("rate_limit"), tp.LoginEndpoint("/auth", "POST", "form", "user", "pw"))
+            self.assertEqual(prof.for_check("graphql_introspection"), "/gql")
+            self.assertEqual(prof.for_check("swagger_exposed"), ("/api-docs",))
+            for cid in ("bola_idor", "session_check"):
+                self.assertIsNone(prof.for_check(cid))
+
+    def test_make_profile_validates_the_entry(self):
+        good = tp.make_profile(REPO_ROOT, "http://127.0.0.1:9", {"name": "eval", "jwt_paths": ["/me"], "checks": {}})
+        self.assertIsInstance(good, tp.TargetProfile)
+        self.assertEqual(good.for_check("jwt_alg_none"), ("/me",))
+        bad = tp.make_profile(REPO_ROOT, "http://127.0.0.1:9", {"name": "eval", "jwt_paths": [], "checks": {}})
+        self.assertIsInstance(bad, tp.InvalidProfile)
+        self.assertIsInstance(tp.make_profile(REPO_ROOT, "http://127.0.0.1", {"name": "e", "checks": {}}),
+                              tp.InvalidProfile)
 
     def test_invalid_files_are_invalid_not_absent(self):
         cases = {
@@ -105,6 +160,19 @@ class LoaderTests(unittest.TestCase):
             "non_canonical_origin": one_target(SESSION, origin="http://127.0.0.1"),
             "origin_with_path": one_target(SESSION, origin=LAB + "/api"),
             "wildcard_origin": one_target(SESSION, origin="http://*.example:80"),
+            # PR 2 的宣告
+            "shared_check_with_paths": one_target({"cors_reflect_origin": {"paths": ["/a"]}}),
+            "empty_api_paths": {LAB: {"name": "t", "api_paths": [], "checks": {}}},
+            "off_origin_api_path": {LAB: {"name": "t", "api_paths": ["//evil.example/x"], "checks": {}}},
+            "ssrf_no_candidates": one_target({"ssrf_metadata": {"candidates": []}}),
+            "ssrf_bad_method": one_target({"ssrf_metadata": {"candidates": [{"path": "/f", "method": "DELETE", "param": "u"}]}}),
+            "ssrf_param_with_space": one_target({"ssrf_metadata": {"candidates": [{"path": "/f", "method": "GET", "param": "u rl"}]}}),
+            "rate_limit_bad_format": one_target({"rate_limit": {"path": "/l", "method": "POST", "format": "xml",
+                                                                "username_field": "u", "password_field": "p"}}),
+            "rate_limit_missing_field": one_target({"rate_limit": {"path": "/l", "method": "POST", "format": "json",
+                                                                   "username_field": "u"}}),
+            "graphql_no_path": one_target({"graphql_introspection": {}}),
+            "swagger_empty": one_target({"swagger_exposed": {"doc_paths": []}}),
             # 以下符合 schema 的 pattern，只有正規化檢查抓得到
             "uppercase_host": one_target(SESSION, origin="http://LocalHost:8000"),
             "leading_zero_port": one_target(SESSION, origin="http://127.0.0.1:08000"),

@@ -76,6 +76,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
             return FakeTargetTransport(
                 {
                     ("POST", "/login"): login_handler,
+                    "/": (200, {"app": "vulnapp"}),   # 連線檢查（GET /）
                     "/openapi.json": (401, {}) if patched else (200, {"openapi": "3.1.0"}),
                     "/me": lambda req: (200, {"id": 1}) if req.headers.get("Authorization") == "Bearer tok-a" else (401, {}),
                     "/users/1/notes": users1_handler,

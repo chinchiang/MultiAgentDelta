@@ -7,6 +7,8 @@
 # - 目標沒有宣告、或宣告裡沒列某一項：依賴宣告的檢查記 untested（原因「未宣告」），不退回內建的猜測路徑。
 #   本檔讀不到、無法解析或不符 schema：G5 探針記 incomplete，不送出任何請求。
 # - 每個檢查都可以改寫成 {not_applicable: "<理由>"}；沒附理由就是 schema 錯誤。
+#   cors_reflect_origin、debug_stacktrace 共用目標層級的 api_paths，jwt_alg_none、jwt_alg_confusion 共用 jwt_paths；
+#   這四項在 checks 底下只能宣告不適用。
 #
 # 外部受測服務：先在獨立 PR 新增一筆宣告（並把網域加進 config/targets.yaml），否則大多數檢查是 untested、G5 是 incomplete（docs/06）。
 targets:
@@ -14,7 +16,26 @@ targets:
   # 但以本筆宣告（LAB_ORIGIN）明確傳給探針。
   "http://127.0.0.1:8000":
     name: vulnapp
+    # 以下重現 #319 之前探針實際打的路徑（不存在的路徑回 404，也算有回應）。
+    # api_paths：cors_reflect_origin 帶陌生 Origin 逐條 GET；debug_stacktrace 逐條 POST 型別混淆的 JSON（/chat 會洩漏 stack trace）
+    api_paths: ["/me", "/users", "/admin/users", "/api/me", "/profile", "/users/me", "/account", "/openapi.json", "/",
+                "/login", "/chat", "/graphql"]
+    # jwt_paths：帳號 A 的 token 拿到 200 的路徑才送偽造 token（靶場只有 /me）
+    jwt_paths: ["/me", "/api/me", "/profile", "/users/me", "/account"]
     checks:
+      swagger_exposed:
+        doc_paths: ["/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json"]
+      graphql_introspection:
+        path: /graphql
+      ssrf_metadata:
+        candidates:
+          - {path: /fetch, method: GET, param: url}
+      rate_limit:
+        path: /login
+        method: POST
+        format: json
+        username_field: username
+        password_field: password
       bola_idor:
         resources:
           # seed 帳號 alice（帳號 A，id 1）的私密筆記；SECRET-ALICE-NOTE 只出現在 alice 的筆記裡（examples/vulnapp/seed_users.json）

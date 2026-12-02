@@ -44,7 +44,7 @@ from g1_manifests import parse_manifest  # noqa: E402
 from g1_registry import Facts, FakeRegistry, Found  # noqa: E402
 from g1_screen import Request as G1Request, build_env, screen  # noqa: E402
 from g5_api_probes import G5Request, ProbeTokens, RULE_CONTROL, run_probes  # noqa: E402
-from g5_target_profile import TargetProfile, load_target_profile  # noqa: E402
+from g5_target_profile import TargetProfile, canonical_origin, load_target_profile, make_profile  # noqa: E402
 from target_guard import HttpResponse, TargetDenied, authorize_target  # noqa: E402
 from vibesec_policy import load_policy  # noqa: E402
 
@@ -1145,11 +1145,16 @@ class IntegrationRunner(Runner):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
-    def _g5_probe(self, url: str, token_a: str = "eval-token-a"):
+    def _g5_probe(self, url: str, entry: dict, token_a: str = "eval-token-a"):
+        """entry：這個 stub 的受測服務宣告。stub 在隨機埠、宣告檔裡沒有它，所以照 schema 驗證後明確傳入（#319）。"""
+        profile = make_profile(self.policy_root, canonical_origin(url) or url, entry)
+        if not isinstance(profile, TargetProfile):
+            return None, f"評測 stub 的受測服務宣告無效：{profile}", None
         hits, err, outcome = _run_g5_probes(
             url,
             self.policy_root,
             ProbeTokens(token_a=token_a, token_b="eval-token-b"),
+            profile=profile,
         )
         if err:
             return None, err, None
@@ -1157,8 +1162,11 @@ class IntegrationRunner(Runner):
 
     def _g5_405(self, case):
         srv, url = self._stub({"/openapi.json": {}})
+        # 宣告 POST /fetch 為 SSRF 候選端點：stub 回 405，不是明確拒絕 → ssrf_metadata 必須記 untested
+        entry = {"name": "eval-endpoint-405",
+                 "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "POST", "param": "url"}]}}}
         try:
-            return self._g5_probe(url)
+            return self._g5_probe(url, entry)
         finally:
             srv.shutdown(); srv.server_close()
 
@@ -1175,7 +1183,9 @@ class IntegrationRunner(Runner):
                                "/.well-known/openid-configuration": {"jwks_uri": f"{curl}/jwks.json"}})
         token = f"{b64({'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'})}.{b64({'sub': 'alice'})}.c2ln"
         try:
-            hits, err, gate = self._g5_probe(url, token)
+            # 宣告 jwt_paths 讓 alg confusion 走到抓 JWKS 那一步；openapi 的 paths 鍵已不再被讀取（debug 只打宣告的 api_paths）
+            hits, err, gate = self._g5_probe(url, {"name": "eval-off-origin", "jwt_paths": ["/me"],
+                                                   "api_paths": ["/openapi.json"], "checks": {}}, token)
         finally:
             srv.shutdown(); srv.server_close(); canary.shutdown(); canary.server_close()
         if err:

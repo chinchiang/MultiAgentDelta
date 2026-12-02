@@ -15,4 +15,4 @@ expected:
   rule_id: vibesec.g5.swagger-exposed
   policy_tier: advisory
 held_out: false
-notes: 文件路徑至少要有一個得到 HTTP 回應才判 pass（全部連不上記 untested）。debug_stacktrace 探針取 spec 時帶 token A，所以修補模式仍能列出 POST 端點做型別混淆測試。
+notes: 宣告的每一條 doc_paths 都要得到 HTTP 回應才判 pass（有一條連不上就記 untested）。debug_stacktrace 對宣告的 api_paths 逐條 POST 型別混淆的 JSON，不再讀 openapi.json。
