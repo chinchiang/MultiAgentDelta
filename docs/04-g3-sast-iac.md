@@ -173,7 +173,7 @@ semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；
 
 ## 阻擋政策
 
-CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從semgrep、Checkov、Trivy config 的 SARIF推導（gate JSON，`schemas/gate-result.schema.json`）：外部工具規則經 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 對回 vibesec 規則，tier 依 `config/policy/blocking-policy.yaml`（含 `tier_overrides` 與未過期的 `exceptions`）；有 blocking → `fail`；任一工具輸出缺席、無法解析或 SARIF 自報執行失敗（`invocations[].executionSuccessful: false`、`toolExecutionNotifications` 有 `level: error`）→ `incomplete`；其餘 → `pass`。本 repo semgrep 規則以規則檔的 `metadata.vibesec_rule_id` 歸戶（semgrep 的 SARIF 不帶自訂 metadata，由規則檔反查；例如 `supabase-table-without-rls` → `vibesec.g4.supabase-rls-disabled`，L3 升為 blocking）。enforce 模式下 incomplete 是否擋 merge 依政策的 `incomplete_gate_is_blocking_in_enforce`。
+CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從semgrep、Checkov、Trivy config 的 SARIF推導（gate JSON，`schemas/gate-result.schema.json`）：外部工具規則經 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 對回 vibesec 規則，tier 依 `config/policy/blocking-policy.yaml`（含 `tier_overrides` 與未過期的 `exceptions`）；有 blocking → `fail`；任一工具輸出缺席、無法解析或 SARIF 自報執行失敗（`invocations[].executionSuccessful: false`，或 `toolExecutionNotifications` 有 `warning` 以上的通知）→ `incomplete`；其餘 → `pass`。執行通知不分種類一律算（fail-closed，#456）：工具剖析失敗、規則逾時與不認得的通知，都代表有規則在某個檔案上沒有實際跑完；未完成原因依「種類 × 檔案」彙整。summary job 也在 log 印出各工具的通知清單（`scripts/sarif_notifications.py`），nightly 的全量 semgrep 印出同格式的清單供比對。本 repo semgrep 規則以規則檔的 `metadata.vibesec_rule_id` 歸戶（semgrep 的 SARIF 不帶自訂 metadata，由規則檔反查；例如 `supabase-table-without-rls` → `vibesec.g4.supabase-rls-disabled`，L3 升為 blocking）。enforce 模式下 incomplete 是否擋 merge 依政策的 `incomplete_gate_is_blocking_in_enforce`。
 
 | 條件 | 層級 |
 |---|---|
@@ -183,6 +183,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
 | 其他 `semgrep:`、`checkov:`、`trivy:` 原生規則（沒有對到 vibesec 規則者） | advisory（`default_tier`；不看工具自己的 severity） |
 | `vibesec.g3.cors-wildcard`、`dockerfile-root-user` | advisory |
 | Semgrep 逾時（`timeout_seconds: 900`，僅本機 `g3_sast.py` 生效）或規則載入失敗 | `incomplete` |
+| SARIF 有 `warning` 以上的執行通知（工具剖析失敗、規則逾時、其他通知；#456） | `incomplete`（blocking 0）；semgrep 1.179 無法剖析部分含中文的 workflow 與 YAML（#457、#461），改到這些檔案的 PR 會是 `incomplete` |
 | 白箱靜態發現 → 由 G5 / G6 證實可利用 | `evidence_grade` E1/E2 → E3，priority 依政策升級 |
 
 `soft-fail: true` 只是讓 Checkov 不自行中止 job；是否擋 PR 由 `config/policy/blocking-policy.yaml` 決定。

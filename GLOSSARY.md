@@ -48,6 +48,10 @@ _避免_：與「待人工裁決」混用
 讓閘門無法完整判定的工具或環境問題，例如工具缺席、registry 逾時、缺帳號 token。
 _避免_：錯誤、error（error 專指程式本身的錯誤）
 
+**工具剖析失敗（tool parse failure）**：
+工具無法剖析受驗樹中某個檔案或片段，該處的規則沒有實際執行；是檢查的未完成原因，不代表檔案本身有語法錯誤。
+_避免_：語法錯誤（會被誤讀成檔案壞了）；與控制覆蓋的「未實測」混用
+
 **待人工裁決（awaiting human）**：
 模型意見分歧或證據不足以下結論、須由人工裁決的發現。
 _避免_：待審、pending review
@@ -234,6 +238,10 @@ _Avoid_: confusing it with "awaiting human"
 **Problem**:
 A tool or environment issue that prevents a complete verdict, such as a missing tool, a registry timeout, or a missing account token.
 _Avoid_: error (error means a bug in the program itself)
+
+**Tool parse failure**:
+The tool cannot parse a file or snippet in the subject tree, so the rules there did not actually run; it is a *problem* (see **Problem** above) of the check, and does not mean the file itself has a syntax error.
+_Avoid_: syntax error (it reads as if the file were broken); confusing it with "untested" in coverage
 
 **Awaiting human**:
 A finding on which model opinions disagree or the evidence does not support a conclusion, so a human must rule.

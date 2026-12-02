@@ -84,6 +84,12 @@ jobs:
             echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 全量 SAST incomplete"
             exit 1
           fi
+      # 算未完成的工具執行通知（#456）：PR 的 compare_ci 拿這份清單和 PR 的 summary log 比對，和 nightly 相同的工具剖析失敗
+      # 歸為預期內。只印出清單，不改 nightly 的判定。semgrep 容器沒有 PyYAML，所以呼叫只用標準函式庫的 sarif_notifications，
+      # 不呼叫 sarif_gate。掃描失敗、SARIF 不在時也執行：清單只有一行「無法讀取」並以 exit 2 結束，讀的一方分得出「沒有清單」
+      - name: 列出工具執行通知（scripts/sarif_notifications.py）
+        if: always()
+        run: python3 -I scripts/sarif_notifications.py list --tool semgrep=reports/semgrep-full.sarif
       # 上傳失敗（例如 repo 尚未開啟 Code scanning，見 #68）不影響判定；SARIF 由下一步保存成 artifact。
       - name: Upload Semgrep full SARIF
         if: always() && hashFiles('reports/semgrep-full.sarif') != ''

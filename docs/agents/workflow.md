@@ -78,7 +78,7 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 | --- | --- | --- | --- |
 | G1 | `pass` | 0／當天 nightly 的筆數 | advisory 是 grype 的已知漏洞（非 KEV），其中包含 #128（遞移相依被上游卡住）；漏洞資料庫每天更新，筆數跟著變，所以以當天（UTC）main 的 nightly 為準（`compare_ci.py` 會一併取得），不和最近合併的 PR 比。PR 改到相依清單或規則檔（含 `*.md`）時，G1 的 slopcheck 才會掃描，這時會多出一句「忽略的 allowlist 條目：requests…已過期」，見 #210 |
 | G2 | `pass` | 0／0 | |
-| G3 | `pass` | 0／0 | |
+| G3 | `pass` | 0／0 | PR 改到 semgrep 無法剖析的檔案時是 `incomplete`（blocking 0；G3 不在 `incomplete_gate_is_blocking_in_enforce`，enforce 下也不擋）。原因是工具剖析失敗：semgrep 1.179 遇到部分含中文的 workflow 與 YAML 會剖析失敗（#457、#461），warning 以上的執行通知一律算未完成（#456）。哪些檔案會這樣，看 summary log 的「工具通知清單」，或 main nightly 的 semgrep job log |
 | G4 | `incomplete` | 0／0 | CI 不跑 LLM 審查；enforce 下也不擋，見 #215 |
 
 ## 容易踩的坑
@@ -182,7 +182,7 @@ Reference values (2026-10-17): 15 pass / 5 skipping; since #368 the "目標分�
 | --- | --- | --- | --- |
 | G1 | `pass` | 0/the count in that day's nightly | The advisory findings are grype known vulnerabilities (not in KEV), including #128 (a transitive dependency blocked upstream). The vulnerability database updates daily and the count moves with it, so compare against that day's (UTC) nightly on main (`compare_ci.py` fetches it), not against the last merged PR. G1's slopcheck scans only when the PR touches dependency manifests or rule files (including `*.md`), and then adds the line "忽略的 allowlist 條目：requests…已過期"; see #210 |
 | G2 | `pass` | 0/0 | |
-| G3 | `pass` | 0/0 | |
+| G3 | `pass` | 0/0 | `incomplete` when the PR touches a file semgrep cannot parse (blocking 0; G3 is not in `incomplete_gate_is_blocking_in_enforce`, so it does not block in enforce either). The cause is a tool parse failure: semgrep 1.179 fails to parse some workflows and YAML files containing Chinese (#457, #461), and every execution notification at warning or above counts as incomplete (#456). To see which files do this, read the "工具通知清單" lines in the summary log, or the semgrep job log of the main nightly |
 | G4 | `incomplete` | 0/0 | CI does not run the LLM review; it does not block in enforce either, see #215 |
 
 ## Gotchas
