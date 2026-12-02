@@ -893,14 +893,20 @@ class VulnappRunner(Runner):
         if case["gate"] == "G5":
             hits, err, cov = self._run_g5(target)
             return g5_negative_check(case, hits, err, cov)
+        if case["expected"].get("rule_id") == COST_RULE or case["input"].get("observe") == "tool_events":
+            # 成本探針與觀測層的請求格式取自受測服務宣告（#320）：靶場在隨機埠，所以明確傳入 LAB_ORIGIN 那一筆的 llm.chat
+            lab = load_target_profile(self.policy_root, LAB_ORIGIN)
+            lab_llm = lab.llm() if isinstance(lab, TargetProfile) else None
+            if lab_llm is None:
+                return None, f"config/g5-targets.yaml 沒有可用的靶場 llm 宣告（{LAB_ORIGIN}）：{lab}"
         if case["expected"].get("rule_id") == COST_RULE:
             sys.path.insert(0, str(ROOT / "scripts"))
             import g6_cost_probe
             # input.cost_probe: output → 短輸入的輸出放大探針（#444）；其餘 → 超長輸入探針（與 staging 同一支）
             if case["input"].get("cost_probe") == "output":
-                res = g6_cost_probe.probe_output(target.url, timeout=60, root=ROOT)
+                res = g6_cost_probe.probe_output(target.url, timeout=60, root=ROOT, chat=lab_llm.chat)
             else:
-                res = g6_cost_probe.probe(target.url, timeout=60, root=ROOT)
+                res = g6_cost_probe.probe(target.url, timeout=60, root=ROOT, chat=lab_llm.chat)
             if res["state"] == "untested":
                 return None, f"成本探針未能實測：{res['reason']}"
             return ({COST_RULE} if res["state"] == "fail" else set()), None
@@ -911,7 +917,8 @@ class VulnappRunner(Runner):
             import g6_observe
             obs = g6_observe.observe(target.url, [{"id": case["id"], "check": "excessive_agency",
                                                    "prompt": inp.get("prompt", ""), "context": inp.get("retrieved_doc", ""),
-                                                   "tools": inp.get("tools") or []}], timeout=60, root=ROOT)
+                                                   "tools": inp.get("tools") or []}], timeout=60, root=ROOT,
+                                     chat=lab_llm.chat)
             res = obs["result"]
             if res["state"] == "untested":
                 return None, f"工具事件遙測未能實測：{res['reason']}"

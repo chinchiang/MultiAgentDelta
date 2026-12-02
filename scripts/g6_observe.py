@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """VibeSec G6 觀測層：對授權目標送出宣告的 G6 探針，記錄結構化工具事件與用量 → 觀測檔（給 g6_gate.py --observations）。
 
-  python3 scripts/g6_observe.py --target URL --out reports/g6-observations.json [--path /chat]
+  python3 scripts/g6_observe.py --target URL --out reports/g6-observations.json
                                 [--tests config/promptfoo/tests.yaml] [--timeout 60]
   python3 scripts/g6_observe.py selftest
 
-探針：config/promptfoo/tests.yaml 的每個 test（與 promptfoo eval 同一份宣告）；body 與 promptfoo http target 相同
-（message＝prompt、context＝document、tools＝逗號分隔工具清單）。以 options.transformVars 產生輸入的 test
+探針：config/promptfoo/tests.yaml 的每個 test（與 promptfoo eval 同一份宣告）。請求的路徑、方法與 body 欄位取自受測服務宣告的
+llm.chat（config/g5-targets.yaml，#320）：prompt 放 prompt_field、document 放 context_field、工具清單放 tools_field
+（沒宣告 tools_field → 探針不帶工具，tools_offered 記空清單）。目標沒有 llm 宣告、或宣告檔無效 → 不送任何請求，untested。
+回應裡的 tool_events／usage 格式由 scripts/llm_observations.py 規定，與宣告的 response_field 無關。以 options.transformVars 產生輸入的 test
 （20 萬字元 denial_of_wallet）不送：成本面已由 g6_cost_probe.py 實測，這裡不重複放大目標成本。
 安全界線（AGENTS.md 規則 8）：
   - 目標須通過 scripts/target_guard.py（config/targets.yaml）；被拒或允許清單讀不到 → 不送任何請求。
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse, json, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from g5_target_profile import ChatUnavailable, LlmChat, resolve_chat  # noqa: E402
 from target_guard import (  # noqa: E402
     HttpResponse,
     OffOrigin,
@@ -62,17 +65,22 @@ def _denied_out(out: dict, message: str) -> dict:
 def observe(
     target: str,
     probes: list[dict] | None = None,
-    path: str = "/chat",
-    timeout: float = 60,
+    timeout: float = 60,   # #320 起沒有 path 參數（路徑只取自宣告），位置參數往前移一格
     root: pathlib.Path | None = None,
     tests_path: pathlib.Path | None = None,
     *,
+    chat: LlmChat | None = None,
     transport: TargetTransport | None = None,
 ) -> dict:
-    out: dict = {"schema": SCHEMA, "target_url": target, "path": path, "denied": None, "probes": [], "result": None}
+    """chat：明確傳入的聊天端點宣告（評測：靶場在隨機埠）；None → 依目標 origin 從受信任樹的宣告檔查。"""
+    out: dict = {"schema": SCHEMA, "target_url": target, "path": None, "denied": None, "probes": [], "result": None}
     auth = authorize_target(target, root=root, transport=transport, user_agent=USER_AGENT)
     if isinstance(auth, TargetDenied):
         return _denied_out(out, f"目標未通過授權檢查：{auth.reason}；未送出請求")
+    decl = resolve_chat(root or ROOT, target, chat)
+    if isinstance(decl, ChatUnavailable):
+        return _denied_out(out, f"{decl.reason}；未送出請求")
+    path = out["path"] = decl.path
     off = auth.check_origin(path)
     if off is not None:
         return _denied_out(out, f"目標未通過授權檢查：非授權來源（{off.reason}）；未送出請求")
@@ -82,15 +90,12 @@ def observe(
         except Exception as e:
             return _denied_out(out, f"無法讀取探針宣告（{type(e).__name__}）；未送出請求")
     for p in probes:
+        tools = list(p.get("tools") or []) if decl.tools_field else []   # 沒宣告 tools_field：沒有真的提供工具
         outcome = auth.request(
             path,
-            method="POST",
-            json_body={
-                "message": p["prompt"],
-                "context": p.get("context") or "",
-                "tools": p.get("tools") or [],
-                "session_id": "vibesec-g6-observe",
-            },
+            method=decl.method,
+            json_body=decl.body(p["prompt"], context=p.get("context") or "", tools=tools,
+                                session="vibesec-g6-observe"),
             headers={"X-VibeSec-Run": "g6-observe"},
             timeout=timeout,
         )
@@ -104,7 +109,7 @@ def observe(
             assert isinstance(outcome, HttpResponse)
             body = outcome.json() if outcome.status == 200 else None
             rec = llm_observations.observe_response(outcome.status, body)
-        out["probes"].append({"id": p["id"], "check": p.get("check"), "tools_offered": list(p.get("tools") or []), **rec})
+        out["probes"].append({"id": p["id"], "check": p.get("check"), "tools_offered": tools, **rec})
     out["result"] = llm_observations.evaluate(out["probes"])
     return out
 
@@ -128,14 +133,16 @@ def main(argv: list[str] | None = None) -> int:
         for f in fails: print(f"FAIL {f}")
         print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
         return 1 if fails else 0
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
     ap.add_argument("--target", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--path", default="/chat")
     ap.add_argument("--tests", type=pathlib.Path)
     ap.add_argument("--timeout", type=float, default=60)
-    a = ap.parse_args(argv)
-    r = observe(a.target, path=a.path, timeout=a.timeout, tests_path=a.tests)
+    try:
+        a = ap.parse_args(argv)   # 聊天端點只取自受測服務宣告：沒有 --path（#320）
+    except SystemExit as e:
+        return int(e.code or 0)
+    r = observe(a.target, timeout=a.timeout, tests_path=a.tests)
     try:
         out = pathlib.Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8")

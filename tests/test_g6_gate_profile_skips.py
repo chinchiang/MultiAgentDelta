@@ -108,6 +108,9 @@ class ProfileSkipsTests(unittest.TestCase):
         # redteam 那一層沒有產生設定，不能動到決定性測試的 check（否則會把已經 pass 的蓋成 untested）
         inv_red = collect({**base, "status": "invalid", "reason": "範本不合法：X", "layer": "redteam"})
         self.assertEqual(set(inv_red), {"promptfoo-redteam"})
+        # garak 那一層（#320 PR 2）：只記 garak 自己，原因照錄
+        und_garak = collect({**base, "status": "undeclared", "reason": "未宣告：G", "layer": "garak"})
+        self.assertEqual(und_garak, {"garak": ("untested", "garak 未執行：未宣告：G")})
         skipped = collect({**base, "status": "rendered", "reason": None, "layer": "redteam",
                            "skipped": [{"check": "promptfoo-redteam:prompt-extraction", "reason": "未宣告：Y"}]})
         self.assertEqual(skipped, {"promptfoo-redteam:prompt-extraction": ("untested", "未宣告：Y")})

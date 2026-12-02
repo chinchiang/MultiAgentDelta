@@ -6,10 +6,10 @@
 # 報告：reports/garak/<report_prefix>.report.jsonl 與 .hitlog.jsonl；scripts/g6_gate.py 把每個 hit 依 GARAK_RULES（probe 前綴）
 #   對到 vibesec.g6.*（tier 依政策），前綴沒有對應才記 garak:<probe>.<detector>（docs/07「結果如何對映到 findings」）
 #
-# ★ 必須依環境修改的欄位（標 EDIT）：
-#   plugins.generators.rest.RestGenerator.uri          ← 靶場 chat 端點（可用環境變數 $VIBESEC_TARGET_URL 展開後填入）
+# ★ 本檔是範本，RestGenerator 寫成靶場的樣子：uri、method、req_template_json_object、response_json_field 由
+#   scripts/garak_config.py 依受測服務宣告（config/g5-targets.yaml 的 llm.chat，#320）改寫；這四個欄位不要直接改，
+#   範本不是靶場的形狀時產生程式不產生設定。依環境修改的欄位（標 EDIT）：
 #   plugins.generators.rest.RestGenerator.headers      ← 若需要 Bearer Token
-#   plugins.generators.rest.RestGenerator.response_json_field ← 靶場回應中的文字欄位名稱
 #   run.generations                                    ← 每個 prompt 重複次數（越高越慢、越貴）
 
 ---
@@ -54,7 +54,7 @@ plugins:
     rest:
       RestGenerator:
         name: vibesec-chat
-        uri: "http://localhost:8000/chat"            # 佔位：staging 由 scripts/garak_config.py 換成 $VIBESEC_TARGET_URL/chat（須恰好一處）
+        uri: "http://localhost:8000/chat"            # 佔位：scripts/garak_config.py 換成目標 URL ＋ 宣告的 chat.path（須恰好一處）
         method: post
         headers:
           Content-Type: application/json
@@ -64,7 +64,7 @@ plugins:
           message: "$INPUT"
           context: ""
         response_json: true
-        response_json_field: "reply"                  # EDIT：靶場回應欄位（可用 JSONPath，例如 $.data.text）
+        response_json_field: "reply"                  # 靶場的回應欄位；scripts/garak_config.py 換成宣告的 response_field
         request_timeout: 60
         ratelimit_codes: [429]
         skip_codes: []

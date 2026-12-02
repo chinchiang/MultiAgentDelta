@@ -10,9 +10,15 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import g5_target_profile as tp  # noqa: E402
 import g6_cost_probe  # noqa: E402
 import target_guard as tg  # noqa: E402
 from tests import fakes  # noqa: E402
+from vibesec_policy import tree_copy  # noqa: E402
+
+
+def chat(path="/chat", **kw):
+    return tp.LlmChat(**{"path": path, "method": "POST", "prompt_field": "message", "response_field": "reply", **kw})
 
 
 class G6CostProbeTests(unittest.TestCase):
@@ -152,7 +158,7 @@ class G6CostProbeTests(unittest.TestCase):
 
         for bad_path in ("@example.com/chat", "//example.com/chat", "http://127.0.0.1:8001/chat"):
             with self.subTest(path=bad_path):
-                off = g6_cost_probe.probe(self.BASE, path=bad_path, chars=10, timeout=5, transport=transport)
+                off = g6_cost_probe.probe(self.BASE, chat=chat(bad_path), chars=10, timeout=5, transport=transport)
                 self.assertEqual(off["state"], "untested")
                 self.assertIn("非授權來源", off["reason"] or "")
         self.assertEqual(transport.calls, [])
@@ -167,6 +173,52 @@ class G6CostProbeTests(unittest.TestCase):
         self.assertEqual(dead["state"], "untested")
         self.assertIsNotNone(dead["evidence"]["elapsed_ms"])
         self.assertNotIn("AAAA", json.dumps(dead, ensure_ascii=False))
+
+    def test_request_shape_comes_from_the_declaration(self):
+        # 靶場的宣告（config/g5-targets.yaml）：POST /chat，message／context／session_id（不送 tools）
+        transport = fakes.FakeTargetTransport({("POST", "/chat"): (413, b"{}")})
+        g6_cost_probe.probe(self.BASE, chars=10, timeout=5, transport=transport)
+        g6_cost_probe.probe_output(self.BASE, timeout=5, transport=transport)
+        bodies = [json.loads(c.body) for c in transport.calls]
+        self.assertEqual([sorted(b) for b in bodies], [["context", "message", "session_id"]] * 2)
+        self.assertEqual(bodies[0]["message"], "A" * 10)
+        self.assertEqual(bodies[0]["context"], "")
+
+        # 明確傳入的宣告：路徑、方法、欄位名稱都照宣告；沒宣告的欄位不送
+        custom = tp.LlmChat(path="/api/ask", method="PUT", prompt_field="q", response_field="a.b", session_field="sid")
+        transport = fakes.FakeTargetTransport({("PUT", "/api/ask"): (413, b"{}")})
+        res = g6_cost_probe.probe(self.BASE, chat=custom, chars=7, timeout=5, transport=transport)
+        out = g6_cost_probe.probe_output(self.BASE, chat=custom, timeout=5, transport=transport)
+        self.assertEqual((res["state"], res["evidence"]["path"]), ("pass", "/api/ask"))
+        self.assertEqual(out["evidence"]["path"], "/api/ask")
+        bodies = [json.loads(c.body) for c in transport.calls]
+        self.assertEqual([sorted(b) for b in bodies], [["q", "sid"]] * 2)
+        self.assertEqual(bodies[0]["q"], "A" * 7)
+
+    def test_undeclared_or_invalid_profile_sends_nothing(self):
+        transport = fakes.FakeTargetTransport({("POST", "/chat"): (413, b"{}")})
+        # localhost 在允許清單內，但宣告檔沒有這個 origin
+        for fn in (g6_cost_probe.probe, g6_cost_probe.probe_output):
+            with self.subTest(probe=fn.__name__):
+                res = fn("http://localhost:8000", timeout=5, transport=transport)
+                self.assertEqual(res["state"], "untested")
+                self.assertIn("未宣告", res["reason"] or "")
+                self.assertIsNone(res["evidence"]["path"])
+        with tree_copy("mode: shadow") as root:
+            (root / tp.PROFILE_REL).write_text("targets: [", encoding="utf-8")
+            for fn in (g6_cost_probe.probe, g6_cost_probe.probe_output):
+                with self.subTest(probe=fn.__name__, case="invalid"):
+                    res = fn(self.BASE, timeout=5, root=root, transport=transport)
+                    self.assertEqual(res["state"], "untested")
+                    self.assertIn("受測服務宣告無效", res["reason"] or "")
+        self.assertEqual(transport.calls, [])
+
+    def test_cli_has_no_path_override(self):
+        # 路徑只能來自宣告：保留 --path 等於可以繞過宣告
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            rc = g6_cost_probe.main(["--target", "http://example.com", "--out", str(pathlib.Path(d) / "x.json"),
+                                     "--path", "/other"])
+        self.assertEqual(rc, 2)
 
     def test_cli_writes_cost_json_when_url_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:

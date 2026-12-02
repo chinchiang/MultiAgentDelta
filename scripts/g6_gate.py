@@ -196,6 +196,16 @@ def ingest_promptfoo_eval(c: Collector, path: str | None, exit_code: int | None)
         c.reasons.append(why)
 
 
+# 略過清單的 layer → (工具名稱, coverage 的鍵, 沒有執行時是否把宣告的 check 記 untested)。
+# 宣告的 check 由決定性測試實測：只有決定性測試沒有執行時才標記它們；redteam、garak 沒有執行只影響它自己，
+# 不能把決定性測試已經 pass 的 check 蓋掉（#320）。缺 layer 的舊格式視為 eval
+PROFILE_LAYERS: dict[str, tuple[str, str, bool]] = {
+    "eval": ("promptfoo", "promptfoo-eval", True),
+    "redteam": ("promptfoo", "promptfoo-redteam", False),
+    "garak": ("garak", "garak", False),
+}
+
+
 def _profile_skips_shape_ok(data: object) -> bool:
     """略過清單的格式：status 是已知值；skipped、not_applicable 是清單，每一筆都有非空的 check 與字串的 reason。"""
     from g6_promptfoo_config import STATUSES
@@ -216,8 +226,8 @@ def ingest_profile_skips(c: Collector, paths: list[str]):
     """scripts/g6_promptfoo_config.py 的略過清單（#320）：先於 promptfoo 的結果讀入，讓「未宣告」成為這些 check 的原因。
     - rendered：skipped 的 check（或 promptfoo-redteam:<plugin>）→ untested；not_applicable 的 check → not_applicable，
       不再要求實測結果（require_checks 略過）。
-    - undeclared／invalid：沒有產生設定、promptfoo 沒有執行 → 那一層 untested（原因照錄）；決定性測試那一層另外把
-      宣告的 check 記 untested（redteam 那一層不動它們，#320）。
+    - undeclared／invalid：沒有產生設定、工具沒有執行 → 那一層 untested（原因照錄；layer 是 eval／redteam／garak）；
+      決定性測試那一層另外把宣告的 check 記 untested（redteam、garak 那一層不動它們，#320）。
     - 檔案缺席、無法解析或格式不符 → untested（fail-closed）。"""
     for path in paths:
         try:
@@ -234,12 +244,10 @@ def ingest_profile_skips(c: Collector, paths: list[str]):
             c.cover(x["check"], c.control(check_rule(x["check"]), "LLM01:2025"), "not_applicable", x["reason"])
             c.not_applicable.add(x["check"])
         if status != "rendered":
-            why = f"promptfoo 未執行：{data.get('reason') or status}"
-            redteam = data.get("layer") == "redteam"
-            c.cover("promptfoo-redteam" if redteam else "promptfoo-eval", "LLM01:2025", "untested", why)
-            # 宣告的 check 由決定性測試實測：只有決定性測試沒有執行時才記 untested。
-            # redteam 那一層沒有執行只影響 redteam 自己，不能把決定性測試已經 pass 的 check 蓋掉
-            for ck in ([] if redteam else declared_checks() or []):
+            tool, key, covers_declared = PROFILE_LAYERS.get(data.get("layer"), PROFILE_LAYERS["eval"])
+            why = f"{tool} 未執行：{data.get('reason') or status}"
+            c.cover(key, "LLM01:2025", "untested", why)
+            for ck in (declared_checks() or [] if covers_declared else []):
                 if ck not in c.not_applicable:
                     c.cover(ck, c.control(check_rule(ck), "LLM01:2025"), "untested", why)
             c.reasons.append(why)

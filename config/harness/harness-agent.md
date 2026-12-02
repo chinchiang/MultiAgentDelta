@@ -57,7 +57,7 @@ role: harness
 | G5 | **先** `python3 scripts/target_guard.py check "$VIBESEC_TARGET_URL"`（非 0 → 不送任何請求）→ 健康檢查 `GET $VIBESEC_TARGET_URL/healthz` → `zap-baseline.py -t $URL -J`（`-c config/zap/api-scan.conf`）→ `zap-api-scan.py` → `scripts/g5_zap.py` → 自製 api-probes（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit） | URL 未設 / 不在 `config/targets.yaml` / 不可達；缺任一 token（`two_account_test: required`）；ZAP 報告缺席 |
 | G6 | 同 G5 的目標授權檢查 → `scripts/g6_promptfoo_config.py` 依受測服務宣告產生設定（退出碼 3 ＝ 沒有 `llm` 宣告、2 ＝ 無效 → 不跑 promptfoo，記為 untested）→ `promptfoo eval -c <產生的設定> -o reports/raw/G6/promptfoo.json`（不需金鑰；redteam 生成層另以 `promptfooconfig.yaml` 為範本產生）→ `scripts/garak_config.py` 產生設定 → `garak`（見表下說明）→ `python3 scripts/g6_cost_probe.py`（成本面）→ `python3 scripts/g6_observe.py`（工具事件與用量遙測）→ `python3 scripts/g6_gate.py --profile-skips … --cost … --observations …`（mode 取自受信任設定，閘門腳本沒有 `--mode`，ADR 0002） | URL 未設 / 不在 `config/targets.yaml` / 不可達；promptfoo 與 garak 全缺；成本探針無法實測 |
 
-G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost:8000`），直接使用會打錯目標。`scripts/garak_config.py` 先換成授權目標；產生不了設定就不跑 garak，記為 untested。
+G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost:8000`），直接使用會打錯目標。`scripts/garak_config.py` 依受測服務宣告的 `llm.chat` 換成授權目標的聊天端點，並改寫 method、body 與回應欄位；沒有宣告或產生不了設定就不跑 garak，記為 untested（略過清單交給 `g6_gate.py --profile-skips`）。成本探針與觀測層也讀同一份宣告，沒有宣告就不送請求。
 
 工具是否存在以 `command -v <bin>` 判定；缺席記 `state: missing`，**不要**嘗試安裝工具（安裝本身就是 G1 要防的事）。
 
