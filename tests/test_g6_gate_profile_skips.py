@@ -109,6 +109,18 @@ class ProfileSkipsTests(unittest.TestCase):
                            "skipped": [{"check": "promptfoo-redteam:prompt-extraction", "reason": "未宣告：Y"}]})
         self.assertEqual(skipped, {"promptfoo-redteam:prompt-extraction": ("untested", "未宣告：Y")})
 
+    def test_not_applicable_is_kept_when_promptfoo_did_not_run(self):
+        skips = {"status": "undeclared", "reason": "未宣告：X", "origin": "http://x:1", "template": "tests.yaml",
+                 "layer": "eval", "skipped": [], "not_applicable": [{"check": "denial_of_wallet", "reason": "沒有 LLM 端點"}]}
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "s.json"
+            p.write_text(json.dumps(skips, ensure_ascii=False), encoding="utf-8")
+            c = g6_gate.Collector({}, policy=None)
+            g6_gate.ingest_profile_skips(c, [str(p)])
+        self.assertEqual(c.coverage["denial_of_wallet"]["state"], "not_applicable")
+        self.assertEqual(c.coverage["denial_of_wallet"]["reason"], "沒有 LLM 端點")
+        self.assertIn("denial_of_wallet", c.not_applicable)
+
     def test_undeclared_redteam_layer(self):
         skips = {"status": "undeclared", "reason": "未宣告：X", "origin": "http://x:1", "template": "promptfooconfig.yaml",
                  "layer": "redteam", "skipped": [], "not_applicable": []}

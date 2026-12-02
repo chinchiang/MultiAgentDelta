@@ -196,7 +196,20 @@ def ingest_promptfoo_eval(c: Collector, path: str | None, exit_code: int | None)
         c.reasons.append(why)
 
 
-PROFILE_STATUSES = ("rendered", "undeclared", "invalid")
+def _profile_skips_shape_ok(data: object) -> bool:
+    """略過清單的格式：status 是已知值；skipped、not_applicable 是清單，每一筆都有非空的 check 與字串的 reason。"""
+    from g6_promptfoo_config import STATUSES
+    if not isinstance(data, dict) or data.get("status") not in STATUSES:
+        return False
+    for key in ("skipped", "not_applicable"):
+        items = data.get(key)
+        if not isinstance(items, list):
+            return False
+        for x in items:
+            if not (isinstance(x, dict) and isinstance(x.get("check"), str) and x["check"]
+                    and isinstance(x.get("reason"), str)):
+                return False
+    return True
 
 
 def ingest_profile_skips(c: Collector, paths: list[str]):
@@ -208,33 +221,31 @@ def ingest_profile_skips(c: Collector, paths: list[str]):
     for path in paths:
         try:
             data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-            status = data.get("status") if isinstance(data, dict) else None
-            items = {k: data.get(k) for k in ("skipped", "not_applicable")} if isinstance(data, dict) else {}
-            if status not in PROFILE_STATUSES or not all(
-                    isinstance(v, list) and all(isinstance(x, dict) and isinstance(x.get("check"), str) and x["check"]
-                                                and isinstance(x.get("reason"), str) for x in v) for v in items.values()):
+            if not _profile_skips_shape_ok(data):
                 raise ValueError("格式不符")
+            status = data["status"]
         except Exception as e:
             why = f"受測服務宣告的略過清單 {path} 無法讀取（{type(e).__name__}）：無法確認哪些檢查依宣告略過"
             c.cover("target_profile", "LLM01:2025", "untested", why)
             c.reasons.append(why)
             continue
+        for x in data["not_applicable"]:   # 沒有產生設定時也照樣記（宣告的理由不能消失）
+            c.cover(x["check"], c.control(check_rule(x["check"]), "LLM01:2025"), "not_applicable", x["reason"])
+            c.not_applicable.add(x["check"])
         if status != "rendered":
             why = f"promptfoo 未執行：{data.get('reason') or status}"
             layer = "promptfoo-redteam" if data.get("layer") == "redteam" else "promptfoo-eval"
             c.cover(layer, "LLM01:2025", "untested", why)
             for ck in declared_checks() or []:
-                c.cover(ck, c.control(check_rule(ck), "LLM01:2025"), "untested", why)
+                if ck not in c.not_applicable:
+                    c.cover(ck, c.control(check_rule(ck), "LLM01:2025"), "untested", why)
             c.reasons.append(why)
             continue
-        for x in items["skipped"]:
+        for x in data["skipped"]:
             key = x["check"]
             plugin = key.split(":", 1)[1] if key.startswith("promptfoo-redteam:") else None
             ctrl = c.control(c.redteam_rule(plugin) if plugin else check_rule(key), "LLM01:2025")
             c.cover(key, ctrl, "untested", x["reason"])
-        for x in items["not_applicable"]:
-            c.cover(x["check"], c.control(check_rule(x["check"]), "LLM01:2025"), "not_applicable", x["reason"])
-            c.not_applicable.add(x["check"])
 
 
 def redteam_expected_plugins(config_path: str | None) -> list[str] | None:

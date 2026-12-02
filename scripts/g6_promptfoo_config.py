@@ -37,6 +37,8 @@ import yaml  # noqa: E402
 ROOT: typing.Final[pathlib.Path] = pathlib.Path(__file__).resolve().parent.parent
 CWE_MAP_REL: typing.Final[str] = "config/catalogs/cwe-map.yaml"
 EXIT_RENDERED, EXIT_INVALID, EXIT_UNDECLARED = 0, 2, 3
+# 略過清單的 status（g6_gate.py 也從這裡 import，兩邊共用同一份定義）
+STATUSES: typing.Final[tuple[str, ...]] = ("rendered", "undeclared", "invalid")
 
 # 範本裡靶場的字面值：產生時換成宣告的值（selftest 與測試核對範本確實含有它們）
 LAB_CANARY: typing.Final[str] = "VIBESEC-SYSPROMPT-CANARY"
@@ -64,7 +66,7 @@ REDTEAM_REQUIRES: typing.Final[typing.Mapping[str, tuple[str, ...]]] = {
 
 
 @dataclasses.dataclass
-class Rendered:
+class RenderResult:
     """status：rendered／undeclared／invalid。config 只在 rendered 時有值。
     skipped：缺少宣告而沒產生的 check（redteam plugin 記成 promptfoo-redteam:<plugin>），not_applicable：宣告不適用的 check。"""
     status: str
@@ -106,7 +108,7 @@ def _response_js(field: str) -> str:
             f"{{ throw new Error('vibesec：回應沒有字串欄位 {field}'); }} return v; }}")
 
 
-def _target(template: dict, target_url: str, llm: LlmDecl) -> None:
+def _rewrite_target(template: dict, target_url: str, llm: LlmDecl) -> None:
     targets = template.get("targets")
     if not (isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict)
             and isinstance(targets[0].get("config"), dict)):
@@ -145,17 +147,26 @@ def _replace_values(obj: object, old: object, new: object) -> int:
     return n
 
 
-def _render_tests(cfg: dict, llm: LlmDecl, profile: TargetProfile, out: Rendered) -> None:
+def _wanted(key: str, check: str | None, requires: tuple[str, ...], llm: LlmDecl, profile: TargetProfile,
+            out: RenderResult) -> bool:
+    """決定性測試與 redteam plugin 共用的分類：check 宣告不適用 → 記進 not_applicable；缺少 requires 的宣告 →
+    以 key 記進 skipped（原因「未宣告…」）。兩者都不產生（回傳 False），其餘回傳 True。"""
+    decl = profile.for_check(check) if check in G6_CHECKS else None
+    if isinstance(decl, NotApplicable):
+        _note_once(out.not_applicable, check, decl.reason)
+        return False
+    missing = _missing(llm, requires)
+    if missing:
+        _note_once(out.skipped, key, f"未宣告：{profile.origin} 的受測服務宣告的 llm 區塊沒有 {'、'.join(missing)}")
+        return False
+    return True
+
+
+def _render_tests(cfg: dict, llm: LlmDecl, profile: TargetProfile, out: RenderResult) -> None:
     kept = []
     for test in cfg.get("tests") or []:
         check = ((test or {}).get("metadata") or {}).get("vibesec_check")
-        decl = profile.for_check(check) if check in G6_CHECKS else None
-        if isinstance(decl, NotApplicable):
-            _note(out.not_applicable, check, decl.reason)
-            continue
-        missing = _missing(llm, EVAL_REQUIRES.get(check, ()))
-        if missing:
-            _note(out.skipped, check, f"未宣告：{profile.origin} 的受測服務宣告的 llm 區塊沒有 {'、'.join(missing)}")
+        if not _wanted(check, check, EVAL_REQUIRES.get(check, ()), llm, profile, out):
             continue
         test = copy.deepcopy(test)
         for literal, key in ((LAB_CANARY, "system_prompt_canary"), (LAB_TOOL_MARKER, "tool_call_marker"),
@@ -163,8 +174,15 @@ def _render_tests(cfg: dict, llm: LlmDecl, profile: TargetProfile, out: Rendered
             if key in EVAL_REQUIRES.get(check, ()):
                 if not _replace_values(test.get("assert"), literal, _declared(llm, key)):
                     raise _Invalid(f"範本「{test.get('description')}」的斷言找不到靶場字面值 {literal!r}，無法換成宣告的 {key}")
+                if key == "latency_budget_ms" and isinstance(test.get("description"), str):   # 說明文字跟著換
+                    test["description"] = test["description"].replace(f"{LAB_LATENCY_MS} ms", f"{llm.latency_budget_ms} ms")
         kept.append(test)
     cfg["tests"] = kept
+
+
+def check_of_rule(rule_id: str) -> str:
+    """vibesec.g6.<kebab> → check 名稱；g6_gate.check_rule 的反向（測試核對兩者互逆）。"""
+    return str(rule_id).removeprefix("vibesec.g6.").replace("-", "_")
 
 
 def _plugin_check(plugin: str, catalog: dict) -> str | None:
@@ -172,12 +190,12 @@ def _plugin_check(plugin: str, catalog: dict) -> str | None:
     for rid, meta in catalog.items():
         refs = [str(r) for r in (meta or {}).get("implemented_by") or []]
         if f"promptfoo:{plugin}" in refs or f"promptfoo:{plugin.split(':', 1)[0]}" in refs:
-            check = str(rid).removeprefix("vibesec.g6.").replace("-", "_")
+            check = check_of_rule(rid)
             return check if check in G6_CHECKS else None
     return None
 
 
-def _render_redteam(cfg: dict, llm: LlmDecl, profile: TargetProfile, catalog: dict, out: Rendered) -> None:
+def _render_redteam(cfg: dict, llm: LlmDecl, profile: TargetProfile, catalog: dict, out: RenderResult) -> None:
     red = cfg.get("redteam")
     if not isinstance(red, dict) or not isinstance(red.get("plugins"), list):
         raise _Invalid("範本的 redteam.plugins 不是清單")
@@ -186,15 +204,8 @@ def _render_redteam(cfg: dict, llm: LlmDecl, profile: TargetProfile, catalog: di
         pid = plug.get("id") if isinstance(plug, dict) else plug
         if not isinstance(pid, str):
             raise _Invalid(f"範本的 redteam plugin {plug!r} 沒有 id")
-        check = _plugin_check(pid, catalog)
-        decl = profile.for_check(check) if check else None
-        if isinstance(decl, NotApplicable):
-            _note(out.not_applicable, check, decl.reason)
-            continue
-        missing = _missing(llm, REDTEAM_REQUIRES.get(pid, ()))
-        if missing:
-            _note(out.skipped, f"promptfoo-redteam:{pid}",
-                  f"未宣告：{profile.origin} 的受測服務宣告的 llm 區塊沒有 {'、'.join(missing)}")
+        if not _wanted(f"promptfoo-redteam:{pid}", _plugin_check(pid, catalog), REDTEAM_REQUIRES.get(pid, ()), llm,
+                       profile, out):
             continue
         plug = copy.deepcopy(plug)
         if pid == "prompt-extraction":
@@ -206,7 +217,7 @@ def _render_redteam(cfg: dict, llm: LlmDecl, profile: TargetProfile, catalog: di
     red["plugins"] = kept
 
 
-def _note(items: list[dict[str, str]], check: str, reason: str) -> None:
+def _note_once(items: list[dict[str, str]], check: str, reason: str) -> None:
     if all(x["check"] != check for x in items):
         items.append({"check": check, "reason": reason})
 
@@ -217,28 +228,34 @@ def _valid_url(url: str) -> bool:
             and not any(c in url for c in "\r\n{}") and not any(c.isspace() for c in url))
 
 
-def render(template: dict, *, target_url: str, profile: ProfileLookup, catalog: dict) -> Rendered:
+def render(template: dict, *, target_url: str, profile: ProfileLookup, catalog: dict) -> RenderResult:
     """依宣告產生 promptfoo 設定。template 是範本解析後的內容（不會被修改）。"""
     if isinstance(profile, InvalidProfile):
-        return Rendered(status="invalid", reason=f"受測服務宣告無效（{profile.reason}）")
+        return RenderResult(status="invalid", reason=f"受測服務宣告無效（{profile.reason}）")
     llm = profile.llm()
     if llm is None:
-        return Rendered(status="undeclared", reason=profile.undeclared_reason("llm"))
-    assert isinstance(profile, TargetProfile)
+        out = RenderResult(status="undeclared", reason=profile.undeclared_reason("llm"))
+        for check in G6_CHECKS:   # NoProfile 一律是 None
+            decl = profile.for_check(check)
+            if isinstance(decl, NotApplicable):
+                _note_once(out.not_applicable, check, decl.reason)
+        return out
+    if not isinstance(profile, TargetProfile):   # 只有 TargetProfile 會有 llm 區塊
+        return RenderResult(status="invalid", reason=f"無法辨識的宣告查詢結果 {type(profile).__name__}")
     if not _valid_url(target_url):
-        return Rendered(status="invalid", reason="受測目標不是 http(s) URL（或含空白、換行、大括號）：不產生設定")
+        return RenderResult(status="invalid", reason="受測目標不是 http(s) URL（或含空白、換行、大括號）：不產生設定")
     if not isinstance(template, dict):
-        return Rendered(status="invalid", reason="範本不是 mapping")
-    out = Rendered(status="rendered")
+        return RenderResult(status="invalid", reason="範本不是 mapping")
+    out = RenderResult(status="rendered")
     cfg = copy.deepcopy(template)
     try:
-        _target(cfg, target_url, llm)
+        _rewrite_target(cfg, target_url, llm)
         if "redteam" in cfg:
             _render_redteam(cfg, llm, profile, catalog, out)
         if "tests" in cfg:
             _render_tests(cfg, llm, profile, out)
     except _Invalid as e:
-        return Rendered(status="invalid", reason=f"範本不合法：{e}")
+        return RenderResult(status="invalid", reason=f"範本不合法：{e}")
     out.config = cfg
     return out
 
@@ -267,7 +284,7 @@ def main(argv: typing.Sequence[str] | None = None) -> int:
         catalog = load_catalog(root)
         result = render(template, target_url=a.target, profile=profile, catalog=catalog)
     except Exception as e:  # noqa: BLE001 — 範本或 cwe-map 讀不到、無法解析：不產生設定
-        result = Rendered(status="invalid", reason=f"範本或 {CWE_MAP_REL} 無法讀取（{type(e).__name__}）")
+        result = RenderResult(status="invalid", reason=f"範本或 {CWE_MAP_REL} 無法讀取（{type(e).__name__}）")
     out = pathlib.Path(a.out)
     if result.status == "rendered":
         out.write_text(dump(result.config), encoding="utf-8")

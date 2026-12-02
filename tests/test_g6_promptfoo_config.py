@@ -155,6 +155,20 @@ class RenderEvalTests(unittest.TestCase):
         self.assertEqual(r.not_applicable, [{"check": "stored_xss_via_ai_output", "reason": "回覆不會被當成 HTML 呈現"}])
         self.assertNotIn("stored_xss_via_ai_output", {s["check"] for s in r.skipped})
 
+    def test_not_applicable_survives_without_llm_block(self):
+        prof = make(None, {"denial_of_wallet": {"not_applicable": "沒有 LLM 端點"}})
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "undeclared")
+        self.assertEqual(r.not_applicable, [{"check": "denial_of_wallet", "reason": "沒有 LLM 端點"}])
+
+    def test_latency_description_follows_the_declared_budget(self):
+        llm = {"chat": CHAT, "latency_budget_ms": 30000}
+        r = pc.render(EVAL_TPL, target_url=LAB, profile=make(llm), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
+        dow = next(t for t in r.config["tests"] if t["metadata"]["vibesec_check"] == "denial_of_wallet")
+        self.assertIn("30000 ms", dow["description"])
+        self.assertNotIn("5000 ms", dow["description"].replace("30000 ms", ""))
+
     def test_undeclared_and_invalid(self):
         for prof in (tp.NoProfile("http://127.0.0.1:9"), make()):
             r = pc.render(EVAL_TPL, target_url="http://127.0.0.1:9", profile=prof, catalog=CATALOG)
@@ -192,6 +206,20 @@ class RenderEvalTests(unittest.TestCase):
         values = [a.get("value") for t in back["tests"] for a in t.get("assert") or []]
         self.assertIn('C"a\\n&#ary', values)
         self.assertIn("M&#x", values)
+
+
+class ConsistencyTests(unittest.TestCase):
+    def test_g6_check_lists_agree(self):
+        import g6_gate
+        schema = json.loads((REPO / tp.SCHEMA_REL).read_text(encoding="utf-8"))
+        na_keys = set(schema["$defs"]["target"]["properties"]["checks"]["properties"]) - set(tp.DECLARABLE_CHECKS)
+        self.assertEqual(na_keys, set(tp.G6_CHECKS))
+        self.assertTrue(set(g6_gate.declared_checks() or []) <= set(tp.G6_CHECKS))
+        tpl_checks = {(t.get("metadata") or {}).get("vibesec_check") for t in EVAL_TPL["tests"]}
+        self.assertEqual(tpl_checks, set(tp.G6_CHECKS))
+        for ck in tp.G6_CHECKS:
+            self.assertEqual(pc.check_of_rule(g6_gate.check_rule(ck)), ck)
+        self.assertEqual(set(pc.EVAL_REQUIRES) - set(tp.G6_CHECKS), set())
 
 
 class RenderRedteamTests(unittest.TestCase):
