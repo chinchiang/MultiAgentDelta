@@ -28,6 +28,7 @@ G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他
 - 換來的是：受測方無法宣告「全部不適用」來繞過檢查，也無法把宣告指向自己挑選、必定會拒絕 B 的資源。改宣告與改政策一樣，要經過受信任樹的審查。
 - 靶場的宣告綁在 `http://127.0.0.1:8000`（staging-blackbox 在 job 內以這個位址啟動）。`run_evals.py` 在隨機埠啟動靶場，所以載入這一筆、明確傳給探針（`G5Request.profile`）。這是評測 harness 的例外，正式路徑仍依目標 origin 完全比對。
 - 只支援帳號 A 擁有的資源與兩個帳號；帳號 B 擁有的資源、多帳號情境要另開 issue。
+- 宣告也涵蓋 G6 的 `llm` 區塊（#320）：聊天端點的路徑與格式、system prompt canary、工具呼叫標記、延遲門檻，理由相同。受測方不能自己宣告 canary（例如宣告一個永遠不會出現的字串），也不能宣告「全部不適用」來繞過檢查。宣告檔名仍帶 `g5`，改名需要先讓新舊檔名並存（#453）。
 - 宣告機制分兩個 PR 落地：第一個 PR（#451）涵蓋 `bola_idor`、`session_check`，`cors_reflect_origin` 暫時沿用 `session_check` 宣告的 `protected_paths` 當探測路徑；第二個 PR 讓其餘檢查也改讀宣告，`cors_reflect_origin` 與 `debug_stacktrace` 共用目標層級的 `api_paths`，`jwt_*` 共用 `jwt_paths`。之後連線檢查只送 `GET /`，沒有宣告的目標不會收到任何猜測路徑的請求。
 
 ---
@@ -60,4 +61,5 @@ The question is where that declaration lives. There are two options: supplied by
 - What it buys: the target cannot declare "everything is not applicable" to get around the checks, nor point the profile at resources of its own choosing that always reject B. Changing a profile goes through the same trusted-tree review as changing policy.
 - The lab profile is bound to `http://127.0.0.1:8000` (staging-blackbox starts the lab at that address inside the job). `run_evals.py` starts the lab on a random port, so it loads that entry and passes it to the probes explicitly (`G5Request.profile`). This is an exception for the eval harness only; the production path still matches the target origin exactly.
 - Only resources owned by account A and two accounts are supported; resources owned by account B and multi-account scenarios need a separate issue.
+- The profile also covers the G6 `llm` block (#320): the chat endpoint's path and format, the system prompt canary, the tool-call marker, and the latency budget, for the same reasons. The target cannot declare its own canary (for example one that never appears) or declare "everything is not applicable" to get around the checks. The profile file name still carries `g5`; renaming it first requires letting the old and new names coexist (#453).
 - The profile mechanism lands in two PRs: the first (#451) covers `bola_idor` and `session_check`, and `cors_reflect_origin` meanwhile reuses the `protected_paths` declared for `session_check` as its probe paths; the second switches the other checks to the profile as well, with `cors_reflect_origin` and `debug_stacktrace` sharing a target-level `api_paths` and `jwt_*` sharing `jwt_paths`. From then on the reachability check only sends `GET /`, and a target without a profile receives no requests to guessed paths.

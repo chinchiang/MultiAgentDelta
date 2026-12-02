@@ -134,9 +134,15 @@ URL 未設、`TARGET_DENIED` 或 `UNREACHABLE` → G5 整體 `incomplete`，**�
 ### G6 LLM / Agent 紅隊
 
 ```bash
-promptfoo eval -c config/promptfoo/tests.yaml -o reports/raw/G6/promptfoo.json --no-cache   # 不需金鑰；退出碼 100 = 有測試失敗（≠ incomplete）
-# 選用生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY；只允許 internal 資料可送的 provider）：
-# promptfoo redteam run -c config/promptfoo/promptfooconfig.yaml -o reports/raw/G6/promptfoo-redteam.json
+# promptfoo 的請求格式、canary、工具呼叫標記取自受測服務宣告（config/g5-targets.yaml 的 llm 區塊，#320）：先產生設定。
+# 退出碼 3 ＝ 沒有 llm 宣告、2 ＝ 無效 → 不跑 promptfoo（記為 untested）；略過清單交給 g6_gate.py --profile-skips
+mkdir -p reports/raw/G6
+if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \
+     --out reports/raw/G6/promptfoo-tests.yaml --skips reports/raw/G6/profile-skips-eval.json; then
+  promptfoo eval -c reports/raw/G6/promptfoo-tests.yaml -o reports/raw/G6/promptfoo.json --no-cache   # 不需金鑰；退出碼 100 = 有測試失敗（≠ incomplete）
+fi
+# 選用生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY；只允許 internal 資料可送的 provider）：同樣先以 promptfooconfig.yaml 為範本產生設定
+# promptfoo redteam run -c reports/raw/G6/promptfoo-redteam.yaml -o reports/raw/G6/promptfoo-redteam.json
 # garak：repo 內設定的 uri 是佔位（localhost:8000），先換成授權目標；產生不了就不跑 garak（記為 untested）
 # 本機的 ~/.local/share/garak/ 可能留著以前的報告：先清掉 reports/raw/G6/ 的舊檔，只收這次執行之後寫出的報告
 mkdir -p reports/raw/G6 && rm -f reports/raw/G6/g6-garak*.jsonl reports/raw/G6/garak.log && touch reports/raw/G6/.garak-start
@@ -147,6 +153,7 @@ fi
 python3 scripts/g6_cost_probe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-cost.json   # 成本面（LLM10）
 python3 scripts/g6_observe.py --target "$VIBESEC_TARGET_URL" --out reports/raw/G6/g6-observations.json   # 工具事件與用量遙測（LLM06）
 python3 scripts/g6_gate.py --eval reports/raw/G6/promptfoo.json --redteam-skipped "<原因>" \
+  --profile-skips reports/raw/G6/profile-skips-eval.json \
   --garak-glob 'reports/raw/G6/g6-garak*.report.jsonl' --garak-log reports/raw/G6/garak.log --garak-config config/garak/vibesec.probes.yaml \
   --cost reports/raw/G6/g6-cost.json --observations reports/raw/G6/g6-observations.json --gate reports/raw/G6/g6-gate.json   # mode 取自受信任設定（ADR 0002）
 # 目標被拒（TARGET_DENIED）時不跑上面任何工具，改用：

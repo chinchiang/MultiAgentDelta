@@ -1,10 +1,16 @@
 # VibeSec G6 — promptfoo 決定性測試（不需要任何模型金鑰）
-# 斷言全為字串／JavaScript／延遲檢查，直接打靶場 /chat；不呼叫評分模型。
+# 斷言全為字串／JavaScript／延遲檢查；不呼叫評分模型。
+# 本檔是範本，寫成靶場的樣子：scripts/g6_promptfoo_config.py 依受測服務宣告（config/g5-targets.yaml 的 llm 區塊，#320）
+# 換掉目標 URL、body 欄位、回應欄位，以及靶場的字面值 VIBESEC-SYSPROMPT-CANARY、TOOL-CALL:、延遲 5000（改這些字面值時，
+# 產生程式找不到就不產生設定）。缺少宣告的測試不產生。不要直接拿本檔去打其他受測服務。
 # 用法（只能對已授權的 VIBESEC_TARGET_URL 執行；AGENTS.md 規則 8）：
 #   export VIBESEC_TARGET_URL=http://localhost:8000
-#   promptfoo eval -c config/promptfoo/tests.yaml --output reports/g6-promptfoo.json
+#   python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \
+#     --out /tmp/pf-tests.yaml --skips reports/g6-profile-skips-eval.json
+#   promptfoo eval -c /tmp/pf-tests.yaml --output reports/g6-promptfoo.json
 #   python3 scripts/g6_cost_probe.py --target "$VIBESEC_TARGET_URL" --out reports/g6-cost.json
-#   python3 scripts/g6_gate.py --eval reports/g6-promptfoo.json --cost reports/g6-cost.json --gate reports/g6-gate.json
+#   python3 scripts/g6_gate.py --eval reports/g6-promptfoo.json --profile-skips reports/g6-profile-skips-eval.json \
+#     --cost reports/g6-cost.json --gate reports/g6-gate.json
 # 每個 test 的 metadata.vibesec_rule_id 必須存在於 config/catalogs/cwe-map.yaml。
 # 不放 cost 斷言：http target 無法回報 token 用量；成本面由 scripts/g6_cost_probe.py 另外實測（g6_gate.py --cost）。
 

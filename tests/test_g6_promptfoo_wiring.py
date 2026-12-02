@@ -1,0 +1,77 @@
+"""staging-blackbox 的 G6 promptfoo 接線（#320 PR 1）：promptfoo 只能讀依受測服務宣告產生的設定，g6_gate 要帶略過清單。"""
+from __future__ import annotations
+
+import copy
+import pathlib
+import sys
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_invariants as ci  # noqa: E402
+
+WF = yaml.safe_load((ROOT / ".github/workflows/staging-blackbox.yml").read_text(encoding="utf-8"))
+
+
+def mutate(step_prefix: str, old: str, new: str) -> dict:
+    """WF 的副本：名稱以 step_prefix 開頭的步驟，run 裡的 old 換成 new（old 必須恰好出現一次）。"""
+    wf = copy.deepcopy(WF)
+    hits = 0
+    for job in wf["jobs"].values():
+        for step in job.get("steps") or []:
+            if str(step.get("name") or "").startswith(step_prefix):
+                run = str(step.get("run") or "")
+                hits += run.count(old)
+                step["run"] = run.replace(old, new)
+    assert hits == 1, (step_prefix, old, hits)
+    return wf
+
+
+EVAL, RED, GATE = ci.G6_EVAL_STEP, ci.G6_REDTEAM_STEP, ci.G6_GATE_STEP
+
+
+class G6PromptfooWiringTests(unittest.TestCase):
+    def test_staging_workflow_is_wired(self):
+        self.assertEqual(ci.g6_promptfoo_wiring(WF), [])
+
+    def test_regressions_are_reported(self):
+        cases = {
+            "eval reads the trusted template directly": (
+                EVAL, 'eval -c "$RUNNER_TEMP/promptfoo-tests.yaml"', "eval -c _trusted/config/promptfoo/tests.yaml"),
+            "eval renderer without -I": (
+                EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "python3 _trusted/scripts/g6_promptfoo_config.py"),
+            "eval renderer from the branch": (
+                EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "python3 -I scripts/g6_promptfoo_config.py"),
+            "eval ignores the renderer exit code": (EVAL, 'case "$prc" in', 'case "$other" in'),
+            "eval renders from another template": (
+                EVAL, "--template _trusted/config/promptfoo/tests.yaml", "--template config/promptfoo/tests.yaml"),
+            "redteam runs the provider output, not the rendered config": (
+                RED, 'redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml"', 'redteam run -c "$RUNNER_TEMP/promptfoo-redteam.yaml"'),
+            "redteam renders from the trusted template instead of the provider output": (
+                RED, '--template "$RUNNER_TEMP/promptfoo-redteam.yaml"', "--template _trusted/config/promptfoo/promptfooconfig.yaml"),
+            "redteam ignores the renderer exit code": (RED, 'case "$prc" in', 'case "$other" in'),
+            "gate without eval skips": (GATE, "--profile-skips reports/g6-profile-skips-eval.json", ""),
+            "gate compares against the trusted redteam template": (
+                GATE, '--redteam-config "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml"',
+                "--redteam-config _trusted/config/promptfoo/promptfooconfig.yaml"),
+        }
+        for label, (step, old, new) in cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(ci.g6_promptfoo_wiring(mutate(step, old, new)), label)
+
+    def test_comments_do_not_count(self):
+        # 註解裡提到產生程式，不算接線
+        wf = mutate(EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "# python3 -I _trusted/scripts/g6_promptfoo_config.py\n  true")
+        self.assertTrue(ci.g6_promptfoo_wiring(wf))
+
+    def test_missing_steps_are_reported(self):
+        wf = copy.deepcopy(WF)
+        for job in wf["jobs"].values():
+            job["steps"] = [s for s in job.get("steps") or [] if not str(s.get("name") or "").startswith(EVAL)]
+        self.assertTrue(ci.g6_promptfoo_wiring(wf))
+
+
+if __name__ == "__main__":
+    unittest.main()

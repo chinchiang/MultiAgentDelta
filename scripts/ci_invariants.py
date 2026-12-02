@@ -16,6 +16,7 @@
   base_change_wiring(pr, base_changed)    pr-gates 不監聽 edited；目標分支改變由 pr-base-changed.yml 以 fail 的 check 提醒（#368）
   semgrep_registry_wiring(wf, jobs)       semgrep 不以 --config p/ 自己下載；經 semgrep_registry.py fetch／annotate，帶 -j（#374）
   g6_redteam_wiring(staging)              G6 promptfoo redteam 的評分 provider 由 _trusted/scripts/g6_redteam_provider.py 依資料分級挑選，不 inline、不寫死（#356）
+  g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -229,6 +230,77 @@ def g6_redteam_wiring(staging: dict) -> list[str]:
     # fail-closed：只有「exit 0 且輸出 provider=」才往下執行 redteam；退出碼被忽略時，腳本出錯也會照樣送出
     if not re.search(r'case "\$rc:\$DECISION" in', code) or not re.search(r"^\s*0:provider=\*\)", code, re.M):
         out.append(f"「{G6_REDTEAM_STEP}」步驟沒有以 case \"$rc:$DECISION\" 判斷退出碼（只有 0:provider=* 可以往下執行 redteam）")
+    return out
+
+
+G6_EVAL_STEP = "G6 promptfoo eval"
+G6_GATE_STEP = "G6 彙整"
+G6_RENDER_CALL = "python3 -I _trusted/scripts/g6_promptfoo_config.py"
+G6_EVAL_TEMPLATE = "_trusted/config/promptfoo/tests.yaml"
+
+
+def _code_lines(step: dict) -> str:
+    """步驟 run 的指令（去掉註解行，接起以反斜線續行的行）。"""
+    lines = [ln for ln in str(step.get("run") or "").splitlines() if not ln.lstrip().startswith("#")]
+    return re.sub(r"\\\n\s*", " ", "\n".join(lines))
+
+
+def _opt(code: str, cmd: str, flag: str) -> str | None:
+    """code 裡以 cmd 開頭的那一行中，flag 的值（去掉引號）；沒有 → None。"""
+    for ln in code.splitlines():
+        if cmd in ln:
+            m = re.search(rf"{re.escape(flag)}\s+(\"[^\"]*\"|\S+)", ln)
+            return m.group(1).strip('"') if m else None
+    return None
+
+
+def _promptfoo_config_arg(code: str, sub: str) -> str | None:
+    m = re.search(rf'promptfoo@[^"\s]*"?\s+{sub}\s+-c\s+("[^"]*"|\S+)', code)
+    return m.group(1).strip('"') if m else None
+
+
+def g6_promptfoo_wiring(staging: dict) -> list[str]:
+    """G6 的 promptfoo 只能讀依受測服務宣告產生的設定（#320）：
+    - 決定性測試與 redteam 步驟都以 `python3 -I _trusted/scripts/g6_promptfoo_config.py` 產生設定，以 case "$prc" 判斷退出碼
+      （只有 0 可以往下執行 promptfoo），promptfoo 的 -c 必須是產生程式的 --out；
+    - 決定性測試的範本是受信任樹的 tests.yaml；redteam 的範本是 g6_redteam_provider.py 挑好 provider 的臨時設定；
+    - 彙整步驟帶 --profile-skips，--redteam-config 是產生的 redteam 設定（不是受信任樹的範本）。註解不算。"""
+    out: list[str] = []
+    steps: dict[str, str] = {}
+    for prefix in (G6_EVAL_STEP, G6_REDTEAM_STEP, G6_GATE_STEP):
+        matches = _matching_steps(staging, prefix)
+        if len(matches) != 1:
+            out.append(f"staging-blackbox.yml 應恰有一個「{prefix}」步驟（得到 {len(matches)} 個）")
+        else:
+            steps[prefix] = _code_lines(matches[0][1])
+    rendered: dict[str, str | None] = {}
+    for prefix, sub in ((G6_EVAL_STEP, "eval"), (G6_REDTEAM_STEP, "redteam run")):
+        code = steps.get(prefix)
+        if code is None:
+            continue
+        if G6_RENDER_CALL not in code:
+            out.append(f"「{prefix}」步驟沒有以 `{G6_RENDER_CALL}` 依受測服務宣告產生 promptfoo 設定")
+            continue
+        if not re.search(r'case "\$prc" in', code) or not re.search(r"^\s*0\)\s*;;", code, re.M):
+            out.append(f"「{prefix}」步驟沒有以 case \"$prc\" 判斷產生程式的退出碼（只有 0 可以往下執行 promptfoo）")
+        rendered[prefix] = _opt(code, G6_RENDER_CALL, "--out")
+        cfg = _promptfoo_config_arg(code, sub)
+        if not rendered[prefix] or cfg != rendered[prefix]:
+            out.append(f"「{prefix}」步驟的 promptfoo {sub} -c（{cfg}）不是產生程式的 --out（{rendered[prefix]}）")
+        if "--skips" not in code:
+            out.append(f"「{prefix}」步驟的產生程式沒有寫出略過清單（--skips）")
+        template = _opt(code, G6_RENDER_CALL, "--template")
+        want = G6_EVAL_TEMPLATE if prefix == G6_EVAL_STEP else _opt(code, G6_REDTEAM_CALL, "--out")
+        if not template or template != want:
+            out.append(f"「{prefix}」步驟的產生程式範本（{template}）應為 {want}")
+    gate = steps.get(G6_GATE_STEP)
+    if gate is not None:
+        if "--profile-skips reports/g6-profile-skips-eval.json" not in gate:
+            out.append(f"「{G6_GATE_STEP}」步驟沒有以 --profile-skips 帶入決定性測試的略過清單")
+        red_cfg = _opt(gate, "--redteam-config", "--redteam-config")
+        if rendered.get(G6_REDTEAM_STEP) and red_cfg != rendered[G6_REDTEAM_STEP]:
+            out.append(f"「{G6_GATE_STEP}」步驟的 --redteam-config（{red_cfg}）不是產生的 redteam 設定"
+                       f"（{rendered[G6_REDTEAM_STEP]}）")
     return out
 
 
