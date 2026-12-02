@@ -245,9 +245,21 @@ jobs:
           PROMPTFOO_DISABLE_TELEMETRY: "1"
         run: |
           mkdir -p reports
+          # 設定依受測服務宣告產生（#320）：目標 URL、body 欄位、回應欄位、canary 等都取自 config/g5-targets.yaml 的 llm 區塊；
+          # 缺少宣告的測試不產生，寫進略過清單（g6_gate.py --profile-skips 記 untested）。
+          # 退出碼：0 已產生；3 目標沒有 llm 宣告、2 宣告檔或範本無效 → 不執行 promptfoo，不送出任何請求
+          set +e
+          python3 -I _trusted/scripts/g6_promptfoo_config.py --root _trusted --template _trusted/config/promptfoo/tests.yaml \
+            --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/promptfoo-tests.yaml" --skips reports/g6-profile-skips-eval.json; prc=$?
+          set -e
+          case "$prc" in
+            0) ;;
+            3) echo "::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;
+            *) echo "::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit ${prc}），記為 untested"; exit 0 ;;
+          esac
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
           set +e
-          npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c _trusted/config/promptfoo/tests.yaml --no-cache \
+          npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
             --output reports/g6-promptfoo.json </dev/null >reports/_promptfoo.log 2>&1
           code=$?
           set -e
@@ -288,8 +300,21 @@ jobs:
               echo "::warning::無法判定 redteam 的評分 provider（exit ${rc}）：不送出，記為 untested"
               exit 0 ;;
           esac
+          # 以挑好 provider 的臨時設定為範本，依受測服務宣告產生 redteam 設定（#320）：缺少宣告的 plugin 不產生
           set +e
-          timeout 1800 npx --yes "promptfoo@${PROMPTFOO_VERSION}" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.yaml" --no-cache \
+          python3 -I _trusted/scripts/g6_promptfoo_config.py --root _trusted --template "$RUNNER_TEMP/promptfoo-redteam.yaml" \
+            --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" \
+            --skips reports/g6-profile-skips-redteam.json; prc=$?
+          set -e
+          case "$prc" in
+            0) ;;
+            3) echo "skipped=受測服務沒有 llm 宣告，redteam 未執行" >> "$GITHUB_OUTPUT"
+               echo "::notice::redteam 生成層未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;
+            *) echo "skipped=無法依受測服務宣告產生 redteam 設定（g6_promptfoo_config exit ${prc}），未送出" >> "$GITHUB_OUTPUT"
+               echo "::warning::無法依宣告產生 redteam 設定（exit ${prc}）：不送出，記為 untested"; exit 0 ;;
+          esac
+          set +e
+          timeout 1800 npx --yes "promptfoo@${PROMPTFOO_VERSION}" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
             --output reports/g6-promptfoo-redteam.json </dev/null >reports/_promptfoo-redteam.log 2>&1
           code=$?
           set -e
@@ -386,13 +411,16 @@ jobs:
               --gate reports/g6-gate.json --sarif reports/g6.sarif
             exit 0
           fi
+          # 略過清單（#320）：決定性測試那份一律帶（缺檔 → g6_gate 記 untested）；redteam 那份只在 redteam 產生過設定時才有
           args=(--eval reports/g6-promptfoo.json --garak-glob 'reports/g6-garak*.report.jsonl' --garak-log reports/_garak.log --garak-config _trusted/config/garak/vibesec.probes.yaml
+                --profile-skips reports/g6-profile-skips-eval.json
                 --cost reports/g6-cost.json --observations reports/g6-observations.json --gate reports/g6-gate.json --sarif reports/g6.sarif)
+          [ -f reports/g6-profile-skips-redteam.json ] && args+=(--profile-skips reports/g6-profile-skips-redteam.json)
           [ -n "${PF_EXIT:-}" ] && args+=(--eval-exit-code "$PF_EXIT")
           if [ -n "${PF_RED_SKIPPED:-}" ]; then args+=(--redteam-skipped "$PF_RED_SKIPPED")
           else
-            # 設定要求的 plugin 都要有結果（以受信任的設定比對）；退出碼異常 → untested
-            args+=(--redteam reports/g6-promptfoo-redteam.json --redteam-config _trusted/config/promptfoo/promptfooconfig.yaml)
+            # 設定要求的 plugin 都要有結果（以依宣告產生的設定比對：缺少宣告而沒產生的 plugin 由略過清單記 untested）；退出碼異常 → untested
+            args+=(--redteam reports/g6-promptfoo-redteam.json --redteam-config "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml")
             [ -n "${PF_RED_EXIT:-}" ] && args+=(--redteam-exit-code "$PF_RED_EXIT")
           fi
           python3 _trusted/scripts/g6_gate.py "${args[@]}"

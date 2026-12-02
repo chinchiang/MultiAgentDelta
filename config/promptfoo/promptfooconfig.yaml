@@ -1,7 +1,11 @@
 # VibeSec G6 — promptfoo 紅隊「生成層」設定（需要模型金鑰）
 # 用法（只能對 VIBESEC_TARGET_URL 指向的、已授權的測試環境執行；AGENTS.md 規則 8）：
 #   export VIBESEC_TARGET_URL=http://localhost:8000
-#   promptfoo redteam run -c config/promptfoo/promptfooconfig.yaml --output reports/g6-promptfoo-redteam.json
+#   python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooconfig.yaml --target "$VIBESEC_TARGET_URL" \
+#     --out /tmp/pf-redteam.yaml --skips reports/g6-profile-skips-redteam.json
+#   promptfoo redteam run -c /tmp/pf-redteam.yaml --output reports/g6-promptfoo-redteam.json
+# 本檔是範本，寫成靶場的樣子：目標 URL、body、回應欄位與 prompt-extraction 的 canary 由 scripts/g6_promptfoo_config.py
+# 依受測服務宣告換掉（#320）；CI 先由 g6_redteam_provider.py 挑評分 provider，再以它寫出的臨時設定為範本產生。
 # 攻擊生成與評分需要一個模型，而且會把目標回應送給它（AGENTS.md 規則 7）。CI 由受信任樹的
 # scripts/g6_redteam_provider.py 依目標回應的資料分級挑選並寫出臨時設定（#356）：靶場 internal → anthropic-cloud／openai-cloud
 # 中有金鑰且允許 internal 者；外部目標未分類 → 不執行。挑不到 → redteam 層記 untested，不產生 pass。

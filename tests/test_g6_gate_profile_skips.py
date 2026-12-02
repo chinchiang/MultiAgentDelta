@@ -105,6 +105,9 @@ class ProfileSkipsTests(unittest.TestCase):
         und_red = collect({**base, "status": "undeclared", "reason": "未宣告：X", "layer": "redteam"})
         self.assertIn("promptfoo-redteam", und_red)
         self.assertNotIn("promptfoo-eval", und_red)
+        # redteam 那一層沒有產生設定，不能動到決定性測試的 check（否則會把已經 pass 的蓋成 untested）
+        inv_red = collect({**base, "status": "invalid", "reason": "範本不合法：X", "layer": "redteam"})
+        self.assertEqual(set(inv_red), {"promptfoo-redteam"})
         skipped = collect({**base, "status": "rendered", "reason": None, "layer": "redteam",
                            "skipped": [{"check": "promptfoo-redteam:prompt-extraction", "reason": "未宣告：Y"}]})
         self.assertEqual(skipped, {"promptfoo-redteam:prompt-extraction": ("untested", "未宣告：Y")})
