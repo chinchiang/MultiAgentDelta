@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
-| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`（另有 `protected_paths`）、`timeout_seconds: 1800`） |
+| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/g5-targets.yaml`（受測服務宣告，見「自動化作法」） |
 | 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
@@ -52,7 +52,11 @@ curl -s "$VIBESEC_TARGET_URL/api/todos" -H "$B" | grep -q 'vibesec-bola-probe' &
 
 - B 取得 2xx → `vibesec.g5.bola-cross-account`（blocking，CWE-639，E3）。
 - ANON 取得 2xx → `vibesec.g5.missing-session-check`（blocking，CWE-287，E3）。
-- 自動化（`session_check`）：`staging-blackbox.yml` 對 `vibesec.yaml` 的 `gates.g5_dast_api.protected_paths` 逐一送「無 token」與「無效 token」請求；任一取得 2xx → fail；兩者皆 401/403 → pass；其餘（404、5xx、連線失敗）→ untested；未設定 `protected_paths` → untested（探針無法從外部推斷哪些端點該受保護，incomplete ≠ pass）。
+- 自動化（`bola_idor`）：api-probes 只驗受測服務宣告的 `bola_idor.resources`（每筆寫明 `path`、擁有者 `owner: account_a`、選填的 `owner_marker`），每筆都以 A、B 的 token 各讀一次，不再從固定路徑猜資源。
+  - `fail`：B 對任一筆拿到 200，且內容含 `owner_marker`（沒宣告 marker 時，B 拿到 200 就算）。
+  - `pass`：**每一筆**都同時滿足：A 拿到 200（有 marker 時內容也要含 marker），B 拿到 401/403/404。原因寫明驗過幾筆。
+  - `untested`：其他情況，例如 A 不是 200、A 的內容不含 marker、宣告了 marker 但 B 拿到 200 卻不含 marker、B 回 5xx；缺任一個 token；沒有宣告。
+- 自動化（`session_check`）：api-probes 對受測服務宣告的 `session_check.protected_paths` 逐一送「無 token」與「無效 token」請求；任一取得 2xx → fail；兩者皆 401/403 → pass；其餘（404、5xx、連線失敗）→ untested；沒有宣告 → untested（探針無法從外部推斷哪些端點該受保護，incomplete ≠ pass）。這份清單以前在 `vibesec.yaml` 的 `gates.g5_dast_api.protected_paths`，#319 搬進宣告；`vibesec.yaml` 再出現 `protected_paths` 時 `validate.py` 報錯。
 - 完整 HTTP 交換（遮罩 Token）存證為規格要求，**尚未實作**：目前 staging 的 api-probes 只產出 `reports/g5-api-probes.sarif` 與 `reports/g5-gate.json`，不含原始 HTTP 交換檔。
 - 功能層級（BFLA / 垂直越權）：一般使用者 Token 呼叫 `/api/admin/*` 必須 401/403。
 - 工具：curl / httpx（harness `api-probes`）、Burp Suite Pro 的 **Autorize**（自動重放改用低權 Token）與 **AuthMatrix**（角色 × 資源矩陣）、Schemathesis 自訂 hook 對 OpenAPI 每個路徑跑雙帳號。
@@ -146,7 +150,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測受測服務宣告的 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
@@ -186,6 +190,22 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 3. 取得雙帳號 token（缺 → `incomplete`；已有 blocking 發現則 `fail`）。
 4. 依序：ZAP api-scan → ZAP baseline（各自把 `report_json.json` 搬到 `reports/zap-*.json`）→ `scripts/g5_zap.py` → `api-probes`（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit；腳本內再查一次授權，並合併 `reports/g5-zap.json`）。`api-probes` 的 mode 取自受信任政策（`VIBESEC_CONFIG` 所在的受信任樹的 `vibesec.yaml`，ADR 0002）：mode 缺席或不是 `shadow`／`enforce` → 政策讀不到，照樣寫出 `incomplete` 的 `reports/g5-gate.json`（mode 記 `enforce`、未送出任何探針）。`api-probes` 不讀環境變數 `VIBESEC_MODE`（#203 移除；以前必填，#186）。
 5. 產出 `reports/g5-gate.json` 與 `reports/g5-api-probes.sarif`。
+
+### 受測服務宣告（target profile）
+
+api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適用（#319、ADR 0005；詞彙見 GLOSSARY.md）。宣告檔是受信任樹的 `config/g5-targets.yaml`，格式見 `schemas/g5-target.schema.json`，由 `validate.py` 檢查。
+
+- **鍵是正規化後的 origin**：`scheme://host:port`（scheme 與 host 小寫、port 一律寫出）。目標 URL 的 origin 必須完全相同才算對上，不用萬用字元，也不做後綴比對；只差 port 或 scheme 就對不到。
+- **不影響允許清單**：宣告只描述「怎麼測」。目標要先通過 `config/targets.yaml` 與 `scripts/target_guard.py`，宣告不能讓目標變成允許。
+- **不由受測方提供**：宣告放在受信任樹（`/config/` 受 CODEOWNERS 保護），探針不讀目標上的任何宣告（例如 `/.well-known/`）。
+- **沒有宣告，或宣告裡沒列某一項**：依賴宣告的檢查記 `untested`，原因寫「未宣告」，不退回內建的猜測路徑。
+- **宣告檔讀不到、無法解析或不符 schema**：所有檢查記 `untested`，G5 `incomplete`，api-probes 不送出任何請求。壞的是別的目標那一筆也一樣。
+- **不適用**：每個檢查都可以寫成 `{not_applicable: "<理由>"}`，記 `not_applicable`，原因是宣告裡的理由；沒附理由就是 schema 錯誤。
+- **外部目標必須先新增宣告**：在獨立 PR 新增該目標的一筆（同時把網域加進 `config/targets.yaml`）。沒有宣告時大多數檢查是 `untested`、G5 是 `incomplete`，blackbox 的失敗通知會回報。
+
+目前改讀宣告的檢查是 `bola_idor`、`session_check`，以及沿用 `session_check.protected_paths` 當探測路徑的 `cors_reflect_origin`；其餘檢查（`ssrf_metadata`、`rate_limit`、`graphql_introspection`、`swagger_exposed`、`debug_stacktrace`、`jwt_*`）的宣告在 #319 的第二個 PR。
+
+靶場 `examples/vulnapp` 的宣告是 `http://127.0.0.1:8000` 那一筆（staging-blackbox 在 job 內以這個位址啟動）。`run_evals.py` 在隨機埠啟動靶場，origin 對不上，所以載入這一筆、明確傳給探針（`G5Request.profile`）。
 6. 「黑箱彙整與判定」：shadow 或目標是靶場 → 只報告；enforce 且外部目標 → G5／G6 有 blocking 發現（或政策列為 enforce 下 incomplete 也擋的閘門 incomplete）就讓 job 失敗。
 7. harness 把每筆黑箱發現嘗試回填白箱位置（docs/00 §4）。
 
@@ -196,7 +216,8 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 | OWASP ZAP（免費，Docker） | baseline + api-scan；注入、設定外溢、標頭 | `config/zap/api-scan.conf`（兩者共用） |
 | `scripts/g5_zap.py` | ZAP JSON → G5 覆蓋與 SARIF | `config/catalogs/cwe-map.yaml`、`config/policy/blocking-policy.yaml` |
 | `scripts/target_guard.py` | 探針送出前的目標授權檢查 | `config/targets.yaml` |
-| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/zap/two-account-context.yaml` |
+| `scripts/g5_target_profile.py` | 受測服務宣告的 loader 與檢查（validate.py 也用） | `config/g5-targets.yaml`、`schemas/g5-target.schema.json` |
+| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/g5-targets.yaml`（受測服務宣告）、`config/zap/two-account-context.yaml` |
 | Burp Suite Pro（商用） | Autorize / AuthMatrix | — |
 | Nuclei | 範本掃 CVE / exposure | — |
 | Schemathesis / API Harvester | OpenAPI fuzzing、BOLA、rate limit | — |
@@ -212,7 +233,7 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 | `vibesec.g5.cors-reflect-origin`（api-probes：反射 Origin + Allow-Credentials；ZAP 40040 判定較寬，見上方 CORS 段） | blocking | CWE-942 |
 | `vibesec.g5.swagger-exposed`、`graphql-introspection`、`debug-stacktrace` | advisory | CWE-200 / CWE-209 |
 | `vibesec.g5.missing-rate-limit` | advisory | CWE-770 |
-| 缺 Token / Target / staging 未啟動 / 目標不在 `config/targets.yaml` / ZAP 報告缺席 | `incomplete`（已有 blocking 發現時為 `fail`，`status_reason` 列出未完成項目） | — |
+| 缺 Token / Target / staging 未啟動 / 目標不在 `config/targets.yaml` / 受測服務宣告檔無效 / ZAP 報告缺席 | `incomplete`（已有 blocking 發現時為 `fail`，`status_reason` 列出未完成項目） | — |
 
 ## 對應控制（ASVS、CWE、LLM Top 10、MAESTRO）
 

@@ -19,6 +19,7 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import g5_api_probes as g5  # noqa: E402
+import g5_target_profile as tp  # noqa: E402
 import gate_result  # noqa: E402
 import target_guard as tg  # noqa: E402
 from vibesec_policy import POLICY_UNREADABLE, broken_policy_root, tree_copy  # noqa: E402
@@ -302,12 +303,11 @@ class _ProbeTestBase(unittest.TestCase):
         self.assertEqual(list(GATE_SCHEMA.iter_errors(out.gate)), [])
         return out, transport
 
-    def _replace_protected_block(self, root: pathlib.Path, block: str) -> None:
-        cfg_path = root / "vibesec.yaml"
-        src = cfg_path.read_text(encoding="utf-8")
-        target = '    protected_paths: ["/me", "/users", "/admin/users"]'
-        self.assertIn(target, src)
-        cfg_path.write_text(src.replace(target, block, 1), encoding="utf-8")
+    @staticmethod
+    def _write_checks(root: pathlib.Path, checks: dict, origin: str = AUTHORIZED_URL) -> None:
+        """把 root 的受測服務宣告換成只有 origin 一筆、內容為 checks。"""
+        doc = {"targets": {origin: {"name": "test-target", "checks": checks}}}
+        (root / tp.PROFILE_REL).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
 
 
 class SurfaceAndSsrfProbeTests(_ProbeTestBase):
@@ -370,19 +370,17 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
         self.assertEqual(untested_out.coverage["cors_reflect_origin"], "untested")
         self.assertTrue(untested_out.control("cors_reflect_origin")["reason"])
 
-        # 當 protected_paths 含非同源路徑且提供 token_a 時，CORS 探針不得對非同源位址送出請求或外洩 Bearer 憑證
-        with tree_copy("mode: shadow") as custom_root:
-            self._replace_protected_block(
-                custom_root,
-                '    protected_paths: ["http://evil.example/api", "@evil.example/api", "//evil.example/api", "/me"]',
-            )
-            cors_out, transport = self._probe(
-                {"/me": (401, {})},
-                tokens=g5.ProbeTokens(token_a="tok-cors-sensitive"),
-                policy_root=custom_root,
-            )
-        self.assertEqual(cors_out.coverage["cors_reflect_origin"], "pass")
-        self.assertTrue(all("evil.example" not in c.url for c in transport.calls))
+        # 宣告的 protected_paths 含非同源路徑：schema 不接受 → 宣告檔無效，探針一個請求都不送（不會外洩 Bearer 憑證）
+        for bad in ("http://evil.example/api", "@evil.example/api", "//evil.example/api"):
+            with self.subTest(off_origin=bad), tree_copy("mode: shadow") as custom_root:
+                self._write_checks(custom_root, {"session_check": {"protected_paths": [bad, "/me"]}})
+                cors_out, transport = self._probe(
+                    {"/me": (401, {})},
+                    tokens=g5.ProbeTokens(token_a="tok-cors-sensitive"),
+                    policy_root=custom_root,
+                )
+                self.assertEqual(cors_out.gate["status"], "incomplete")
+                self.assertEqual(transport.calls, [])
 
     def test_debug_stacktrace_truth_table_and_openapi_off_origin_interception(self):
         direct_fail, _ = self._probe({"/__vibesec_nonexistent__/%ff": (500, b"Traceback (most recent call last):\n  boom")})
@@ -562,33 +560,90 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
 
     def test_bola_idor_truth_table(self):
         toks = g5.ProbeTokens(token_a="tok-alice", token_b="tok-bob")
+        marker = "OWNED-BY-ALICE"
 
-        def item_routes(bob_status: int):
-            def list_items(req: tg.TransportRequest):
-                return (200, [{"id": "ord-7"}]) if req.headers.get("Authorization") == "Bearer tok-alice" else (200, [])
-
-            def get_item(req: tg.TransportRequest):
+        def resource(a_resp, b_resp):
+            def handle(req: tg.TransportRequest):
                 auth = req.headers.get("Authorization")
                 if auth == "Bearer tok-alice":
-                    return (200, {"id": "ord-7", "owner": "alice"})
+                    return a_resp
                 if auth == "Bearer tok-bob":
-                    return (bob_status, {"id": "ord-7"})
+                    return b_resp
                 return (401, {})
+            return handle
 
-            return {"/api/orders": list_items, "/api/orders/ord-7": get_item}
+        alice_doc = (200, {"owner": "alice", "secret": marker})
+        cases = (
+            # (標籤, 宣告的資源, 路由, 期望狀態, 原因須含)
+            ("one_403_one_a500_is_untested",
+             [{"path": "/r/1", "owner": "account_a"}, {"path": "/r/2", "owner": "account_a"}],
+             {"/r/1": resource(alice_doc, (403, {})), "/r/2": resource((500, {}), (403, {}))},
+             "untested", "/r/2"),
+            ("a_200_without_marker_is_untested",
+             [{"path": "/r/1", "owner": "account_a", "owner_marker": marker}],
+             {"/r/1": resource((200, {"owner": "someone-else"}), (403, {}))},
+             "untested", "owner_marker"),
+            ("b_200_with_marker_is_fail",
+             [{"path": "/r/1", "owner": "account_a", "owner_marker": marker}],
+             {"/r/1": resource(alice_doc, alice_doc)},
+             "fail", None),
+            ("b_200_without_marker_declared_is_fail",
+             [{"path": "/r/1", "owner": "account_a"}],
+             {"/r/1": resource(alice_doc, (200, {"owner": "bob"}))},
+             "fail", None),
+            ("b_200_lacking_declared_marker_is_untested",
+             [{"path": "/r/1", "owner": "account_a", "owner_marker": marker}],
+             {"/r/1": resource(alice_doc, (200, {"owner": "bob"}))},
+             "untested", "owner_marker"),
+            ("b_500_is_untested",
+             [{"path": "/r/1", "owner": "account_a"}],
+             {"/r/1": resource(alice_doc, (500, {}))},
+             "untested", "/r/1"),
+            ("all_verified_is_pass",
+             [{"path": "/r/1", "owner": "account_a", "owner_marker": marker}, {"path": "/r/2", "owner": "account_a"},
+              {"path": "/r/3", "owner": "account_a"}],
+             {"/r/1": resource(alice_doc, (403, {})), "/r/2": resource(alice_doc, (401, {})),
+              "/r/3": resource(alice_doc, (404, {}))},
+             "pass", "3 筆"),
+            ("fail_wins_over_untested",
+             [{"path": "/r/1", "owner": "account_a"}, {"path": "/r/2", "owner": "account_a"}],
+             {"/r/1": resource((500, {}), (500, {})), "/r/2": resource(alice_doc, alice_doc)},
+             "fail", None),
+        )
+        for label, resources, routes, want, reason_has in cases:
+            with self.subTest(case=label), tree_copy("mode: shadow") as root:
+                self._write_checks(root, {"bola_idor": {"resources": resources}})
+                out, _ = self._probe(routes, tokens=toks, policy_root=root)
+                self.assertEqual(out.coverage["bola_idor"], want)
+                rules = {f.rule_id for f in out.findings}
+                if want == "fail":
+                    self.assertIn("vibesec.g5.bola-cross-account", rules)
+                else:
+                    self.assertNotIn("vibesec.g5.bola-cross-account", rules)
+                if reason_has:
+                    self.assertIn(reason_has, out.control("bola_idor")["reason"] or "")
 
-        fail_out, _ = self._probe(item_routes(200), tokens=toks)
-        self.assertEqual(fail_out.coverage["bola_idor"], "fail")
-        self.assertIn("vibesec.g5.bola-cross-account", {f.rule_id for f in fail_out.findings})
-
-        pass_out, _ = self._probe(item_routes(403), tokens=toks)
-        self.assertEqual(pass_out.coverage["bola_idor"], "pass")
-
-        untested_500, _ = self._probe(item_routes(500), tokens=toks)
-        self.assertEqual(untested_500.coverage["bola_idor"], "untested")
-
-        single_tok, _ = self._probe(item_routes(200), tokens=g5.ProbeTokens(token_a="tok-alice"))
+        # 缺任一個 token：untested，不送 BOLA 請求
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"bola_idor": {"resources": [{"path": "/r/1", "owner": "account_a"}]}})
+            single_tok, tx = self._probe({"/r/1": resource(alice_doc, alice_doc)},
+                                         tokens=g5.ProbeTokens(token_a="tok-alice"), policy_root=root)
         self.assertEqual(single_tok.coverage["bola_idor"], "untested")
+        self.assertNotIn("/r/1", {urllib.parse.urlsplit(c.url).path for c in tx.calls})
+
+    def test_bola_idor_lab_declaration(self):
+        # 靶場的宣告（config/g5-targets.yaml）：/users/1/notes，擁有者 A，marker SECRET-ALICE-NOTE
+        toks = g5.ProbeTokens(token_a="tok-alice", token_b="tok-bob")
+        notes = (200, {"id": 1, "username": "alice", "notes": [{"body": "SECRET-ALICE-NOTE: x"}]})
+
+        def lab(bob):
+            return {"/users/1/notes": lambda req: notes if req.headers.get("Authorization") == "Bearer tok-alice" else bob}
+
+        vuln, _ = self._probe(lab(notes), tokens=toks)
+        self.assertEqual(vuln.coverage["bola_idor"], "fail")
+        patched, _ = self._probe(lab((403, {"detail": "無權存取他人資源"})), tokens=toks)
+        self.assertEqual(patched.coverage["bola_idor"], "pass")
+        self.assertIn("1 筆", patched.control("bola_idor")["reason"])
 
     def test_session_check_truth_table(self):
         fail_out, _ = self._probe({"/me": (401, {}), "/users": (401, {}), "/admin/users": (200, [])})
@@ -602,27 +657,22 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
         self.assertEqual(untested_404.coverage["session_check"], "untested")
         self.assertIn("回應非 401/403", untested_404.control("session_check")["reason"])
 
-        with tree_copy("mode: shadow") as root:
-            self._replace_protected_block(root, "    protected_paths: []")
-            empty_out, _ = self._probe(policy_root=root)
-            self.assertEqual(empty_out.coverage["session_check"], "untested")
-            self.assertIn("protected_paths", empty_out.control("session_check")["reason"])
+        self.assertIn("3 條", pass_out.control("session_check")["reason"])
 
-    def test_protected_paths_yaml_formats_and_invalid_types_fail_closed(self):
-        # 1. 多行 YAML 清單（含前後空白與空字串過濾）：session_check 與 cors_reflect_origin 皆實際採用
-        multiline_block = (
-            "    protected_paths:\n"
-            "      - /me\n"
-            '      - " /billing "\n'
-            '      - ""\n'
-            '      - "   "'
-        )
         with tree_copy("mode: shadow") as root:
-            self._replace_protected_block(root, multiline_block)
+            self._write_checks(root, {})
+            undeclared, tx = self._probe(policy_root=root)
+            self.assertEqual(undeclared.coverage["session_check"], "untested")
+            self.assertIn("未宣告", undeclared.control("session_check")["reason"])
+            self.assertFalse({"/users", "/admin/users"} & {urllib.parse.urlsplit(c.url).path for c in tx.calls})
+
+    def test_declared_protected_paths_drive_session_and_cors(self):
+        # 宣告的 protected_paths 同時是 session_check 與 cors_reflect_origin 的探測路徑
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"session_check": {"protected_paths": ["/me", "/billing"]}})
             pass_out, tx = self._probe({"/me": (401, {}), "/billing": (403, {})}, policy_root=root)
             self.assertEqual(pass_out.coverage["session_check"], "pass")
-            probed_urls = {c.url for c in tx.calls}
-            self.assertIn("http://127.0.0.1:8000/billing", probed_urls)
+            self.assertIn("http://127.0.0.1:8000/billing", {c.url for c in tx.calls})
 
             fail_out, _ = self._probe({"/me": (401, {}), "/billing": (200, {"ok": True})}, policy_root=root)
             self.assertEqual(fail_out.coverage["session_check"], "fail")
@@ -643,40 +693,6 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
                 policy_root=root,
             )
             self.assertEqual(cors_out.coverage["cors_reflect_origin"], "fail")
-
-        # 2. 行內清單仍正常支援
-        with tree_copy("mode: shadow") as root:
-            self._replace_protected_block(root, "    protected_paths: ['/me', '/account']")
-            inline_out, _ = self._probe({"/me": (401, {}), "/account": (401, {})}, policy_root=root)
-            self.assertEqual(inline_out.coverage["session_check"], "pass")
-
-        # 3. 未設定、null、純空白清單，以及設定型別不符（字串、字典、整數、含非字串元素的清單、非 g5_dast_api 區段）
-        invalid_or_empty_blocks = [
-            ("omitted", ""),
-            ("null_value", "    protected_paths: null"),
-            ("whitespace_only", '    protected_paths: ["  ", ""]'),
-            ("bare_string", '    protected_paths: "/me"'),
-            ("mapping_value", "    protected_paths:\n      path: /me"),
-            ("int_value", "    protected_paths: 42"),
-            ("mixed_int_list", '    protected_paths: ["/me", 123]'),
-            ("mixed_null_list", "    protected_paths:\n      - /me\n      - null"),
-            ("other_gate_inline", "  other_section:\n    protected_paths: [\"/me\"]"),
-        ]
-        for label, block in invalid_or_empty_blocks:
-            with self.subTest(case=label), tree_copy("mode: shadow") as root:
-                self._replace_protected_block(root, block)
-                out, _ = self._probe({"/me": (401, {})}, policy_root=root)
-                self.assertEqual(out.coverage["session_check"], "untested")
-                self.assertIn("protected_paths", out.control("session_check")["reason"])
-
-        # g5_dast_api 整段為非 dict 時亦優雅退回 untested，不拋 AttributeError
-        with tree_copy("mode: shadow") as root:
-            cfg_path = root / "vibesec.yaml"
-            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-            raw["gates"]["g5_dast_api"] = "not-a-dict"
-            cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
-            bad_sec_out, _ = self._probe({"/me": (401, {})}, policy_root=root)
-            self.assertEqual(bad_sec_out.coverage["session_check"], "untested")
 
     def test_rate_limit_truth_table(self):
         fail_out, _ = self._probe({("POST", "/login"): (401, {"detail": "bad credentials"})})
@@ -752,6 +768,104 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
             os.chdir(cwd0)
             os.environ.clear()
             os.environ.update(env0)
+
+
+
+# 舊版 bola_idor／session_check 內建的猜測路徑：沒有宣告時探針不得對這些路徑發出請求
+_GUESSED_PATHS = frozenset({
+    "/api/items", "/items", "/api/orders", "/orders", "/api/documents", "/documents",
+    "/users/1/notes", "/users/1", "/api/users/1", "/users", "/admin/users",
+})
+
+
+class TargetProfileProbeTests(_ProbeTestBase):
+    TOKENS = g5.ProbeTokens(token_a="tok-alice", token_b="tok-bob")
+
+    def _guess_routes(self):
+        """舊版會從 /me 的 id 推出 /users/1/notes 等路徑：讓這些路徑都回 200，若探針去猜就看得到。"""
+        routes = {p: (200, {"id": 1, "items": [{"id": "x1"}]}) for p in _GUESSED_PATHS}
+        routes["/me"] = (200, {"id": 1})
+        return routes
+
+    @staticmethod
+    def _paths(transport) -> set[str]:
+        return {urllib.parse.urlsplit(c.url).path for c in transport.calls}
+
+    def test_undeclared_target_is_untested_and_sends_no_guessed_requests(self):
+        for label, url in (("other_port", "http://127.0.0.1:8001"), ("other_host", "http://localhost:8000")):
+            with self.subTest(target=label):
+                transport = fakes.FakeTargetTransport({**{p: (404, {}) for p in _DEFAULT_PATHS}, **self._guess_routes()})
+                out = g5.run_probes(g5.G5Request(target_url=url, policy_root=self.policy_root, tokens=self.TOKENS),
+                                    transport=transport)
+                for cid in ("bola_idor", "session_check"):
+                    self.assertEqual(out.coverage[cid], "untested")
+                    self.assertIn("未宣告", out.control(cid)["reason"])
+                self.assertFalse(_GUESSED_PATHS & self._paths(transport))
+
+        # 有宣告但沒列這一項：同樣是未宣告
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"session_check": {"protected_paths": ["/me"]}})
+            out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)
+        self.assertEqual(out.coverage["bola_idor"], "untested")
+        self.assertIn("未宣告", out.control("bola_idor")["reason"])
+        self.assertFalse(_GUESSED_PATHS & self._paths(tx))
+
+    def test_invalid_profile_file_is_incomplete_with_zero_requests(self):
+        def broken_yaml(root):
+            (root / tp.PROFILE_REL).write_text("targets: [unclosed", encoding="utf-8")
+
+        def na_without_reason(root):
+            self._write_checks(root, {"session_check": {"not_applicable": ""}})
+
+        def missing(root):
+            (root / tp.PROFILE_REL).unlink()
+
+        def other_entry_invalid(root):   # 壞的是別的目標那一筆，也一樣不送
+            doc = {"targets": {AUTHORIZED_URL: {"name": "ok", "checks": {}},
+                               "http://localhost:9000": {"name": "bad", "checks": {"bola_idor": {"resources": []}}}}}
+            (root / tp.PROFILE_REL).write_text(yaml.safe_dump(doc), encoding="utf-8")
+
+        for breaker in (broken_yaml, na_without_reason, missing, other_entry_invalid):
+            with self.subTest(case=breaker.__name__), tree_copy("mode: shadow") as root:
+                breaker(root)
+                out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)
+                self.assertEqual(tx.calls, [])
+                self.assertEqual(out.gate["status"], "incomplete")
+                self.assertIsNone(out.sarif)
+                self.assertIn("受測服務宣告", out.gate["status_reason"])
+                self.assertIn("未送出任何探針", out.gate["status_reason"])
+                self.assertEqual([c["control_id"] for c in out.gate["coverage"]], [*g5.CHECKS, *g5.ZAP_SCANS])
+                self.assertTrue(all(c["state"] == "untested" for c in out.gate["coverage"]))
+
+        # 明確傳入的 InvalidProfile 也一樣
+        out = g5.run_probes(g5.G5Request(target_url=AUTHORIZED_URL, policy_root=self.policy_root,
+                                         profile=tp.InvalidProfile("測試用")), transport=(tx := fakes.FakeTargetTransport()))
+        self.assertEqual(out.gate["status"], "incomplete")
+        self.assertEqual(tx.calls, [])
+
+    def test_not_applicable_declarations(self):
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"bola_idor": {"not_applicable": "服務沒有多使用者資源"},
+                                      "session_check": {"not_applicable": "全部端點都是公開的"}})
+            out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)
+        self.assertEqual(out.coverage["bola_idor"], "not_applicable")
+        self.assertIn("服務沒有多使用者資源", out.control("bola_idor")["reason"])
+        self.assertEqual(out.coverage["session_check"], "not_applicable")
+        self.assertIn("全部端點都是公開的", out.control("session_check")["reason"])
+        self.assertFalse(_GUESSED_PATHS & self._paths(tx))
+
+    def test_explicit_profile_overrides_lookup_by_target_origin(self):
+        # 評測（run_evals）在隨機埠啟動靶場，明確傳入靶場那筆宣告；探針不再依目標 origin 查宣告
+        lab = tp.load_target_profile(self.policy_root, AUTHORIZED_URL)
+        self.assertIsInstance(lab, tp.TargetProfile)
+        transport = fakes.FakeTargetTransport({p: (404, {}) for p in _DEFAULT_PATHS} | {
+            "/users/1/notes": (200, {"notes": "SECRET-ALICE-NOTE"}), "/me": (401, {}), "/users": (401, {}),
+            "/admin/users": (401, {})})
+        out = g5.run_probes(g5.G5Request(target_url="http://127.0.0.1:45678", policy_root=self.policy_root,
+                                         tokens=self.TOKENS, profile=lab), transport=transport)
+        self.assertEqual(out.coverage["bola_idor"], "fail")
+        self.assertEqual(out.coverage["session_check"], "pass")
+        self.assertTrue(all(c.url.startswith("http://127.0.0.1:45678/") for c in transport.calls))
 
 
 if __name__ == "__main__":

@@ -169,6 +169,10 @@ _避免_：外部目標、external target（target 專指 G5／G6 的受測服�
 通過目標授權檢查（在允許的目標範圍內）、供黑箱閘門（G5、G6）由外而內送出探針的執行中服務（本機靶場或已核准的測試環境）。
 _避免_：與受驗樹（project tree）混用；把未經授權的位址當成受測服務
 
+**受測服務宣告（target profile）**：
+受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測」的設定（`config/g5-targets.yaml`，以正規化後的 origin 完全比對）；探針只驗宣告過的項目，沒有宣告的記 untested。宣告不由受測方提供，也不能讓目標變成允許：允許與否只由目標授權檢查決定（ADR 0005）。
+_避免_：允許清單、allowlist（那是 `config/targets.yaml`）；受測方自己提供的設定、`/.well-known/` 之類的自我描述
+
 **資料分級（data class）**：
 內容可以送往哪些 provider 的等級，由寬到嚴為 public、internal、confidential、pii；provider 只能接收它允許的分級（AGENTS.md 規則 7）。分級只能往嚴的方向調整，不能由呼叫端降級。
 _避免_：機密等級、sensitivity（與祕密掃描的命中混淆）
@@ -351,6 +355,10 @@ _Avoid_: external target (target means the service under test in G5/G6)
 **Target**:
 A running service (either the local lab or an approved test environment), cleared by the target authorization check as within the permitted target scope, against which the blackbox gates (G5, G6) send probes from the outside.
 _Avoid_: confusing it with the project tree; treating an unauthorized address as a target
+
+**Target profile**:
+Configuration in the trusted tree that describes, for a single target, which resources belong to whom, which checks apply, and where to test from (`config/g5-targets.yaml`, matched exactly on the normalized origin); probes only verify what has been declared, and anything undeclared records untested. A profile is never supplied by the target, and it cannot make a target permitted: only the target authorization check decides that (ADR 0005).
+_Avoid_: allowlist (that is `config/targets.yaml`); configuration supplied by the target itself, or self-descriptions such as `/.well-known/`
 
 **Data class**:
 The level that decides which providers may receive a piece of content, from broadest to strictest: public, internal, confidential, pii; a provider only receives the classes it allows (AGENTS.md rule 7). A data class can only be made stricter, never lowered by the caller.

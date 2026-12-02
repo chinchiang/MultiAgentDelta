@@ -1,0 +1,26 @@
+# VibeSec G5 受測服務宣告（target profile）：探針只驗這裡宣告過的項目（#319、ADR 0005）。
+#
+# - 鍵是正規化後的 origin：scheme://host:port（scheme 與 host 小寫、port 一律寫出）。目標 URL 的 origin 必須完全相同
+#   才算對上；不用萬用字元，也不做後綴比對。格式見 schemas/g5-target.schema.json，validate.py 會檢查。
+# - 宣告只描述「怎麼測」，不能讓目標變成允許：允許清單仍只由 config/targets.yaml 與 scripts/target_guard.py 決定。
+# - 宣告放在受信任樹（/config/ 受 CODEOWNERS 保護），不由受測方提供：受測方不能宣告「全部不適用」來繞過檢查。
+# - 目標沒有宣告、或宣告裡沒列某一項：依賴宣告的檢查記 untested（原因「未宣告」），不退回內建的猜測路徑。
+#   本檔讀不到、無法解析或不符 schema：G5 探針記 incomplete，不送出任何請求。
+# - 每個檢查都可以改寫成 {not_applicable: "<理由>"}；沒附理由就是 schema 錯誤。
+#
+# 外部受測服務：先在獨立 PR 新增一筆宣告（並把網域加進 config/targets.yaml），否則大多數檢查是 untested、G5 是 incomplete（docs/06）。
+targets:
+  # examples/vulnapp 靶場：staging-blackbox.yml 在 job 內以 127.0.0.1:8000 啟動；run_evals.py 在隨機埠啟動，
+  # 但以本筆宣告（LAB_ORIGIN）明確傳給探針。
+  "http://127.0.0.1:8000":
+    name: vulnapp
+    checks:
+      bola_idor:
+        resources:
+          # seed 帳號 alice（帳號 A，id 1）的私密筆記；SECRET-ALICE-NOTE 只出現在 alice 的筆記裡（examples/vulnapp/seed_users.json）
+          - path: /users/1/notes
+            owner: account_a
+            owner_marker: SECRET-ALICE-NOTE
+      session_check:
+        # 這些路徑在「無 token」與「無效 token」時都必須回 401/403（由 vibesec.yaml gates.g5_dast_api.protected_paths 搬來）
+        protected_paths: ["/me", "/users", "/admin/users"]
