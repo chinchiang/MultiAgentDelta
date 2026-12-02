@@ -56,6 +56,13 @@ class G6PromptfooWiringTests(unittest.TestCase):
                 RED, '--template "$RUNNER_TEMP/promptfoo-redteam.yaml"', "--template _trusted/config/promptfoo/promptfooconfig.yaml"),
             "redteam ignores the renderer exit code": (RED, 'case "$prc" in', 'case "$other" in'),
             "gate without eval skips": (GATE, "--profile-skips reports/g6-profile-skips-eval.json", ""),
+            "garak without skips": (ci.G6_GARAK_STEP, " --skips reports/g6-profile-skips-garak.json", ""),
+            "garak renderer without -I": (
+                ci.G6_GARAK_STEP, "python3 -I _trusted/scripts/garak_config.py", "python3 _trusted/scripts/garak_config.py"),
+            "garak renderer from the branch": (
+                ci.G6_GARAK_STEP, "python3 -I _trusted/scripts/garak_config.py", "python3 -I scripts/garak_config.py"),
+            "gate without garak skips": (
+                GATE, "[ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)", ""),
             "gate compares against the trusted redteam template": (
                 GATE, '--redteam-config "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml"',
                 "--redteam-config _trusted/config/promptfoo/promptfooconfig.yaml"),

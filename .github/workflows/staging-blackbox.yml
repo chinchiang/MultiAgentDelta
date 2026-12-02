@@ -355,11 +355,12 @@ jobs:
           fi
           # 以實際受測目標取代設定中的佔位 uri（不修改 repo 內設定檔）。以前用 sed：URL 含 # 時 sed 直接失敗、
           # 含 & 時被換成整段佔位字串，佔位字串被改掉時 sed 也不報錯、garak 照打 localhost:8000。
-          # scripts/garak_config.py 以字串替換並檢查佔位字串恰好一次；無法產生設定 → 不跑 garak（記為 untested）
+          # scripts/garak_config.py 檢查佔位字串恰好一次，並依受測服務宣告（llm.chat，#320）改寫 uri、method、body 與回應欄位；
+          # 沒有 llm 宣告或無法產生設定 → 不跑 garak，略過清單交給 g6_gate.py --profile-skips（記為 untested）
           config_ok=0
           if [ "$install_ok" = 1 ] && command -v garak >/dev/null 2>&1; then
-            if python3 _trusted/scripts/garak_config.py --template _trusted/config/garak/vibesec.probes.yaml \
-                 --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/garak.yaml"; then
+            if python3 -I _trusted/scripts/garak_config.py --root _trusted --template _trusted/config/garak/vibesec.probes.yaml \
+                 --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/garak.yaml" --skips reports/g6-profile-skips-garak.json; then
               config_ok=1
             else
               echo "::warning::garak 設定無法產生（記為 untested）"
@@ -411,11 +412,12 @@ jobs:
               --gate reports/g6-gate.json --sarif reports/g6.sarif
             exit 0
           fi
-          # 略過清單（#320）：決定性測試那份一律帶（缺檔 → g6_gate 記 untested）；redteam 那份只在 redteam 產生過設定時才有
+          # 略過清單（#320）：決定性測試那份一律帶（缺檔 → g6_gate 記 untested）；redteam、garak 那份只在步驟有執行產生程式時才有
           args=(--eval reports/g6-promptfoo.json --garak-glob 'reports/g6-garak*.report.jsonl' --garak-log reports/_garak.log --garak-config _trusted/config/garak/vibesec.probes.yaml
                 --profile-skips reports/g6-profile-skips-eval.json
                 --cost reports/g6-cost.json --observations reports/g6-observations.json --gate reports/g6-gate.json --sarif reports/g6.sarif)
           [ -f reports/g6-profile-skips-redteam.json ] && args+=(--profile-skips reports/g6-profile-skips-redteam.json)
+          [ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)
           [ -n "${PF_EXIT:-}" ] && args+=(--eval-exit-code "$PF_EXIT")
           if [ -n "${PF_RED_SKIPPED:-}" ]; then args+=(--redteam-skipped "$PF_RED_SKIPPED")
           else
