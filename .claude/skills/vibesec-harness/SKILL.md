@@ -142,7 +142,10 @@ if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml
   promptfoo eval -c reports/raw/G6/promptfoo-tests.yaml -o reports/raw/G6/promptfoo.json --no-cache   # 不需金鑰；退出碼 100 = 有測試失敗（≠ incomplete）
 fi
 # 選用生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY；只允許 internal 資料可送的 provider）：同樣先以 promptfooconfig.yaml 為範本產生設定
-# promptfoo redteam run -c reports/raw/G6/promptfoo-redteam.yaml -o reports/raw/G6/promptfoo-redteam.json
+# if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooconfig.yaml --target "$VIBESEC_TARGET_URL" \
+#      --out reports/raw/G6/promptfoo-redteam.yaml --skips reports/raw/G6/profile-skips-redteam.json; then
+#   promptfoo redteam run -c reports/raw/G6/promptfoo-redteam.yaml -o reports/raw/G6/promptfoo-redteam.json
+# fi
 # garak：repo 內設定的 uri 是佔位（localhost:8000），先換成授權目標；產生不了就不跑 garak（記為 untested）
 # 本機的 ~/.local/share/garak/ 可能留著以前的報告：先清掉 reports/raw/G6/ 的舊檔，只收這次執行之後寫出的報告
 mkdir -p reports/raw/G6 && rm -f reports/raw/G6/g6-garak*.jsonl reports/raw/G6/garak.log && touch reports/raw/G6/.garak-start

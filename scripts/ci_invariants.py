@@ -245,24 +245,37 @@ def _code_lines(step: dict) -> str:
     return re.sub(r"\\\n\s*", " ", "\n".join(lines))
 
 
-def _opt(code: str, cmd: str, flag: str) -> str | None:
-    """code 裡以 cmd 開頭的那一行中，flag 的值（去掉引號）；沒有 → None。"""
+def _flag_value_on_line(code: str, cmd: str, flag: str) -> str | None:
+    """code 中第一個含 cmd 的那一行裡，flag 的值（去掉引號）；沒有這一行或沒有這個 flag → None。"""
     for ln in code.splitlines():
         if cmd in ln:
-            m = re.search(rf"{re.escape(flag)}\s+(\"[^\"]*\"|\S+)", ln)
+            m = re.search(rf"{re.escape(flag)}\s+(\"[^\"]*\"|[^\s;)]+)", ln)   # 不加引號時值到空白、; 或 ) 為止
             return m.group(1).strip('"') if m else None
     return None
 
 
-def _promptfoo_config_arg(code: str, sub: str) -> str | None:
-    m = re.search(rf'promptfoo@[^"\s]*"?\s+{sub}\s+-c\s+("[^"]*"|\S+)', code)
+def _promptfoo_config_arg(code: str, subcommand: str) -> str | None:
+    """`npx … promptfoo@<版本> <subcommand> -c <設定>` 的設定路徑。"""
+    m = re.search(rf'promptfoo@[^"\s]*"?\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
     return m.group(1).strip('"') if m else None
+
+
+def _render_exit_branches_ok(code: str) -> bool:
+    """產生程式的退出碼以 case "$prc" 判斷：只有 `0)` 可以往下執行，其餘每個分支都要先 exit（不執行 promptfoo）。"""
+    m = re.search(r'case "\$prc" in\n(.*?)\n\s*esac', code, re.S)
+    if not m:
+        return False
+    branches = re.split(r"^\s*([^\s()]+)\)", m.group(1), flags=re.M)[1:]   # [模式, 內容, 模式, 內容, …]
+    pairs = list(zip(branches[::2], branches[1::2]))
+    if not pairs or pairs[0][0] != "0" or pairs[0][1].strip() != ";;":
+        return False
+    return all(re.search(r"\bexit\b", body) for _, body in pairs[1:]) and any(pat == "*" for pat, _ in pairs)
 
 
 def g6_promptfoo_wiring(staging: dict) -> list[str]:
     """G6 的 promptfoo 只能讀依受測服務宣告產生的設定（#320）：
     - 決定性測試與 redteam 步驟都以 `python3 -I _trusted/scripts/g6_promptfoo_config.py` 產生設定，以 case "$prc" 判斷退出碼
-      （只有 0 可以往下執行 promptfoo），promptfoo 的 -c 必須是產生程式的 --out；
+      （只有 `0)` 可以往下執行 promptfoo，其餘分支都先 exit），promptfoo 的 -c 必須是產生程式的 --out，步驟不含 inline 程式碼；
     - 決定性測試的範本是受信任樹的 tests.yaml；redteam 的範本是 g6_redteam_provider.py 挑好 provider 的臨時設定；
     - 彙整步驟帶 --profile-skips，--redteam-config 是產生的 redteam 設定（不是受信任樹的範本）。註解不算。"""
     out: list[str] = []
@@ -274,30 +287,35 @@ def g6_promptfoo_wiring(staging: dict) -> list[str]:
         else:
             steps[prefix] = _code_lines(matches[0][1])
     rendered: dict[str, str | None] = {}
-    for prefix, sub in ((G6_EVAL_STEP, "eval"), (G6_REDTEAM_STEP, "redteam run")):
+    # (步驟, promptfoo 子指令, 期望的範本)：redteam 的範本是同一步驟裡 g6_redteam_provider.py 寫出的臨時設定
+    for prefix, subcommand, template_of in (
+            (G6_EVAL_STEP, "eval", lambda code: G6_EVAL_TEMPLATE),
+            (G6_REDTEAM_STEP, "redteam run", lambda code: _flag_value_on_line(code, G6_REDTEAM_CALL, "--out"))):
         code = steps.get(prefix)
         if code is None:
             continue
         if G6_RENDER_CALL not in code:
             out.append(f"「{prefix}」步驟沒有以 `{G6_RENDER_CALL}` 依受測服務宣告產生 promptfoo 設定")
             continue
-        if not re.search(r'case "\$prc" in', code) or not re.search(r"^\s*0\)\s*;;", code, re.M):
-            out.append(f"「{prefix}」步驟沒有以 case \"$prc\" 判斷產生程式的退出碼（只有 0 可以往下執行 promptfoo）")
-        rendered[prefix] = _opt(code, G6_RENDER_CALL, "--out")
-        cfg = _promptfoo_config_arg(code, sub)
+        if _has_inline_python(code):
+            out.append(f"「{prefix}」步驟含 inline 程式碼（heredoc／stdin／-c／pipe），設定必須由受信任的腳本產生")
+        if not _render_exit_branches_ok(code):
+            out.append(f"「{prefix}」步驟沒有以 case \"$prc\" 判斷產生程式的退出碼"
+                       "（只有 0) 可以往下執行 promptfoo，其餘分支都要先 exit，並要有 *) 分支）")
+        rendered[prefix] = _flag_value_on_line(code, G6_RENDER_CALL, "--out")
+        cfg = _promptfoo_config_arg(code, subcommand)
         if not rendered[prefix] or cfg != rendered[prefix]:
-            out.append(f"「{prefix}」步驟的 promptfoo {sub} -c（{cfg}）不是產生程式的 --out（{rendered[prefix]}）")
+            out.append(f"「{prefix}」步驟的 promptfoo {subcommand} -c（{cfg}）不是產生程式的 --out（{rendered[prefix]}）")
         if "--skips" not in code:
             out.append(f"「{prefix}」步驟的產生程式沒有寫出略過清單（--skips）")
-        template = _opt(code, G6_RENDER_CALL, "--template")
-        want = G6_EVAL_TEMPLATE if prefix == G6_EVAL_STEP else _opt(code, G6_REDTEAM_CALL, "--out")
+        template, want = _flag_value_on_line(code, G6_RENDER_CALL, "--template"), template_of(code)
         if not template or template != want:
             out.append(f"「{prefix}」步驟的產生程式範本（{template}）應為 {want}")
     gate = steps.get(G6_GATE_STEP)
     if gate is not None:
         if "--profile-skips reports/g6-profile-skips-eval.json" not in gate:
             out.append(f"「{G6_GATE_STEP}」步驟沒有以 --profile-skips 帶入決定性測試的略過清單")
-        red_cfg = _opt(gate, "--redteam-config", "--redteam-config")
+        red_cfg = _flag_value_on_line(gate, "--redteam-config", "--redteam-config")
         if rendered.get(G6_REDTEAM_STEP) and red_cfg != rendered[G6_REDTEAM_STEP]:
             out.append(f"「{G6_GATE_STEP}」步驟的 --redteam-config（{red_cfg}）不是產生的 redteam 設定"
                        f"（{rendered[G6_REDTEAM_STEP]}）")
@@ -930,6 +948,47 @@ def selftest() -> list[str]:
             fails.append(f"semgrep_registry_wiring「{label}」應通過（得到 {got}）")
         elif want_bad and not any(want_bad in m for m in got):
             fails.append(f"semgrep_registry_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
+
+    # #320：G6 promptfoo 只能讀依受測服務宣告產生的設定（決定性測試、redteam），彙整步驟帶略過清單
+    render = ('set +e\npython3 -I _trusted/scripts/g6_promptfoo_config.py --root _trusted --template {tpl} \\\n'
+              '  --target "$VIBESEC_TARGET_URL" --out {out} --skips reports/g6-profile-skips-{kind}.json; prc=$?\nset -e\n'
+              'case "$prc" in\n  0) ;;\n  3) echo "未宣告"; exit 0 ;;\n  *) echo "無效"; exit 0 ;;\nesac\n')
+    eval_ok = render.format(tpl="_trusted/config/promptfoo/tests.yaml", out="t.yaml", kind="eval") + \
+        'npx --yes "promptfoo@${V}" eval -c t.yaml --no-cache\n'
+    red_ok = ('DECISION=$(python3 -I _trusted/scripts/g6_redteam_provider.py --target-kind lab --out p.yaml); rc=$?\n' +
+              render.format(tpl="p.yaml", out="r.yaml", kind="redteam") + 'npx --yes "promptfoo@${V}" redteam run -c r.yaml\n')
+    gate_ok = "args=(--eval e.json --profile-skips reports/g6-profile-skips-eval.json --redteam-config r.yaml)\n"
+
+    def pf_wf(eval_run=eval_ok, red_run=red_ok, gate_run=gate_ok):
+        return {"jobs": {"blackbox": {"steps": [{"name": "G6 promptfoo eval（決定性測試）", "run": eval_run},
+                                                {"name": "G6 promptfoo redteam（選用）", "run": red_run},
+                                                {"name": "G6 彙整（…）", "run": gate_run}]}}}
+    pf_wiring = globals().get("g6_promptfoo_wiring")
+    for label, wf, want_bad in [
+        ("依宣告產生設定", pf_wf(), False),
+        ("直接讀受信任樹的範本", pf_wf(eval_run=eval_ok.replace("eval -c t.yaml", "eval -c _trusted/config/promptfoo/tests.yaml")), "-c"),
+        ("沒有產生程式", pf_wf(eval_run='npx --yes "promptfoo@${V}" eval -c t.yaml\n'), "依受測服務宣告產生"),
+        ("退出碼 3 也往下執行", pf_wf(eval_run=eval_ok.replace('3) echo "未宣告"; exit 0 ;;', "3) ;;")), "退出碼"),
+        ("沒有 *) 分支", pf_wf(eval_run=eval_ok.replace('  *) echo "無效"; exit 0 ;;\n', "")), "退出碼"),
+        ("inline 程式碼", pf_wf(eval_run=eval_ok + "python3 - <<'PY'\nprint(1)\nPY\n"), "inline"),
+        ("redteam 讀 provider 的原始輸出", pf_wf(red_run=red_ok.replace("redteam run -c r.yaml", "redteam run -c p.yaml")), "-c"),
+        ("彙整步驟沒有略過清單", pf_wf(gate_run="args=(--eval e.json --redteam-config r.yaml)\n"), "--profile-skips"),
+        ("彙整步驟比對受信任樹的 redteam 範本",
+         pf_wf(gate_run=gate_ok.replace("--redteam-config r.yaml", "--redteam-config _trusted/config/promptfoo/promptfooconfig.yaml")),
+         "--redteam-config"),
+    ]:
+        try:
+            got = pf_wiring(wf) if pf_wiring else None
+        except Exception as e:
+            got = f"例外 {type(e).__name__}：{e}"
+        if not isinstance(got, list):
+            fails.append(f"g6_promptfoo_wiring「{label}」無法執行（得到 {got!r}）")
+        elif want_bad is False and got:
+            fails.append(f"g6_promptfoo_wiring「{label}」應通過（得到 {got}）")
+        elif want_bad and not got:
+            fails.append(f"g6_promptfoo_wiring「{label}」應回報問題（得到 {got}）")
+        elif isinstance(want_bad, str) and not any(want_bad in m for m in got):
+            fails.append(f"g6_promptfoo_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
     return fails
 
 

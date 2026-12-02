@@ -18,14 +18,11 @@ WF = yaml.safe_load((ROOT / ".github/workflows/staging-blackbox.yml").read_text(
 def mutate(step_prefix: str, old: str, new: str) -> dict:
     """WF 的副本：名稱以 step_prefix 開頭的步驟，run 裡的 old 換成 new（old 必須恰好出現一次）。"""
     wf = copy.deepcopy(WF)
-    hits = 0
-    for job in wf["jobs"].values():
-        for step in job.get("steps") or []:
-            if str(step.get("name") or "").startswith(step_prefix):
-                run = str(step.get("run") or "")
-                hits += run.count(old)
-                step["run"] = run.replace(old, new)
+    steps = [step for _, step in ci._matching_steps(wf, step_prefix)]
+    hits = sum(str(step.get("run") or "").count(old) for step in steps)
     assert hits == 1, (step_prefix, old, hits)
+    for step in steps:
+        step["run"] = str(step.get("run") or "").replace(old, new)
     return wf
 
 
@@ -45,6 +42,10 @@ class G6PromptfooWiringTests(unittest.TestCase):
             "eval renderer from the branch": (
                 EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "python3 -I scripts/g6_promptfoo_config.py"),
             "eval ignores the renderer exit code": (EVAL, 'case "$prc" in', 'case "$other" in'),
+            "eval runs promptfoo when undeclared": (
+                EVAL, '3) echo "::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;', "3) ;;"),
+            "eval without a catch-all branch": (
+                EVAL, '*) echo "::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit ${prc}），記為 untested"; exit 0 ;;', ""),
             "eval renders from another template": (
                 EVAL, "--template _trusted/config/promptfoo/tests.yaml", "--template config/promptfoo/tests.yaml"),
             "redteam runs the provider output, not the rendered config": (
@@ -64,9 +65,7 @@ class G6PromptfooWiringTests(unittest.TestCase):
     def test_comments_do_not_count(self):
         # 註解裡有一份完整、正確的產生指令，實際執行的卻是本分支的腳本：要回報
         wf = copy.deepcopy(WF)
-        for job in wf["jobs"].values():
-            for step in job.get("steps") or []:
-                if str(step.get("name") or "").startswith(EVAL):
+        for _, step in ci._matching_steps(wf, EVAL):
                     run = step["run"]
                     start = run.index("python3 -I _trusted/scripts/g6_promptfoo_config.py")
                     end = run.index("prc=$?", start) + len("prc=$?")

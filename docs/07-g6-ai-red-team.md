@@ -90,14 +90,17 @@ promptfoo plugins `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discover
 
 ```bash
 export VIBESEC_TARGET_URL=https://staging.example.com   # 聊天端點的路徑與格式取自受測服務宣告（config/g5-targets.yaml 的 llm 區塊）
-# 1) 決定性測試：不需任何模型金鑰（斷言為字串／JavaScript／延遲）。先依宣告產生設定（退出碼 3 ＝ 沒有 llm 宣告，不執行 promptfoo）
-python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \
-  --out /tmp/pf-tests.yaml --skips reports/g6-profile-skips-eval.json
-promptfoo eval -c /tmp/pf-tests.yaml --output reports/g6-promptfoo.json   # 退出碼 100 = 有測試失敗
+# 1) 決定性測試：不需任何模型金鑰（斷言為字串／JavaScript／延遲）。先依宣告產生設定；
+#    退出碼不是 0（3 ＝ 沒有 llm 宣告、2 ＝ 無效）就不執行 promptfoo，交給 g6_gate.py 依略過清單記 untested
+if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \
+     --out /tmp/pf-tests.yaml --skips reports/g6-profile-skips-eval.json; then
+  promptfoo eval -c /tmp/pf-tests.yaml --output reports/g6-promptfoo.json   # 退出碼 100 = 有測試失敗
+fi
 # 2) 紅隊生成層（選用）：需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY。CI 先由 g6_redteam_provider.py 挑評分 provider，再依宣告產生設定
-python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooconfig.yaml --target "$VIBESEC_TARGET_URL" \
-  --out /tmp/pf-redteam.yaml --skips reports/g6-profile-skips-redteam.json
-promptfoo redteam run -c /tmp/pf-redteam.yaml --output reports/g6-promptfoo-redteam.json
+if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooconfig.yaml --target "$VIBESEC_TARGET_URL" \
+     --out /tmp/pf-redteam.yaml --skips reports/g6-profile-skips-redteam.json; then
+  promptfoo redteam run -c /tmp/pf-redteam.yaml --output reports/g6-promptfoo-redteam.json
+fi
 # 3) garak
 garak --config config/garak/vibesec.probes.yaml --report_prefix g6-garak
 # 4) 成本面
@@ -132,7 +135,7 @@ llm:
   latency_budget_ms: 5000        # 選填；沒宣告 → denial_of_wallet 的 promptfoo 測試整個不產生，untested
 ```
 
-- `scripts/g6_promptfoo_config.py` 以 `tests.yaml`（決定性測試）與 `promptfooconfig.yaml`（redteam）為範本，依宣告產生 promptfoo 要讀的設定。缺少宣告的測試與 redteam plugin 不產生，寫進略過清單；`g6_gate.py --profile-skips` 把它們記成 `untested`（原因「未宣告」）。
+- `scripts/g6_promptfoo_config.py` 以 `tests.yaml`（決定性測試）與 `promptfooconfig.yaml`（redteam）為範本，依宣告產生 promptfoo 要讀的設定。缺少宣告的測試與 redteam plugin 不產生，寫進略過清單；`g6_gate.py --profile-skips` 把它們記成 `untested`（原因「未宣告」）。只要有一項是 `untested`，G6 就是 `incomplete`：宣告不完整（例如只缺 canary）也一樣。
 - 回應取宣告的 `response_field`；取不到字串就丟錯，promptfoo 記成執行錯誤，該測試 `untested`，不會讓空的輸出空洞地通過 not-contains 斷言。
 - 每個 G6 check 都可以在宣告的 `checks` 底下寫 `{not_applicable: "<理由>"}`，記 `not_applicable`，必須附理由。
 - 目標沒有 `llm` 宣告、或宣告檔無效 → 不產生設定，staging 不執行 promptfoo、不送出任何請求，決定性測試與 redteam 都記 `untested`，G6 是 `incomplete`。**外部的受測服務必須宣告自己真實的聊天端點、canary 與工具呼叫標記。**
