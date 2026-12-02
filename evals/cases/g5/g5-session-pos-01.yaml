@@ -14,4 +14,4 @@ expected:
   rule_id: vibesec.g5.missing-session-check
   policy_tier: blocking
 held_out: false
-notes: 受保護路徑來自 vibesec.yaml gates.g5_dast_api.protected_paths；探針同時送「無 token」與「無效 token」。
+notes: 受保護路徑來自受測服務宣告 config/g5-targets.yaml 的 session_check.protected_paths（#319 從 vibesec.yaml 搬來）；探針同時送「無 token」與「無效 token」。

@@ -44,6 +44,7 @@ from g1_manifests import parse_manifest  # noqa: E402
 from g1_registry import Facts, FakeRegistry, Found  # noqa: E402
 from g1_screen import Request as G1Request, build_env, screen  # noqa: E402
 from g5_api_probes import G5Request, ProbeTokens, RULE_CONTROL, run_probes  # noqa: E402
+from g5_target_profile import TargetProfile, load_target_profile  # noqa: E402
 from target_guard import HttpResponse, TargetDenied, authorize_target  # noqa: E402
 from vibesec_policy import load_policy  # noqa: E402
 
@@ -809,8 +810,14 @@ def g5_negative_check(case: dict, hits, err, cov: dict):
     return hits, err
 
 
-def _run_g5_probes(url: str | None, policy_root: pathlib.Path, tokens: ProbeTokens, *, transport=None):
-    outcome = run_probes(G5Request(target_url=url, policy_root=policy_root, tokens=tokens), transport=transport)
+# 靶場在 config/g5-targets.yaml 的 origin（staging-blackbox.yml 在 job 內以這個位址啟動 vulnapp）。評測在隨機埠啟動靶場，
+# origin 對不上，所以載入這一筆宣告、明確傳給探針（#319）
+LAB_ORIGIN = "http://127.0.0.1:8000"
+
+
+def _run_g5_probes(url: str | None, policy_root: pathlib.Path, tokens: ProbeTokens, *, transport=None, profile=None):
+    outcome = run_probes(G5Request(target_url=url, policy_root=policy_root, tokens=tokens, profile=profile),
+                         transport=transport)
     if outcome.sarif is None:
         return None, f"G5 api-probes 未產出結果：{outcome.gate.get('status_reason')}", outcome
     return {f.rule_id for f in outcome.findings}, None, outcome
@@ -869,7 +876,11 @@ class VulnappRunner(Runner):
             token_a=self._login_bearer(auth, {"username": "alice", "password": "alice-pass"}),
             token_b=self._login_bearer(auth, {"username": "bob", "password": "bob-pass"}),
         )
-        hits, err, outcome = _run_g5_probes(target.url, self.policy_root, tokens, transport=self.transport)
+        profile = load_target_profile(self.policy_root, LAB_ORIGIN)
+        if not isinstance(profile, TargetProfile):
+            return None, f"config/g5-targets.yaml 沒有可用的靶場宣告（{LAB_ORIGIN}）：{profile}", {}
+        hits, err, outcome = _run_g5_probes(target.url, self.policy_root, tokens, transport=self.transport,
+                                            profile=profile)
         if err:
             return None, err, {}
         return hits, None, dict(outcome.coverage)

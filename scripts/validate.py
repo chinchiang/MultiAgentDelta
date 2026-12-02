@@ -628,6 +628,20 @@ def _check_threat_model():
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
 
+# --- G5 受測服務宣告（#319）：config/g5-targets.yaml 符合 schema、鍵是正規化後的 origin；
+#     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
+def _check_g5_target_profiles():
+    from g5_target_profile import PROFILE_REL, file_problems, legacy_protected_paths
+    problems = file_problems(ROOT)
+    for m in problems:
+        err(m)
+    _legacy = legacy_protected_paths(load_yaml(ROOT / "vibesec.yaml"))
+    for where in _legacy:
+        err(f"vibesec.yaml 的 {where}：protected_paths 已搬到 {PROFILE_REL}（受測服務宣告，#319），探針不會讀這裡")
+    if not problems and not _legacy:
+        ok(f"G5 受測服務宣告 ok: {PROFILE_REL}")
+_check_g5_target_profiles()
+
 # --- tier 一致性：blocking-policy 是唯一來源（scripts/vibesec_policy.py）；cwe-map／semgrep metadata／evals／docs 政策表
 #     的 tier 必須等於政策的「基礎 tier」（不含 tier_overrides），否則文件說會擋、CI 實際不擋（或相反）。
 def _check_tier_consistency():

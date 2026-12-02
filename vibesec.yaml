@@ -83,9 +83,8 @@ gates:
     account_a_token_env: VIBESEC_TOKEN_A
     account_b_token_env: VIBESEC_TOKEN_B
     checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]
-    # session_check：這些路徑在「無 token」與「無效 token」時都必須回 401/403。由應用擁有者列出（探針無法從外部推斷意圖）；
-    # 未列出 → session_check 記為 untested（incomplete ≠ pass）。
-    protected_paths: ["/me", "/users", "/admin/users"]
+    # 各受測服務的資源、受保護路徑與「不適用」宣告在 config/g5-targets.yaml（受測服務宣告，#319、ADR 0005）；
+    # 未宣告的項目記 untested。protected_paths 已搬到那裡，本檔再出現會被 validate.py 報錯。
   g6_ai_red_team:
     enabled: true
     timeout_seconds: 1800

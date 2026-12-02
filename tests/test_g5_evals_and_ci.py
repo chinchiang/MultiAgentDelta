@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import pathlib
 import sys
@@ -61,12 +62,15 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
                     return (200, {"token": "tok-b"})
                 return (429, {"detail": "rate limited"}) if patched else (401, {"detail": "bad"})
 
+            # 靶場的受測服務宣告（config/g5-targets.yaml）：/users/1/notes 屬於帳號 A，marker SECRET-ALICE-NOTE
+            alice_notes = {"id": 1, "username": "alice", "notes": [{"body": "SECRET-ALICE-NOTE: x"}]}
+
             def users1_handler(req):
                 auth = req.headers.get("Authorization", "")
                 if auth == "Bearer tok-a":
-                    return (200, {"id": 1, "owner": "alice"})
+                    return (200, alice_notes)
                 if auth == "Bearer tok-b":
-                    return (403, {"detail": "forbidden"}) if patched else (200, {"id": 1, "owner": "alice"})
+                    return (403, {"detail": "forbidden"}) if patched else (200, alice_notes)
                 return (401, {})
 
             return FakeTargetTransport(
@@ -74,7 +78,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
                     ("POST", "/login"): login_handler,
                     "/openapi.json": (401, {}) if patched else (200, {"openapi": "3.1.0"}),
                     "/me": lambda req: (200, {"id": 1}) if req.headers.get("Authorization") == "Bearer tok-a" else (401, {}),
-                    "/users/1": users1_handler,
+                    "/users/1/notes": users1_handler,
                 }
             )
 
@@ -96,7 +100,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
         ):
             vuln_tx = make_transport(patched=False)
             vuln_runner = run_evals.VulnappRunner(
-                {"vulnapp": _StubVulnapp("", "http://127.0.0.1:8000")},
+                {"vulnapp": _StubVulnapp("", "http://127.0.0.1:45678")},
                 transport=vuln_tx,
                 policy_root=policy_root,
             )
@@ -108,13 +112,15 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
 
             patched_tx = make_transport(patched=True)
             patched_runner = run_evals.VulnappRunner(
-                {"vulnapp-patched": _StubVulnapp("patched", "http://127.0.0.1:8000")},
+                {"vulnapp-patched": _StubVulnapp("patched", "http://127.0.0.1:45678")},
                 transport=patched_tx,
                 policy_root=policy_root,
             )
             neg_hits, neg_err = patched_runner.run(neg_case)
             self.assertIsNone(neg_err)
             self.assertEqual(neg_hits, set())
+            self.assertEqual(patched_runner._g5["patched"][2].get("bola_idor"), "pass")
+            self.assertTrue(all(c.url.startswith("http://127.0.0.1:45678/") for c in patched_tx.calls))
 
             denied_tx = FakeTargetTransport()
             denied_runner = run_evals.VulnappRunner(
@@ -127,7 +133,14 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
             self.assertTrue(d_err)
             self.assertEqual(len(denied_tx.calls), 0)
 
-        for label, root_ctx in (("broken_policy", broken_policy_root), ("modeless_policy", lambda: tree_copy(""))):
+        @contextlib.contextmanager
+        def no_lab_profile():   # 宣告檔裡沒有靶場那一筆：評測直接報錯，不讓 bola_idor／session_check 靜靜變成 untested
+            with tree_copy("mode: shadow") as root:
+                (root / "config/g5-targets.yaml").write_text("targets: {}\n", encoding="utf-8")
+                yield root
+
+        for label, root_ctx in (("broken_policy", broken_policy_root), ("modeless_policy", lambda: tree_copy("")),
+                                ("no_lab_profile", no_lab_profile)):
             with self.subTest(case=label), root_ctx() as bad_root:
                 bad_tx = make_transport(patched=False)
                 bad_runner = run_evals.VulnappRunner(

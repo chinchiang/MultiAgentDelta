@@ -24,6 +24,15 @@ from target_guard import (  # noqa: E402
     authorize_target,
 )
 from vibesec_policy import Policy, effective_mode, load_policy  # noqa: E402
+from g5_target_profile import (  # noqa: E402
+    BolaResource,
+    InvalidProfile,
+    NoProfile,
+    NotApplicable,
+    ProfileLookup,
+    TargetProfile,
+    load_target_profile,
+)
 import yaml  # noqa: E402
 
 DEFAULT_ROOT: typing.Final[pathlib.Path] = pathlib.Path(__file__).resolve().parent.parent
@@ -114,6 +123,9 @@ class G5Request:
     zap: typing.Mapping[str, typing.Any] | ZapUnavailable | None = None
     sarif_ref: str = SARIF_REF
     started_at: datetime.datetime | None = None
+    # 受測服務宣告（#319）：None → 依 target_url 的 origin 從 policy_root 的 config/g5-targets.yaml 查；
+    # 明確傳入時直接採用、不再比對 origin（run_evals 在隨機埠啟動靶場，傳入靶場那筆宣告）
+    profile: ProfileLookup | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -209,13 +221,6 @@ def _g5_config(policy_root: pathlib.Path) -> dict[str, typing.Any]:
     return g5_cfg if isinstance(g5_cfg, dict) else {}
 
 
-def _protected_paths(policy_root: pathlib.Path) -> tuple[str, ...]:
-    raw_paths = _g5_config(policy_root).get("protected_paths")
-    if not isinstance(raw_paths, list) or any(not isinstance(item, str) for item in raw_paths):
-        return ()
-    return tuple(s for item in raw_paths if (s := item.strip()))
-
-
 def _cors_paths(protected: typing.Sequence[str]) -> list[str]:
     """CORS 探測的端點：受保護路徑與 JWT 探針端點（實際 API），最後才是 /openapi.json 與 /。"""
     seen: set[str] = set()
@@ -239,18 +244,33 @@ def _problems(incomplete_reason: str | None, has_a: bool, has_b: bool) -> list[s
 
 
 class _ProbeSession:
-    def __init__(self, request: G5Request, policy: Policy, base_url: str) -> None:
+    def __init__(self, request: G5Request, policy: Policy, base_url: str, profile: TargetProfile | NoProfile) -> None:
         self.request = request
         self.policy = policy
         self.base_url = base_url
         self.tokens = request.tokens
-        self.protected_paths: tuple[str, ...] = _protected_paths(request.policy_root)
+        self.profile = profile
+        # session_check 的宣告：session_check 依它判定，cors_reflect_origin 也拿它當探測路徑
+        self.session_decl = profile.protected_paths()
         self.rules: dict[str, dict[str, typing.Any]] = {}
         self.results: list[dict[str, typing.Any]] = []
         self.coverage: dict[str, str] = {}
         self.coverage_reasons: dict[str, str] = {}
         self.jwks_skipped: list[str] = []
         self.zap_tools: list[dict[str, typing.Any]] = []
+
+    def declared(self, cid: str, decl: object) -> bool:
+        """decl 是 check 的宣告（TargetProfile 的 bola_resources() 等）。沒有宣告 → untested（原因「未宣告」）；
+        宣告不適用 → not_applicable（原因是宣告裡的理由）。這兩種情況回傳 False，探針不送任何請求、不退回猜測路徑。"""
+        if isinstance(decl, NotApplicable):
+            self.coverage[cid] = "not_applicable"
+            self.coverage_reasons[cid] = f"受測服務宣告為不適用：{decl.reason}"
+            return False
+        if decl is None:
+            self.coverage[cid] = "untested"
+            self.coverage_reasons[cid] = self.profile.undeclared_reason(cid)
+            return False
+        return True
 
     def add(self, rule_id: str, level: str, msg: str) -> None:
         tier = "advisory" if level == "note" else self.policy.tier(rule_id)  # note = 未能實測的提示，不是發現
@@ -406,7 +426,7 @@ class _ProbeSession:
         reflected = None
         clean: list[str] = []
         tried: list[str] = []
-        for p in _cors_paths(self.protected_paths):
+        for p in _cors_paths(self.session_decl if isinstance(self.session_decl, tuple) else ()):
             outcome = auth.request(p, headers={"Origin": evil}, bearer_token=tok, timeout=15.0)
             if isinstance(outcome, OffOrigin):
                 continue
@@ -533,45 +553,56 @@ class _ProbeSession:
             self.coverage["jwt_alg_confusion"] = "untested"
 
     def check_bola(self, auth: AuthorizedTarget) -> None:
+        resources = self.profile.bola_resources()
+        if not self.declared("bola_idor", resources):
+            return
+        assert isinstance(resources, tuple)
         tok_a = self.tokens.token_a or ""
         tok_b = self.tokens.token_b or ""
         if not (self.tokens.has_a and self.tokens.has_b):
             self.coverage["bola_idor"] = "untested"
+            self.coverage_reasons["bola_idor"] = "缺帳號 A 或帳號 B 的 token，無法做雙帳號比對"
             return
-        discovered: list[tuple[str | None, str]] = []
-        for listp in ("/api/items", "/items", "/api/orders", "/orders", "/api/documents", "/documents"):
-            s, body = self.send(auth, listp, token=tok_a)
-            if s == 200 and body:
-                ids = re.findall(r'"id"\s*:\s*"?([A-Za-z0-9\-]+)"?', body)
-                for rid in ids[:3]:
-                    discovered.append((listp, rid))
-        for mep in ("/me", "/api/me"):
-            s, body = self.send(auth, mep, token=tok_a)
-            if s == 200 and body:
-                m = re.search(r'"id"\s*:\s*"?([A-Za-z0-9\-]+)"?', body)
-                if m:
-                    for tpl in ("/users/{}/notes", "/users/{}", "/api/users/{}"):
-                        discovered.append((None, tpl.format(m.group(1))))
-                    break
-        confirmed = False
-        checked = False
-        for base, rid in discovered:
-            resource = rid if base is None else f"{base}/{rid}"
-            s_a, _ = self.send(auth, resource, token=tok_a)
-            if s_a != 200:
+        leaked: list[str] = []
+        unverified: list[str] = []
+        for res in resources:
+            outcome = self._bola_resource(auth, res, tok_a, tok_b)
+            if outcome is None:
                 continue
-            s_b, _ = self.send(auth, resource, token=tok_b)
-            if s_b in (401, 403, 404):
-                checked = True
-            if s_b == 200:
-                self.add(
-                    "vibesec.g5.bola-cross-account",
-                    "error",
-                    f"雙帳號 BOLA 實證：帳號 B 可存取帳號 A 的資源 {resource}（HTTP 200）",
-                )
-                confirmed = True
-                break
-        self.coverage["bola_idor"] = "fail" if confirmed else ("pass" if checked else "untested")
+            (leaked if outcome[0] else unverified).append(outcome[1])
+        if leaked:
+            self.add(
+                "vibesec.g5.bola-cross-account",
+                "error",
+                f"雙帳號 BOLA 實證：帳號 B 可存取帳號 A 的資源 {'、'.join(leaked)}（HTTP 200）",
+            )
+            self.coverage["bola_idor"] = "fail"
+        elif unverified:
+            self.coverage["bola_idor"] = "untested"
+            self.coverage_reasons["bola_idor"] = (f"宣告的 {len(resources)} 筆資源中有 {len(unverified)} 筆無法判定："
+                                                  + "；".join(unverified))
+        else:
+            self.coverage["bola_idor"] = "pass"
+            self.coverage_reasons["bola_idor"] = (f"驗過 {len(resources)} 筆宣告的資源：帳號 A 取得 200"
+                                                  "（有 owner_marker 的也含 marker），帳號 B 皆被拒（401/403/404）")
+
+    def _bola_resource(self, auth: AuthorizedTarget, res: BolaResource, tok_a: str, tok_b: str) -> tuple[bool, str] | None:
+        """單筆宣告資源的判定：(True, 說明) 是 B 讀到 A 的資料；(False, 說明) 是無法判定；None 是驗過。
+        B 拿到 200 且內容含 marker（沒宣告 marker 時只看 200）就是 fail，不論 A 的回應如何。"""
+        s_a, body_a = self.send(auth, res.path, token=tok_a)
+        s_b, body_b = self.send(auth, res.path, token=tok_b)
+        marker = res.owner_marker
+        if s_b == 200 and (marker is None or marker in (body_b or "")):
+            return True, res.path
+        if s_a != 200:
+            return False, f"{res.path}（帳號 A→{s_a if s_a is not None else '請求失敗'}，確認不了資源存在）"
+        if marker is not None and marker not in (body_a or ""):
+            return False, f"{res.path}（帳號 A 的回應不含 owner_marker，確認不了資源屬於 A）"
+        if s_b in (401, 403, 404):
+            return None
+        if s_b == 200:
+            return False, f"{res.path}（帳號 B→200 但內容不含 owner_marker）"
+        return False, f"{res.path}（帳號 B→{s_b if s_b is not None else '請求失敗'}）"
 
     def check_ssrf(self, auth: AuthorizedTarget) -> None:
         meta = "http://169.254.169.254/latest/meta-data/"
@@ -640,11 +671,10 @@ class _ProbeSession:
             )
 
     def check_session(self, auth: AuthorizedTarget) -> None:
-        protected = self.protected_paths
-        if not protected:
-            self.coverage["session_check"] = "untested"
-            self.coverage_reasons["session_check"] = "vibesec.yaml 未設定 gates.g5_dast_api.protected_paths"
+        protected = self.session_decl
+        if not self.declared("session_check", protected):
             return
+        assert isinstance(protected, tuple)
         leaked: list[str] = []
         unknown: list[str] = []
         for pth in protected:
@@ -669,6 +699,8 @@ class _ProbeSession:
             self.coverage_reasons["session_check"] = "回應非 401/403，無法判定：" + "；".join(unknown)
         else:
             self.coverage["session_check"] = "pass"
+            self.coverage_reasons["session_check"] = (f"{len(protected)} 條宣告的 protected_paths 在無 token 與無效 token 時"
+                                                      "皆回 401/403")
 
     def check_rate_limit(self, auth: AuthorizedTarget) -> None:
         codes = [self.send(auth, "/login", "POST", data={"username": "alice", "password": "wrong"})[0] for _ in range(25)]
@@ -786,6 +818,22 @@ class _ProbeSession:
         return G5Outcome(gate=gate, sarif=sarif, findings=findings, coverage=full_cov), dict(self.coverage)
 
 
+def _not_probed(mode: str, started: datetime.datetime, reason: str) -> G5Outcome:
+    """設定讀不到（政策、受測服務宣告）：所有檢查記 untested、閘門 incomplete，未送出任何探針。"""
+    run = _gate_run(mode, started, (*CHECKS, *ZAP_SCANS))
+    run.tool(TOOL_NAME, "error", version=TOOL_VERSION)
+    for cid in (*CHECKS, *ZAP_SCANS):
+        run.cover(cid, "untested", reason)
+    run.problem(f"{reason}；未送出任何探針")
+    gate = run.result()
+    return G5Outcome(
+        gate=gate,
+        sarif=None,
+        findings=(),
+        coverage=types.MappingProxyType({c["control_id"]: c["state"] for c in gate["coverage"]}),
+    )
+
+
 def _execute_probes(
     request: G5Request, *, transport: TargetTransport | None = None
 ) -> tuple[G5Outcome, dict[str, str]]:
@@ -808,22 +856,14 @@ def _execute_probes(
 
     base_url = request.target_url.rstrip("/")
     if problem or policy is None:
-        reason = problem or "blocking-policy 無法讀取"
-        run = _gate_run(mode, started, (*CHECKS, *ZAP_SCANS))
-        run.tool(TOOL_NAME, "error", version=TOOL_VERSION)
-        for cid in (*CHECKS, *ZAP_SCANS):
-            run.cover(cid, "untested", reason)
-        run.problem(f"{reason}；未送出任何探針")
-        gate = run.result()
-        out = G5Outcome(
-            gate=gate,
-            sarif=None,
-            findings=(),
-            coverage=types.MappingProxyType({c["control_id"]: c["state"] for c in gate["coverage"]}),
-        )
-        return out, {}
+        return _not_probed(mode, started, problem or "blocking-policy 無法讀取"), {}
 
-    session = _ProbeSession(request, policy, base_url)
+    profile = request.profile if request.profile is not None else load_target_profile(request.policy_root, base_url)
+    if isinstance(profile, InvalidProfile):
+        # 宣告檔讀不到、無法解析或不符 schema：無從得知哪些檢查該怎麼測 → 一個請求都不送（#319）
+        return _not_probed(mode, started, f"受測服務宣告無效（{profile.reason}）"), {}
+
+    session = _ProbeSession(request, policy, base_url, profile)
     auth_or_denied = authorize_target(
         base_url,
         root=request.policy_root,

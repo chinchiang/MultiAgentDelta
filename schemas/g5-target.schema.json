@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/g5-target.schema.json",
+  "title": "VibeSec G5 受測服務宣告（target profile）",
+  "description": "config/g5-targets.yaml：受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測」的設定（#319、ADR 0005）。鍵是正規化後的 origin（scheme://host:port，scheme 與 host 小寫、port 一律寫出），完全相同才算對上；正規化由 scripts/g5_target_profile.py 檢查。宣告不影響允許清單（config/targets.yaml）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["targets"],
+  "properties": {
+    "targets": {
+      "type": "object",
+      "propertyNames": {"pattern": "^https?://[^/?#@*\\s]+:[0-9]+$"},
+      "additionalProperties": {"$ref": "#/$defs/target"}
+    }
+  },
+  "$defs": {
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "checks"],
+      "properties": {
+        "name": {"type": "string", "pattern": "\\S"},
+        "checks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bola_idor": {"oneOf": [{"$ref": "#/$defs/not_applicable"}, {"$ref": "#/$defs/bola_idor"}]},
+            "session_check": {"oneOf": [{"$ref": "#/$defs/not_applicable"}, {"$ref": "#/$defs/session_check"}]}
+          }
+        }
+      }
+    },
+    "not_applicable": {
+      "description": "宣告此檢查不適用；必須附理由。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["not_applicable"],
+      "properties": {"not_applicable": {"type": "string", "pattern": "\\S"}}
+    },
+    "path": {
+      "description": "站內路徑：以單一 / 開頭，不含空白；不能是絕對 URL 或 //host 形式。",
+      "type": "string",
+      "pattern": "^/(?!/)\\S*$"
+    },
+    "bola_idor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources"],
+      "properties": {
+        "resources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "owner"],
+            "properties": {
+              "path": {"$ref": "#/$defs/path"},
+              "owner": {"description": "資源擁有者；目前只支援帳號 A（VIBESEC_TOKEN_A）。", "enum": ["account_a"]},
+              "owner_marker": {"description": "選填：擁有者資料必定含有的字串，用來確認回應內容屬於擁有者。", "type": "string", "pattern": "\\S"}
+            }
+          }
+        }
+      }
+    },
+    "session_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protected_paths"],
+      "properties": {
+        "protected_paths": {
+          "description": "在「無 token」與「無效 token」時都必須回 401/403 的路徑。",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/path"}
+        }
+      }
+    }
+  }
+}
