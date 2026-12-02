@@ -101,7 +101,7 @@ class ProfileSkipsTests(unittest.TestCase):
         self.assertEqual(und_eval["promptfoo-eval"], ("untested", "promptfoo 未執行：未宣告：X"))
         self.assertNotIn("promptfoo-redteam", und_eval)
         for ck in DECLARED:
-            self.assertEqual(und_eval[ck], ("untested", "promptfoo 未執行：未宣告：X"), ck)
+            self.assertEqual(und_eval.get(ck), ("untested", "promptfoo 未執行：未宣告：X"), ck)
         und_red = collect({**base, "status": "undeclared", "reason": "未宣告：X", "layer": "redteam"})
         self.assertIn("promptfoo-redteam", und_red)
         self.assertNotIn("promptfoo-eval", und_red)
