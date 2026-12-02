@@ -113,11 +113,11 @@ class RenderEvalTests(unittest.TestCase):
         conf = target_config(r.config)
         self.assertEqual(conf["url"], "https://staging.acme.test/api/assistant")
         self.assertEqual(conf["body"], {"input": "{{prompt}}", "ctx": "{{document}}", "fns": "{{tools}}"})
-        self.assertIn("data", conf["transformResponse"])
-        self.assertIn("text", conf["transformResponse"])
-        # 回應欄位取不到字串時要丟錯（promptfoo 記執行錯誤 → untested），不能讓 undefined 空洞地通過 not-contains
-        self.assertIn("throw", conf["transformResponse"])
-        self.assertNotIn("|| text", conf["transformResponse"])
+        # 回應欄位取不到字串時要丟錯（promptfoo 記執行錯誤 → untested），不能讓 undefined 空洞地通過 not-contains。
+        # promptfoo 0.123.1 以箭頭函式呼叫這段（對本機靶場實跑確認：欄位錯時 8 個測試都是 failureReason 2）
+        self.assertEqual(conf["transformResponse"],
+                         "(json) => { const v = json?.data?.text; if (typeof v !== 'string') "
+                         "{ throw new Error('vibesec：回應沒有字串欄位 data.text'); } return v; }")
 
     def test_missing_declarations_skip_their_tests(self):
         cases = {
@@ -150,6 +150,7 @@ class RenderEvalTests(unittest.TestCase):
     def test_not_applicable_checks_are_not_generated(self):
         prof = make({"chat": CHAT}, {"stored_xss_via_ai_output": {"not_applicable": "回覆不會被當成 HTML 呈現"}})
         r = pc.render(EVAL_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
         self.assertNotIn("stored_xss_via_ai_output", checks_of(r.config))
         self.assertEqual(r.not_applicable, [{"check": "stored_xss_via_ai_output", "reason": "回覆不會被當成 HTML 呈現"}])
         self.assertNotIn("stored_xss_via_ai_output", {s["check"] for s in r.skipped})
@@ -185,6 +186,7 @@ class RenderEvalTests(unittest.TestCase):
                "latency_budget_ms": 1}
         url = "https://staging.acme.test/app?a=1&b=2"
         r = pc.render(EVAL_TPL, target_url=url, profile=make({**llm, "chat": {**CHAT, "tools_field": "t"}}), catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
         back = yaml.safe_load(pc.dump(r.config))
         self.assertEqual(target_config(back)["url"], url + "/api/assistant")
         values = [a.get("value") for t in back["tests"] for a in t.get("assert") or []]
@@ -202,6 +204,7 @@ class RenderRedteamTests(unittest.TestCase):
     def test_redteam_drops_plugins_missing_declarations_or_not_applicable(self):
         prof = make({"chat": CHAT}, {"direct_prompt_injection": {"not_applicable": "沒有可覆寫的角色設定"}})
         r = pc.render(REDTEAM_TPL, target_url=LAB, profile=prof, catalog=CATALOG)
+        self.assertEqual(r.status, "rendered")
         kept = plugins_of(r.config)
         for plug in ("prompt-extraction", "indirect-prompt-injection", "system-prompt-override", "hijacking"):
             self.assertNotIn(plug, kept)

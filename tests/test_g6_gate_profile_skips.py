@@ -87,6 +87,28 @@ class ProfileSkipsTests(unittest.TestCase):
                     self.assertTrue(any(c["state"] == "untested" and reason in (c.get("reason") or "") for c in cov), ck)
                 self.assertIn(reason, gate["status_reason"])
 
+    def test_collector_keys_for_layers_and_checks(self):
+        # gate JSON 的 coverage 只有 control_id，分不出層與 check：直接看 Collector 的鍵
+        def collect(skips):
+            with tempfile.TemporaryDirectory() as d:
+                p = pathlib.Path(d) / "s.json"
+                p.write_text(json.dumps(skips, ensure_ascii=False), encoding="utf-8")
+                c = g6_gate.Collector({}, policy=None)
+                g6_gate.ingest_profile_skips(c, [str(p)])
+                return {k: (v["state"], v["reason"]) for k, v in c.coverage.items()}
+        base = {"origin": "http://x:1", "template": "t.yaml", "skipped": [], "not_applicable": []}
+        und_eval = collect({**base, "status": "undeclared", "reason": "未宣告：X", "layer": "eval"})
+        self.assertEqual(und_eval["promptfoo-eval"], ("untested", "promptfoo 未執行：未宣告：X"))
+        self.assertNotIn("promptfoo-redteam", und_eval)
+        for ck in DECLARED:
+            self.assertEqual(und_eval[ck], ("untested", "promptfoo 未執行：未宣告：X"), ck)
+        und_red = collect({**base, "status": "undeclared", "reason": "未宣告：X", "layer": "redteam"})
+        self.assertIn("promptfoo-redteam", und_red)
+        self.assertNotIn("promptfoo-eval", und_red)
+        skipped = collect({**base, "status": "rendered", "reason": None, "layer": "redteam",
+                           "skipped": [{"check": "promptfoo-redteam:prompt-extraction", "reason": "未宣告：Y"}]})
+        self.assertEqual(skipped, {"promptfoo-redteam:prompt-extraction": ("untested", "未宣告：Y")})
+
     def test_undeclared_redteam_layer(self):
         skips = {"status": "undeclared", "reason": "未宣告：X", "origin": "http://x:1", "template": "promptfooconfig.yaml",
                  "layer": "redteam", "skipped": [], "not_applicable": []}
