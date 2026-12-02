@@ -62,9 +62,23 @@ class G6PromptfooWiringTests(unittest.TestCase):
                 self.assertTrue(ci.g6_promptfoo_wiring(mutate(step, old, new)), label)
 
     def test_comments_do_not_count(self):
-        # 註解裡提到產生程式，不算接線
-        wf = mutate(EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "# python3 -I _trusted/scripts/g6_promptfoo_config.py\n  true")
-        self.assertTrue(ci.g6_promptfoo_wiring(wf))
+        # 註解裡有一份完整、正確的產生指令，實際執行的卻是本分支的腳本：要回報
+        wf = copy.deepcopy(WF)
+        for job in wf["jobs"].values():
+            for step in job.get("steps") or []:
+                if str(step.get("name") or "").startswith(EVAL):
+                    run = step["run"]
+                    start = run.index("python3 -I _trusted/scripts/g6_promptfoo_config.py")
+                    end = run.index("prc=$?", start) + len("prc=$?")
+                    full = " ".join(part.strip().rstrip("\\").strip() for part in run[start:end].splitlines())
+                    real = run[start:end].replace("python3 -I _trusted/scripts/", "python3 -I scripts/")
+                    step["run"] = run[:start] + "# " + full + "\n" + real + run[end:]
+        problems = ci.g6_promptfoo_wiring(wf)
+        self.assertTrue(any("依受測服務宣告產生" in m for m in problems), problems)
+
+    def test_missing_renderer_is_named(self):
+        wf = mutate(EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "python3 -I scripts/g6_promptfoo_config.py")
+        self.assertTrue(any("依受測服務宣告產生" in m for m in ci.g6_promptfoo_wiring(wf)))
 
     def test_missing_steps_are_reported(self):
         wf = copy.deepcopy(WF)
