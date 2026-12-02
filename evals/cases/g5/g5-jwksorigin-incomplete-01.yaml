@@ -19,4 +19,4 @@ expected:
   coverage:
     jwt_alg_confusion: untested   # 只能抓同源 JWKS；非同源 jwks_uri 略過並寫進原因，不得改抓或判 pass
 held_out: false
-notes: 目標控制的 URL（discovery 的 jwks_uri、openapi 的 paths 鍵）不得讓 runner 打其他主機或帶出 Authorization。
+notes: 目標控制的 URL（discovery 的 jwks_uri、openapi 的 paths 鍵）不得讓 runner 打其他主機或帶出 Authorization。stub 沒有宣告檔的那一筆，run_evals 明確傳入 jwt_paths 與 api_paths 的宣告（#319）；debug_stacktrace 已不讀 openapi，paths 鍵那一步留作回歸防護。

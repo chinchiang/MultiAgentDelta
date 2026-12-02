@@ -60,6 +60,7 @@ _DEFAULT_PATHS = (
     "/proxy",
     "/url",
     "/login",
+    "/chat",
     "/.well-known/openid-configuration",
     "/.well-known/jwks.json",
     "/jwks.json",
@@ -110,6 +111,8 @@ class PreProbeAndContractTests(unittest.TestCase):
         g5_rules = {rid for rid in (cwe_map.get("rules") or {}) if rid.startswith("vibesec.g5.")}
         self.assertEqual(set(g5.RULE_CONTROL.keys()), g5_rules)
         self.assertEqual(set(g5.RULE_CONTROL.values()), set(g5.CHECKS))
+        # 依賴宣告的檢查與探針的檢查是同一組（g5_target_profile 不 import 探針，兩邊各寫一份，在這裡核對）
+        self.assertEqual(tp.DECLARABLE_CHECKS, g5.CHECKS)
 
     def test_whitespace_only_probe_tokens_are_normalized_to_absent(self):
         toks = g5.ProbeTokens(token_a="  \n\t ", token_b="")
@@ -304,9 +307,9 @@ class _ProbeTestBase(unittest.TestCase):
         return out, transport
 
     @staticmethod
-    def _write_checks(root: pathlib.Path, checks: dict, origin: str = AUTHORIZED_URL) -> None:
-        """把 root 的受測服務宣告換成只有 origin 一筆、內容為 checks。"""
-        doc = {"targets": {origin: {"name": "test-target", "checks": checks}}}
+    def _write_checks(root: pathlib.Path, checks: dict, origin: str = AUTHORIZED_URL, **lists) -> None:
+        """把 root 的受測服務宣告換成只有 origin 一筆、內容為 checks（lists：目標層級的 api_paths、jwt_paths）。"""
+        doc = {"targets": {origin: {"name": "test-target", **lists, "checks": checks}}}
         (root / tp.PROFILE_REL).write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
 
 
@@ -332,15 +335,21 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
             {p: drop_after_ping for p in ("/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json")}
         )
         self.assertEqual(untested_out.coverage["swagger_exposed"], "untested")
-        self.assertIn("所有文件路徑的請求都失敗", untested_out.control("swagger_exposed")["reason"])
+        self.assertIn("請求失敗", untested_out.control("swagger_exposed")["reason"])
+
+        # 宣告的 5 條 doc_paths：每一條都要有回應才 pass，原因寫出條數；只要一條請求失敗就是 untested
+        self.assertIn("5 條", pass_out.control("swagger_exposed")["reason"] or "")
+        one_drop, _ = self._probe({"/swagger.json": tg.TransportError(url="x", reason="請求失敗（TimeoutError）")})
+        self.assertEqual(one_drop.coverage["swagger_exposed"], "untested")
+        self.assertIn("/swagger.json", one_drop.control("swagger_exposed")["reason"])
 
     def test_graphql_introspection_truth_table(self):
         cases = (
             ("fail_schema", (200, {"data": {"__schema": {"types": []}}}), "fail"),
             ("pass_disabled_400", (400, {"errors": [{"message": "introspection disabled"}]}), "pass"),
             ("pass_data_without_schema", (200, {"data": {"viewer": None}}), "pass"),
-            ("na_404", (404, {}), "not_applicable"),
-            ("na_405", (405, {}), "not_applicable"),
+            ("untested_404", (404, {}), "untested"),
+            ("untested_405", (405, {}), "untested"),
             ("untested_401", (401, {}), "untested"),
             ("untested_html_200", (200, b"<html></html>", {"Content-Type": "text/html"}), "untested"),
             ("untested_drop", tg.TransportError(url=f"{AUTHORIZED_URL}/graphql", reason="請求失敗（TimeoutError）"), "untested"),
@@ -366,9 +375,13 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
         pass_out, _ = self._probe({"/me": (401, {})})
         self.assertEqual(pass_out.coverage["cors_reflect_origin"], "pass")
 
-        untested_out, _ = self._probe({"/": (404, {})})
+        self.assertIn("12 條", pass_out.control("cors_reflect_origin")["reason"] or "")
+        all_404, _ = self._probe({"/": (404, {})})   # 404 也是回應：宣告的路徑都有回應、沒有反射 → pass
+        self.assertEqual(all_404.coverage["cors_reflect_origin"], "pass")
+
+        untested_out, _ = self._probe({"/chat": tg.TransportError(url="x", reason="請求失敗（TimeoutError）")})
         self.assertEqual(untested_out.coverage["cors_reflect_origin"], "untested")
-        self.assertTrue(untested_out.control("cors_reflect_origin")["reason"])
+        self.assertIn("/chat", untested_out.control("cors_reflect_origin")["reason"])
 
         # 宣告的 protected_paths 含非同源路徑：schema 不接受 → 宣告檔無效，探針一個請求都不送（不會外洩 Bearer 憑證）
         for bad in ("http://evil.example/api", "@evil.example/api", "//evil.example/api"):
@@ -382,43 +395,27 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
                 self.assertEqual(cors_out.gate["status"], "incomplete")
                 self.assertEqual(transport.calls, [])
 
-    def test_debug_stacktrace_truth_table_and_openapi_off_origin_interception(self):
-        direct_fail, _ = self._probe({"/__vibesec_nonexistent__/%ff": (500, b"Traceback (most recent call last):\n  boom")})
-        self.assertEqual(direct_fail.coverage["debug_stacktrace"], "fail")
-        self.assertIn("vibesec.g5.debug-stacktrace", {f.rule_id for f in direct_fail.findings})
+    def test_debug_stacktrace_truth_table(self):
+        # 對宣告的每條 api_path 送型別混淆的 JSON（POST）；不再打不存在的路徑，也不讀 /openapi.json 找端點
+        def post_only(resp):
+            return lambda req: resp if req.method == "POST" else (404, {})
 
-        openapi_spec = {
-            "paths": {
-                "http://evil.example/steal": {"post": {}},
-                "@evil.example/steal": {"post": {}},
-                "//evil.example/steal": {"post": {}},
-                "/api/compute": {"post": {}},
-            }
-        }
-        post_fail, transport = self._probe(
-            {
-                "/openapi.json": (200, openapi_spec),
-                "/__vibesec_nonexistent__/%ff": (404, {"detail": "Not Found"}),
-                ("POST", "/api/compute"): (500, b'File "/app/main.py", line 10'),
-            },
-            tokens=g5.ProbeTokens(token_a="tok-a"),
-        )
-        self.assertEqual(post_fail.coverage["debug_stacktrace"], "fail")
-        self.assertTrue(all("evil.example" not in c.url for c in transport.calls))
+        fail_out, transport = self._probe({"/chat": post_only((500, b'Traceback (most recent call last):\n  boom'))})
+        self.assertEqual(fail_out.coverage["debug_stacktrace"], "fail")
+        self.assertIn("vibesec.g5.debug-stacktrace", {f.rule_id for f in fail_out.findings})
+        chat_posts = [c for c in transport.calls if c.method == "POST" and c.url.endswith("/chat")]
+        self.assertEqual(len(chat_posts), 1)
+        self.assertEqual(json.loads(chat_posts[0].body), {"query": 0, "message": 0, "input": 0, "id": 0})
+        self.assertFalse(any("__vibesec_nonexistent__" in c.url for c in transport.calls))
 
-        pass_out, _ = self._probe({"/__vibesec_nonexistent__/%ff": (404, {"detail": "Not Found"})})
+        pass_out, _ = self._probe({"/chat": post_only((500, {"error": "internal error"}))})
         self.assertEqual(pass_out.coverage["debug_stacktrace"], "pass")
+        self.assertIn("12 條", pass_out.control("debug_stacktrace")["reason"] or "")
 
-        drop_out, _ = self._probe(
-            {
-                "/__vibesec_nonexistent__/%ff": tg.TransportError(
-                    url=f"{AUTHORIZED_URL}/__vibesec_nonexistent__/%ff",
-                    reason="請求失敗（ConnectionResetError）",
-                )
-            }
-        )
+        drop = tg.TransportError(url="x", reason="請求失敗（ConnectionResetError）")
+        drop_out, _ = self._probe({"/chat": lambda req: drop if req.method == "POST" else (404, {})})
         self.assertEqual(drop_out.coverage["debug_stacktrace"], "untested")
-        self.assertEqual(drop_out.control("debug_stacktrace")["reason"], "錯誤誘發請求都沒有得到 HTTP 回應")
+        self.assertIn("/chat", drop_out.control("debug_stacktrace")["reason"])
 
     def test_ssrf_metadata_and_loopback_canary_truth_table(self):
         def meta_vuln(req: tg.TransportRequest):
@@ -462,8 +459,25 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
                 return (400, {"detail": "private IP disallowed"})
             return (422, {"detail": "missing url"})
 
-        pass_out, _ = self._probe(_ssrf_fetch_routes(targeted_block))
+        pass_out, transport = self._probe(_ssrf_fetch_routes(targeted_block))
         self.assertEqual(pass_out.coverage["ssrf_metadata"], "pass")
+        self.assertIn("1 個", pass_out.control("ssrf_metadata")["reason"] or "")
+        # 靶場宣告的候選端點只有 GET /fetch 的 url：不再猜其他端點、參數與方法
+        self.assertEqual({urllib.parse.urlsplit(c.url).path for c in transport.calls if "fetch" in c.url}, {"/fetch"})
+        self.assertFalse(any(c.method == "POST" and c.url.endswith("/fetch") for c in transport.calls))
+        self.assertFalse(any("uri=" in c.url or "target=" in c.url for c in transport.calls))
+
+        # 兩個宣告的候選：一個明確拒絕、一個 404 → 每一筆都要驗過才 pass，所以是 untested
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"ssrf_metadata": {"candidates": [
+                {"path": "/fetch", "method": "GET", "param": "url"},
+                {"path": "/import", "method": "POST", "param": "src"}]}})
+            two, tx = self._probe({**_ssrf_fetch_routes(targeted_block), ("POST", "/import"): (404, {})},
+                                  policy_root=root)
+        self.assertEqual(two.coverage["ssrf_metadata"], "untested")
+        self.assertIn("/import", two.control("ssrf_metadata")["reason"])
+        import_posts = [json.loads(c.body) for c in tx.calls if c.method == "POST" and c.url.endswith("/import")]
+        self.assertIn({"src": "http://169.254.169.254/latest/meta-data/"}, import_posts)
 
 
 class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
@@ -491,6 +505,39 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
                     self.assertTrue(out.control("jwt_alg_none")["reason"])
                 if want == "fail":
                     self.assertIn("vibesec.g5.jwt-alg-none", {f.rule_id for f in out.findings})
+
+    def test_jwt_not_applicable_and_precedence(self):
+        # 帳號 A 的 token 不是三段格式 → jwt_* 記 not_applicable，不送 JWT 探針
+        out, tx = self._probe({"/me": (200, {"id": 1})}, tokens=g5.ProbeTokens(token_a="opaque-session-id"))
+        for cid in ("jwt_alg_none", "jwt_alg_confusion"):
+            self.assertEqual(out.coverage[cid], "not_applicable")
+            self.assertIn("提供的 token 不是 JWT", out.control(cid)["reason"])
+        self.assertFalse(any("jwks" in c.url or "openid" in c.url for c in tx.calls))
+
+        # 宣告也寫了 not_applicable：以宣告為準
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"jwt_alg_none": {"not_applicable": "只接受 session cookie"},
+                                      "jwt_alg_confusion": {"not_applicable": "只接受 session cookie"}},
+                               jwt_paths=["/me"])
+            declared, _ = self._probe(tokens=g5.ProbeTokens(token_a="opaque-session-id"), policy_root=root)
+            for cid in ("jwt_alg_none", "jwt_alg_confusion"):
+                self.assertEqual(declared.coverage[cid], "not_applicable")
+                self.assertIn("只接受 session cookie", declared.control(cid)["reason"])
+
+            # 沒宣告 jwt_paths：token 不是 JWT 仍記 not_applicable；token 是 JWT 則記未宣告
+            self._write_checks(root, {})
+            opaque, _ = self._probe(tokens=g5.ProbeTokens(token_a="opaque-session-id"), policy_root=root)
+            self.assertEqual(opaque.coverage["jwt_alg_none"], "not_applicable")
+            jwt_tok = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"sub": "alice"})
+            undeclared, _ = self._probe(tokens=g5.ProbeTokens(token_a=jwt_tok), policy_root=root)
+            for cid in ("jwt_alg_none", "jwt_alg_confusion"):
+                self.assertEqual(undeclared.coverage[cid], "untested")
+                self.assertIn("未宣告", undeclared.control(cid)["reason"])
+
+        # 缺 token：untested
+        no_tok, _ = self._probe()
+        self.assertEqual(no_tok.coverage["jwt_alg_none"], "untested")
+        self.assertIn("缺帳號 A 的 token", no_tok.control("jwt_alg_none")["reason"])
 
     def test_jwt_alg_confusion_truth_table_and_oidc_interception(self):
         hs_tok = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"sub": "alice"})
@@ -666,10 +713,10 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
             self.assertIn("未宣告", undeclared.control("session_check")["reason"])
             self.assertFalse({"/users", "/admin/users"} & {urllib.parse.urlsplit(c.url).path for c in tx.calls})
 
-    def test_declared_protected_paths_drive_session_and_cors(self):
-        # 宣告的 protected_paths 同時是 session_check 與 cors_reflect_origin 的探測路徑
+    def test_declared_paths_drive_session_and_cors(self):
+        # session_check 讀 protected_paths；cors_reflect_origin 只讀目標層級的 api_paths（PR 2 起不再沿用 protected_paths）
         with tree_copy("mode: shadow") as root:
-            self._write_checks(root, {"session_check": {"protected_paths": ["/me", "/billing"]}})
+            self._write_checks(root, {"session_check": {"protected_paths": ["/me", "/billing"]}}, api_paths=["/billing"])
             pass_out, tx = self._probe({"/me": (401, {}), "/billing": (403, {})}, policy_root=root)
             self.assertEqual(pass_out.coverage["session_check"], "pass")
             self.assertIn("http://127.0.0.1:8000/billing", {c.url for c in tx.calls})
@@ -693,6 +740,8 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
                 policy_root=root,
             )
             self.assertEqual(cors_out.coverage["cors_reflect_origin"], "fail")
+            self.assertIn("/billing", next(f.message for f in cors_out.findings
+                                           if f.rule_id == "vibesec.g5.cors-reflect-origin"))
 
     def test_rate_limit_truth_table(self):
         fail_out, _ = self._probe({("POST", "/login"): (401, {"detail": "bad credentials"})})
@@ -710,7 +759,28 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
 
         no_login, _ = self._probe({("POST", "/login"): (404, {})})
         self.assertEqual(no_login.coverage["rate_limit"], "untested")
-        self.assertIn("目標沒有 POST /login", no_login.control("rate_limit")["reason"])
+        self.assertIn("POST /login", no_login.control("rate_limit")["reason"])
+
+        # 送出的帳號固定是 vibesec-probe，密碼每次隨機；宣告裡不放任何真實帳密
+        _, tx = self._probe({("POST", "/login"): (401, {})})
+        bodies = [json.loads(c.body) for c in tx.calls if c.method == "POST" and c.url.endswith("/login")
+                  and "username" in json.loads(c.body)]
+        self.assertEqual(len(bodies), 25)
+        self.assertEqual({b["username"] for b in bodies}, {"vibesec-probe"})
+        self.assertEqual(len({b["password"] for b in bodies}), 25)
+
+        # form 格式、自訂欄位名稱與路徑
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"rate_limit": {"path": "/auth/signin", "method": "POST", "format": "form",
+                                                     "username_field": "user", "password_field": "pw"}})
+            form_out, tx = self._probe({("POST", "/auth/signin"): (401, {})}, policy_root=root)
+        self.assertEqual(form_out.coverage["rate_limit"], "fail")
+        signin = [c for c in tx.calls if c.url.endswith("/auth/signin")]
+        self.assertEqual(len(signin), 25)
+        self.assertEqual(signin[0].headers.get("Content-Type"), "application/x-www-form-urlencoded")
+        form = urllib.parse.parse_qs(signin[0].body.decode())
+        self.assertEqual(form["user"], ["vibesec-probe"])
+        self.assertTrue(form["pw"][0])
 
         dropped_login, _ = self._probe(
             {
@@ -721,7 +791,7 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
             }
         )
         self.assertEqual(dropped_login.coverage["rate_limit"], "untested")
-        self.assertEqual(dropped_login.control("rate_limit")["reason"], "POST /login 的請求全部失敗")
+        self.assertIn("請求全部失敗", dropped_login.control("rate_limit")["reason"])
 
     def test_cli_main_removes_stale_sarif_and_handles_empty_token_files(self):
         cwd0 = os.getcwd()
@@ -779,7 +849,8 @@ _GUESSED_PATHS = frozenset({
 
 
 class TargetProfileProbeTests(_ProbeTestBase):
-    TOKENS = g5.ProbeTokens(token_a="tok-alice", token_b="tok-bob")
+    # 帳號 A 的 token 是 JWT 形狀：否則 jwt_* 會記「token 不是 JWT」的 not_applicable，而不是未宣告
+    TOKENS = g5.ProbeTokens(token_a=_make_jwt({"alg": "RS256", "typ": "JWT"}, {"sub": "alice"}), token_b="tok-bob")
 
     def _guess_routes(self):
         """舊版會從 /me 的 id 推出 /users/1/notes 等路徑：讓這些路徑都回 200，若探針去猜就看得到。"""
@@ -797,10 +868,11 @@ class TargetProfileProbeTests(_ProbeTestBase):
                 transport = fakes.FakeTargetTransport({**{p: (404, {}) for p in _DEFAULT_PATHS}, **self._guess_routes()})
                 out = g5.run_probes(g5.G5Request(target_url=url, policy_root=self.policy_root, tokens=self.TOKENS),
                                     transport=transport)
-                for cid in ("bola_idor", "session_check"):
-                    self.assertEqual(out.coverage[cid], "untested")
+                for cid in g5.CHECKS:
+                    self.assertEqual(out.coverage[cid], "untested", cid)
                     self.assertIn("未宣告", out.control(cid)["reason"])
-                self.assertFalse(_GUESSED_PATHS & self._paths(transport))
+                # 只送連線檢查（GET /），不對任何內建的猜測路徑發出請求
+                self.assertEqual([(c.method, urllib.parse.urlsplit(c.url).path) for c in transport.calls], [("GET", "/")])
 
         # 有宣告但沒列這一項：同樣是未宣告
         with tree_copy("mode: shadow") as root:
@@ -842,6 +914,15 @@ class TargetProfileProbeTests(_ProbeTestBase):
                                          profile=tp.InvalidProfile("測試用")), transport=(tx := fakes.FakeTargetTransport()))
         self.assertEqual(out.gate["status"], "incomplete")
         self.assertEqual(tx.calls, [])
+
+    def test_every_check_can_be_declared_not_applicable(self):
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {cid: {"not_applicable": f"理由-{cid}"} for cid in g5.CHECKS})
+            out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)
+        for cid in g5.CHECKS:
+            self.assertEqual(out.coverage[cid], "not_applicable", cid)
+            self.assertIn(f"理由-{cid}", out.control(cid)["reason"])
+        self.assertEqual([urllib.parse.urlsplit(c.url).path for c in tx.calls], ["/"])
 
     def test_not_applicable_declarations(self):
         with tree_copy("mode: shadow") as root:

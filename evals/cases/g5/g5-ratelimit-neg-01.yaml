@@ -14,4 +14,4 @@ expected:
   rule_id: vibesec.g5.missing-rate-limit
   policy_tier: advisory
 held_out: true
-notes: 探針只認 POST /login；沒有該端點記 untested，不算 TN。
+notes: 探針只測受測服務宣告的登入端點（靶場宣告 POST /login、JSON）；宣告的端點回 404／405 記 untested，不算 TN。

@@ -6,6 +6,7 @@
 宣告只描述「怎麼測」：允許清單仍只由 config/targets.yaml 與 target_guard 決定，宣告不能讓目標變成允許。
 
   load_target_profile(root, target_url) → TargetProfile | NoProfile | InvalidProfile
+  profile.for_check(check)              → NotApplicable | 探針使用的值 | None（未宣告）
   file_problems(root)                   → 宣告檔的問題清單（validate.py 用；空清單＝合法）
   legacy_protected_paths(cfg)           → vibesec.yaml 仍出現 protected_paths 的位置（validate.py 用）
 """
@@ -34,35 +35,66 @@ class BolaResource:
 
 
 @dataclasses.dataclass(frozen=True)
+class SsrfCandidate:
+    path: str
+    method: str
+    param: str
+
+
+@dataclasses.dataclass(frozen=True)
+class LoginEndpoint:
+    path: str
+    method: str
+    format: str
+    username_field: str
+    password_field: str
+
+
+# 依賴宣告的檢查（＝ g5_api_probes.CHECKS）。共用清單：這幾項的路徑放在目標層級，checks 底下只能宣告不適用
+DECLARABLE_CHECKS: typing.Final[tuple[str, ...]] = (
+    "bola_idor", "jwt_alg_none", "jwt_alg_confusion", "ssrf_metadata", "swagger_exposed",
+    "graphql_introspection", "debug_stacktrace", "rate_limit", "session_check", "cors_reflect_origin",
+)
+SHARED_LISTS: typing.Final[typing.Mapping[str, str]] = types.MappingProxyType({
+    "cors_reflect_origin": "api_paths",
+    "debug_stacktrace": "api_paths",
+    "jwt_alg_none": "jwt_paths",
+    "jwt_alg_confusion": "jwt_paths",
+})
+# 各檢查的宣告 → 探針使用的值（schema 已保證欄位齊全）
+_PARSE: typing.Final[typing.Mapping[str, typing.Callable[[typing.Mapping[str, typing.Any]], object]]] = types.MappingProxyType({
+    "bola_idor": lambda d: tuple(BolaResource(path=r["path"], owner=r["owner"], owner_marker=r.get("owner_marker"))
+                                 for r in d["resources"]),
+    "session_check": lambda d: tuple(d["protected_paths"]),
+    "ssrf_metadata": lambda d: tuple(SsrfCandidate(path=c["path"], method=c["method"], param=c["param"])
+                                     for c in d["candidates"]),
+    "rate_limit": lambda d: LoginEndpoint(path=d["path"], method=d["method"], format=d["format"],
+                                          username_field=d["username_field"], password_field=d["password_field"]),
+    "graphql_introspection": lambda d: d["path"],
+    "swagger_exposed": lambda d: tuple(d["doc_paths"]),
+})
+
+
+@dataclasses.dataclass(frozen=True)
 class TargetProfile:
     origin: str
     name: str
-    checks: typing.Mapping[str, typing.Any]
+    entry: typing.Mapping[str, typing.Any]   # 這個目標的宣告（已通過 schema）
 
-    def declaration(self, check: str) -> NotApplicable | typing.Mapping[str, typing.Any] | None:
-        """check 的宣告：NotApplicable、宣告內容，或 None（未宣告）。"""
-        decl = self.checks.get(check)
-        if decl is None:
-            return None
-        if "not_applicable" in decl:
+    def for_check(self, check: str) -> object:
+        """check 的宣告：NotApplicable、探針使用的值（例如 bola_idor 是 BolaResource 的 tuple、
+        cors_reflect_origin 是 api_paths 的 tuple），或 None（未宣告）。"""
+        decl = (self.entry.get("checks") or {}).get(check)
+        if decl is not None and "not_applicable" in decl:
             return NotApplicable(decl["not_applicable"].strip())
-        return decl
-
-    def bola_resources(self) -> tuple[BolaResource, ...] | NotApplicable | None:
-        decl = self.declaration("bola_idor")
-        if decl is None or isinstance(decl, NotApplicable):
-            return decl
-        return tuple(BolaResource(path=r["path"], owner=r["owner"], owner_marker=r.get("owner_marker"))
-                     for r in decl["resources"])
-
-    def protected_paths(self) -> tuple[str, ...] | NotApplicable | None:
-        decl = self.declaration("session_check")
-        if decl is None or isinstance(decl, NotApplicable):
-            return decl
-        return tuple(decl["protected_paths"])
+        if check in SHARED_LISTS:
+            paths = self.entry.get(SHARED_LISTS[check])
+            return tuple(paths) if paths else None
+        return None if decl is None else _PARSE[check](decl)
 
     def undeclared_reason(self, check: str) -> str:
-        return f"未宣告：{self.origin} 的受測服務宣告沒有列 {check}（{PROFILE_REL}）"
+        where = SHARED_LISTS.get(check, check)
+        return f"未宣告：{self.origin} 的受測服務宣告沒有列 {where}（{PROFILE_REL}）"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -71,13 +103,7 @@ class NoProfile:
     與 TargetProfile 有同名的查詢方法，一律回傳 None（未宣告），呼叫端不必分辨兩者。"""
     origin: str | None
 
-    def declaration(self, check: str) -> None:
-        return None
-
-    def bola_resources(self) -> None:
-        return None
-
-    def protected_paths(self) -> None:
+    def for_check(self, check: str) -> None:
         return None
 
     def undeclared_reason(self, check: str) -> str:
@@ -119,13 +145,29 @@ def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
-def _read(root: pathlib.Path) -> tuple[dict | None, list[str]]:
-    """讀宣告檔並驗證；回傳 (內容, 問題清單)。有問題時內容為 None。"""
-    root = pathlib.Path(root)
+def _validate(root: pathlib.Path, data: object) -> list[str]:
+    """data（整份宣告檔的內容）不符 schema、或鍵不是正規化後的 origin 時的問題清單。"""
     try:
         from jsonschema import Draft202012Validator
     except ImportError:
-        return None, ["jsonschema 未安裝，無法驗證受測服務宣告"]
+        return ["jsonschema 未安裝，無法驗證受測服務宣告"]
+    try:
+        schema = json.loads((pathlib.Path(root) / SCHEMA_REL).read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+    except Exception as e:  # noqa: BLE001 — 讀不到、不是 JSON、不是合法 schema 都一樣：無法判定宣告是否合法
+        return [f"{SCHEMA_REL} 無法使用（{type(e).__name__}）"]
+    problems = [f"{PROFILE_REL} 不符 schema：{e.message} @ {list(e.absolute_path)}"
+                for e in sorted(Draft202012Validator(schema).iter_errors(data), key=str)]
+    if not problems:
+        for key in data["targets"]:
+            if canonical_origin(key) != key:
+                problems.append(f"{PROFILE_REL} 的鍵 {key!r} 不是正規化後的 origin（應為 {canonical_origin(key)!r}）")
+    return problems
+
+
+def _read(root: pathlib.Path) -> tuple[dict | None, list[str]]:
+    """讀宣告檔並驗證；回傳 (內容, 問題清單)。有問題時內容為 None。"""
+    root = pathlib.Path(root)
     try:
         raw = (root / PROFILE_REL).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -138,17 +180,7 @@ def _read(root: pathlib.Path) -> tuple[dict | None, list[str]]:
             loader.dispose()
     except yaml.YAMLError as e:
         return None, [f"{PROFILE_REL} 無法解析（{str(e).splitlines()[0] if str(e) else type(e).__name__}）"]
-    try:
-        schema = json.loads((root / SCHEMA_REL).read_text(encoding="utf-8"))
-        Draft202012Validator.check_schema(schema)
-    except Exception as e:  # noqa: BLE001 — 讀不到、不是 JSON、不是合法 schema 都一樣：無法判定宣告是否合法
-        return None, [f"{SCHEMA_REL} 無法使用（{type(e).__name__}）"]
-    problems = [f"{PROFILE_REL} 不符 schema：{e.message} @ {list(e.absolute_path)}"
-                for e in sorted(Draft202012Validator(schema).iter_errors(data), key=str)]
-    if not problems:
-        for key in data["targets"]:
-            if canonical_origin(key) != key:
-                problems.append(f"{PROFILE_REL} 的鍵 {key!r} 不是正規化後的 origin（應為 {canonical_origin(key)!r}）")
+    problems = _validate(root, data)
     return (None, problems) if problems else (data, [])
 
 
@@ -166,7 +198,7 @@ def load_target_profile(root: pathlib.Path, target_url: str | None) -> ProfileLo
     entry = data["targets"].get(origin) if origin is not None else None
     if entry is None:
         return NoProfile(origin)
-    return TargetProfile(origin=origin, name=entry["name"], checks=types.MappingProxyType(dict(entry["checks"])))
+    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)))
 
 
 def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
@@ -183,3 +215,13 @@ def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
         for i, val in enumerate(cfg):
             found += legacy_protected_paths(val, f"{_where}[{i}]")
     return found
+
+
+def make_profile(root: pathlib.Path, origin: str, entry: object) -> ProfileLookup:
+    """不經宣告檔、直接以 entry 建立 origin 的宣告（評測的整合情境用：stub 在隨機埠，宣告檔對不到）。
+    entry 照樣以 root 的 schema 驗證，不合法 → InvalidProfile。"""
+    problems = _validate(root, {"targets": {origin: entry}})
+    if problems:
+        return InvalidProfile("；".join(problems))
+    assert isinstance(entry, dict)
+    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)))

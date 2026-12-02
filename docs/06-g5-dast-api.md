@@ -82,6 +82,8 @@ curl -s -o /dev/null -w '%{http_code}\n' "$VIBESEC_TARGET_URL/api/admin/users" \
 
 判定：`alg:none` 被接受 → `vibesec.g5.jwt-alg-none`；公鑰簽的 HS256 被接受 → `vibesec.g5.jwt-alg-confusion`（皆 blocking，CWE-347，E3）。白箱對應 `vibesec.g3.jwt-alg-*`。
 
+CI 的 api-probes 只對受測服務宣告的 `jwt_paths`（兩項 JWT 檢查共用）送偽造 token：帳號 A 的合法 token 在該路徑拿到 200，才送偽造的 token；接受（200）→ `fail`，明確 401／403 → `pass`，其餘 → `untested`。判定前依序檢查：宣告為不適用 → `not_applicable`（宣告的理由）；缺帳號 A 的 token → `untested`；token 不是三段格式 → `not_applicable`（「提供的 token 不是 JWT」）；沒有宣告 `jwt_paths` → `untested`（未宣告）。
+
 `jwt_alg_confusion` 的四種狀態（incomplete ≠ pass）：探針讀登入 token 的 header `alg` →
 - 對稱演算法（`HS*`）：無公鑰可混淆 → `not_applicable`（附理由）。
 - 非對稱（`RS*`/`PS*`/`ES*`）：依序嘗試 `/.well-known/openid-configuration` 的 `jwks_uri`、`/.well-known/jwks.json`、`/jwks.json`；`jwks_uri` 只在通過授權目標的同源檢查時才排第一，不通過則記下原因、不抓取。在第一個含有 RSA 公鑰的來源取鑰：`kid` 相符的優先，沒有相符的就用該來源的第一把 RSA 公鑰（`scripts/g5_api_probes.py` 的 `_ProbeSession.fetch_pem`）。取得後以 stdlib 組出 SubjectPublicKeyInfo DER → PEM（須與伺服器公鑰逐位元組一致），再以 PEM 當 HMAC 金鑰、`alg=HS256` 重簽同一 payload 送至受保護端點：接受（200）→ `fail`（blocking）；明確 401/403 → `pass`；其餘 → `untested`。
@@ -105,7 +107,7 @@ done
 # 回應含角色名 / AccessKeyId / token = vibesec.g5.ssrf-metadata（advisory，CWE-918，E3；同一端點若能抓到 loopback canary，另記 blocking 的 vibesec.g5.ssrf-internal-fetch）
 ```
 
-CI 的 api-probes 判定：讀到 metadata 或抓到 loopback canary → `fail`；端點以 400／403 拒絕、且同一端點改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`；其餘 `untested` 並寫明原因。
+CI 的 api-probes 只測受測服務宣告的候選端點（`ssrf_metadata.candidates`：`path`、`method`（GET 放 query、POST 放 JSON body）、帶 URL 的參數名稱），每一筆送 metadata URL、loopback canary 與無關參數各一次。判定：任一筆讀到 metadata 或抓到 loopback canary → `fail`；**每一筆**都以 400／403 拒絕 metadata URL、且改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`，原因寫出驗過幾筆；其餘 `untested` 並列出沒驗過的候選端點。
 
 此處與 G3 `vibesec.g3.imdsv1-allowed` 直接呼應：IaC 未強制 IMDSv2 的白箱發現，由此黑箱證實是否真能取到憑證。
 
@@ -123,9 +125,13 @@ curl -s -X POST "$VIBESEC_TARGET_URL/graphql" -H 'Content-Type: application/json
 curl -s "$VIBESEC_TARGET_URL/api/todos/not-an-int" -H "$A" | grep -Eqi 'Traceback|at .*\(.*:[0-9]+\)|DEBUG = True|Werkzeug' && echo "stack trace leaked"  # vibesec.g5.debug-stacktrace
 ```
 
-CI 的 api-probes 先請求不存在的路徑；沒有外洩時，再對 `openapi.json` 列出、無 path 參數的 POST 端點（最多 5 個）送型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`），只要任一回應含 stack trace 標記就判 `vibesec.g5.debug-stacktrace`；所有誘發請求都沒有得到 HTTP 回應（逾時、斷線）→ `untested`，不記 `pass`。
+CI 的 api-probes 只打受測服務宣告的路徑：
 
-GraphQL：回應含 `__schema` → `fail`；回 404／405 → `not_applicable`（沒有 GraphQL 端點）；回 200／400 且是 GraphQL 格式（JSON 有 `errors` 或 `data`）但沒有 `__schema` → `pass`；401／403（需登入才看得到 schema）、3xx、5xx、非 GraphQL 格式的 200（例如 SPA 首頁）→ `untested`。
+- `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；每一條都有回應、沒有 200 → `pass`；有一條請求失敗 → `untested`。
+- `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記 → `vibesec.g5.debug-stacktrace`；每一條都有回應、沒有外洩 → `pass`；有一條請求失敗（逾時、斷線）→ `untested`。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
+- `graphql_introspection`：只 POST 宣告的 GraphQL 路徑。
+
+GraphQL：回應含 `__schema` → `fail`；回 404／405 → `untested`（宣告了路徑卻沒有 GraphQL 端點；#319 之前推斷為 `not_applicable`，沒有 GraphQL 的服務請宣告不適用）；回 200／400 且是 GraphQL 格式（JSON 有 `errors` 或 `data`）但沒有 `__schema` → `pass`；401／403（需登入才看得到 schema）、3xx、5xx、非 GraphQL 格式的 200（例如 SPA 首頁）→ `untested`。
 
 三者皆 advisory（CWE-200 / CWE-209）；但 Stack Trace 若洩漏原始碼路徑，harness 把該路徑回填為 SARIF 位置（黑箱 → 白箱）。
 
@@ -140,6 +146,8 @@ done | sort | uniq -c)
 echo "$code" | grep -q 429 || echo "FAIL: no rate limit on login"   # vibesec.g5.missing-rate-limit
 ```
 
+CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 → `fail`；全部請求失敗，或全部回 404／405 → `untested`。
+
 缺速率限制 / Captcha → `vibesec.g5.missing-rate-limit`（advisory，CWE-770）。與 G6 的 Denial of Wallet 同源但不同層：G5 看 HTTP 層節流，G6 看 LLM token 配額。
 
 ### 5a. CORS 反射 Origin（`cors_reflect_origin`）
@@ -150,7 +158,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），依序測受測服務宣告的 `protected_paths`、JWT 探針端點（`/me` 等）、`/openapi.json`、`/`（CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；至少一個實際存在的端點（有回應且非 404）沒反射 → `pass`；其餘（全部 404 或連線失敗）→ `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），逐條 GET 受測服務宣告的 `api_paths`（與 `debug_stacktrace` 共用；CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；每一條都有回應（404 也算）、沒有反射 → `pass`；有一條請求失敗 → `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
@@ -205,7 +213,20 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 - **不適用**：每個檢查都可以寫成 `{not_applicable: "<理由>"}`，記 `not_applicable`，原因是宣告裡的理由；沒附理由就是 schema 錯誤。
 - **外部的受測服務必須先新增宣告**：在獨立 PR 新增該目標的一筆（同時把網域加進 `config/targets.yaml`）。沒有宣告時大多數檢查是 `untested`、G5 是 `incomplete`，blackbox 的失敗通知會回報。
 
-目前改讀宣告的檢查是 `bola_idor`、`session_check`，以及沿用 `session_check.protected_paths` 當探測路徑的 `cors_reflect_origin`；其餘檢查（`ssrf_metadata`、`rate_limit`、`graphql_introspection`、`swagger_exposed`、`debug_stacktrace`、`jwt_*`）的宣告在 #319 的第二個 PR。
+全部 10 項檢查都讀宣告。各檢查的宣告：
+
+| 檢查 | 宣告 |
+|---|---|
+| `bola_idor` | `checks.bola_idor.resources`：`path`、`owner: account_a`、選填的 `owner_marker` |
+| `session_check` | `checks.session_check.protected_paths` |
+| `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param` |
+| `rate_limit` | `checks.rate_limit`：`path`、`method`、`format`、`username_field`、`password_field` |
+| `graphql_introspection` | `checks.graphql_introspection.path` |
+| `swagger_exposed` | `checks.swagger_exposed.doc_paths` |
+| `cors_reflect_origin`、`debug_stacktrace` | 目標層級的 `api_paths`（`checks` 底下只能宣告不適用） |
+| `jwt_alg_none`、`jwt_alg_confusion` | 目標層級的 `jwt_paths`（同上） |
+
+連線檢查是 `GET /`：任何 HTTP 回應都算連得上；連不上 → G5 `incomplete`。沒有宣告的目標，探針只送這一個請求。`jwt_alg_confusion` 取公鑰時仍依序嘗試標準的 JWKS 位置（見 JWT 一節），那不是宣告的內容。
 
 靶場 `examples/vulnapp` 的宣告是 `http://127.0.0.1:8000` 那一筆（staging-blackbox 在 job 內以這個位址啟動）。`run_evals.py` 在隨機埠啟動靶場，origin 對不上，所以載入這一筆、明確傳給探針（`G5Request.profile`）。
 
