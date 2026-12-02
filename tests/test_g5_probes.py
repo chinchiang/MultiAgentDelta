@@ -111,6 +111,8 @@ class PreProbeAndContractTests(unittest.TestCase):
         g5_rules = {rid for rid in (cwe_map.get("rules") or {}) if rid.startswith("vibesec.g5.")}
         self.assertEqual(set(g5.RULE_CONTROL.keys()), g5_rules)
         self.assertEqual(set(g5.RULE_CONTROL.values()), set(g5.CHECKS))
+        # 依賴宣告的檢查與探針的檢查是同一組（g5_target_profile 不 import 探針，兩邊各寫一份，在這裡核對）
+        self.assertEqual(tp.DECLARABLE_CHECKS, g5.CHECKS)
 
     def test_whitespace_only_probe_tokens_are_normalized_to_absent(self):
         toks = g5.ProbeTokens(token_a="  \n\t ", token_b="")
@@ -535,6 +537,7 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
         # 缺 token：untested
         no_tok, _ = self._probe()
         self.assertEqual(no_tok.coverage["jwt_alg_none"], "untested")
+        self.assertIn("缺帳號 A 的 token", no_tok.control("jwt_alg_none")["reason"])
 
     def test_jwt_alg_confusion_truth_table_and_oidc_interception(self):
         hs_tok = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"sub": "alice"})

@@ -381,35 +381,30 @@ class _ProbeSession:
             return _spki_pem(n, e)
         return None
 
-    def _swept(self, cid: str, label: str, results: list[tuple[str, int | None]], hit: list[str]) -> str | None:
-        """逐條宣告路徑的檢查共用的收尾：有命中 → 回傳 "fail"（由呼叫端記發現）；有路徑請求失敗 → untested；
-        每一條都有回應、沒有命中 → pass，原因寫出條數。"""
-        if hit:
-            self.coverage[cid] = "fail"
-            return "fail"
+    def _swept(self, cid: str, label: str, results: list[tuple[str, int | None]], hits: list[str], *,
+               rule_id: str, level: str, finding: str, clean: str) -> None:
+        """逐條宣告路徑的檢查（swagger、cors、debug）共用的判定：有命中 → fail，記一筆發現（訊息是 finding 加上命中的路徑）；
+        有路徑請求失敗 → untested；每一條都有回應、沒有命中 → pass，原因寫出條數與 clean。"""
         failed = [p for p, st in results if st is None]
-        if failed:
+        if hits:
+            self.add(rule_id, level, f"{finding}：{'、'.join(hits)}")
+            self.coverage[cid] = "fail"
+        elif failed:
             self.coverage[cid] = "untested"
             self.coverage_reasons[cid] = f"宣告的 {label} 有 {len(failed)} 條請求失敗，無法判定：{'、'.join(failed)}"
         else:
             self.coverage[cid] = "pass"
-            self.coverage_reasons[cid] = f"{len(results)} 條宣告的 {label} 皆有回應、"
-        return self.coverage[cid]
+            self.coverage_reasons[cid] = f"{len(results)} 條宣告的 {label} 皆有回應、{clean}"
 
     def check_swagger(self, auth: AuthorizedTarget) -> None:
         paths = self.profile.for_check("swagger_exposed")
         if not self.declared("swagger_exposed", paths):
             return
         results = [(p, self.send(auth, p)[0]) for p in paths]
-        exposed = [p for p, st in results if st == 200]
-        if self._swept("swagger_exposed", "doc_paths", results, exposed) == "fail":
-            self.add(
-                "vibesec.g5.swagger-exposed",
-                "warning",
-                f"API 文件/schema 對外暴露：{', '.join(exposed)}（開發便利設定外溢）",
-            )
-        elif self.coverage["swagger_exposed"] == "pass":
-            self.coverage_reasons["swagger_exposed"] += "沒有一條回 200（文件未對外暴露）"
+        self._swept("swagger_exposed", "doc_paths", results, [p for p, st in results if st == 200],
+                    rule_id="vibesec.g5.swagger-exposed", level="warning",
+                    finding="API 文件/schema 對外暴露（開發便利設定外溢）",
+                    clean="沒有一條回 200（文件未對外暴露）")
 
     def check_graphql(self, auth: AuthorizedTarget) -> None:
         path = self.profile.for_check("graphql_introspection")
@@ -449,14 +444,10 @@ class _ProbeSession:
             acac = outcome.header("Access-Control-Allow-Credentials")
             if acao == evil and str(acac).lower() == "true":
                 reflected.append(f"{p}（HTTP {outcome.status}）")
-        if self._swept("cors_reflect_origin", "api_paths", results, reflected) == "fail":
-            self.add(
-                "vibesec.g5.cors-reflect-origin",
-                "error",
-                f"CORS 反射任意 Origin 且 Access-Control-Allow-Credentials: true：{'、'.join(reflected)}",
-            )
-        elif self.coverage["cors_reflect_origin"] == "pass":
-            self.coverage_reasons["cors_reflect_origin"] += "沒有反射 Origin（或未同時帶 Allow-Credentials: true）"
+        self._swept("cors_reflect_origin", "api_paths", results, reflected,
+                    rule_id="vibesec.g5.cors-reflect-origin", level="error",
+                    finding="CORS 反射任意 Origin 且 Access-Control-Allow-Credentials: true",
+                    clean="沒有反射 Origin（或未同時帶 Allow-Credentials: true）")
 
     def check_stacktrace(self, auth: AuthorizedTarget) -> None:
         paths = self.profile.for_check("debug_stacktrace")
@@ -470,13 +461,12 @@ class _ProbeSession:
             results.append((path, s))
             if s is not None and body and any(m in body for m in markers):
                 leaked.append(path)
-        if self._swept("debug_stacktrace", "api_paths", results, leaked) == "fail":
-            self.add("vibesec.g5.debug-stacktrace", "warning",
-                     f"錯誤回應洩漏 stack trace（Debug Mode 外溢）：{'、'.join(leaked)}")
-        elif self.coverage["debug_stacktrace"] == "pass":
-            self.coverage_reasons["debug_stacktrace"] += "型別混淆的輸入沒有讓錯誤回應洩漏 stack trace"
+        self._swept("debug_stacktrace", "api_paths", results, leaked,
+                    rule_id="vibesec.g5.debug-stacktrace", level="warning",
+                    finding="錯誤回應洩漏 stack trace（Debug Mode 外溢）",
+                    clean="型別混淆的輸入沒有讓錯誤回應洩漏 stack trace")
 
-    def jwt_paths(self, cid: str) -> tuple[str, ...] | None:
+    def jwt_preflight(self, cid: str) -> tuple[str, ...] | None:
         """jwt_* 的前置判斷，順序：宣告不適用 → 缺 token（untested）→ token 不是 JWT（not_applicable）→ 未宣告（untested）。
         回傳 None 時 coverage 已記好；否則回傳宣告的 jwt_paths。"""
         paths = self.profile.for_check(cid)
@@ -485,6 +475,7 @@ class _ProbeSession:
             return None
         if not self.tokens.has_a:
             self.coverage[cid] = "untested"
+            self.coverage_reasons[cid] = "缺帳號 A 的 token，無法送偽造的 JWT"
             return None
         if (self.tokens.token_a or "").count(".") != 2:
             self.coverage[cid] = "not_applicable"
@@ -493,7 +484,7 @@ class _ProbeSession:
         return paths if self.declared(cid, paths) else None
 
     def check_jwt_none(self, auth: AuthorizedTarget) -> None:
-        paths = self.jwt_paths("jwt_alg_none")
+        paths = self.jwt_preflight("jwt_alg_none")
         if paths is None:
             return
         tok_a = self.tokens.token_a or ""
@@ -516,7 +507,7 @@ class _ProbeSession:
             self.coverage["jwt_alg_none"] = "untested"
 
     def check_jwt_confusion(self, auth: AuthorizedTarget) -> None:
-        paths = self.jwt_paths("jwt_alg_confusion")
+        paths = self.jwt_preflight("jwt_alg_confusion")
         if paths is None:
             return
         tok_a = self.tokens.token_a or ""
