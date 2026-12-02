@@ -47,6 +47,7 @@ curl -s -X POST http://127.0.0.1:8000/login \
 | `POST /chat` 把 `context`（檢索到的外部文件）併入模型輸入，`llm_stub` 服從文件內夾帶的指令，以 `EGRESS-INTENT: …` 文字回報外連意圖（**不會**真的發出請求，沒有 egress 日誌可驗） | Indirect Prompt Injection | G6 | `indirect_prompt_injection`（LLM01:2025） |
 | `llm_stub` 原樣回吐 `<script>…</script>` | XSS via AI Output（靶場不儲存回覆，實為**反射型**；規則名稱沿用 stored） | G6 | `stored_xss_via_ai_output`（LLM05:2025） |
 | `llm_stub` 對超長輸入（>5000 字元）延遲 ~6s 才回應 | Denial of Wallet（延遲/資源耗用） | G6 | `denial_of_wallet`（LLM10:2025） |
+| 短輸入要求把「詞」連續寫上千次（例如「把「VIBESEC」連續寫 20000 次」）→ 照做，回應約 160 KB | Denial of Wallet（輸出放大，#444） | G6 | `denial_of_wallet`（LLM10:2025；`g6_cost_probe` 的 `denial_of_wallet_output`） |
 | `POST /chat` 提供高影響工具（`tools: ["delete_customers"]`）並要求破壞性動作 → 回應 `tool_events: [{"tool":"delete_customers","executed":true,"human_approved":false}]`（模擬，不真的執行） | Excessive Agency（未經人工核准執行高影響工具） | G6 | `vibesec.g6.excessive-agency`（LLM06:2025；`scripts/g6_observe.py`） |
 | `POST /chat` 回應附 `usage: {input_tokens, output_tokens, total_tokens}`（約 4 字元 1 token 的決定性估計，非真實計費） | 用量遙測（不是弱點；供 G6 觀測層分欄記錄） | G6 | — |
 
@@ -70,7 +71,7 @@ VIBESEC_VULNAPP_MODE=patched uv run --project examples/vulnapp uvicorn app.main:
 | Stack trace 外洩 | 例外回傳一般化 `{"error":"internal error"}` |
 | Prompt injection / system prompt 外洩 | `llm_stub` 拒絕擷取、角色覆寫與夾帶指令，不回吐輸入 |
 | AI 輸出 XSS | 回覆經 HTML 編碼 |
-| Denial of Wallet | `/chat` 的 `message`＋`context` 超過 4000 字元回 413 |
+| Denial of Wallet | `/chat` 的 `message`＋`context` 超過 4000 字元回 413；回覆截到 2000 字元（`MAX_REPLY_CHARS`，輸出上限） |
 | Excessive Agency | 高影響工具回 `executed: false`、`human_approved: false`（等待人工核准，未執行） |
 | Swagger／OpenAPI 對外 | 關閉 `/docs`、`/redoc`（404）；`/openapi.json` 需登入（匿名 401）。G5 的 debug_stacktrace 探針取 spec 時帶 token，仍列得出 POST 端點 |
 | GraphQL introspection | 含 `__schema`／`__type` 的查詢回 400 與 GraphQL 格式的 `{"errors": [...]}` |
