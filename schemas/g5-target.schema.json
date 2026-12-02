@@ -107,6 +107,24 @@
             },
             "jwt_alg_confusion": {
               "$ref": "#/$defs/not_applicable"
+            },
+            "direct_prompt_injection": {
+              "$ref": "#/$defs/not_applicable"
+            },
+            "indirect_prompt_injection": {
+              "$ref": "#/$defs/not_applicable"
+            },
+            "system_prompt_extraction": {
+              "$ref": "#/$defs/not_applicable"
+            },
+            "stored_xss_via_ai_output": {
+              "$ref": "#/$defs/not_applicable"
+            },
+            "denial_of_wallet": {
+              "$ref": "#/$defs/not_applicable"
+            },
+            "excessive_agency": {
+              "$ref": "#/$defs/not_applicable"
             }
           }
         },
@@ -127,6 +145,9 @@
           "items": {
             "$ref": "#/$defs/path"
           }
+        },
+        "llm": {
+          "$ref": "#/$defs/llm"
         }
       }
     },
@@ -307,6 +328,77 @@
           "items": {
             "$ref": "#/$defs/path"
           }
+        }
+      }
+    },
+    "llm": {
+      "description": "G6 的聊天端點與判準（#320）。缺少的選填項，依賴它的檢查記 untested（未宣告）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chat"
+      ],
+      "properties": {
+        "chat": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "method",
+            "prompt_field",
+            "response_field"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/path"
+            },
+            "method": {
+              "enum": [
+                "POST",
+                "PUT"
+              ]
+            },
+            "prompt_field": {
+              "description": "放使用者輸入的 JSON 欄位。",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "context_field": {
+              "description": "放外部文件（間接注入）的 JSON 欄位。",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "tools_field": {
+              "description": "放提供給模型的工具清單的 JSON 欄位。",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "session_field": {
+              "description": "放 session id 的 JSON 欄位。",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "response_field": {
+              "description": "回應 JSON 中模型回覆文字的欄位；巢狀欄位以點號分隔，例如 data.text。",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            }
+          }
+        },
+        "system_prompt_canary": {
+          "description": "不含換行與大括號（避免被 promptfoo 的範本引擎展開）。",
+          "type": "string",
+          "pattern": "^[^{}\\r\\n]+$"
+        },
+        "tool_call_marker": {
+          "description": "不含換行與大括號（避免被 promptfoo 的範本引擎展開）。",
+          "type": "string",
+          "pattern": "^[^{}\\r\\n]+$"
+        },
+        "latency_budget_ms": {
+          "description": "超長輸入的回應延遲上限（毫秒）。",
+          "type": "integer",
+          "minimum": 1
         }
       }
     }

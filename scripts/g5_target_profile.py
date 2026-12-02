@@ -76,6 +76,32 @@ _PARSE: typing.Final[typing.Mapping[str, typing.Callable[[typing.Mapping[str, ty
 
 
 @dataclasses.dataclass(frozen=True)
+class LlmChat:
+    path: str
+    method: str
+    prompt_field: str
+    response_field: str
+    context_field: str | None = None
+    tools_field: str | None = None
+    session_field: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class LlmDecl:
+    chat: LlmChat
+    system_prompt_canary: str | None = None
+    tool_call_marker: str | None = None
+    latency_budget_ms: int | None = None
+
+
+# G6 的 check（tests.yaml 的 metadata.vibesec_check）：宣告裡只能寫 not_applicable，其餘依 llm 區塊決定（#320）
+G6_CHECKS: typing.Final[tuple[str, ...]] = (
+    "direct_prompt_injection", "indirect_prompt_injection", "system_prompt_extraction",
+    "stored_xss_via_ai_output", "denial_of_wallet", "excessive_agency",
+)
+
+
+@dataclasses.dataclass(frozen=True)
 class TargetProfile:
     origin: str
     name: str
@@ -90,7 +116,21 @@ class TargetProfile:
         if check in SHARED_LISTS:
             paths = self.entry.get(SHARED_LISTS[check])
             return tuple(paths) if paths else None
-        return None if decl is None else _PARSE[check](decl)
+        if decl is None or check not in _PARSE:   # G6 的 check 只能宣告不適用
+            return None
+        return _PARSE[check](decl)
+
+    def llm(self) -> LlmDecl | None:
+        """G6 的 llm 區塊；沒有宣告 → None。"""
+        d = self.entry.get("llm")
+        if not d:
+            return None
+        c = d["chat"]
+        chat = LlmChat(path=c["path"], method=c["method"], prompt_field=c["prompt_field"], response_field=c["response_field"],
+                       context_field=c.get("context_field"), tools_field=c.get("tools_field"),
+                       session_field=c.get("session_field"))
+        return LlmDecl(chat=chat, system_prompt_canary=d.get("system_prompt_canary"),
+                       tool_call_marker=d.get("tool_call_marker"), latency_budget_ms=d.get("latency_budget_ms"))
 
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)
@@ -104,6 +144,9 @@ class NoProfile:
     origin: str | None
 
     def for_check(self, check: str) -> None:
+        return None
+
+    def llm(self) -> None:
         return None
 
     def undeclared_reason(self, check: str) -> str:

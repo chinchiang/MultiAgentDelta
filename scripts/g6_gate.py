@@ -23,6 +23,7 @@ promptfoo redteam 的失敗依 cwe-map 的 implemented_by（promptfoo:<plugin>�
        | --redteam-skipped "未設定 ANTHROPIC_API_KEY / OPENAI_API_KEY secret"] \
       [--garak-glob 'reports/g6-garak*.report.jsonl'] \
       --cost reports/g6-cost.json --observations reports/g6-observations.json \
+      [--profile-skips reports/g6-profile-skips-eval.json --profile-skips reports/g6-profile-skips-redteam.json] \
       --gate reports/g6-gate.json --sarif reports/g6.sarif
   python3 scripts/g6_gate.py --target-denied "<原因>" --gate … --sarif …   # 目標未通過 scripts/target_guard.py
   （mode 取自受信任政策，ADR 0002；沒有 --mode 參數，#203 移除）
@@ -110,6 +111,7 @@ class Collector:
         self.tools: list[dict] = []
         self.reasons: list[str] = []
         self.tested: set[str] = set()         # 有 pass／fail 實測結果的 check（對照 vibesec.yaml 宣告的 checks）
+        self.not_applicable: set[str] = set() # 受測服務宣告為不適用的 check（不要求實測結果，#320）
 
     def redteam_rule(self, plugin: str) -> str:
         """redteam plugin → 規則 ID：cwe-map 有對應就取 vibesec 規則（子 plugin 如 excessive-agency:<sub> 以前綴再查一次）；
@@ -145,7 +147,7 @@ class Collector:
         if check and state in ("pass", "fail"):
             self.tested.add(check)
         prev = self.coverage.get(key)
-        rank = {"fail": 3, "untested": 2, "pass": 1}
+        rank = {"fail": 3, "untested": 2, "pass": 1, "not_applicable": 0}
         if prev is None or rank[state] > rank[prev["state"]]:
             self.coverage[key] = {"control_id": control_id, "state": state, "reason": reason}
 
@@ -192,6 +194,47 @@ def ingest_promptfoo_eval(c: Collector, path: str | None, exit_code: int | None)
                ("，結果中沒有斷言失敗（工具錯誤或結果不完整）" if not asserted else "（非測試失敗的退出碼，結果可能不完整）"))
         c.cover("promptfoo-eval", "LLM01:2025", "untested", why)
         c.reasons.append(why)
+
+
+PROFILE_STATUSES = ("rendered", "undeclared", "invalid")
+
+
+def ingest_profile_skips(c: Collector, paths: list[str]):
+    """scripts/g6_promptfoo_config.py 的略過清單（#320）：先於 promptfoo 的結果讀入，讓「未宣告」成為這些 check 的原因。
+    - rendered：skipped 的 check（或 promptfoo-redteam:<plugin>）→ untested；not_applicable 的 check → not_applicable，
+      不再要求實測結果（require_checks 略過）。
+    - undeclared／invalid：沒有產生設定、promptfoo 沒有執行 → promptfoo 那一層與宣告的 check 都 untested（原因照錄）。
+    - 檔案缺席、無法解析或格式不符 → untested（fail-closed）。"""
+    for path in paths:
+        try:
+            data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+            status = data.get("status") if isinstance(data, dict) else None
+            items = {k: data.get(k) for k in ("skipped", "not_applicable")} if isinstance(data, dict) else {}
+            if status not in PROFILE_STATUSES or not all(
+                    isinstance(v, list) and all(isinstance(x, dict) and isinstance(x.get("check"), str) and x["check"]
+                                                and isinstance(x.get("reason"), str) for x in v) for v in items.values()):
+                raise ValueError("格式不符")
+        except Exception as e:
+            why = f"受測服務宣告的略過清單 {path} 無法讀取（{type(e).__name__}）：無法確認哪些檢查依宣告略過"
+            c.cover("target_profile", "LLM01:2025", "untested", why)
+            c.reasons.append(why)
+            continue
+        if status != "rendered":
+            why = f"promptfoo 未執行：{data.get('reason') or status}"
+            layer = "promptfoo-redteam" if data.get("layer") == "redteam" else "promptfoo-eval"
+            c.cover(layer, "LLM01:2025", "untested", why)
+            for ck in declared_checks() or []:
+                c.cover(ck, c.control(check_rule(ck), "LLM01:2025"), "untested", why)
+            c.reasons.append(why)
+            continue
+        for x in items["skipped"]:
+            key = x["check"]
+            plugin = key.split(":", 1)[1] if key.startswith("promptfoo-redteam:") else None
+            ctrl = c.control(c.redteam_rule(plugin) if plugin else check_rule(key), "LLM01:2025")
+            c.cover(key, ctrl, "untested", x["reason"])
+        for x in items["not_applicable"]:
+            c.cover(x["check"], c.control(check_rule(x["check"]), "LLM01:2025"), "not_applicable", x["reason"])
+            c.not_applicable.add(x["check"])
 
 
 def redteam_expected_plugins(config_path: str | None) -> list[str] | None:
@@ -527,7 +570,7 @@ def require_checks(c: Collector, checks: list[str] | None):
         c.cover("declared_checks", "LLM01:2025", "untested", why)
         c.reasons.append(why)
         return
-    missing = [ck for ck in checks if ck not in c.tested]
+    missing = [ck for ck in checks if ck not in c.tested and ck not in c.not_applicable]
     for ck in missing:
         rule = check_rule(ck)
         prev = c.coverage.get(ck)
@@ -917,6 +960,8 @@ def main(argv=None, policy_root: pathlib.Path = ROOT, catalog_path: pathlib.Path
     ap.add_argument("--cost", help="scripts/g6_cost_probe.py 的輸出（頂層 denial_of_wallet_cost；output 子結果 denial_of_wallet_output）")
     ap.add_argument("--observations", help="scripts/g6_observe.py 的觀測檔（excessive_agency_telemetry）")
     ap.add_argument("--target-denied", help="目標未通過 scripts/target_guard.py 的原因：不讀任何結果，閘門 incomplete")
+    ap.add_argument("--profile-skips", action="append", default=[],
+                    help="scripts/g6_promptfoo_config.py 的略過清單（可重複：決定性測試與 redteam 各一份）")
     a = ap.parse_args(argv)
     started = now()
     policy, problem = load_policy(policy_root)   # 只建立一次；讀不到 → 不讀任何結果、閘門 incomplete
@@ -939,6 +984,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT, catalog_path: pathlib.Path
         c.cover("target_authorization", "LLM01:2025", "untested", why)
         c.reasons.append(why)
     else:
+        ingest_profile_skips(c, a.profile_skips)   # 先讀：讓「未宣告」成為這些 check 的原因（#320）
         ingest_promptfoo_eval(c, a.eval_path, a.eval_exit_code)
         ingest_promptfoo_redteam(c, a.redteam, a.redteam_skipped, a.redteam_exit_code, a.redteam_config)
         ingest_garak(c, a.garak_glob, a.garak_log, a.garak_config)
