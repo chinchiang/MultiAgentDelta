@@ -256,6 +256,8 @@ def render(template: dict, *, target_url: str, profile: ProfileLookup, catalog: 
             _render_tests(cfg, llm, profile, out)
     except _Invalid as e:
         return RenderResult(status="invalid", reason=f"範本不合法：{e}")
+    except Exception as e:  # noqa: BLE001 — 非預期的錯誤也不產生設定（fail-closed），不讓例外帶著半成品往外丟
+        return RenderResult(status="invalid", reason=f"產生設定時發生錯誤（{type(e).__name__}）")
     out.config = cfg
     return out
 
