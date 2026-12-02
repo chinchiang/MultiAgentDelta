@@ -58,6 +58,11 @@ class IncompleteNotificationsTests(unittest.TestCase):
         self.assertEqual(sn.incomplete_notifications(doc), [sn.Notification("error", "Timeout", RULE, "big.py"),
                                                            sn.Notification("warning", "Timeout", RULE, "big.py")])
 
+    def test_file_falls_back_to_the_notification_locations_when_the_text_has_none(self):
+        n = note("Something went wrong")
+        n["locations"] = [{"physicalLocation": {"artifactLocation": {"uri": "app/big.py"}}}]
+        self.assertEqual(sn.incomplete_notifications(sarif(n)), [sn.Notification("warning", "其他通知", "", "app/big.py")])
+
     def test_unrecognised_notification_still_counts_and_keeps_its_text(self):
         got = sn.incomplete_notifications(sarif(note("Something new happened\nwith details")))
         self.assertEqual(got, [sn.Notification("warning", "其他通知", "", "")])
@@ -106,7 +111,8 @@ class ListCliTests(unittest.TestCase):
         self.assertEqual(run_cli("list", "--tool", f"semgrep={p}"), (0, ["工具通知清單\tsemgrep\t0"]))
 
     def test_unreadable_sarif_is_reported_in_the_header_and_exits_2(self):
-        for name, doc in (("missing.sarif", None), ("bad.sarif", "{not json"), ("noruns.sarif", {"version": "2.1.0"})):
+        for name, doc in (("missing.sarif", None), ("bad.sarif", "{not json"), ("noruns.sarif", {"version": "2.1.0"}),
+                          ("emptyruns.sarif", {"version": "2.1.0", "runs": []})):   # 和閘門一致：runs 為空 = 沒有分析
             with self.subTest(name=name):
                 p = self.d / name if doc is None else self.write(name, doc)
                 rc, lines = run_cli("list", "--tool", f"semgrep={p}")

@@ -240,7 +240,7 @@ A tool or environment issue that prevents a complete verdict, such as a missing 
 _Avoid_: error (error means a bug in the program itself)
 
 **Tool parse failure**:
-The tool cannot parse a file or snippet in the subject tree, so the rules there did not actually run; it is a problem of the check, and does not mean the file itself has a syntax error.
+The tool cannot parse a file or snippet in the subject tree, so the rules there did not actually run; it is a *problem* (see **Problem** above) of the check, and does not mean the file itself has a syntax error.
 _Avoid_: syntax error (it reads as if the file were broken); confusing it with "untested" in coverage
 
 **Awaiting human**:

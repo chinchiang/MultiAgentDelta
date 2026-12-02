@@ -79,18 +79,10 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
     工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 warning 以上的通知）
     → (results, 原因)：結果可能不完整，發現照算，但該工具不算跑完（incomplete ≠ pass）。
     每筆 result 附 `_vibesec_rule_id`：取自 SARIF rule／result 的 properties.vibesec_rule_id（或 properties.metadata.vibesec_rule_id）。"""
-    if not path.is_file():
-        return None, f"{path.name} 不存在（工具未執行、失敗或 artifact 缺席）"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        return None, f"{path.name} 無法解析（{type(e).__name__}）"
-    runs = data.get("runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
-        return None, f"{path.name} 沒有 runs 或 runs 內容不是物件（不是有效的 SARIF）"
-    if not runs:
-        # 空的 runs 代表工具沒有產出任何分析（與「有跑、沒發現」不同）；不能當成 pass（incomplete ≠ pass）
-        return None, f"{path.name} 的 runs 為空（工具沒有產出分析結果）"
+    data, problem = sarif_notifications.load(path)   # 檔案、JSON、runs 的結構檢查只有一份（和工具通知清單共用）
+    if data is None:
+        return None, problem
+    runs = data["runs"]
     out, failed = [], []
     for run in runs:
         for inv in run.get("invocations") or []:
@@ -410,8 +402,18 @@ def selftest() -> list[str]:
                 or ".github/workflows/a.yml、.github/workflows/b.yml" not in why or "Syntax error 1" not in why \
                 or ".github/workflows/c.yml" not in why:
             fails.append(f"引用 timeout 的 Internal matching error 不算逾時，原因依種類與檔案彙整（得到 {g['status']}：{why}）")
+        if "工具剖析失敗" not in why:
+            fails.append(f"剖析類的通知在原因裡標上「工具剖析失敗」（得到 {why}）")
         if next(c for c in g["coverage"] if c["control_id"] == "ASVS5-V1.2")["state"] != "untested":
             fails.append("工具通知 → 負責的控制 untested（工具層級，#456）")
+        (D / "G3-semgrep.sarif").write_bytes(b'{"version": "2.1.0", "runs": [\xff]}')   # 不是 UTF-8：以前會崩潰
+        try:
+            st = derive("G3", {"semgrep": D / "G3-semgrep.sarif", "checkov": D / "G3-checkov.sarif", "trivy": D / "G3-trivy.sarif"},
+                        None, pol, pol["policy"].for_project(ROOT, scope="full"))["status"]
+        except Exception as e:   # noqa: BLE001
+            st = f"例外 {type(e).__name__}"
+        if st != "incomplete":
+            fails.append(f"SARIF 不是 UTF-8 → incomplete，不崩潰（得到 {st}）")
         g = run("G3", {"semgrep": bad_run({"executionSuccessful": True, "toolExecutionNotifications": [
             {"level": "warning", "message": {"text": "Timeout when running vibesec.g3.command-injection on big.py"}}]}),
             "checkov": sarif(), "trivy": sarif()})

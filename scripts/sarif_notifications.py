@@ -31,6 +31,8 @@ _IN_RULE = re.compile(r"in rule '(?P<rule>[^']+)'")
 # 算「工具沒有跑完」的等級（fail-closed，AGENTS.md 規則 2）：不以通知種類列舉，新的通知格式也預設算
 COUNTED_LEVELS = frozenset({"warning", "error"})
 OTHER_KIND = "其他通知"   # 文字不是已知格式、也沒有 descriptor 的通知
+# 工具剖析失敗（GLOSSARY）的種類：只用在原因的措辭上，哪些通知要算仍然只看等級
+PARSE_FAILURE_KINDS = frozenset({"Internal matching error", "Syntax error", "Other syntax error"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,11 +65,21 @@ def _classify(n: object) -> Notification | None:
         return Notification(level, at["kind"], rule["rule"] if rule else "", at["file"], text)
     descriptor = n.get("descriptor")
     kind = descriptor.get("id") if isinstance(descriptor, dict) else None
-    return Notification(level, kind if isinstance(kind, str) and kind else OTHER_KIND, "", "", text)
+    return Notification(level, kind if isinstance(kind, str) and kind else OTHER_KIND, "", _location_uri(n), text)
 
 
-def incomplete_notifications(sarif: object) -> list[Notification]:
-    """SARIF 文件 → 代表工具沒有跑完的通知（warning 以上，依出現順序）。"""
+def _location_uri(n: dict) -> str:
+    """訊息裡沒有檔案時，取通知的 locations（SARIF 2.1.0 §3.58.4）第一個 artifactLocation.uri；沒有 → 空字串。"""
+    for loc in n.get("locations") or []:
+        uri = (((loc.get("physicalLocation") if isinstance(loc, dict) else None) or {}).get("artifactLocation") or {}).get("uri")
+        if isinstance(uri, str) and uri:
+            return uri
+    return ""
+
+
+def incomplete_notifications(sarif: dict) -> list[Notification]:
+    """SARIF 文件 → 代表工具沒有跑完的通知（warning 以上，依出現順序）。sarif 要先經 load() 驗證過結構
+    （runs 是非空的物件陣列）；不是物件的 invocation 略過。"""
     out: list[Notification] = []
     for run in sarif["runs"]:
         for inv in run.get("invocations") or []:
@@ -91,23 +103,30 @@ def summarize(notes: list[Notification], *, excerpt: int = 80) -> str:
         texts = list(dict.fromkeys(" ".join(n.text.split())[:excerpt] for n in group if not n.file and n.text))
         detail = "、".join(files + texts)
         parts.append(f"{kind} {len(group)}" + (f"：{detail}" if detail else ""))
-    return f"{len(notes)} 則工具執行通知（" + "；".join(parts) + "）"
+    parse = sum(n.kind in PARSE_FAILURE_KINDS for n in notes)
+    return (f"{len(notes)} 則工具執行通知（" + "；".join(parts) + "）"
+            + (f"；其中 {parse} 則是工具剖析失敗" if parse else ""))
 
 
-HEADER, LINE = "工具通知清單", "工具通知"
+LIST_HEADER, LIST_ITEM = "工具通知清單", "工具通知"   # 清單的表頭與每則的第一欄
 
 
 def load(path: pathlib.Path) -> tuple[dict | None, str | None]:
-    """SARIF 檔 → (文件, None)；讀不到、不是 JSON、沒有 runs 或 runs 內容不是物件 → (None, 原因)。"""
+    """SARIF 檔 → (文件, None)；讀不到 → (None, 原因)。sarif_gate 與清單共用同一份判斷，閘門與清單不會一邊算「讀得到」、
+    另一邊算「讀不到」。原因的文字 sarif_gate 會沿用：「不存在」代表工具狀態是 missing。"""
+    path = pathlib.Path(path)
+    if not path.is_file():
+        return None, f"{path.name} 不存在（工具未執行、失敗或 artifact 缺席）"
     try:
-        doc = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None, f"{pathlib.Path(path).name} 不存在"
+        doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
-        return None, f"{pathlib.Path(path).name} 無法解析（{type(e).__name__}）"
+        return None, f"{path.name} 無法解析（{type(e).__name__}）"
     runs = doc.get("runs") if isinstance(doc, dict) else None
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
-        return None, f"{pathlib.Path(path).name} 沒有 runs 或 runs 內容不是物件"
+        return None, f"{path.name} 沒有 runs 或 runs 內容不是物件（不是有效的 SARIF）"
+    if not runs:
+        # 空的 runs 代表工具沒有產出任何分析（與「有跑、沒發現」不同）；不能當成 pass（incomplete ≠ pass）
+        return None, f"{path.name} 的 runs 為空（工具沒有產出分析結果）"
     return doc, None
 
 
@@ -116,11 +135,11 @@ def list_lines(tool: str, path: pathlib.Path) -> tuple[list[str], bool]:
     讀的一方（compare_ci）因此分得出「0 則」和「沒有清單」。欄位裡的 tab 與換行換成空白，一則永遠只佔一行。"""
     doc, problem = load(path)
     if doc is None:
-        return [f"{HEADER}\t{tool}\t無法讀取（{problem}）"], False
+        return [f"{LIST_HEADER}\t{tool}\t無法讀取（{problem}）"], False
     notes = incomplete_notifications(doc)
     clean = lambda v: " ".join(str(v).split())
-    return ([f"{HEADER}\t{tool}\t{len(notes)}"]
-            + [f"{LINE}\t{tool}\t" + "\t".join(clean(v) for v in (n.level, n.kind, n.rule, n.file)) for n in notes]), True
+    return ([f"{LIST_HEADER}\t{tool}\t{len(notes)}"]
+            + [f"{LIST_ITEM}\t{tool}\t" + "\t".join(clean(v) for v in (n.level, n.kind, n.rule, n.file)) for n in notes]), True
 
 
 def main(argv: list[str] | None = None) -> int:
