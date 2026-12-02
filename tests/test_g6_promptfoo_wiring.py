@@ -35,6 +35,8 @@ class G6PromptfooWiringTests(unittest.TestCase):
 
     def test_regressions_are_reported(self):
         cases = {
+            "eval contains inline code": (
+                EVAL, "# 退出碼 100 = 有測試失敗", "python3 - <<'PY'\nprint(1)\nPY\n# 退出碼 100 = 有測試失敗"),
             "eval reads the trusted template directly": (
                 EVAL, 'eval -c "$RUNNER_TEMP/promptfoo-tests.yaml"', "eval -c _trusted/config/promptfoo/tests.yaml"),
             "eval renderer without -I": (
