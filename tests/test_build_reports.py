@@ -805,5 +805,144 @@ class SummaryMdTest(ReportsTestCase):
 
 
 
+AGENTS = [
+    {"id": "a", "accesses_private_data": True, "exposed_to_untrusted_content": True, "can_communicate_externally": False,
+     "trifecta_leg_cut": "external_comms", "mitigations": ["tool_allowlist", "egress_allowlist"]},
+    {"id": "b|`x\ny", "accesses_private_data": True, "exposed_to_untrusted_content": False,
+     "can_communicate_externally": True, "mitigations": []},
+]
+
+
+def md_cells(row: str) -> list[str]:
+    """GFM 表格列切成儲存格（\\| 是跳脫的直線，不切）。"""
+    import re
+    return [c.strip() for c in re.split(r"(?<!\\)\|", row.strip())[1:-1]]
+
+
+class SummaryMdSectionsTest(ReportsTestCase):
+    """summary.md 第 3–6 節（#318 留言 7378484990 第 2、3、6、7 點）與 PR 可控文字的跳脫。"""
+
+    def md(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3", coverage=[
+                    {"control_id": "ASVS5-V15.1", "state": "pass", "reason": None},
+                    {"control_id": "ASVS5-V8.3", "state": "fail", "reason": None},
+                    {"control_id": "ASVS5-V8.1", "state": "untested", "reason": None},
+                    {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "無"}])},
+                "sarif": [], "threat_model": {"agents": AGENTS, "threats": []}}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx).get("summary_md") or ""
+
+    # 第 3 節
+    def test_trifecta_lines(self):
+        self.assertEqual(md_section(self.md(), 3), [
+            "- `a`：私有資料 ✓、不受信任內容 ✓、對外通訊 ✗；leg_cut：`external_comms`；mitigations：`tool_allowlist`、`egress_allowlist`",
+            "- ``b|`x y``：私有資料 ✓、不受信任內容 ✗、對外通訊 ✓；leg_cut：—；mitigations：—",
+        ])
+
+    def test_trifecta_undeclared_leg_is_unknown_not_false(self):
+        """三要素沒有宣告（不是布林值）→ ?：不能寫成 ✗（不成立），那會低估風險。"""
+        tm = {"agents": [{"id": "c", "accesses_private_data": True, "exposed_to_untrusted_content": "yes", "can_communicate_externally": 1}], "threats": []}
+        self.assertEqual(md_section(self.md(threat_model=tm), 3),
+                         ["- `c`：私有資料 ✓、不受信任內容 ?、對外通訊 ?；leg_cut：—；mitigations：—"])
+
+    def test_trifecta_without_g0(self):
+        self.assertEqual(md_section(self.md(gates={"G3": gate_json("G3")}), 3), ["G0 未納入"])
+
+    def test_trifecta_without_threat_model(self):
+        self.assertEqual(md_section(self.md(threat_model=None), 3), ["未提供威脅模型"])
+
+    def test_trifecta_without_agents(self):
+        self.assertEqual(md_section(self.md(threat_model={"threats": []}), 3), ["無 agent"])
+
+    # 第 4 節
+    def test_findings_table(self):
+        md = self.md(sarif=[{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)],
+                             "error": None}],
+                     gates={"G3": gate_json("G3"), "G4": gate_json("G4")}, review_findings=review_doc(review_finding()))
+        self.assertEqual(md_section(md, 4), [
+            "| ID | Gate | Rule | Priority | Tier | E | Status | Location |",
+            "|---|---|---|---|---|---|---|---|",
+            "| VS-20261203-3ecca4c0 | G3 | `vibesec.g3.actions-curl-pipe-shell` | — | advisory | E1 | pending | `.github/workflows/ci.yml:8` |",
+            "| VS-20261005-9f3e2a1c | G4 | `vibesec.g4.missing-owner-filter` | — | blocking | E1 | pending | — |",
+        ])
+
+    def test_findings_none(self):
+        self.assertEqual(md_section(self.md(), 4), ["無"])
+
+    def test_findings_ordered_by_priority_then_findings_order(self):
+        doc = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{
+            "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None,
+            "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", f"f{i}.yml", 1) for i in range(4)]}]},
+            self.ctx)["findings"]
+        for f, p in zip(doc["findings"], (None, "P2", "P0", "P2")):
+            f["priority"] = p
+        md = build_reports.summary_md(doc, {}, {"gates": {}}, self.ctx)
+        rows = [md_cells(r) for r in md_section(md, 4)[2:]]
+        self.assertEqual([(r[3], r[7]) for r in rows],
+                         [("P0", "`f2.yml:1`"), ("P2", "`f1.yml:1`"), ("P2", "`f3.yml:1`"), ("—", "`f0.yml:1`")])
+
+    def test_pr_controlled_text_does_not_break_table(self):
+        """SARIF 的 ruleId 與路徑含 |、換行、反引號：表格仍是 8 欄，內容包在程式碼格式裡（#318 驗收條件）。"""
+        r = sarif_result("x|`y", "a|b`c\nd.py", 2)
+        r["message"] = {"text": "m|`n\no"}
+        md = self.md(sarif=[{"gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None, "results": [r]}])
+        rows = md_section(md, 4)[2:]
+        self.assertEqual(len(rows), 1)
+        cells = md_cells(rows[0])
+        self.assertEqual(len(cells), 8)
+        self.assertEqual(cells[2], "``semgrep:x\\|`y``")
+        self.assertEqual(cells[7], "``a\\|b`c d.py:2``")
+        self.assertNotIn("m|", md)
+
+    # 第 5 節
+    def test_coverage_table(self):
+        self.assertEqual(md_section(self.md(), 5), [
+            "| Gate | 覆蓋率 | pass | fail | pending | untested | not_applicable |",
+            "|---|---|---|---|---|---|---|",
+            "| G0 | 0/0 | 0 | 0 | 0 | 0 | 0 |",
+            "| G1 | — | — | — | — | — | — |",
+            "| G2 | — | — | — | — | — | — |",
+            "| G3 | 2/3 | 1 | 1 | 0 | 1 | 1 |",
+            "| G4 | — | — | — | — | — | — |",
+            "| G5 | — | — | — | — | — | — |",
+            "| G6 | — | — | — | — | — | — |",
+            "| 總計 | 2/3 | 1 | 1 | 0 | 1 | 1 |",
+            "14 領域分列：未實作，見 #351",
+        ])
+
+    def test_text_after_coverage_table_is_not_a_table_row(self):
+        """表格後面緊接的文字行會被 GFM 當成表格的一列：中間要有空行。"""
+        self.assertIn(" |\n\n14 領域分列：", self.md())
+
+    # 第 6 節
+    def human(self, *findings):
+        return md_section(self.md(gates={"G4": gate_json("G4")}, review_findings=review_doc(*findings)), 6)
+
+    def test_requires_human_lists_opinions(self):
+        minority = {**OPINIONS[1], "verdict": "refute", "minority": True}
+        self.assertEqual(self.human(review_finding(opinions=[OPINIONS[0], minority])), [
+            "- `VS-20261005-9f3e2a1c`（G4，`vibesec.g4.missing-owner-filter`）",
+            "  - identity-authz／anthropic／round 1：confirm",
+            "  - identity-authz／openai／round 1：refute（少數意見）",
+        ])
+
+    def test_requires_human_with_ruling(self):
+        got = self.human(review_finding(ruling_ref="rulings/VS-20261005-9f3e2a1c.yaml"))
+        self.assertEqual((got or [""])[-1], "  - 人工裁決：`rulings/VS-20261005-9f3e2a1c.yaml`")
+
+    def test_family_violation_is_listed_with_reason(self):
+        got = self.human(review_finding(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory",
+                                        opinions=[OPINIONS[0]], requires_human=False))
+        self.assertEqual(got[:2], ["- `VS-20261005-9f3e2a1c`（G4，`vibesec.g4.single-middleware-authz`）",
+                                   "  - identity-authz／anthropic／round 1：confirm"])
+        self.assertEqual(len(got), 3)
+        self.assertTrue(got[2].startswith("  - 違規：高風險（Authorization 類（ASVS5-V8.3））只有 1 個 family"), got[2])
+
+    def test_no_human_review(self):
+        self.assertEqual(self.human(review_finding(requires_human=False)), ["無"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

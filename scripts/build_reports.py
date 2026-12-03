@@ -164,11 +164,11 @@ def _review_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict
     return out
 
 
-def family_violations(findings: list[dict], ctx: "Context") -> dict[str, list[str]]:
+def family_violations(findings: list[dict], ctx: "Context") -> list[tuple[str, str, str]]:
     """#423：帶 review.opinions 的高風險發現，family 數小於 min_families 而沒有人工裁決（ruling_ref）時，
     requires_human 必須為 true、validation_status 必須是 pending（AGENTS.md 規則 6：不多數決、分歧交人工）。
-    回傳 {閘門: [違規說明]}；違規不刪發現，只讓閘門 incomplete（#318 的決定 c）。"""
-    out: dict[str, list[str]] = {}
+    回傳 [(閘門, 發現 ID, 違規說明)]；違規不刪發現，只讓閘門 incomplete（#318 的決定 c），並列進 summary.md 的需人工裁決節。"""
+    out: list[tuple[str, str, str]] = []
     for f in findings:
         review = f.get("review") or {}
         opinions = review.get("opinions") or []
@@ -179,9 +179,9 @@ def family_violations(findings: list[dict], ctx: "Context") -> dict[str, list[st
         if risk is None or len(families) >= ctx.min_families:
             continue
         if review.get("requires_human") is not True or f["validation_status"] != "pending":
-            out.setdefault(f["gate"], []).append(
+            out.append((f["gate"], f["id"],
                 f"{f['id']}：高風險（{risk}）只有 {len(families)} 個 family（需 ≥ {ctx.min_families}），沒有人工裁決時"
-                f"requires_human 必須為 true、validation_status 必須是 pending（AGENTS.md 規則 6）")
+                f"requires_human 必須為 true、validation_status 必須是 pending（AGENTS.md 規則 6）"))
     return out
 
 
@@ -440,21 +440,120 @@ def _exit_code(verdict: dict | None) -> tuple[str, list[str]]:
     return head, ([f"假設判定（enforce）：{hypo.get('exit_code')} — {_cell(hypo.get('reason'))}"] if hypo else [])
 
 
-def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context) -> str:
+def _code(v, *, table: bool = True) -> str:
+    """PR 可控的識別碼（路徑、規則、agent id）包在程式碼格式裡：換行改成空白；外圍反引號比內容最長的連續反引號多一個；
+    表格中的 | 跳脫成 \\|（GFM 在程式碼格式內也以 | 切欄）。空值 → —。"""
+    t = re.sub(r"[\r\n]+", " ", "" if v is None else str(v))
+    if not t:
+        return NONE
+    if table:
+        t = t.replace("|", "\\|")
+    fence = "`" * (max((len(m) for m in re.findall(r"`+", t)), default=0) + 1)
+    pad = " " if t.startswith("`") or t.endswith("`") else ""
+    return f"{fence}{pad}{t}{pad}{fence}"
+
+
+def _leg(v) -> str:
+    """不是布林值（沒有宣告）→ ?，不寫成 ✗（不成立），以免低估風險；用 is 比較（1 == True）。"""
+    return "✓" if v is True else "✗" if v is False else "?"
+
+
+TRIFECTA = (("accesses_private_data", "私有資料"), ("exposed_to_untrusted_content", "不受信任內容"),
+            ("can_communicate_externally", "對外通訊"))
+
+
+def _trifecta(g0_included: bool, threat_model: dict | None) -> list[str]:
+    """威脅模型的 agents[]：每個 agent 一行（三要素 ✓／✗、leg_cut、mitigations）。"""
+    if not g0_included:
+        return ["G0 未納入"]
+    if threat_model is None:
+        return ["未提供威脅模型"]
+    out = []
+    for a in threat_model.get("agents") or []:
+        if not isinstance(a, dict):
+            continue
+        legs = "、".join(f"{label} {_leg(a.get(k))}" for k, label in TRIFECTA)
+        mits = "、".join(_code(m, table=False) for m in a.get("mitigations") or []) or NONE
+        out.append(f"- {_code(a.get('id'), table=False)}：{legs}；leg_cut：{_code(a.get('trifecta_leg_cut'), table=False)}；"
+                   f"mitigations：{mits}")
+    return out or ["無 agent"]
+
+
+PRIORITY_ORDER = ("P0", "P1", "P2", "P3")
+
+
+def _findings_table(findings: list[dict]) -> list[str]:
+    """依 priority（P0→P3，null 最後）排序，同一個 priority 內沿用 findings.json 的順序；不設筆數上限。"""
+    rank = lambda f: PRIORITY_ORDER.index(f["priority"]) if f.get("priority") in PRIORITY_ORDER else len(PRIORITY_ORDER)
+    rows = []
+    for f in sorted(findings, key=rank):
+        loc = f.get("location") or {}
+        where = loc.get("path") and (loc["path"] + (f":{loc['start_line']}" if loc.get("start_line") else ""))
+        rows.append(f"| {_cell(f['id'])} | {f['gate']} | {_code(f['rule_id'])} | {_cell(f.get('priority') or NONE)} | "
+                    f"{f['policy_tier']} | {f['evidence_grade']} | {f['validation_status']} | {_code(where)} |")
+    if not rows:
+        return ["無"]
+    return ["| ID | Gate | Rule | Priority | Tier | E | Status | Location |", "|---|---|---|---|---|---|---|---|", *rows]
+
+
+STATES = ("pass", "fail", "pending", "untested", "not_applicable")
+
+
+def _coverage_table(gate_ids: list[str], gates: dict) -> list[str]:
+    """每個閘門一列（沒有 gate JSON → —），最後一列總計；14 領域分列未實作（#351）。"""
+    def row(label, states):
+        n = {s: states.count(s) for s in STATES}
+        return (f"| {label} | {sum(n[s] for s in COVERED)}/{sum(n[s] for s in COUNTED)} | "
+                + " | ".join(str(n[s]) for s in STATES) + " |")
+    out = ["| Gate | 覆蓋率 | " + " | ".join(STATES) + " |", "|---|---|---|---|---|---|---|"]
+    every: list = []
+    for g in gate_ids:
+        if gates.get(g) is None:
+            out.append(f"| {g} | " + " | ".join([NONE] * (len(STATES) + 1)) + " |")
+            continue
+        states = [c.get("state") for c in gates[g].get("coverage") or []]
+        every += states
+        out.append(row(g, states))
+    return [*out, row("總計", every), "", "14 領域分列：未實作，見 #351"]   # 空行：否則 GFM 把下一行當成表格列
+
+
+def _human_review(findings: list[dict], violations: list[tuple[str, str, str]]) -> list[str]:
+    """review.requires_human 為 true 的發現，以及 #423 違規的發現：各方意見（含少數意見）、人工裁決、違規理由。"""
+    why = {}
+    for _g, fid, msg in violations:
+        why.setdefault(fid, []).append(msg.split("：", 1)[1] if msg.startswith(fid + "：") else msg)
+    out = []
+    for f in findings:
+        review = f.get("review") or {}
+        if review.get("requires_human") is not True and f["id"] not in why:
+            continue
+        out.append(f"- {_code(f['id'], table=False)}（{f['gate']}，{_code(f['rule_id'], table=False)}）")
+        for o in review.get("opinions") or []:
+            out.append(f"  - {_cell(o.get('role'))}／{_cell(o.get('family'))}／round {_cell(o.get('round'))}：{_cell(o.get('verdict'))}"
+                       + ("（少數意見）" if o.get("minority") else ""))
+        if review.get("ruling_ref"):
+            out.append(f"  - 人工裁決：{_code(review['ruling_ref'], table=False)}")
+        out += [f"  - 違規：{_cell(m)}" for m in why.get(f["id"], [])]
+    return out or ["無"]
+
+
+def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
+               violations: list[tuple[str, str, str]] = ()) -> str:
     """summary.md：config/harness/harness-agent.md §7 的七節固定版面（章節不可省略，INCOMPLETE 節永遠存在）。"""
     gates, verdict = inputs.get("gates") or {}, inputs.get("verdict")
     gate_ids = sorted(set(ctx.enabled_gates) | set(gates) | set(incomplete)
                       | {r.get("gate") for r in (verdict or {}).get("gates") or [] if r.get("gate")})
     commit = (findings_doc["commit"] or "")[:7] or NONE
+    g0_included = "G0" in gates or "G0" in (inputs.get("gate_problems") or {}) or inputs.get("g0_findings") is not None
     exit_head, exit_body = _exit_code(verdict)
     sections = [
         [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}"],
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
         ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict)],
-        ["## 3. 致命三要素（G0）"],
-        ["## 4. 發現（依 priority）"],
-        ["## 5. 控制覆蓋率"],
-        ["## 6. 需人工裁決"],
+        ["## 3. 致命三要素（G0）", *_trifecta(g0_included, inputs.get("threat_model"))],
+        ["## 4. 發現（依 priority）", *_findings_table(findings_doc["findings"])],
+        ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates)],
+        ["## 6. 需人工裁決", *_human_review(findings_doc["findings"], list(violations))],
         [exit_head, *exit_body],
     ]
     return "\n\n".join("\n".join(sec) for sec in sections) + "\n"
@@ -490,9 +589,9 @@ def build(inputs: dict, ctx: Context) -> dict:
             add("G4", "缺 gate JSON，無法決定 created_at：審查發現不輸出")
         else:
             findings += _review_findings(review, gates["G4"], ctx, lambda why: add("G4", why))
-    for g, whys in family_violations(findings, ctx).items():
-        for why in whys:
-            add(g, why)
+    violations = family_violations(findings, ctx)
+    for g, _fid, why in violations:
+        add(g, why)
     provided = set(gates) | set(problems) | {e["gate"] for e in inputs.get("sarif") or []} | ({"G4"} if review else set()) | ({"G0"} if g0 else set())
     for g in ctx.enabled_gates:
         if g not in provided:
@@ -504,4 +603,4 @@ def build(inputs: dict, ctx: Context) -> dict:
            "findings": _ordered_unique(findings)}
     incomplete = {g: incomplete[g] for g in sorted(incomplete)}
     return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []),
-            "summary_md": summary_md(doc, incomplete, inputs, ctx), "incomplete": incomplete}
+            "summary_md": summary_md(doc, incomplete, inputs, ctx, violations), "incomplete": incomplete}
