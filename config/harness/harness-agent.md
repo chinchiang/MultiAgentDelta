@@ -42,7 +42,7 @@ role: harness
    g. Score：CVSS v4.0 向量（工具提供或 reviewer 提議；reviewer 提議者 `notes` 標 `cvss proposed by reviewer, pending human confirmation`）、EPSS / KEV 查詢（失敗填 `null` + `notes`）、E 等級、validation_status、P 查表、`due_date`。
    h. 寫 `coverage[]`：本閘門適用控制逐一 `pass / fail / pending / untested / not_applicable(+reason)`。
    i. 推導 `status`，寫 `reports/gates/G<N>.json`，記 `finished_at`。
-6. **WriteReports**：`reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md`。
+6. **WriteReports**：先以 `scripts/gate_verdict.py enforce --json-out` 取得判定 JSON，再以 `scripts/build_reports.py`（報告彙整，docs/08 §9）產生 `reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md`。不手寫這四份；之後只補 `notes` 標記「待 harness 補」的欄位，補完把那段標記從 `notes` 刪掉；其他欄位不改。
 7. **ExitCode**：§8。
 
 ## 4. 閘門指令與 incomplete 條件
@@ -73,7 +73,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 - `policy_tier`：ApplyPolicy 結果。閘門已依 blocking-policy 例外降為 advisory 者沿用閘門結果，**不得升回 blocking**。
 - `exception`：閘門 finding 帶 `exception`（命中 blocking-policy 例外；固定五欄 `path_glob`、`reason`、`approved_by`、`expires`、`agent_id`，由 `vibesec_policy.ProjectPolicy.classify` 產生）→ 原樣搬進 Finding；沒有命中 → 省略（選填欄位，不填 `null`）。
 - `priority`：docs/10 §5 查表；pending 者在 `notes` 標 `candidate`。
-- `location.kind`：code / dependency / config 進 SARIF；architecture / prompt 進 risk register；http 兩者皆不進 SARIF，只在 findings.json。
+- `location.kind`：architecture / prompt 進 risk register。`vibesec.sarif` 不依 kind 挑選：它是各工具 SARIF 的 `runs[]` 原樣串接（docs/10 §7），沒有工具 SARIF 的發現（G0、G4 審查）只在 findings.json。
 - 祕密：`title`、`description`、`evidence_refs[].note` 只留遮罩（至少遮住 8 個字元：16 字元以上留前 4 後 4，較短的少留或全遮）與 sha256 指紋。
 - 所有 `required` 欄位必須存在；用 `null` 不用省略。
 
@@ -111,6 +111,8 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 ## 6. 需人工裁決           requires_human 的發現與各方 verdict（含 minority）
 ## 7. Exit code: <0|1|2> — <一句理由>
 ```
+
+由 `scripts/build_reports.py` 產生（docs/08 §9）：第 1 節的 Status／Blocking／Advisory 與第 7 節照抄判定 JSON，不自行判定；第 3 節取自威脅模型的 `agents[]`，三要素沒有宣告時顯示 `?`；第 5 節的 14 領域分列尚未實作（#351）。
 
 ### gate result
 

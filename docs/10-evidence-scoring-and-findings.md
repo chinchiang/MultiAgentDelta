@@ -158,7 +158,9 @@
 
 ## 7. SARIF 2.1.0 對映
 
-只有 `location.kind ∈ {code, dependency, config}` 的發現匯出 SARIF；每個工具一個 `run`。
+`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；G2 的 run 移除所有 `snippet` 與 `contextRegion`，`results` 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
+
+下表是「從 Finding 產生 SARIF」的對映規格（只匯出 `location.kind ∈ {code, dependency, config}` 的發現、每個工具一個 `run`）。報告彙整目前不用它，也沒有程式產生這些欄位。
 
 | Finding 欄位 | SARIF 位置 |
 |---|---|
@@ -180,24 +182,29 @@
 
 ## 8. Risk Register
 
-`reports/risk_register.json` 收 `location.kind ∈ {architecture, prompt}` 的發現，加上 G0 威脅模型中 `status: open` 的 threats：
+`reports/risk_register.json` 由報告彙整（`scripts/build_reports.py`，#318）產生，形狀照 `docs/templates/risk-register.example.json`：
+
+- `entries` 收 `location.kind ∈ {architecture, prompt}` 的發現，順序與 `findings.json` 相同；每筆只放追蹤需要的欄位，`note` 只在發現有 `notes` 時才放。
+- `summary` 照抄判定 JSON（`gate_verdict.py enforce --json-out`）：`blocking`、`advisory` 是各閘門計數的加總（計數為 `null` 的閘門不加，它一定列在 `incomplete_gates`）。沒有判定 JSON 時三個值都是 `null`，不從發現自行計算。
+- `threat_model_open_threats` 取自威脅模型中 `status: open` 的威脅；沒有提供威脅模型時是 `null`（沒有資料），與空清單（沒有 open threat）不同。
 
 ```json
 {
-  "generated_at": "…", "project": "…", "commit": "…", "risk_tier": "L2",
-  "risks": [
-    { "finding_id": "VS-…", "gate": "G4", "control_id": "VS-G4-AGENT-TOOL-ALLOWLIST",
-      "scenario": "通用客服 Agent 可呼叫 execute_sql", "impact": "任意讀寫正式 DB",
-      "missing_control": "工具 allow-list + HITL", "maestro_layer": 3,
-      "evidence_grade": "E2", "validation_status": "pending", "priority": "P1",
-      "owner": "…", "due_date": "…", "status": "open",
-      "trifecta": { "private_data": true, "untrusted_content": true, "external_comms": true, "leg_cut": null } }
+  "generated_at": "2026-10-03T12:05:00Z", "project": "example-project", "mode": "shadow", "risk_tier": "L2",
+  "commit": "0abc123…",
+  "summary": { "blocking": 2, "advisory": 3, "incomplete_gates": ["G6"] },
+  "entries": [
+    { "finding_id": "VS-20261003-9f8e7d6c", "gate": "G0", "control_id": "MAESTRO-L3",
+      "title": "客服 Agent 具致命三要素，架構缺口待確認", "policy_tier": "advisory", "priority": null,
+      "severity": null, "evidence_grade": "E1", "validation_status": "pending", "owner": null,
+      "due_date": null, "retest_result": null,
+      "note": "待 harness 補：description（攻擊情境、影響、缺失控制）" }
   ],
   "threat_model_open_threats": [ { "id": "T-03", "category": "MAESTRO-L3", "gate": "G4", "status": "open" } ]
 }
 ```
 
-架構風險沒有 CVSS，欄位以情境 / 影響 / 缺失控制呈現；`priority` 仍走 §5 查表（授權 / 發布信任類 confirmed → P1）。
+架構風險沒有 CVSS：攻擊情境、影響與缺失控制記在發現的 `description`（程式決定不了，由 harness 補上，`notes` 標「待 harness 補」）。`priority` 仍走 §5 查表（授權／發布信任類 confirmed → P1）。
 
 ## 9. 控制覆蓋狀態與覆蓋率
 
@@ -215,7 +222,7 @@
 coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 ```
 
-分母排除 `not_applicable`；分子只算「已完成測試」。`summary.md` 同時列出各領域（docs/09 §8 的 14 領域）結果，避免大量低風險 pass 掩蓋關鍵授權 fail。
+分母排除 `not_applicable`；分子只算「已完成測試」。`summary.md` 應同時列出各領域（docs/09 §8 的 14 領域）結果，避免大量低風險 pass 掩蓋關鍵授權 fail；目前只列總體與各閘門的覆蓋率，14 領域分列尚未實作（#351）。
 
 ### 9.1 閘門判定規則（gate verdict）
 

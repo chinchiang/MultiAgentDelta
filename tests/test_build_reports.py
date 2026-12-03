@@ -1,0 +1,1187 @@
+"""報告彙整（scripts/build_reports.py，#318）：純函式 build() 的行為。預期值寫成字面值，不從程式推導。"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import build_reports  # noqa: E402
+import gate_result  # noqa: E402
+import contextlib  # noqa: E402
+from vibesec_policy import load_policy, set_mode_line, temp_policy_root  # noqa: E402
+
+@contextlib.contextmanager
+def shadow_policy_root(exceptions=()):
+    """暫存政策，mode 固定為 shadow：預期值寫死了 SHADOW，不能跟著 repo 的 vibesec.yaml 變（ci_validate 的 enforce 副本）。"""
+    with temp_policy_root(exceptions=list(exceptions)) as root:
+        set_mode_line(root / "vibesec.yaml", "mode: shadow")
+        yield root
+
+
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+FINISHED = "2026-12-03T04:05:06+00:00"
+
+
+def gate_json(gate: str, **over) -> dict:
+    g = {"gate": gate, "status": "pass", "status_reason": None, "mode": "shadow", "risk_tier": "L3", "scope": "diff",
+         "diff_base": None, "commit": COMMIT, "started_at": "2026-12-03T04:00:00+00:00", "finished_at": FINISHED,
+         "tools": [], "findings_count": {"blocking": 0, "advisory": 0}, "coverage": []}
+    g.update(over)
+    return g
+
+
+def sarif_result(rule_id: str, path: str, line: int) -> dict:
+    return {"ruleId": rule_id, "_vibesec_rule_id": None, "message": {"text": "m"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": path}, "region": {"startLine": line}}}]}
+
+
+class ReportsTestCase(unittest.TestCase):
+    """共用：暫存政策（不依賴 repo 現有的例外與到期日；EXCEPTIONS 指定這個類別要用的例外），ctx 為 diff 範圍。"""
+    EXCEPTIONS: tuple = ()
+
+    def setUp(self):
+        root = self.enterContext(shadow_policy_root(self.EXCEPTIONS))
+        policy, problem = load_policy(root)
+        self.assertIsNone(problem)
+        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
+
+
+class BuildFindingsTest(ReportsTestCase):
+    def test_one_sarif_result_becomes_one_finding(self):
+        inputs = {
+            "gates": {"G3": gate_json("G3")},
+            "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                       "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)],
+                       "error": None}],
+        }
+        doc = build_reports.build(inputs, self.ctx)["findings"]
+        self.assertEqual(doc.get("commit"), COMMIT)
+        self.assertEqual(doc.get("generated_at"), FINISHED)   # 最晚的 finished_at，不是執行當下的時間
+        findings = doc.get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0], {
+            "id": "VS-20261203-3ecca4c0",
+            "gate": "G3",
+            "rule_id": "vibesec.g3.actions-curl-pipe-shell",
+            "title": "GitHub Actions 的 run 把下載內容直接交給直譯器執行（curl | sh，供應鏈竄改風險）",
+            "control_id": "ASVS5-V15.1", "cwe": "CWE-829", "cve": None,
+            "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
+            "epss": None, "epss_date": None, "kev": None, "kev_date": None,
+            "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "advisory",
+            "priority": None, "owner": None, "due_date": None,
+            "location": {"kind": "code", "path": ".github/workflows/ci.yml", "start_line": 8},
+            "evidence_refs": [{"kind": "tool_output", "ref": "reports/semgrep.sarif"}],
+            "review": None, "retest_result": None,
+            "sources": {"tool": "semgrep", "tool_version": "1.179.0"},
+            "created_at": FINISHED,
+            "notes": "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）",
+        })
+
+        validator = gate_result._finding_validator()
+        self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
+
+    def test_generated_at_is_latest_finished_at(self):
+        """generated_at 取所有 gate JSON 中最晚的 finished_at（#318 的決定 a），與輸入順序無關。"""
+        inputs = {"gates": {"G2": gate_json("G2", finished_at="2026-12-03T09:00:00+00:00"),
+                            "G3": gate_json("G3", finished_at="2026-12-03T01:00:00+00:00")}, "sarif": []}
+        doc = build_reports.build(inputs, self.ctx)["findings"]
+        self.assertEqual(doc.get("generated_at"), "2026-12-03T09:00:00+00:00")
+
+    def test_generated_at_is_null_without_gates(self):
+        doc = build_reports.build({"gates": {}, "sarif": []}, self.ctx)["findings"]
+        self.assertIsNone(doc.get("generated_at"))
+
+
+
+class IncompleteGatesTest(ReportsTestCase):
+    """缺 gate JSON、gate JSON 無法解析、SARIF 損壞、閘門沒有提供輸入 → 該閘門記 incomplete（不能略過）。
+    enabled: true 的閘門每一個都要列出（#318 brief；#350 的 --not-included-reason）。"""
+
+    def sarif(self, results, error=None):
+        return {"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                "results": results, "error": error}
+
+    def test_all_seven_gates_are_enabled_in_this_repo(self):
+        self.assertEqual(self.ctx.enabled_gates, ("G0", "G1", "G2", "G3", "G4", "G5", "G6"))
+
+    def test_gate_json_that_could_not_be_read_is_incomplete(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [],
+                                   "gate_problems": {"G2": "reports/g2-gate.json 無法解析（JSONDecodeError）"}}, self.ctx)
+        self.assertEqual((out.get("incomplete") or {}).get("G2"), ["reports/g2-gate.json 無法解析（JSONDecodeError）"])
+
+    def test_sarif_without_gate_json_is_not_output_and_gate_is_incomplete(self):
+        result = sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)
+        out = build_reports.build({"gates": {}, "sarif": [self.sarif([result])],
+                                   "gate_problems": {"G3": "reports/g3-gate.json 不存在"}}, self.ctx)
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G3"),
+                         ["reports/g3-gate.json 不存在", "缺 gate JSON，無法決定 created_at：semgrep 的 SARIF 發現不輸出"])
+
+    def test_unreadable_sarif_is_incomplete(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")},
+                                   "sarif": [self.sarif(None, "semgrep.sarif 不存在")]}, self.ctx)
+        self.assertEqual((out.get("incomplete") or {}).get("G3"), ["semgrep：semgrep.sarif 不存在"])
+
+    def test_enabled_gate_without_input_uses_default_reason(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": []}, self.ctx)
+        self.assertEqual(out.get("incomplete"), {g: ["本次執行未納入"] for g in ("G0", "G1", "G2", "G4", "G5", "G6")})
+
+    def test_not_included_reason_applies_only_to_gates_without_input(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [],
+                                   "gate_problems": {"G2": "reports/g2-gate.json 不存在"},
+                                   "not_included_reason": "nightly 不執行此閘門"}, self.ctx)
+        self.assertEqual(out.get("incomplete"), {
+            "G0": ["nightly 不執行此閘門"], "G1": ["nightly 不執行此閘門"], "G2": ["reports/g2-gate.json 不存在"],
+            "G4": ["nightly 不執行此閘門"], "G5": ["nightly 不執行此閘門"], "G6": ["nightly 不執行此閘門"]})
+
+
+    def test_only_gates_with_enabled_true_are_listed(self):
+        cfg = {"gates": {"g5_dast_api": {"enabled": False}, "g1_supply_chain": {"enabled": True},
+                         "g6_ai_red_team": {}, "g0_threat_model": {"enabled": "true"}, "notes": {"enabled": True}}}
+        self.assertEqual(build_reports.enabled_gates(cfg), ["G1"])
+
+    def test_incomplete_is_ordered_by_gate(self):
+        out = build_reports.build({"gates": {}, "sarif": [self.sarif(None, "x")],
+                                   "gate_problems": {"G5": "a", "G1": "b"}}, self.ctx)
+        self.assertEqual(list(out.get("incomplete") or {}), ["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
+
+
+
+class TierAndExceptionTest(ReportsTestCase):
+    """tier 只來自 sarif_gate.to_findings（與阻擋判定同一個來源）：政策例外讓 tier 和 cwe-map 的 policy_tier 不同時，
+    以 to_findings 為準，命中的例外原樣帶進發現（#318 brief：不另寫 tier 邏輯）。"""
+    EXC = {"rule_id": "vibesec.g3.sql-string-concat", "path_glob": "app/legacy/**", "reason": "舊程式，排程重寫",
+           "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+    EXCEPTIONS = (EXC,)
+
+    def test_exception_lowers_tier_and_is_carried_into_the_finding(self):
+        inputs = {"gates": {"G3": gate_json("G3")},
+                  "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                             "results": [sarif_result("vibesec.g3.sql-string-concat", "app/legacy/db.py", 12),
+                                         sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)],
+                             "error": None}]}
+        by_path = {f["location"]["path"]: f for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []}
+        self.assertEqual(sorted(by_path), ["app/db.py", "app/legacy/db.py"])
+        legacy, other = by_path["app/legacy/db.py"], by_path["app/db.py"]
+        self.assertEqual(legacy["policy_tier"], "advisory")   # cwe-map 寫 blocking；例外降為 advisory
+        self.assertEqual(legacy.get("exception"), {"path_glob": "app/legacy/**", "reason": "舊程式，排程重寫",
+                                                   "approved_by": "appsec-lead@example.com", "expires": "2099-12-31",
+                                                   "agent_id": None})
+        self.assertEqual(other["policy_tier"], "blocking")
+        self.assertNotIn("exception", other)
+        validator = gate_result._finding_validator()
+        for f in (legacy, other):
+            self.assertEqual([e.message for e in validator.iter_errors(f)], [])
+
+
+    def test_g2_path_exception_only_applies_to_full_scope(self):
+        """diff 範圍的 G1／G2 不套用路徑型例外（#163）：scope 要照呼叫端給的值傳下去。"""
+        exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
+               "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+        tiers = {}
+        for scope in ("diff", "full"):
+            with shadow_policy_root([exc]) as root:
+                policy, problem = load_policy(root)
+                self.assertIsNone(problem)
+                ctx = build_reports.context(policy, project_root=root, scope=scope)
+                inputs = {"gates": {"G2": gate_json("G2", scope=scope)},
+                          "sarif": [{"gate": "G2", "tool": "gitleaks", "path": "reports/gitleaks.sarif", "version": "8.28.0",
+                                     "results": [sarif_result("generic-api-key", "fixtures/k.py", 1)], "error": None}]}
+                f = (build_reports.build(inputs, ctx)["findings"].get("findings") or [{}])[0]
+                tiers[scope] = (f.get("rule_id"), f.get("policy_tier"), "exception" in f)
+        self.assertEqual(tiers, {"diff": ("vibesec.g2.hardcoded-secret", "blocking", False),
+                                 "full": ("vibesec.g2.hardcoded-secret", "advisory", True)})
+
+
+
+SECRET_TEXT = "AKIA-FAKE-REDACTED-SNIPPET"   # 測試用的假字串（不是金鑰格式）：用來確認原文沒有被複製
+
+
+def raw_run(tool: str, results: list, **props) -> dict:
+    run = {"tool": {"driver": {"name": tool, "version": "1"}}, "results": results}
+    if props:
+        run["properties"] = dict(props)
+    return run
+
+
+def g2_result() -> dict:
+    region = {"startLine": 1, "snippet": {"text": SECRET_TEXT}}
+    return {"ruleId": "generic-api-key", "message": {"text": "found " + SECRET_TEXT},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"}, "region": region,
+                                                "contextRegion": {"startLine": 1, "snippet": {"text": SECRET_TEXT}}}}],
+            "relatedLocations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"},
+                                                       "region": {"startLine": 2, "snippet": {"text": SECRET_TEXT}}}}]}
+
+
+class MergedSarifTest(ReportsTestCase):
+    """vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties 加上 vibesec_gate；
+    G2 的 run 移除所有 snippet 與 contextRegion（規則 7）。findings.json 的 G2 發現不含 message 與 snippet 原文。"""
+
+    def inputs(self):
+        g3_result = sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)
+        g3_result["locations"][0]["physicalLocation"]["region"]["snippet"] = {"text": "curl x | sh"}
+        g3_doc = {"version": "2.1.0", "runs": [raw_run("semgrep", [g3_result], keep="me")]}
+        g2_doc = {"version": "2.1.0", "runs": [raw_run("gitleaks", [g2_result()])]}
+        return {"gates": {"G2": gate_json("G2"), "G3": gate_json("G3")},
+                "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1",
+                           "results": [g3_result], "error": None, "doc": g3_doc},
+                          {"gate": "G2", "tool": "gitleaks", "path": "reports/gitleaks.sarif", "version": "1",
+                           "results": [g2_result()], "error": None, "doc": g2_doc},
+                          {"gate": "G3", "tool": "checkov", "path": "reports/checkov.sarif", "version": None,
+                           "results": None, "error": "checkov.sarif 不存在", "doc": None}]}
+
+    def test_runs_are_concatenated_in_gate_and_tool_order_with_vibesec_gate(self):
+        doc = build_reports.build(self.inputs(), self.ctx).get("sarif") or {}
+        self.assertEqual(doc.get("version"), "2.1.0")
+        self.assertEqual(doc.get("$schema"), gate_result.SARIF_SCHEMA)
+        runs = doc.get("runs") or []
+        self.assertEqual([(r["tool"]["driver"]["name"], r.get("properties")) for r in runs],
+                         [("gitleaks", {"vibesec_gate": "G2"}), ("semgrep", {"keep": "me", "vibesec_gate": "G3"})])
+
+    def test_sarif_rejected_by_read_sarif_is_not_concatenated(self):
+        """read_sarif 拒絕（results 為 None）的 SARIF：閘門記 incomplete，它的 runs 也不串接（不把無法驗證的內容當成產物）。"""
+        inputs = self.inputs()
+        inputs["sarif"].append({"gate": "G3", "tool": "trivy", "path": "reports/trivy.sarif", "version": None, "results": None,
+                                "error": "trivy.sarif 的 results 不是陣列（不是有效的 SARIF）",
+                                "doc": {"version": "2.1.0", "runs": [raw_run("trivy", "not-a-list")]}})
+        out = build_reports.build(inputs, self.ctx)
+        names = [r["tool"]["driver"]["name"] for r in (out.get("sarif") or {}).get("runs") or []]
+        self.assertEqual(names, ["gitleaks", "semgrep"])
+        self.assertIn("trivy：trivy.sarif 的 results 不是陣列（不是有效的 SARIF）", (out.get("incomplete") or {}).get("G3") or [])
+
+    def test_g2_runs_have_no_snippet_or_context_region(self):
+        runs = (build_reports.build(self.inputs(), self.ctx).get("sarif") or {}).get("runs") or []
+        g2 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G2"], ensure_ascii=False)
+        self.assertNotIn('"snippet"', g2)
+        self.assertNotIn('"contextRegion"', g2)
+        self.assertIn('"startLine": 2', g2)   # 只拿掉 snippet，relatedLocations 的位置保留
+        self.assertNotIn(SECRET_TEXT, g2)    # message 也可能帶原文：改成固定文字（#318 code review，維護者確認）
+        self.assertIn("原文已移除", g2)
+        g3 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"])
+        self.assertIn("curl x | sh", g3)   # G2 以外照原樣
+
+    def test_inputs_are_not_modified(self):
+        inputs = self.inputs()
+        before = json.dumps(inputs, sort_keys=True)
+        build_reports.build(inputs, self.ctx)
+        self.assertEqual(json.dumps(inputs, sort_keys=True), before)
+
+    def test_g2_findings_do_not_copy_message_or_snippet(self):
+        findings = build_reports.build(self.inputs(), self.ctx)["findings"].get("findings") or []
+        g2 = [f for f in findings if f["gate"] == "G2"]
+        self.assertEqual(len(g2), 1)
+        self.assertNotIn(SECRET_TEXT, json.dumps(g2, ensure_ascii=False))
+
+
+
+class OrderAndDuplicatesTest(ReportsTestCase):
+    """發現依閘門、rule_id、path、start_line 排序；發現 ID 重複（不同工具在同一個位置命中同一條規則）只輸出一筆，
+    取排序最前面的那筆，其他來源的工具與版本寫進 notes（#318 brief）。"""
+
+    @staticmethod
+    def entry(gate, tool, version, results):
+        return {"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": version, "results": results,
+                "error": None, "doc": None}
+
+    def test_same_rule_at_same_location_from_two_tools_is_one_finding(self):
+        r = lambda: sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)
+        inputs = {"gates": {"G3": gate_json("G3")},
+                  "sarif": [self.entry("G3", "semgrep", "1.179.0", [r()]), self.entry("G3", "checkov", "3.2.0", [r()])]}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["sources"], {"tool": "checkov", "tool_version": "3.2.0"})   # 工具名稱排序最前面
+        self.assertEqual(findings[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+
+    def test_same_tool_reporting_twice_is_not_an_other_source(self):
+        r = lambda: sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)
+        only_semgrep = {"gates": {"G3": gate_json("G3")}, "sarif": [self.entry("G3", "semgrep", "1.179.0", [r(), r()])]}
+        f = (build_reports.build(only_semgrep, self.ctx)["findings"].get("findings") or [{}])
+        self.assertEqual(len(f), 1)
+        self.assertNotIn("其他來源", f[0].get("notes") or "")
+        mixed = {"gates": {"G3": gate_json("G3")},
+                 "sarif": [self.entry("G3", "semgrep", "1.179.0", [r(), r()]), self.entry("G3", "checkov", "3.2.0", [r()])]}
+        f = build_reports.build(mixed, self.ctx)["findings"].get("findings") or [{}]
+        self.assertEqual(f[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+
+    def test_findings_are_sorted_by_gate_rule_path_and_line(self):
+        g3 = [sarif_result("vibesec.g3.sql-string-concat", "b.py", 9), sarif_result("vibesec.g3.sql-string-concat", "b.py", 2),
+              sarif_result("vibesec.g3.command-injection", "z.py", 1), sarif_result("vibesec.g3.sql-string-concat", "a.py", 5),
+              {"ruleId": "vibesec.g3.sql-string-concat", "message": {"text": "m"}, "locations": []}]
+        g2 = [sarif_result("generic-api-key", "k.py", 1)]
+        inputs = {"gates": {"G2": gate_json("G2"), "G3": gate_json("G3")},
+                  "sarif": [self.entry("G3", "semgrep", "1", g3), self.entry("G2", "gitleaks", "8", g2)]}
+        got = [(f["gate"], f["rule_id"], f["location"]["path"], f["location"]["start_line"])
+               for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []]
+        self.assertEqual(got, [
+            ("G2", "vibesec.g2.hardcoded-secret", "k.py", 1),
+            ("G3", "vibesec.g3.command-injection", "z.py", 1),
+            ("G3", "vibesec.g3.sql-string-concat", None, None),
+            ("G3", "vibesec.g3.sql-string-concat", "a.py", 5),
+            ("G3", "vibesec.g3.sql-string-concat", "b.py", 2),
+            ("G3", "vibesec.g3.sql-string-concat", "b.py", 9),
+        ])
+
+
+
+class SarifFieldsTest(ReportsTestCase):
+    """SARIF 轉 Finding 的欄位：control_ids、工具自帶的 CWE、文字型嚴重度、location.kind（#318 brief；code review 修正）。"""
+
+    def one(self, gate, tool, result, rules=()):
+        doc = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool, "version": "1", "rules": list(rules)}},
+                                              "results": [result]}]}
+        inputs = {"gates": {gate: gate_json(gate)},
+                  "sarif": [{"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": "1",
+                             "results": [result], "error": None, "doc": doc}]}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(len(findings), 1)
+        return findings[0]
+
+    def test_all_control_ids_are_listed_when_there_are_several(self):
+        f = self.one("G3", "checkov", sarif_result("vibesec.g3.imdsv1-allowed", "infra/main.tf", 4))
+        self.assertEqual(f["control_id"], "ASVS5-V13.2")
+        self.assertIn("control_ids：ASVS5-V13.2、MAESTRO-L4", f["notes"] or "")
+
+
+    def test_text_severity_from_result_or_rule_properties(self):
+        rid = "vibesec.g3.sql-string-concat"
+        rule = lambda sev: {"id": rid, "properties": {"severity": sev}}
+        with_props = lambda props: dict(sarif_result(rid, "app/db.py", 3), properties=props)
+        cases = [
+            ("result 的 properties", with_props({"severity": "high"}), [], "high"),
+            ("rule 的 properties", sarif_result(rid, "app/db.py", 3), [rule("medium")], "medium"),
+            ("兩者都有時 result 優先", with_props({"severity": "low"}), [rule("critical")], "low"),
+            ("數值型 security-severity 不換算", with_props({"security-severity": "9.8"}), [], None),
+            ("不屬於 schema 列舉值（大小寫不同也不換算）", with_props({"severity": "HIGH"}), [], None),
+            ("不是文字", with_props({"severity": 3}), [], None),
+        ]
+        for label, result, rules, want in cases:
+            with self.subTest(label):
+                f = self.one("G3", "semgrep", result, rules)
+                self.assertEqual(f["severity"], want)
+                if want is None:
+                    self.assertIn(build_reports.SEVERITY_NOTE, f["notes"] or "")
+                else:
+                    self.assertNotIn(build_reports.SEVERITY_NOTE, f["notes"] or "")
+
+
+    def test_tool_cwe_tag_is_used_only_when_the_rule_is_not_in_cwe_map(self):
+        ext = "python.lang.security.audit.formatted-sql-query"   # 不在 cwe-map 的外部規則
+        tagged = lambda *tags: [{"id": ext, "properties": {"tags": ["security", *tags]}}]
+        r = lambda rid=ext: sarif_result(rid, "app/db.py", 3)
+        f = self.one("G3", "semgrep", r(), tagged("CWE-89: Improper Neutralization of Special Elements used in an SQL Command"))
+        self.assertEqual((f["rule_id"], f["cwe"]), ("semgrep:" + ext, "CWE-89"))
+        self.assertIn("cwe：規則不在 cwe-map，取自工具自帶的 CWE 標籤", f["notes"] or "")
+        f = self.one("G3", "semgrep", r(), tagged("CWE-502: Deserialization of Untrusted Data"))
+        self.assertIsNone(f["cwe"])
+        self.assertIn("CWE-502 不在 config/catalogs/ 的 CWE 目錄", f["notes"] or "")
+        f = self.one("G3", "semgrep", r(), tagged())
+        self.assertIsNone(f["cwe"])
+        self.assertIn("cwe：規則不在 cwe-map，工具也沒有 CWE 標籤", f["notes"] or "")
+        f = self.one("G3", "semgrep", dict(r("vibesec.g3.sql-string-concat"), properties={"tags": ["CWE-79"]}))
+        self.assertEqual(f["cwe"], "CWE-89")   # 規則在 cwe-map：一律用 cwe-map，不理會工具的標籤
+        self.assertNotIn("cwe：", f["notes"] or "")
+
+
+    def test_location_kind_depends_on_gate_and_tool(self):
+        cases = [
+            ("G1", "grype", "vibesec.g1.hallucinated-package", "dependency"),
+            ("G1", "trivy", "vibesec.g1.cooldown-violation", "dependency"),
+            ("G2", "gitleaks", "generic-api-key", "code"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "code"),
+            ("G3", "checkov", "vibesec.g3.imdsv1-allowed", "config"),
+            ("G3", "trivy", "vibesec.g3.imdsv1-allowed", "config"),   # PR 的 G3 用 trivy 掃設定檔
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "http"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", "http"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "prompt"),
+        ]
+        for gate, tool, rid, kind in cases:
+            with self.subTest(f"{gate} {tool}"):
+                f = self.one(gate, tool, sarif_result(rid, "x/y.py", 1))
+                self.assertEqual(f["location"]["kind"], kind)
+
+
+    def test_evidence_grade_depends_on_gate_and_tool(self):
+        """#318 第六切片的決定（#403）：G5 的 api-probes 是可重現的實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
+        G6 拿不到外連日誌，最高是工具評分器判定 → E2（docs/07）；其他 E1。"""
+        cases = [
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "E3"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "E2"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "E1"),
+            ("G1", "grype", "vibesec.g1.hallucinated-package", "E1"),
+        ]
+        for gate, tool, rid, grade in cases:
+            with self.subTest(f"{gate} {tool}"):
+                self.assertEqual(self.one(gate, tool, sarif_result(rid, "x/y.py", 1))["evidence_grade"], grade)
+
+
+
+OPINIONS = [
+    {"role": "identity-authz", "provider": "claude-code-subagent", "family": "anthropic", "round": 1, "verdict": "confirm",
+     "rationale": "只驗 token，未比對 user_id"},
+    {"role": "identity-authz", "provider": "openai-cloud", "family": "openai", "round": 1, "verdict": "confirm",
+     "rationale": "查詢沒有 owner 條件"},
+]
+
+
+def review_doc(*findings, record="reviews/g4/0123456.yaml") -> dict:
+    """g4_review gate --findings-out 的輸出（有效狀態的審查發現）。"""
+    return {"gate": "G4", "record": record, "commit": COMMIT, "reason": None, "findings": list(findings)}
+
+
+def review_finding(**over) -> dict:
+    f = {"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter", "title": "GET /notes 未綁定當前主體",
+         "policy_tier": "blocking", "evidence_grade": "E1", "validation_status": "pending", "requires_human": True,
+         "ruling_ref": None, "high_risk": "blocking", "opinions": OPINIONS, "notes": None}
+    f.update(over)
+    return f
+
+
+class ReviewFindingsTest(ReportsTestCase):
+    """G4 審查發現（g4_review gate --findings-out）併入 findings.json：沿用紀錄的 ID（人工裁決以它指向發現），
+    有效狀態照抄，不重新評估紀錄（#318 brief、第六切片的決定 3）。"""
+
+    def test_review_finding_keeps_record_id_and_effective_state(self):
+        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(review_finding())}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(findings, [{
+            "id": "VS-20261005-9f3e2a1c", "gate": "G4", "rule_id": "vibesec.g4.missing-owner-filter",
+            "title": "GET /notes 未綁定當前主體", "control_id": "ASVS5-V8.2", "cwe": "CWE-639", "cve": None,
+            "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
+            "epss": None, "epss_date": None, "kev": None, "kev_date": None,
+            "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "blocking",
+            "priority": None, "owner": None, "due_date": None,
+            "location": {"kind": "architecture", "path": None, "start_line": None},
+            "evidence_refs": [{"kind": "model_review", "ref": "reviews/g4/0123456.yaml"}],
+            "review": {"opinions": OPINIONS, "requires_human": True, "ruling_ref": None},
+            "retest_result": None, "sources": {"tool": "vibesec-g4-review", "tool_version": None},
+            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6；待 harness 補：description（攻擊情境、影響、缺失控制）",
+        }])
+        validator = gate_result._finding_validator()
+        self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
+
+    def test_review_findings_without_g4_gate_json_are_not_output(self):
+        inputs = {"gates": {}, "sarif": [], "review_findings": review_doc(review_finding()),
+                  "gate_problems": {"G4": "reports/g4-gate.json 不存在"}}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G4"),
+                         ["reports/g4-gate.json 不存在", "缺 gate JSON，無法決定 created_at：審查發現不輸出"])
+
+
+
+class FamilyThresholdTest(ReportsTestCase):
+    """#423：帶 review.opinions 的發現若屬高風險（共用的 review_risk 分類）而 family 數小於 min_families_for_high_risk，
+    沒有人工裁決時 requires_human 必須為 true、validation_status 必須是 pending。違反 → 發現照常輸出，所屬閘門記 incomplete
+    並寫明理由（#318 的決定 c）。"""
+    ONE_FAMILY = [OPINIONS[0]]
+
+    def incomplete_for(self, finding: dict) -> list[str]:
+        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(finding)}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(len(out["findings"].get("findings") or []), 1)   # 違規也照常輸出
+        return (out.get("incomplete") or {}).get("G4") or []
+
+    def test_high_risk_with_one_family_and_no_human_is_a_violation(self):
+        got = self.incomplete_for(review_finding(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory",
+                                                 opinions=self.ONE_FAMILY, requires_human=False))
+        self.assertEqual(len(got), 1)
+        self.assertIn("VS-20261005-9f3e2a1c", got[0])
+        self.assertIn("高風險（Authorization 類（ASVS5-V8.3））只有 1 個 family（需 ≥ 2）", got[0])
+
+    def test_high_risk_with_one_family_cannot_be_confirmed_without_a_ruling(self):
+        got = self.incomplete_for(review_finding(opinions=self.ONE_FAMILY, requires_human=True, validation_status="confirmed"))
+        self.assertEqual(len(got), 1)
+        self.assertIn("高風險（blocking）只有 1 個 family（需 ≥ 2）", got[0])
+
+    def test_no_violation_cases(self):
+        cases = [
+            ("兩個 family", review_finding(requires_human=False)),
+            ("不是高風險", review_finding(rule_id="vibesec.g4.missing-hitl", policy_tier="advisory", opinions=self.ONE_FAMILY,
+                                     requires_human=False)),
+            ("有人工裁決", review_finding(opinions=self.ONE_FAMILY, requires_human=False, validation_status="confirmed",
+                                     ruling_ref="rulings/VS-20261005-9f3e2a1c.yaml")),
+        ]
+        for label, finding in cases:
+            with self.subTest(label):
+                self.assertEqual(self.incomplete_for(finding), [])
+
+
+
+EXC_A = {"path_glob": "docs/threat-model.yaml", "reason": "已接受的風險", "approved_by": "appsec-lead@example.com",
+         "expires": "2099-12-31", "agent_id": "a"}
+
+
+def g0_doc() -> dict:
+    """g0-findings.json：G0 的發現只有 rule_id、control_id、policy_tier、reason（可能另有 agent、threat、exception）。"""
+    return {"gate": "G0", "threat_model": "docs/threat-model.yaml", "risk_tier": {"declared": "L3"}, "findings": [
+        {"rule_id": "vibesec.g0.lethal-trifecta-open", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "advisory",
+         "agent": "a", "reason": "agent 'a' 三要素皆成立", "exception": EXC_A},
+        {"rule_id": "vibesec.g0.lethal-trifecta-open", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "blocking",
+         "agent": "b", "reason": "agent 'b' 三要素皆成立"},
+        {"rule_id": "vibesec.g0.threat-gate-disabled", "control_id": "ASVS5-V15.1", "policy_tier": "advisory",
+         "threat": "T-3", "reason": "threat 'T-3' 沒有閘門把關"},
+        {"rule_id": "vibesec.g0.model-tree-mismatch", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "blocking",
+         "reason": "受驗樹有 agent 訊號，威脅模型沒有宣告"},
+    ]}
+
+
+class G0FindingsTest(ReportsTestCase):
+    """G0 的發現併入 findings.json（#318 第六切片的決定 2、G0 錨點的決定）：created_at 與 commit 取 G0 gate JSON，
+    E1、architecture；location.path 加上 #agent:／#threat: 錨點，讓同一條規則的不同 agent、威脅有不同的 ID。"""
+
+    def build(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": g0_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx)
+
+    def test_each_agent_and_threat_is_a_separate_finding(self):
+        findings = self.build()["findings"].get("findings") or []
+        self.assertEqual([(f["rule_id"], f["location"]["path"]) for f in findings], [
+            ("vibesec.g0.lethal-trifecta-open", "docs/threat-model.yaml#agent:a"),
+            ("vibesec.g0.lethal-trifecta-open", "docs/threat-model.yaml#agent:b"),
+            ("vibesec.g0.model-tree-mismatch", "docs/threat-model.yaml"),
+            ("vibesec.g0.threat-gate-disabled", "docs/threat-model.yaml#threat:T-3"),
+        ])
+        self.assertEqual(len({f["id"] for f in findings}), 4)
+
+    def test_g0_finding_fields(self):
+        findings = self.build()["findings"].get("findings") or [{}]
+        self.assertEqual(findings[0], {
+            "id": "VS-20261203-21d3d33f", "gate": "G0", "rule_id": "vibesec.g0.lethal-trifecta-open",
+            "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
+            "control_id": "VS-G0-LETHAL-TRIFECTA", "cwe": "CWE-250", "cve": None,
+            "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
+            "epss": None, "epss_date": None, "kev": None, "kev_date": None,
+            "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "advisory",
+            "priority": None, "owner": None, "due_date": None,
+            "location": {"kind": "architecture", "path": "docs/threat-model.yaml#agent:a", "start_line": None},
+            "evidence_refs": [{"kind": "tool_output", "ref": "docs/threat-model.yaml"}],
+            "review": None, "retest_result": None, "sources": {"tool": "vibesec-g0", "tool_version": None},
+            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）", "exception": EXC_A,
+        })
+        validator = gate_result._finding_validator()
+        for f in findings:
+            self.assertEqual([e.message for e in validator.iter_errors(f)], [])
+
+    def test_control_id_is_the_one_g0_gave(self):
+        """control_id 用 G0 給的，不改查 cwe-map（maestro-missing 在 cwe-map 的第一個控制是 ASVS5-V15.1）。"""
+        doc = {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": [
+            {"rule_id": "vibesec.g0.maestro-missing", "control_id": "MAESTRO-L7", "policy_tier": "advisory", "reason": "沒有 MAESTRO"}]}
+        f = (self.build(g0_findings=doc)["findings"].get("findings") or [{}])[0]
+        self.assertEqual(f.get("control_id"), "MAESTRO-L7")
+
+    def test_g0_findings_without_g0_gate_json_are_not_output(self):
+        out = self.build(gates={}, gate_problems={"G0": "reports/g0-gate.json 不存在"})
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G0"),
+                         ["reports/g0-gate.json 不存在", "缺 gate JSON，無法決定 created_at：G0 的發現不輸出"])
+
+
+
+class InvalidFindingTest(ReportsTestCase):
+    """gate_result.finding 拒絕的發現（ValueError：欄位不在目錄、列舉值不合法，以及 #349 之後的欄位不一致）：
+    那一筆不輸出，同一個閘門的其他發現照常；閘門記 incomplete，原因點名是哪一筆並照抄錯誤訊息（#318 的補充留言第 1 點）。"""
+
+    def safe_build(self, inputs):
+        try:
+            return build_reports.build(inputs, self.ctx)
+        except ValueError as e:   # 新測試的紅燈要是 FAIL，不是崩潰
+            self.fail(f"build() 不應該因為單筆發現不合法而拋出例外：{e}")
+
+    def test_invalid_g0_finding_is_dropped_and_gate_is_incomplete(self):
+        doc = g0_doc()
+        doc["findings"][2]["control_id"] = "ASVS5-V99.99"   # 不在 config/catalogs/
+        out = self.safe_build({"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": doc})
+        rules = [f["rule_id"] for f in out["findings"].get("findings") or []]
+        self.assertEqual(rules, ["vibesec.g0.lethal-trifecta-open", "vibesec.g0.lethal-trifecta-open",
+                                 "vibesec.g0.model-tree-mismatch"])
+        got = (out.get("incomplete") or {}).get("G0") or []
+        self.assertEqual(len(got), 1)
+        self.assertIn("vibesec.g0.threat-gate-disabled（docs/threat-model.yaml#threat:T-3）", got[0])
+        self.assertIn("ASVS5-V99.99", got[0])
+        self.assertIn("發現不輸出", got[0])
+
+    def test_invalid_review_finding_is_dropped_and_gate_is_incomplete(self):
+        bad = review_finding(id="VS-20261005-00000000", evidence_grade="E9")
+        out = self.safe_build({"gates": {"G4": gate_json("G4")}, "sarif": [],
+                               "review_findings": review_doc(review_finding(), bad)})
+        self.assertEqual([f["id"] for f in out["findings"].get("findings") or []], ["VS-20261005-9f3e2a1c"])
+        got = (out.get("incomplete") or {}).get("G4") or []
+        self.assertEqual(len(got), 1)
+        self.assertIn("VS-20261005-00000000", got[0])
+        self.assertIn("E9", got[0])
+
+
+def verdict_doc() -> dict:
+    """gate_verdict enforce --json-out 的輸出（to_json 的形狀）。"""
+    return {"mode": "shadow", "report_only": True, "gates": [
+        {"gate": "G0", "status": "fail", "status_reason": None, "blocking": 2, "advisory": 1},
+        {"gate": "G3", "status": "pass", "status_reason": None, "blocking": 0, "advisory": 3},
+        {"gate": "G5", "status": "incomplete", "status_reason": "VIBESEC_TARGET_URL 未設定", "blocking": None, "advisory": None},
+        {"gate": "G6", "status": "incomplete", "status_reason": "promptfoo 逾時", "blocking": 1, "advisory": 0},
+    ], "exit_code": 0, "reason": "shadow", "hypothetical": {"exit_code": 2, "reason": "x"}, "errors": [], "notes": []}
+
+
+def threat_model_doc() -> dict:
+    return {"threats": [
+        {"id": "T-1", "category": "STRIDE-E", "status": "mitigated", "gate": "G3"},
+        {"id": "T-2", "category": "LLM01:2025", "status": "open", "gate": "G6", "description": "不輸出"},
+        {"id": "T-3", "category": "STRIDE-T", "status": "open", "gate": "G0"},
+        {"id": "T-4", "category": "STRIDE-I", "status": "accepted", "gate": "G5"},
+    ]}
+
+
+class RiskRegisterTest(ReportsTestCase):
+    """risk_register.json（#318 留言 7378217002）：形狀照 docs/templates/risk-register.example.json；entries 只收
+    location.kind 為 architecture 或 prompt 的發現；summary 照抄判定 JSON；threat_model_open_threats 取自威脅模型。"""
+
+    def build(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3"), "G6": gate_json("G6")},
+                "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                           "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)],
+                           "error": None},
+                          {"gate": "G6", "tool": "promptfoo", "path": "reports/promptfoo.sarif", "version": "0.1",
+                           "results": [sarif_result("promptfoo:prompt-injection", "evals/redteam.yaml", 3)],
+                           "error": None}],
+                "g0_findings": g0_doc(), "verdict": verdict_doc(), "threat_model": threat_model_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx)
+
+    def register(self, **inputs) -> dict:
+        return self.build(**inputs).get("risk_register") or {}
+
+    def test_top_level_fields(self):
+        reg = self.register()
+        self.assertEqual({k: v for k, v in reg.items() if k not in ("entries",)}, {
+            "generated_at": FINISHED, "project": "multiagentdelta", "mode": "shadow", "risk_tier": "L3",
+            "commit": COMMIT,
+            "summary": {"blocking": 3, "advisory": 4, "incomplete_gates": ["G5", "G6"]},
+            "threat_model_open_threats": [{"id": "T-2", "category": "LLM01:2025", "gate": "G6", "status": "open"},
+                                          {"id": "T-3", "category": "STRIDE-T", "gate": "G0", "status": "open"}],
+        })
+
+    def test_entries_are_architecture_and_prompt_findings_in_findings_order(self):
+        out = self.build()
+        reg = out.get("risk_register") or {}
+        want = [f["id"] for f in out["findings"]["findings"] if f["location"]["kind"] in ("architecture", "prompt")]
+        self.assertEqual(len(want), 5)   # G0 四筆 + G6 一筆；G3 的程式碼發現不收
+        self.assertEqual([e.get("finding_id") for e in reg.get("entries") or []], want)
+
+    def test_entry_fields(self):
+        entries = self.register().get("entries") or [{}]
+        self.assertEqual(entries[0], {
+            "finding_id": "VS-20261203-21d3d33f", "gate": "G0", "control_id": "VS-G0-LETHAL-TRIFECTA",
+            "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
+            "policy_tier": "advisory", "priority": None, "severity": None, "evidence_grade": "E1",
+            "validation_status": "pending", "owner": None, "due_date": None, "retest_result": None,
+            "note": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）",
+        })
+
+    def test_note_only_when_finding_has_notes(self):
+        doc = {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": [
+            {"rule_id": "vibesec.g0.maestro-missing", "control_id": "MAESTRO-L7", "policy_tier": "advisory", "reason": ""}]}
+        findings = self.build(g0_findings=doc, sarif=[])["findings"]
+        for f in findings["findings"]:   # 架構類發現一定有「待 harness 補」：直接給 risk_register 沒有 notes 的發現
+            f["notes"] = None
+        entry = (build_reports.risk_register(findings, {}, self.ctx).get("entries") or [{}])[0]
+        self.assertEqual(entry.get("finding_id"), findings["findings"][0]["id"])
+        self.assertNotIn("note", entry)
+
+    def test_without_verdict_summary_counts_are_null(self):
+        """沒有判定 JSON：照抄判定、不自行計算，三個值都是 null（不是從發現算出來的 0）。"""
+        reg = self.build(verdict=None).get("risk_register") or {}
+        self.assertEqual(reg.get("summary"), {"blocking": None, "advisory": None, "incomplete_gates": None})
+
+    def test_without_threat_model_open_threats_is_null(self):
+        reg = self.build(threat_model=None).get("risk_register") or {}
+        self.assertIn("threat_model_open_threats", reg)
+        self.assertIsNone(reg.get("threat_model_open_threats"))
+
+    def test_no_open_threats_is_empty_list(self):
+        reg = self.build(threat_model={"threats": []}).get("risk_register") or {}
+        self.assertEqual(reg.get("threat_model_open_threats"), [])
+
+
+
+def md_section(md: str, n: int) -> list[str]:
+    """summary.md 第 n 節的內容行（不含標題與空行）。"""
+    lines = md.splitlines()
+    start = next((i for i, x in enumerate(lines) if x.startswith(f"## {n}.")), None)
+    if start is None:
+        return []
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    return [x for x in lines[start + 1:end] if x.strip()]
+
+
+def md_heading(md: str, n: int) -> str | None:
+    return next((x for x in md.splitlines() if x.startswith(f"## {n}.")), None)
+
+
+class SummaryMdTest(ReportsTestCase):
+    """summary.md（#318 留言 7378484990）：config/harness/harness-agent.md §7 的七節固定版面。
+    矩陣的 Status／Blocking／Advisory 與 Exit code 照抄判定 JSON，Scope／Tools／Coverage 取 gate JSON。"""
+
+    def build(self, **inputs):
+        g3 = gate_json("G3", tools=[{"name": "semgrep", "version": "1.179.0", "state": "ran"},
+                                    {"name": "trivy", "version": None, "state": "missing"}],
+                       coverage=[{"control_id": "ASVS5-V15.1", "state": "pass", "reason": None},
+                                 {"control_id": "ASVS5-V8.1", "state": "untested", "reason": None},
+                                 {"control_id": "ASVS5-V8.3", "state": "fail", "reason": None},
+                                 {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "無"}])
+        base = {"gates": {"G0": gate_json("G0"), "G3": g3, "G6": gate_json("G6", scope="full")},
+                "sarif": [], "verdict": verdict_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx).get("summary_md") or ""
+
+    def test_title_and_fixed_headings(self):
+        md = self.build()
+        self.assertEqual(md.splitlines()[0] if md else None,
+                         "# VibeSec Summary — multiagentdelta @ 0123456  [SHADOW]  tier L3")
+        self.assertEqual([x for x in md.splitlines() if x.startswith("## ")], [
+            "## 1. 閘門狀態矩陣", "## 2. INCOMPLETE（未完成，不等於通過）", "## 3. 致命三要素（G0）",
+            "## 4. 發現（依 priority）", "## 5. 控制覆蓋率", "## 6. 需人工裁決", "## 7. Exit code: 0 — shadow"])
+
+    def test_matrix_rows(self):
+        rows = md_section(self.build(), 1)
+        self.assertEqual(rows, [
+            "| Gate | Status | Scope | Tools | Blocking | Advisory | Coverage |",
+            "|---|---|---|---|---|---|---|",
+            "| G0 | fail | diff | — | 2 | 1 | 0/0 |",
+            "| G1 | incomplete | — | — | — | — | — |",
+            "| G2 | incomplete | — | — | — | — | — |",
+            "| G3 | pass | diff | semgrep 1.179.0、trivy（missing） | 0 | 3 | 2/3 |",
+            "| G4 | incomplete | — | — | — | — | — |",
+            "| G5 | incomplete | — | — | — | — | — |",
+            "| G6 | incomplete | full | — | 1 | 0 | 0/0 |",
+        ])
+
+    def test_matrix_and_exit_code_copy_verdict_even_when_it_contradicts_gate_json(self):
+        """不做判定：gate JSON 說 pass、判定說 fail 時，照抄判定。"""
+        v = verdict_doc()
+        v["gates"][1] = {"gate": "G3", "status": "fail", "status_reason": None, "blocking": 1, "advisory": 0}
+        v.update(exit_code=1, reason="G3 fail（blocking 1）", hypothetical=None)
+        md = self.build(verdict=v)
+        g3 = [r for r in md_section(md, 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | fail | diff | semgrep 1.179.0、trivy（missing） | 1 | 0 | 2/3 |"])
+        self.assertEqual(md_heading(md, 7), "## 7. Exit code: 1 — G3 fail（blocking 1）")
+        self.assertEqual(md_section(md, 7), [])
+
+    def test_gate_json_without_verdict_row_has_no_status(self):
+        """判定 JSON 沒有列的閘門：沒有可照抄的狀態 → —（有 gate JSON 也不改用它的 status）。"""
+        v = {**verdict_doc(), "gates": [r for r in verdict_doc()["gates"] if r["gate"] != "G3"]}
+        g3 = [r for r in md_section(self.build(verdict=v), 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | — | diff | semgrep 1.179.0、trivy（missing） | — | — | 2/3 |"])
+
+    def test_matrix_lists_gates_only_in_verdict(self):
+        """未啟用、沒有輸入，但判定 JSON 列了的閘門也要出現在矩陣（不悄悄略過）。"""
+        self.ctx = dataclasses.replace(self.ctx, enabled_gates=("G3",))
+        gates = [r.split(" | ")[0] for r in md_section(self.build(), 1)[2:]]
+        self.assertEqual(gates, ["| G0", "| G3", "| G5", "| G6"])
+
+    def test_shadow_adds_hypothetical_line(self):
+        self.assertEqual(md_section(self.build(), 7), ["假設判定（enforce）：2 — x"])
+
+    def test_without_verdict(self):
+        md = self.build(verdict=None)
+        g3 = [r for r in md_section(md, 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | — | diff | semgrep 1.179.0、trivy（missing） | — | — | 2/3 |"])
+        g1 = [r for r in md_section(md, 1) if r.startswith("| G1 ")]
+        self.assertEqual(g1, ["| G1 | incomplete | — | — | — | — | — |"])   # 沒有任何輸入：不論有沒有判定都是 incomplete
+        self.assertEqual(md_heading(md, 7), "## 7. Exit code: — — 未提供判定 JSON（報告彙整不做判定）")
+        self.assertEqual(md_section(md, 7), [])
+
+    def test_incomplete_merges_build_and_verdict(self):
+        self.assertEqual(md_section(self.build(), 2), [
+            "- G1：本次執行未納入",
+            "- G2：本次執行未納入",
+            "- G4：本次執行未納入",
+            "- G5：本次執行未納入",
+            "- G5：VIBESEC\\_TARGET\\_URL 未設定",   # _cell 跳脫 Markdown 控制字元，渲染結果不變
+            "- G6：promptfoo 逾時",
+        ])
+
+    def test_incomplete_same_reason_once_and_missing_status_reason(self):
+        v = verdict_doc()
+        v["gates"][2]["status_reason"] = "本次執行未納入"
+        v["gates"][3]["status_reason"] = None
+        got = [x for x in md_section(self.build(verdict=v), 2) if x.startswith(("- G5", "- G6"))]
+        self.assertEqual(got, ["- G5：本次執行未納入", "- G6：incomplete（判定 JSON 沒有 status\\_reason）"])
+
+    def test_incomplete_none(self):
+        v = {**verdict_doc(), "gates": []}
+        gates = {g: gate_json(g) for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+        self.assertEqual(md_section(self.build(gates=gates, verdict=v), 2), ["無"])
+
+
+
+AGENTS = [
+    {"id": "a", "accesses_private_data": True, "exposed_to_untrusted_content": True, "can_communicate_externally": False,
+     "trifecta_leg_cut": "external_comms", "mitigations": ["tool_allowlist", "egress_allowlist"]},
+    {"id": "b|`x\ny", "accesses_private_data": True, "exposed_to_untrusted_content": False,
+     "can_communicate_externally": True, "mitigations": []},
+]
+
+
+def md_cells(row: str) -> list[str]:
+    """GFM 表格列切成儲存格（\\| 是跳脫的直線，不切）。"""
+    import re
+    return [c.strip() for c in re.split(r"(?<!\\)\|", row.strip())[1:-1]]
+
+
+class SummaryMdSectionsTest(ReportsTestCase):
+    """summary.md 第 3–6 節（#318 留言 7378484990 第 2、3、6、7 點）與 PR 可控文字的跳脫。"""
+
+    def md(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3", coverage=[
+                    {"control_id": "ASVS5-V15.1", "state": "pass", "reason": None},
+                    {"control_id": "ASVS5-V8.3", "state": "fail", "reason": None},
+                    {"control_id": "ASVS5-V8.1", "state": "untested", "reason": None},
+                    {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "無"}])},
+                "sarif": [], "threat_model": {"agents": AGENTS, "threats": []}}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx).get("summary_md") or ""
+
+    # 第 3 節
+    def test_trifecta_lines(self):
+        self.assertEqual(md_section(self.md(), 3), [
+            "- `a`：私有資料 ✓、不受信任內容 ✓、對外通訊 ✗；leg_cut：`external_comms`；mitigations：`tool_allowlist`、`egress_allowlist`",
+            "- ``b|`x y``：私有資料 ✓、不受信任內容 ✗、對外通訊 ✓；leg_cut：—；mitigations：—",
+        ])
+
+    def test_trifecta_undeclared_leg_is_unknown_not_false(self):
+        """三要素沒有宣告（不是布林值）→ ?：不能寫成 ✗（不成立），那會低估風險。"""
+        tm = {"agents": [{"id": "c", "accesses_private_data": True, "exposed_to_untrusted_content": "yes", "can_communicate_externally": 1}], "threats": []}
+        self.assertEqual(md_section(self.md(threat_model=tm), 3),
+                         ["- `c`：私有資料 ✓、不受信任內容 ?、對外通訊 ?；leg_cut：—；mitigations：—"])
+
+    def test_trifecta_without_g0(self):
+        self.assertEqual(md_section(self.md(gates={"G3": gate_json("G3")}), 3), ["G0 未納入"])
+
+    def test_trifecta_without_threat_model(self):
+        self.assertEqual(md_section(self.md(threat_model=None), 3), ["未提供威脅模型"])
+
+    def test_trifecta_without_agents(self):
+        self.assertEqual(md_section(self.md(threat_model={"threats": []}), 3), ["無 agent"])
+
+    # 第 4 節
+    def test_findings_table(self):
+        md = self.md(sarif=[{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)],
+                             "error": None}],
+                     gates={"G3": gate_json("G3"), "G4": gate_json("G4")}, review_findings=review_doc(review_finding()))
+        self.assertEqual(md_section(md, 4), [
+            "| ID | Gate | Rule | Priority | Tier | E | Status | Location |",
+            "|---|---|---|---|---|---|---|---|",
+            "| VS-20261203-3ecca4c0 | G3 | `vibesec.g3.actions-curl-pipe-shell` | — | advisory | E1 | pending | `.github/workflows/ci.yml:8` |",
+            "| VS-20261005-9f3e2a1c | G4 | `vibesec.g4.missing-owner-filter` | — | blocking | E1 | pending | — |",
+        ])
+
+    def test_findings_none(self):
+        self.assertEqual(md_section(self.md(), 4), ["無"])
+
+    def test_findings_ordered_by_priority_then_findings_order(self):
+        doc = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{
+            "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None,
+            "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", f"f{i}.yml", 1) for i in range(4)]}]},
+            self.ctx)["findings"]
+        for f, p in zip(doc["findings"], (None, "P2", "P0", "P2")):
+            f["priority"] = p
+        md = build_reports.summary_md(doc, {}, {"gates": {}}, self.ctx)
+        rows = [md_cells(r) for r in md_section(md, 4)[2:]]
+        self.assertEqual([(r[3], r[7]) for r in rows],
+                         [("P0", "`f2.yml:1`"), ("P2", "`f1.yml:1`"), ("P2", "`f3.yml:1`"), ("—", "`f0.yml:1`")])
+
+    def test_pr_controlled_text_does_not_break_table(self):
+        """SARIF 的 ruleId 與路徑含 |、換行、反引號：表格仍是 8 欄，內容包在程式碼格式裡（#318 驗收條件）。"""
+        r = sarif_result("x|`y", "a|b`c\nd.py", 2)
+        r["message"] = {"text": "m|`n\no"}
+        md = self.md(sarif=[{"gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None, "results": [r]}])
+        rows = md_section(md, 4)[2:]
+        self.assertEqual(len(rows), 1)
+        cells = md_cells(rows[0])
+        self.assertEqual(len(cells), 8)
+        self.assertEqual(cells[2], "``semgrep:x\\|`y``")
+        self.assertEqual(cells[7], "``a\\|b`c d.py:2``")
+        self.assertNotIn("m|", md)
+
+    # 第 5 節
+    def test_coverage_table(self):
+        self.assertEqual(md_section(self.md(), 5), [
+            "| Gate | 覆蓋率 | pass | fail | pending | untested | not_applicable |",
+            "|---|---|---|---|---|---|---|",
+            "| G0 | 0/0 | 0 | 0 | 0 | 0 | 0 |",
+            "| G1 | — | — | — | — | — | — |",
+            "| G2 | — | — | — | — | — | — |",
+            "| G3 | 2/3 | 1 | 1 | 0 | 1 | 1 |",
+            "| G4 | — | — | — | — | — | — |",
+            "| G5 | — | — | — | — | — | — |",
+            "| G6 | — | — | — | — | — | — |",
+            "| 總計 | 2/3 | 1 | 1 | 0 | 1 | 1 |",
+            "14 領域分列：未實作，見 #351",
+        ])
+
+    def test_text_after_coverage_table_is_not_a_table_row(self):
+        """表格後面緊接的文字行會被 GFM 當成表格的一列：中間要有空行。"""
+        self.assertIn(" |\n\n14 領域分列：", self.md())
+
+    # 第 6 節
+    def human(self, *findings):
+        return md_section(self.md(gates={"G4": gate_json("G4")}, review_findings=review_doc(*findings)), 6)
+
+    def test_requires_human_lists_opinions(self):
+        minority = {**OPINIONS[1], "verdict": "refute", "minority": True}
+        self.assertEqual(self.human(review_finding(opinions=[OPINIONS[0], minority])), [
+            "- `VS-20261005-9f3e2a1c`（G4，`vibesec.g4.missing-owner-filter`）",
+            "  - identity-authz／anthropic／round 1：confirm",
+            "  - identity-authz／openai／round 1：refute（少數意見）",
+        ])
+
+    def test_requires_human_with_ruling(self):
+        got = self.human(review_finding(ruling_ref="rulings/VS-20261005-9f3e2a1c.yaml"))
+        self.assertEqual((got or [""])[-1], "  - 人工裁決：`rulings/VS-20261005-9f3e2a1c.yaml`")
+
+    def test_family_violation_is_listed_with_reason(self):
+        got = self.human(review_finding(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory",
+                                        opinions=[OPINIONS[0]], requires_human=False))
+        self.assertEqual(got[:2], ["- `VS-20261005-9f3e2a1c`（G4，`vibesec.g4.single-middleware-authz`）",
+                                   "  - identity-authz／anthropic／round 1：confirm"])
+        self.assertEqual(len(got), 3)
+        self.assertTrue(got[2].startswith("  - 違規：高風險（Authorization 類（ASVS5-V8.3））只有 1 個 family"), got[2])
+
+    def test_no_human_review(self):
+        self.assertEqual(self.human(review_finding(requires_human=False)), ["無"])
+
+
+
+class ToolReportedFailureTest(ReportsTestCase):
+    def test_sarif_with_results_but_tool_error_is_incomplete(self):
+        """read_sarif 回傳 (results, 錯誤)：工具自報執行失敗，發現照列，但閘門要記 incomplete（AGENTS.md 規則 2）。"""
+        inputs = {"gates": {"G3": gate_json("G3")}, "sarif": [{
+            "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": "executionSuccessful=false",
+            "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(len(out["findings"].get("findings") or []), 1)
+        self.assertEqual((out.get("incomplete") or {}).get("G3"), ["semgrep：executionSuccessful=false（發現照列）"])
+
+
+SARIF_DOC = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "semgrep", "version": "1.179.0"}},
+             "results": [{"ruleId": "vibesec.g3.actions-curl-pipe-shell", "message": {"text": "m"},
+                          "locations": [{"physicalLocation": {"artifactLocation": {"uri": ".github/workflows/ci.yml"},
+                                                              "region": {"startLine": 8}}}]}]}]}
+OUTPUTS = ("findings.json", "risk_register.json", "vibesec.sarif", "summary.md")
+
+
+class CliTest(unittest.TestCase):
+    """CLI 外層：明確參數指定輸入，寫出四份檔案就是 0；參數錯誤、受信任的政策讀不到、寫檔失敗是 2（不使用 1）。"""
+
+    def setUp(self):
+        import tempfile
+        self.policy_root = self.enterContext(shadow_policy_root())
+        self.d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.write("g3.json", gate_json("G3"))
+        self.write("semgrep.sarif", SARIF_DOC)
+        self.write("verdict.json", verdict_doc())
+
+    def write(self, name, data) -> str:
+        p = self.d / name
+        p.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return str(p)
+
+    def run_cli(self, *extra, out="out", base=True):
+        args = ["--gate", f"G3={self.d / 'g3.json'}", "--sarif", f"G3:semgrep={self.d / 'semgrep.sarif'}",
+                "--verdict", str(self.d / "verdict.json")] if base else []
+        if not hasattr(build_reports, "main"):
+            self.fail("build_reports 沒有 main()")
+        import contextlib, io
+        try:
+            self.err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.err):
+                return build_reports.main([*args, *extra, "--out-dir", str(self.d / out)], policy_root=self.policy_root)
+        except SystemExit as e:   # 紅燈要是 FAIL：argparse 的錯誤也要變成回傳值 2
+            self.fail(f"main() 不應該 SystemExit（{e.code}）")
+
+    def summary(self, out="out") -> str:
+        p = self.d / out / "summary.md"
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+    def test_writes_four_files(self):
+        self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(sorted(p.name for p in (self.d / "out").iterdir()) if (self.d / "out").is_dir() else [], sorted(OUTPUTS))
+        doc = json.loads((self.d / "out/findings.json").read_text(encoding="utf-8"))
+        self.assertEqual([(f["rule_id"], f["sources"]) for f in doc["findings"]],
+                         [("vibesec.g3.actions-curl-pipe-shell", {"tool": "semgrep", "tool_version": "1.179.0"})])
+        self.assertEqual(doc["findings"][0]["evidence_refs"], [{"kind": "tool_output", "ref": str(self.d / "semgrep.sarif")}])
+        self.assertEqual(md_heading(self.summary(), 7), "## 7. Exit code: 0 — shadow")
+
+    def test_same_inputs_same_bytes(self):
+        self.assertEqual(self.run_cli(out="a"), 0)
+        self.assertEqual(self.run_cli(out="b"), 0)
+        for name in OUTPUTS:
+            a, b = self.d / "a" / name, self.d / "b" / name
+            self.assertTrue(a.is_file(), name)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+
+    def test_missing_or_corrupt_inputs_are_incomplete_with_exit_0(self):
+        bad = self.write("bad.sarif", "{not json")
+        rc = self.run_cli("--gate", f"G2={self.d / 'nope.json'}", "--sarif", f"G3:checkov={bad}",
+                          "--gate", f"G1={self.write('g1.json', '{x')}")
+        self.assertEqual(rc, 0)
+        lines = md_section(self.summary(), 2)
+        self.assertTrue(any(x.startswith("- G2：") and "不存在" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("- G1：") and "無法解析" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("- G3：checkov：") for x in lines), lines)
+
+    def test_optional_inputs_missing_are_incomplete(self):
+        rc = self.run_cli("--g0-findings", str(self.d / "g0.json"), "--review-findings", f"G4={self.d / 'r.json'}",
+                          "--threat-model", str(self.d / "tm.yaml"))
+        self.assertEqual(rc, 0)
+        lines = md_section(self.summary(), 2)
+        for g, name in (("G0", "g0.json"), ("G4", "r.json"), ("G0", "tm.yaml")):
+            self.assertEqual(len([x for x in lines if x.startswith(f"- {g}：") and name in x]), 1, (g, name, lines))
+        self.assertEqual(len([x for x in lines if x.startswith("- G0：")]), 2, lines)   # 一個原因一行，不擠在一起
+
+    def test_threat_model_and_g0_findings_are_read(self):
+        self.write("g0.json", {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": []})
+        self.write("g0-gate.json", gate_json("G0"))
+        (self.d / "tm.yaml").write_text("agents:\n  - id: a\n    accesses_private_data: true\nthreats: []\n", encoding="utf-8")
+        rc = self.run_cli("--gate", f"G0={self.d / 'g0-gate.json'}", "--g0-findings", str(self.d / "g0.json"),
+                          "--threat-model", str(self.d / "tm.yaml"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(md_section(self.summary(), 3), ["- `a`：私有資料 ✓、不受信任內容 ?、對外通訊 ?；leg_cut：—；mitigations：—"])
+        reg = json.loads((self.d / "out/risk_register.json").read_text(encoding="utf-8"))
+        self.assertEqual(reg["threat_model_open_threats"], [])
+
+    def test_unreadable_verdict_is_reported_not_silently_absent(self):
+        rc = self.run_cli("--verdict", self.write("v2.json", "[1"), base=False)
+        self.assertEqual(rc, 0)
+        head = md_heading(self.summary(), 7) or ""
+        self.assertTrue(head.startswith("## 7. Exit code: — — 判定 JSON 無法讀取"), head)
+
+    def test_bad_arguments_exit_2(self):
+        for extra in (["--gate", "G9=x"], ["--gate", "G3"], ["--sarif", "G3=x"], ["--sarif", "X:semgrep=x"],
+                      ["--review-findings", "G3=x"], ["--gate", "G3=a", "--gate", "G3=b"], ["--nope"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_cli(*extra, base=False), 2)
+                self.assertFalse((self.d / "out").exists())
+
+    def test_unreadable_trusted_policy_exits_2(self):
+        from vibesec_policy import broken_policy_root
+        self.policy_root = self.enterContext(broken_policy_root())
+        self.assertEqual(self.run_cli(), 2)
+        self.assertIn("受信任的政策讀不到", self.err.getvalue())
+        self.assertFalse((self.d / "out").exists())
+
+    def test_scope_is_passed_to_policy(self):
+        """--scope 照傳給政策例外：diff 範圍的 G2 不套用路徑型例外（#163），full 才套用。"""
+        exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
+               "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+        self.policy_root = self.enterContext(shadow_policy_root([exc]))
+        self.write("g2.json", gate_json("G2"))
+        self.write("gl.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [
+            {"ruleId": "generic-api-key", "message": {"text": "m"},
+             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"}, "region": {"startLine": 1}}}]}]}]})
+        tiers = {}
+        for scope in ("diff", "full"):
+            rc = self.run_cli("--gate", f"G2={self.d / 'g2.json'}", "--sarif", f"G2:gitleaks={self.d / 'gl.sarif'}",
+                              *(["--scope", scope] if scope == "full" else []), out=scope, base=False)
+            self.assertEqual(rc, 0)
+            doc = json.loads((self.d / scope / "findings.json").read_text(encoding="utf-8"))
+            tiers[scope] = [f["policy_tier"] for f in doc["findings"]]
+        self.assertEqual(tiers, {"diff": ["blocking"], "full": ["advisory"]})
+
+    def test_write_failure_exits_2(self):
+        self.write("out", "我是檔案，不是目錄")
+        self.assertEqual(self.run_cli(), 2)
+
+
+
+class HarnessTodoTest(ReportsTestCase):
+    """程式決定不了的欄位：架構類發現的敘述（description：攻擊情境、影響、缺失控制，docs/10 §3）。schema 的 description
+    只能是字串，所以省略，並在 notes 標「待 harness 補」；harness 只補有這個標記的欄位（#318 brief）。"""
+
+    def test_architecture_findings_are_marked_and_others_are_not(self):
+        inputs = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3"), "G4": gate_json("G4")},
+                  "g0_findings": g0_doc(), "review_findings": review_doc(review_finding(notes="紀錄的備註")),
+                  "sarif": [{"gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None,
+                             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
+        for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []:
+            with self.subTest(rule=f["rule_id"], kind=f["location"]["kind"]):
+                self.assertNotIn("description", f)
+                marked = "待 harness 補：description（攻擊情境、影響、缺失控制）" in (f.get("notes") or "")
+                self.assertEqual(marked, f["location"]["kind"] == "architecture")
+
+
+class MalformedInputTest(ReportsTestCase):
+    """JSON 語法正確、但形狀不對的選填輸入（CI 的 artifact）：不能崩潰（退出碼 0、四份照寫），不合格的那一筆不輸出，
+    所屬閘門記 incomplete（#318 code review）。"""
+
+    def safe_build(self, **inputs):
+        try:
+            return build_reports.build(inputs, self.ctx)
+        except Exception as e:   # 紅燈要是 FAIL
+            self.fail(f"build() 不應該因為輸入形狀不對而崩潰：{type(e).__name__}：{e}")
+
+    def test_malformed_g0_entries(self):
+        doc = g0_doc()
+        doc["findings"] += [{"x": 1}, "not-a-dict"]
+        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings=doc)
+        self.assertEqual(len(out["findings"]["findings"]), 4)
+        got = out["incomplete"].get("G0") or []
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("g0-findings 第 5 筆", got[0])
+        self.assertIn("rule_id", got[0])
+        self.assertIn("g0-findings 第 6 筆", got[1])
+
+    def test_g0_findings_not_a_list(self):
+        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings={"findings": "xyz"})
+        self.assertEqual(out["findings"]["findings"], [])
+        got = out["incomplete"].get("G0") or []
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("findings 不是清單", got[0])
+
+    def test_malformed_review_entries(self):
+        cases = [{"x": 1}, review_finding(id="not-an-id"), review_finding(opinions="x"), review_finding(requires_human="yes")]
+        out = self.safe_build(gates={"G4": gate_json("G4")}, sarif=[], review_findings=review_doc(review_finding(), *cases))
+        self.assertEqual([f["id"] for f in out["findings"]["findings"]], ["VS-20261005-9f3e2a1c"])
+        got = out["incomplete"].get("G4") or []
+        self.assertEqual(len(got), 4, got)
+        self.assertTrue(all("審查發現第" in x and "發現不輸出" in x for x in got), got)
+
+    def test_malformed_verdict_is_a_verdict_problem(self):
+        for v in ({"gates": [{"status": "incomplete"}], "exit_code": 0, "reason": "r"}, {"gates": "x"},
+                  {"gates": [{"gate": "G9", "status": "pass"}], "exit_code": 0, "reason": "r"}, {"gates": [], "exit_code": "0", "reason": "r"},
+                  {"gates": [{"gate": "G3", "status": "pass", "blocking": True, "advisory": 0}], "exit_code": 0, "reason": "r"}):
+            with self.subTest(v=v):
+                out = self.safe_build(gates={"G3": gate_json("G3")}, sarif=[], verdict=v)
+                head = md_heading(out["summary_md"], 7) or ""
+                self.assertTrue(head.startswith("## 7. Exit code: — — 判定 JSON 無法讀取（判定 JSON 格式不符"), head)
+                self.assertEqual(out["risk_register"]["summary"], {"blocking": None, "advisory": None, "incomplete_gates": None})
+
+    def test_valid_verdict_is_accepted(self):
+        out = self.safe_build(gates={"G3": gate_json("G3")}, sarif=[], verdict=verdict_doc())
+        self.assertEqual(md_heading(out["summary_md"], 7), "## 7. Exit code: 0 — shadow")
+
+
+class CommitMismatchTest(ReportsTestCase):
+    def test_different_commits_make_every_gate_incomplete_and_commit_null(self):
+        other = "89abcdef" + COMMIT[8:]
+        out = build_reports.build({"gates": {"G1": gate_json("G1"), "G3": gate_json("G3", commit=other)}, "sarif": []}, self.ctx)
+        self.assertIsNone(out["findings"]["commit"])
+        self.assertIsNone(out["risk_register"]["commit"])
+        self.assertTrue((out["summary_md"].splitlines() or [""])[0].startswith("# VibeSec Summary — multiagentdelta @ —  "))
+        for g in ("G1", "G3"):
+            got = out["incomplete"].get(g) or []
+            self.assertEqual(got, ["gate JSON 的 commit 不一致（G1 0123456、G3 89abcde），無法確定是同一次執行"], g)
+
+    def test_same_commit_is_fine(self):
+        out = build_reports.build({"gates": {"G1": gate_json("G1"), "G3": gate_json("G3")}, "sarif": []}, self.ctx)
+        self.assertEqual(out["findings"]["commit"], COMMIT)
+        self.assertNotIn("G1", out["incomplete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
