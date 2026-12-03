@@ -192,7 +192,9 @@ python3 scripts/g0_threat_model.py --target "$TARGET" [--threat-model <file>] --
 
 ## 步驟 3：評分與 finding 組裝
 
-對每個發現依 `config/harness/harness-agent.md` §5 整理欄位，再呼叫 `gate_result.py finding` 產生 Finding（閘門 finding 的 `exception` 原樣搬進 Finding、`policy_tier` 沿用閘門降級後的結果）。**不得自己拼 `id`**：輸入不能帶 `id`，ID 由 CLI 依 GLOSSARY.md「發現 ID」的公式產生；`evidence_grade`、`policy_tier` 必填；`control_id`、`cwe`、`cve` 不在 `config/catalogs/` 時 CLI 以非零退出碼拒絕，改填 `null` 並在 `notes` 說明。
+工具 SARIF、G0 的發現與 G4 的審查發現由步驟 4 的 `build_reports.py` 轉成 Finding，這裡不用重做。其他來源的發現（例如 G4 以外閘門的審查意見）目前沒有 `build_reports.py` 的輸入管道（#467）：**不要併進 `reports/findings.json`**，改寫進 `reports/raw/extra-findings.json`（`{"findings": [...]}`），並在最後的回覆中列出。
+
+這類發現依 `config/harness/harness-agent.md` §5 整理欄位，再呼叫 `gate_result.py finding` 產生 Finding（閘門 finding 的 `exception` 原樣搬進 Finding、`policy_tier` 沿用閘門降級後的結果）。**不得自己拼 `id`**：輸入不能帶 `id`，ID 由 CLI 依 GLOSSARY.md「發現 ID」的公式產生；`evidence_grade`、`policy_tier` 必填；`control_id`、`cwe`、`cve` 不在 `config/catalogs/` 時 CLI 以非零退出碼拒絕，改填 `null` 並在 `notes` 說明。
 
 ```bash
 echo '{"gate":"G5","rule_id":"vibesec.g5.bola-cross-account","title":"…","evidence_grade":"E3","policy_tier":"blocking",
@@ -200,7 +202,7 @@ echo '{"gate":"G5","rule_id":"vibesec.g5.bola-cross-account","title":"…","evid
   | python3 scripts/gate_result.py finding > /tmp/finding.json   # 非零退出碼 → 看 stderr 修正輸入，不得繞過
 ```
 
-把各個 Finding 收進 `reports/findings.json` 後，用 Python 驗證：
+步驟 4 產生 `reports/findings.json`（並補完「待 harness 補」）之後，用 Python 驗證（`reports/raw/extra-findings.json` 也照同樣方式驗證）：
 
 ```bash
 python3 - <<'PY'
@@ -218,12 +220,22 @@ PY
 
 ## 步驟 4：寫報告
 
-- `reports/vibesec.sarif`：`location.kind ∈ {code, dependency, config}` 的發現，每工具一個 run，欄位對映見 docs/10 §7。
-- `reports/findings.json`：全部發現。
-- `reports/risk_register.json`：`architecture` / `prompt` 類 + G0 open threats。
+`reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md` **不要手寫**，一律由報告彙整產生（`scripts/build_reports.py`，docs/08 §9）。先取得判定 JSON，再呼叫它：
+
+```bash
+python3 scripts/gate_verdict.py enforce --trusted-root . --gate G1=reports/gates/G1.json ... --json-out reports/raw/verdict.json
+python3 scripts/g4_review.py gate ... --findings-out reports/raw/G4/review-findings.json   # 有 G4 審查紀錄時
+python3 scripts/build_reports.py --gate G0=reports/gates/G0.json ... --sarif G3:semgrep=reports/raw/G3/semgrep.sarif ... \
+  --g0-findings reports/raw/G0/g0-findings.json --review-findings G4=reports/raw/G4/review-findings.json \
+  --threat-model docs/threat-model.yaml --verdict reports/raw/verdict.json --out-dir reports/
+```
+
+- 每個跑過的閘門都要給 `--gate`，每份工具 SARIF 都要給 `--sarif`；沒給的啟用閘門會記成 incomplete（「本次執行未納入」），不要為了讓摘要好看而省略。
+- 退出碼 `2`（參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗）→ 照實回報，不要改用手寫報告。
+- 產生之後只補 `notes` 標記「待 harness 補」的欄位（架構類發現的 `description`：攻擊情境、影響、缺失控制），補完把那段標記刪掉；**其他欄位不改**（ID、tier、證據等級、驗證狀態、計數、判定都來自程式）。補完再跑一次上面的 schema 驗證。
 - `reports/gates/G<N>.json`：每閘門一份。
 - `reports/g4-review.yaml`：G4 LLM 審查紀錄（`schemas/g4-review.schema.json`，範例 `docs/templates/g4-review.example.yaml`）：`commit` = 審查時的 HEAD（40 碼）、`data_class` = 送審內容的資料分級（每個 `ran` 的 provider 都必須允許，含 sub-agent 比照 `anthropic-cloud` 只收 `public, internal`）、實際呼叫的 providers 與狀態（缺席照實記 missing／timeout／error；資料分級不允許、未送出記 refused）、coverage（至少 `VS-G4-LLM-REVIEW`）、每個 G4 發現的全部意見（含 minority；分歧 → `requires_human: true`、`validation_status: pending`，不多數決）、`recorded_by.handle` 留空字串由人填（空白 = 未經人確認，check 會列為缺口，CI 不採信）。寫完跑 `python3 scripts/g4_review.py check reports/g4-review.yaml`。`--target` 指向外部專案時，`commit` 填目標的 HEAD；目標自己的 `reviews/g4`、`rulings` 不採信（不得自證），由人確認後複製為**本 repo** 的 `reviews/g4/external/<commit>.yaml` 提交（裁決放本 repo 的 `rulings/`），只在目標 HEAD 仍是該 commit 且沒有未提交修改時採用。**你不得把它寫進 `reviews/`**（見本 skill「禁止」第 9 條）：由人確認後複製為 `reviews/g4/<commit>.yaml` 提交，CI 的 G4 job 才會把 `VS-G4-LLM-REVIEW` 從 pending 推進到結論；之後若再改 `reviews/g4/`、`rulings/` 以外的檔案，紀錄即過期。
-- `reports/summary.md`：固定七節（閘門狀態矩陣 / INCOMPLETE / 致命三要素 / 發現表 / 控制覆蓋率 / 需人工裁決 / Exit code），版面見 `config/harness/harness-agent.md` §7。INCOMPLETE 節永遠存在。
+- `reports/summary.md`：由 `build_reports.py` 產生的固定七節（閘門狀態矩陣 / INCOMPLETE / 致命三要素 / 發現表 / 控制覆蓋率 / 需人工裁決 / Exit code），版面見 `config/harness/harness-agent.md` §7。INCOMPLETE 節永遠存在；不要改寫它的判定與計數。
 
 ## 步驟 5：exit code 與回覆
 
@@ -239,7 +251,7 @@ python3 scripts/gate_verdict.py enforce --trusted-root . \
 - `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）內的閘門 incomplete、pending 或缺席；或 mode／政策讀不到。
 - 同時 1 與 2 → 回 2，summary 兩者都列。
 
-最後回覆使用者：exit code、一行理由、INCOMPLETE 清單、blocking 發現數、`requires_human` 數、報告路徑。不要只說「完成」。
+最後回覆使用者：exit code、一行理由、INCOMPLETE 清單、blocking 發現數、`requires_human` 數、報告路徑；有 `reports/raw/extra-findings.json` 時列出其中的發現，並註明它們不在四份報告裡（#467）。不要只說「完成」。
 
 ## 禁止
 

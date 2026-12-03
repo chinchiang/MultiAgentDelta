@@ -97,6 +97,10 @@ _避免_：gating、blocking decision（blocking 專指政策 tier）
 shadow 下以同一套阻擋判定規則算出「如果是 enforce 會怎麼判」：假設的退出碼與原因，只報告，不影響實際退出碼；shadow 觀察期以此計數（#333、#334）。靶場只報告時不算。
 _避免_：預演、dry run
 
+**報告彙整（report aggregation）**：
+把閘門結果、工具輸出與判定結果，確定性地轉成四份報告的步驟（`findings.json`、`risk_register.json`、`vibesec.sarif`、`summary.md`；`scripts/build_reports.py`）。同一組輸入的輸出逐位元組相同。不做判定：狀態、計數與退出碼照抄阻擋判定的輸出；缺少的輸入讓該閘門記 incomplete，不略過。
+_避免_：產報告、報告生成（容易誤解成由 LLM 撰寫）
+
 **黑箱健康（blackbox health）**：
 staging 黑箱閘門（G5、G6）是否需要通知：靶場看靶場驗收，外部目標看是否乾淨。
 _避免_：staging 狀態
@@ -287,6 +291,10 @@ _Avoid_: gating, blocking decision (blocking refers only to the policy tier)
 **Hypothetical decision**:
 In shadow mode, the enforcement decision computed with the same rules as if the mode were enforce: the hypothetical exit code and reasons. It is reported only and never changes the actual exit code; the shadow observation period counts it (#333, #334). Not computed when the lab only reports.
 _Avoid_: rehearsal, dry run
+
+**Report aggregation**:
+The step that deterministically turns gate results, tool output, and the enforcement decision into four reports (`findings.json`, `risk_register.json`, `vibesec.sarif`, `summary.md`; `scripts/build_reports.py`). The same inputs give byte-identical output. It makes no decision: statuses, counts, and the exit code are copied from the enforcement decision's output; a missing input makes that gate incomplete instead of being skipped.
+_Avoid_: report generation (easily read as written by an LLM)
 
 **Blackbox health**:
 Whether the staging blackbox gates (G5, G6) need a notification: the lab is judged by lab acceptance, an external target by whether it is clean.
