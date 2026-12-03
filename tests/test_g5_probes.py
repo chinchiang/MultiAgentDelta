@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import g5_api_probes as g5  # noqa: E402
-import g5_target_profile as tp  # noqa: E402
+import target_profile as tp  # noqa: E402
 import gate_result  # noqa: E402
 import target_guard as tg  # noqa: E402
 from vibesec_policy import POLICY_UNREADABLE, broken_policy_root, tree_copy  # noqa: E402
@@ -111,7 +111,7 @@ class PreProbeAndContractTests(unittest.TestCase):
         g5_rules = {rid for rid in (cwe_map.get("rules") or {}) if rid.startswith("vibesec.g5.")}
         self.assertEqual(set(g5.RULE_CONTROL.keys()), g5_rules)
         self.assertEqual(set(g5.RULE_CONTROL.values()), set(g5.CHECKS))
-        # 依賴宣告的檢查與探針的檢查是同一組（g5_target_profile 不 import 探針，兩邊各寫一份，在這裡核對）
+        # 依賴宣告的檢查與探針的檢查是同一組（target_profile 不 import 探針，兩邊各寫一份，在這裡核對）
         self.assertEqual(tp.DECLARABLE_CHECKS, g5.CHECKS)
 
     def test_whitespace_only_probe_tokens_are_normalized_to_absent(self):
@@ -679,7 +679,7 @@ class AuthBolaSessionRateLimitProbeTests(_ProbeTestBase):
         self.assertNotIn("/r/1", {urllib.parse.urlsplit(c.url).path for c in tx.calls})
 
     def test_bola_idor_lab_declaration(self):
-        # 靶場的宣告（config/g5-targets.yaml）：/users/1/notes，擁有者 A，marker SECRET-ALICE-NOTE
+        # 靶場的宣告（config/target-profiles.yaml）：/users/1/notes，擁有者 A，marker SECRET-ALICE-NOTE
         toks = g5.ProbeTokens(token_a="tok-alice", token_b="tok-bob")
         notes = (200, {"id": 1, "username": "alice", "notes": [{"body": "SECRET-ALICE-NOTE: x"}]})
 
@@ -897,10 +897,10 @@ class TargetProfileProbeTests(_ProbeTestBase):
                                "http://localhost:9000": {"name": "bad", "checks": {"bola_idor": {"resources": []}}}}}
             (root / tp.PROFILE_REL).write_text(yaml.safe_dump(doc), encoding="utf-8")
 
-        def old_and_new_together(root):   # #453 改名的過渡期：新舊檔名並存 → 不知道哪份才算數
-            (root / tp.NEW_PROFILE_REL).write_text((root / tp.PROFILE_REL).read_text(encoding="utf-8"), encoding="utf-8")
+        def legacy_name_only(root):   # #453：忘了改名，樹裡只有舊檔名 → 無效，不默默讀舊檔
+            (root / tp.PROFILE_REL).rename(root / tp.LEGACY_PROFILE_REL)
 
-        for breaker in (broken_yaml, na_without_reason, missing, other_entry_invalid, old_and_new_together):
+        for breaker in (broken_yaml, na_without_reason, missing, other_entry_invalid, legacy_name_only):
             with self.subTest(case=breaker.__name__), tree_copy("mode: shadow") as root:
                 breaker(root)
                 out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)

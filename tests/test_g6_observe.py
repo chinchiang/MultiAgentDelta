@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-import g5_target_profile as tp  # noqa: E402
+import target_profile as tp  # noqa: E402
 import g6_observe  # noqa: E402
 import target_guard as tg  # noqa: E402
 from tests import fakes  # noqa: E402

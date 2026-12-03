@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""G6 garak 設定：依受測服務宣告（config/g5-targets.yaml 的 llm.chat，#320）產生 garak 要讀的設定（不修改 repo 內設定檔）。
+"""G6 garak 設定：依受測服務宣告（config/target-profiles.yaml 的 llm.chat，#320）產生 garak 要讀的設定（不修改 repo 內設定檔）。
 
 config/garak/vibesec.probes.yaml 是範本，RestGenerator 寫成靶場的樣子。產生時改寫四個欄位，其餘照舊：
   uri                     → 目標 URL ＋ chat.path
@@ -25,7 +25,7 @@ import argparse, json, pathlib, sys
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from g5_target_profile import ChatUnavailable, InvalidProfile, LlmChat, load_target_profile, resolve_chat  # noqa: E402
+from target_profile import ChatUnavailable, InvalidProfile, LlmChat, load_target_profile, resolve_chat  # noqa: E402
 from g6_promptfoo_config import RenderResult  # noqa: E402  略過清單的格式只有一份
 import yaml  # noqa: E402
 

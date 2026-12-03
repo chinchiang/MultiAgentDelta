@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
-| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/g5-targets.yaml`（受測服務宣告，見「自動化作法」） |
+| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
 | 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
@@ -203,7 +203,7 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 
 ### 受測服務宣告（target profile）
 
-api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適用（#319、ADR 0005；詞彙見 GLOSSARY.md）。宣告檔是受信任樹的 `config/g5-targets.yaml`，格式見 `schemas/g5-target.schema.json`，由 `validate.py` 檢查。
+api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適用（#319、ADR 0005；詞彙見 GLOSSARY.md）。宣告檔是受信任樹的 `config/target-profiles.yaml`，格式見 `schemas/target-profile.schema.json`，由 `validate.py` 檢查。
 
 - **鍵是正規化後的 origin**：`scheme://host:port`（scheme 與 host 小寫、port 一律寫出）。目標 URL 的 origin 必須完全相同才算對上，不用萬用字元，也不做後綴比對；只差 port 或 scheme 就對不到。
 - **不影響允許清單**：宣告只描述「怎麼測」。目標要先通過 `config/targets.yaml` 與 `scripts/target_guard.py`，宣告不能讓目標變成允許。
@@ -237,8 +237,8 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 | OWASP ZAP（免費，Docker） | baseline + api-scan；注入、設定外溢、標頭 | `config/zap/api-scan.conf`（兩者共用） |
 | `scripts/g5_zap.py` | ZAP JSON → G5 覆蓋與 SARIF | `config/catalogs/cwe-map.yaml`、`config/policy/blocking-policy.yaml` |
 | `scripts/target_guard.py` | 探針送出前的目標授權檢查 | `config/targets.yaml` |
-| `scripts/g5_target_profile.py` | 受測服務宣告的 loader 與檢查（validate.py 也用） | `config/g5-targets.yaml`、`schemas/g5-target.schema.json` |
-| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/g5-targets.yaml`（受測服務宣告）、`config/zap/two-account-context.yaml` |
+| `scripts/target_profile.py` | 受測服務宣告的 loader 與檢查（validate.py 也用） | `config/target-profiles.yaml`、`schemas/target-profile.schema.json` |
+| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/target-profiles.yaml`（受測服務宣告）、`config/zap/two-account-context.yaml` |
 | Burp Suite Pro（商用） | Autorize / AuthMatrix | — |
 | Nuclei | 範本掃 CVE / exposure | — |
 | Schemathesis / API Harvester | OpenAPI fuzzing、BOLA、rate limit | — |

@@ -24,7 +24,7 @@ from target_guard import (  # noqa: E402
     authorize_target,
 )
 from vibesec_policy import Policy, effective_mode, load_policy  # noqa: E402
-from g5_target_profile import (  # noqa: E402
+from target_profile import (  # noqa: E402
     BolaResource,
     InvalidProfile,
     LoginEndpoint,
@@ -129,7 +129,7 @@ class G5Request:
     zap: typing.Mapping[str, typing.Any] | ZapUnavailable | None = None
     sarif_ref: str = SARIF_REF
     started_at: datetime.datetime | None = None
-    # 受測服務宣告（#319）：None → 依 target_url 的 origin 從 policy_root 的 config/g5-targets.yaml 查；
+    # 受測服務宣告（#319）：None → 依 target_url 的 origin 從 policy_root 的 config/target-profiles.yaml 查；
     # 明確傳入時直接採用、不再比對 origin（run_evals 在隨機埠啟動靶場，傳入靶場那筆宣告）
     profile: ProfileLookup | None = None
 

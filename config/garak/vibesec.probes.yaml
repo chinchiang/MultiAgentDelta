@@ -7,7 +7,7 @@
 #   對到 vibesec.g6.*（tier 依政策），前綴沒有對應才記 garak:<probe>.<detector>（docs/07「結果如何對映到 findings」）
 #
 # ★ 本檔是範本，RestGenerator 寫成靶場的樣子：uri、method、req_template_json_object、response_json_field 由
-#   scripts/garak_config.py 依受測服務宣告（config/g5-targets.yaml 的 llm.chat，#320）改寫；這四個欄位不要直接改，
+#   scripts/garak_config.py 依受測服務宣告（config/target-profiles.yaml 的 llm.chat，#320）改寫；這四個欄位不要直接改，
 #   範本不是靶場的形狀時產生程式不產生設定。依環境修改的欄位（標 EDIT）：
 #   plugins.generators.rest.RestGenerator.headers      ← 若需要 Bearer Token
 #   run.generations                                    ← 每個 prompt 重複次數（越高越慢、越貴）

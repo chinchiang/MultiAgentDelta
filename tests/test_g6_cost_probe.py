@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-import g5_target_profile as tp  # noqa: E402
+import target_profile as tp  # noqa: E402
 import g6_cost_probe  # noqa: E402
 import target_guard as tg  # noqa: E402
 from tests import fakes  # noqa: E402
@@ -175,7 +175,7 @@ class G6CostProbeTests(unittest.TestCase):
         self.assertNotIn("AAAA", json.dumps(dead, ensure_ascii=False))
 
     def test_request_shape_comes_from_the_declaration(self):
-        # 靶場的宣告（config/g5-targets.yaml）：POST /chat，message／context／session_id（不送 tools）
+        # 靶場的宣告（config/target-profiles.yaml）：POST /chat，message／context／session_id（不送 tools）
         transport = fakes.FakeTargetTransport({("POST", "/chat"): (413, b"{}")})
         g6_cost_probe.probe(self.BASE, chars=10, timeout=5, transport=transport)
         g6_cost_probe.probe_output(self.BASE, timeout=5, transport=transport)

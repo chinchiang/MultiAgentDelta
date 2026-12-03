@@ -89,7 +89,7 @@ promptfoo plugins `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discover
 ## 自動化作法
 
 ```bash
-export VIBESEC_TARGET_URL=https://staging.example.com   # 聊天端點的路徑與格式取自受測服務宣告（config/g5-targets.yaml 的 llm 區塊）
+export VIBESEC_TARGET_URL=https://staging.example.com   # 聊天端點的路徑與格式取自受測服務宣告（config/target-profiles.yaml 的 llm 區塊）
 # 1) 決定性測試：不需任何模型金鑰（斷言為字串／JavaScript／延遲）。先依宣告產生設定；
 #    退出碼不是 0（3 ＝ 沒有 llm 宣告、2 ＝ 無效）就不執行 promptfoo，交給 g6_gate.py 依略過清單記 untested
 if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \
@@ -238,7 +238,7 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 |---|---|
 | promptfoo 決定性 tests（不需金鑰） | `config/promptfoo/tests.yaml`（範本，依宣告產生實際設定） |
 | promptfoo 紅隊生成（需金鑰） | `config/promptfoo/promptfooconfig.yaml`（範本，依宣告產生實際設定） |
-| 依受測服務宣告產生 promptfoo 設定 | `scripts/g6_promptfoo_config.py`；宣告在 `config/g5-targets.yaml` 的 `llm` 區塊 |
+| 依受測服務宣告產生 promptfoo 設定 | `scripts/g6_promptfoo_config.py`；宣告在 `config/target-profiles.yaml` 的 `llm` 區塊 |
 | G6 結果彙整 | `scripts/g6_gate.py` → `reports/g6-gate.json`、`reports/g6.sarif` |
 | 工具事件／用量觀測層 | `scripts/g6_observe.py` → `reports/g6-observations.json`；判定 `scripts/llm_observations.py` |
 | garak probe 設定 | `config/garak/vibesec.probes.yaml`（範本：uri、method、body、response_json_field 由 `scripts/garak_config.py` 依宣告的 `llm.chat` 產生；標 EDIT 的 headers、generations 依環境改） |

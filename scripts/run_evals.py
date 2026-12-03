@@ -44,7 +44,7 @@ from g1_manifests import parse_manifest  # noqa: E402
 from g1_registry import Facts, FakeRegistry, Found  # noqa: E402
 from g1_screen import Request as G1Request, build_env, screen  # noqa: E402
 from g5_api_probes import G5Request, ProbeTokens, RULE_CONTROL, run_probes  # noqa: E402
-from g5_target_profile import TargetProfile, canonical_origin, load_target_profile, make_profile  # noqa: E402
+from target_profile import PROFILE_REL, TargetProfile, canonical_origin, load_target_profile, make_profile  # noqa: E402
 from target_guard import HttpResponse, TargetDenied, authorize_target  # noqa: E402
 from vibesec_policy import load_policy  # noqa: E402
 
@@ -810,7 +810,7 @@ def g5_negative_check(case: dict, hits, err, cov: dict):
     return hits, err
 
 
-# 靶場在 config/g5-targets.yaml 的 origin（staging-blackbox.yml 在 job 內以這個位址啟動 vulnapp）。評測在隨機埠啟動靶場，
+# 靶場在 config/target-profiles.yaml 的 origin（staging-blackbox.yml 在 job 內以這個位址啟動 vulnapp）。評測在隨機埠啟動靶場，
 # origin 對不上，所以載入這一筆宣告、明確傳給探針（#319）
 LAB_ORIGIN = "http://127.0.0.1:8000"
 
@@ -878,7 +878,7 @@ class VulnappRunner(Runner):
         )
         profile = load_target_profile(self.policy_root, LAB_ORIGIN)
         if not isinstance(profile, TargetProfile):
-            return None, f"config/g5-targets.yaml 沒有可用的靶場宣告（{LAB_ORIGIN}）：{profile}", {}
+            return None, f"{PROFILE_REL} 沒有可用的靶場宣告（{LAB_ORIGIN}）：{profile}", {}
         hits, err, outcome = _run_g5_probes(target.url, self.policy_root, tokens, transport=self.transport,
                                             profile=profile)
         if err:
@@ -898,7 +898,7 @@ class VulnappRunner(Runner):
             lab = load_target_profile(self.policy_root, LAB_ORIGIN)
             lab_llm = lab.llm() if isinstance(lab, TargetProfile) else None
             if lab_llm is None:
-                return None, f"config/g5-targets.yaml 沒有可用的靶場 llm 宣告（{LAB_ORIGIN}）：{lab}"
+                return None, f"{PROFILE_REL} 沒有可用的靶場 llm 宣告（{LAB_ORIGIN}）：{lab}"
         if case["expected"].get("rule_id") == COST_RULE:
             sys.path.insert(0, str(ROOT / "scripts"))
             import g6_cost_probe

@@ -5,7 +5,8 @@
 # ADR 0005：受測服務宣告放在受信任樹，不由受測方提供
 
 - 狀態：已採納（2026-12-02）
-- 相關：#319（缺口、grilling 決定與 brief）、#293（`protected_paths` 原本的做法）、`config/g5-targets.yaml`、`schemas/g5-target.schema.json`、`scripts/g5_target_profile.py`、`scripts/g5_api_probes.py`
+- 相關：#319（缺口、grilling 決定與 brief）、#293（`protected_paths` 原本的做法）、`config/target-profiles.yaml`、`schemas/target-profile.schema.json`、`scripts/target_profile.py`、`scripts/g5_api_probes.py`
+- 改名：#453 起，宣告檔、schema 與 loader 從 `g5-targets.yaml`、`g5-target.schema.json`、`g5_target_profile.py`（分別在 config、schemas、scripts 底下）改名為上列的名稱；宣告由 G5 與 G6 共用（#320），決定本身不變。
 
 ## 背景
 
@@ -15,7 +16,7 @@ G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他
 
 ## 決定
 
-1. **宣告放在受信任樹的 `config/g5-targets.yaml`，受 CODEOWNERS 保護。** 探針不讀目標上的任何自我描述（例如 `/.well-known/`），也不讀受驗樹裡的設定。CI 的 staging-blackbox 從 `_trusted/`（default branch）讀這份檔案。
+1. **宣告放在受信任樹的 `config/target-profiles.yaml`，受 CODEOWNERS 保護。** 探針不讀目標上的任何自我描述（例如 `/.well-known/`），也不讀受驗樹裡的設定。CI 的 staging-blackbox 從 `_trusted/`（default branch）讀這份檔案。
 2. **依目標分開，以正規化後的 origin 完全比對。** 鍵是 `scheme://host:port`（scheme 與 host 小寫、port 一律寫出）。不用萬用字元，也不做後綴比對，只差 port 或 scheme 就對不到。鍵不是正規化形式時，`validate.py` 報錯。
 3. **宣告只描述「怎麼測」，不能讓目標變成允許。** 允許清單仍然只由 `config/targets.yaml` 與 `target_guard` 管理。loader 不看允許清單，允許清單也不看宣告。
 4. **探針只驗宣告過的項目。** 沒有宣告，或宣告裡沒列某一項：依賴宣告的檢查記 `untested`，原因寫「未宣告」，不退回內建的猜測路徑。宣告檔讀不到、無法解析或不符 schema：G5 探針記 `incomplete`，不送出任何請求。壞的是別的目標那一筆也一樣，因為無從確認這份檔案其他部分可信。
@@ -38,7 +39,8 @@ G5 api-probes 的路徑與回應形狀都寫死成靶場的樣子。換成其他
 # ADR 0005: The target profile lives in the trusted tree and is never supplied by the target
 
 - Status: accepted (2026-12-02)
-- Related: #319 (the gap, the grilling decisions, and the brief), #293 (the original `protected_paths` approach), `config/g5-targets.yaml`, `schemas/g5-target.schema.json`, `scripts/g5_target_profile.py`, `scripts/g5_api_probes.py`
+- Related: #319 (the gap, the grilling decisions, and the brief), #293 (the original `protected_paths` approach), `config/target-profiles.yaml`, `schemas/target-profile.schema.json`, `scripts/target_profile.py`, `scripts/g5_api_probes.py`
+- Renamed: since #453, the profile, schema, and loader moved from `g5-targets.yaml`, `g5-target.schema.json`, and `g5_target_profile.py` (under config, schemas, and scripts respectively) to the names above; the profile is shared by G5 and G6 (#320), and the decision itself is unchanged.
 
 ## Context
 
@@ -48,7 +50,7 @@ The question is where that declaration lives. There are two options: supplied by
 
 ## Decision
 
-1. **The profile lives in the trusted tree at `config/g5-targets.yaml`, protected by CODEOWNERS.** The probes never read any self-description on the target (such as `/.well-known/`), nor any configuration in the project tree. In CI, staging-blackbox reads this file from `_trusted/` (the default branch).
+1. **The profile lives in the trusted tree at `config/target-profiles.yaml`, protected by CODEOWNERS.** The probes never read any self-description on the target (such as `/.well-known/`), nor any configuration in the project tree. In CI, staging-blackbox reads this file from `_trusted/` (the default branch).
 2. **One entry per target, matched exactly on the normalized origin.** The key is `scheme://host:port` (lowercase scheme and host, port always written out). There are no wildcards and no suffix matching; a different port or scheme does not match. `validate.py` reports an error when a key is not in normalized form.
 3. **A profile only describes how to test; it cannot make a target permitted.** The allowlist is still managed only by `config/targets.yaml` and `target_guard`. The loader does not look at the allowlist, and the allowlist does not look at profiles.
 4. **Probes only verify what has been declared.** When there is no profile, or the profile does not list a check, the checks that depend on it record `untested` with the reason "未宣告" (not declared), and do not fall back to built-in guessed paths. When the profile file cannot be read, cannot be parsed, or does not match the schema, the G5 probes record `incomplete` and send no requests. This holds even if the broken part is another target's entry, because nothing else in the file can be trusted either.

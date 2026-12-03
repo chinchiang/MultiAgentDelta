@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/g5-target.schema.json",
-  "title": "VibeSec G5 受測服務宣告（target profile）",
-  "description": "config/g5-targets.yaml：受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測」的設定（#319、ADR 0005）。鍵是正規化後的 origin（scheme://host:port，scheme 與 host 小寫、port 一律寫出），完全相同才算對上；正規化由 scripts/g5_target_profile.py 檢查。宣告不影響允許清單（config/targets.yaml）。",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/target-profile.schema.json",
+  "title": "VibeSec 受測服務宣告（target profile）",
+  "description": "config/target-profiles.yaml：受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測，以及 LLM 聊天端點怎麼呼叫、用什麼判準」的設定，G5 與 G6 共用（#319、#320、ADR 0005；#453 以前叫 config/g5-targets.yaml）。鍵是正規化後的 origin（scheme://host:port，scheme 與 host 小寫、port 一律寫出），完全相同才算對上；正規化由 scripts/target_profile.py 檢查。宣告不影響允許清單（config/targets.yaml）。",
   "type": "object",
   "additionalProperties": false,
   "required": [
