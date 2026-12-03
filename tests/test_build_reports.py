@@ -10,7 +10,16 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import build_reports  # noqa: E402
 import gate_result  # noqa: E402
-from vibesec_policy import load_policy, temp_policy_root  # noqa: E402
+import contextlib  # noqa: E402
+from vibesec_policy import load_policy, set_mode_line, temp_policy_root  # noqa: E402
+
+@contextlib.contextmanager
+def shadow_policy_root(exceptions=()):
+    """暫存政策，mode 固定為 shadow：預期值寫死了 SHADOW，不能跟著 repo 的 vibesec.yaml 變（ci_validate 的 enforce 副本）。"""
+    with temp_policy_root(exceptions=list(exceptions)) as root:
+        set_mode_line(root / "vibesec.yaml", "mode: shadow")
+        yield root
+
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 FINISHED = "2026-12-03T04:05:06+00:00"
@@ -34,7 +43,7 @@ class ReportsTestCase(unittest.TestCase):
     EXCEPTIONS: tuple = ()
 
     def setUp(self):
-        root = self.enterContext(temp_policy_root(exceptions=list(self.EXCEPTIONS)))
+        root = self.enterContext(shadow_policy_root(self.EXCEPTIONS))
         policy, problem = load_policy(root)
         self.assertIsNone(problem)
         self.ctx = build_reports.context(policy, project_root=root, scope="diff")
@@ -174,7 +183,7 @@ class TierAndExceptionTest(ReportsTestCase):
                "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
         tiers = {}
         for scope in ("diff", "full"):
-            with temp_policy_root(exceptions=[exc]) as root:
+            with shadow_policy_root([exc]) as root:
                 policy, problem = load_policy(root)
                 self.assertIsNone(problem)
                 ctx = build_reports.context(policy, project_root=root, scope=scope)
@@ -967,7 +976,7 @@ class CliTest(unittest.TestCase):
 
     def setUp(self):
         import tempfile
-        self.policy_root = self.enterContext(temp_policy_root())
+        self.policy_root = self.enterContext(shadow_policy_root())
         self.d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.write("g3.json", gate_json("G3"))
         self.write("semgrep.sarif", SARIF_DOC)
@@ -1066,7 +1075,7 @@ class CliTest(unittest.TestCase):
         """--scope 照傳給政策例外：diff 範圍的 G2 不套用路徑型例外（#163），full 才套用。"""
         exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
                "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
-        self.policy_root = self.enterContext(temp_policy_root(exceptions=[exc]))
+        self.policy_root = self.enterContext(shadow_policy_root([exc]))
         self.write("g2.json", gate_json("G2"))
         self.write("gl.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [
             {"ruleId": "generic-api-key", "message": {"text": "m"},
