@@ -631,18 +631,14 @@ _check_threat_model()
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
 def _check_target_profiles():
-    from target_profile import PROFILE_REL, RENAMED, file_problems, legacy_profile_files, legacy_protected_paths
-    problems = file_problems(ROOT)
+    from target_profile import PROFILE_REL, legacy_protected_paths, profile_errors
+    problems = profile_errors(ROOT)   # 宣告檔與 schema 的問題，以及留在樹裡的舊檔名（#453）
     for m in problems:
         err(m)
-    # #453：舊檔名留在樹裡 → 報錯。loader 不讀它，舊檔被改了也不會生效
-    _old = legacy_profile_files(ROOT)
-    for rel in _old:
-        err(f"{rel}：已改名為 {RENAMED[rel]}（#453），刪掉舊檔名（loader 不讀它）")
     _legacy = legacy_protected_paths(load_yaml(ROOT / "vibesec.yaml"))
     for where in _legacy:
         err(f"vibesec.yaml 的 {where}：protected_paths 已搬到 {PROFILE_REL}（受測服務宣告，#319），探針不會讀這裡")
-    if not problems and not _legacy and not _old:
+    if not problems and not _legacy:
         ok(f"受測服務宣告 ok: {PROFILE_REL}")
 _check_target_profiles()
 
