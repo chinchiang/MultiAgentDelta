@@ -1,0 +1,20 @@
+id: g3-actions-curlpipe-pos-05
+gate: G3
+domain: github_actions
+title: curl 下載的腳本經 pipe 交給 python3 執行
+input:
+  kind: iac
+  path: .github/workflows/tools.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: curl -sSL https://example.invalid/get-poetry.py | python3 -
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: true

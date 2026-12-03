@@ -32,6 +32,7 @@ RELEASE_TRUST_RULES = frozenset({
     "vibesec.g1.sbom-missing-provenance",      # 產物簽章／provenance
     "vibesec.g3.actions-pull-request-target",  # Actions 高權限工作處理不可信輸入
     "vibesec.g3.actions-unpinned-action",      # 第三方 Action 未釘 SHA
+    "vibesec.g3.actions-curl-pipe-shell",      # Actions 下載後直接執行（#457，維護者在 triage 決定加入）
 })
 
 

@@ -1,0 +1,20 @@
+id: g3-actions-curlpipe-pos-02
+gate: G3
+domain: github_actions
+title: composite action 的 run 以 sudo 把 wget 下載的內容交給 sh
+input:
+  kind: iac
+  path: .github/actions/setup-tool/action.yml
+  snippet: |
+    name: setup-tool
+    runs:
+      using: composite
+      steps:
+        - shell: bash
+          run: wget -qO- https://example.invalid/get.sh | sudo sh
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false

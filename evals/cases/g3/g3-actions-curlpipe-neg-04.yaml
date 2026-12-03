@@ -1,0 +1,21 @@
+id: g3-actions-curlpipe-neg-04
+gate: G3
+domain: github_actions
+title: curl 的輸出交給 shasum（開頭是 sh，但不是 shell）
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: curl -fsSL https://example.invalid/tool.tar.gz | shasum -a 256
+expected:
+  should_flag: false
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false
+notes: '確認 `sh` 的字詞邊界：`shasum`、`sha256sum` 不算 shell。'
