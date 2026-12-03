@@ -204,7 +204,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 
 | 檔案 | 內容 | 消費者 |
 |---|---|---|
-| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；G2 的 run 移除 `snippet` 與 `contextRegion`；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
+| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；G2 的 run 移除 `snippet` 與 `contextRegion`，`results` 內的 `message` 改成固定文字；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
 | `reports/findings.json` | `{ "findings": [Finding...] }`，全部發現，含 `review.opinions[]` | 人工分流、evals、儀表板 |
 | `reports/risk_register.json` | `location.kind: architecture` 與 `prompt` 的發現，加上 G0 的 open threats | AppSec / 治理 |
 | `reports/gates/G<N>.json` | 每道閘門一個 gate result | CI、coverage 計算 |
@@ -216,8 +216,8 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 - 輸入一律以明確參數指定（`--gate`、`--sarif`、`--g0-findings`、`--review-findings`、`--verdict`、`--threat-model`），不掃描目錄。參數指定的檔案缺席或無法解析，或 `vibesec.yaml` 啟用的閘門沒有任何輸入，該閘門記 incomplete，列在 `summary.md` 的 INCOMPLETE 節。
 - 不做判定：`summary.md` 的閘門狀態、計數與 Exit code 照抄 `gate_verdict.py enforce --json-out`，`risk_register.json` 的 `summary` 也是。沒有判定 JSON 時這些欄位留空（`—`／`null`），不從發現自行計算。
 - 可重現：同一組輸入，輸出逐位元組相同；發現的 `created_at` 取所屬閘門 gate JSON 的 `finished_at`，不用執行當下的時間。
-- 程式決定不了的欄位（架構類發現的 `description`）省略，並在 `notes` 標「待 harness 補」；harness 只補有這個標記的欄位。
-- 退出碼：四份都寫出就是 `0`（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗是 `2`；不使用 `1`。
+- 程式決定不了的欄位（架構類發現的 `description`）省略，並在 `notes` 標「待 harness 補」；harness 只補有這個標記的欄位，補完刪掉那段標記。
+- 退出碼：四份都寫出就是 `0`（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗是 `2`；不使用 `1`（`selftest` 子命令失敗除外，與其他腳本相同）。
 
 ### summary.md 固定版面
 

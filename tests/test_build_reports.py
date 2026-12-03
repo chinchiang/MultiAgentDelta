@@ -254,10 +254,12 @@ class MergedSarifTest(ReportsTestCase):
 
     def test_g2_runs_have_no_snippet_or_context_region(self):
         runs = (build_reports.build(self.inputs(), self.ctx).get("sarif") or {}).get("runs") or []
-        g2 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G2"])
+        g2 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G2"], ensure_ascii=False)
         self.assertNotIn('"snippet"', g2)
         self.assertNotIn('"contextRegion"', g2)
         self.assertIn('"startLine": 2', g2)   # 只拿掉 snippet，relatedLocations 的位置保留
+        self.assertNotIn(SECRET_TEXT, g2)    # message 也可能帶原文：改成固定文字（#318 code review，維護者確認）
+        self.assertIn("原文已移除", g2)
         g3 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"])
         self.assertIn("curl x | sh", g3)   # G2 以外照原樣
 
@@ -787,6 +789,8 @@ class SummaryMdTest(ReportsTestCase):
         md = self.build(verdict=None)
         g3 = [r for r in md_section(md, 1) if r.startswith("| G3 ")]
         self.assertEqual(g3, ["| G3 | — | diff | semgrep 1.179.0、trivy（missing） | — | — | 2/3 |"])
+        g1 = [r for r in md_section(md, 1) if r.startswith("| G1 ")]
+        self.assertEqual(g1, ["| G1 | incomplete | — | — | — | — | — |"])   # 沒有任何輸入：不論有沒有判定都是 incomplete
         self.assertEqual(md_heading(md, 7), "## 7. Exit code: — — 未提供判定 JSON（報告彙整不做判定）")
         self.assertEqual(md_section(md, 7), [])
 
@@ -1109,6 +1113,74 @@ class HarnessTodoTest(ReportsTestCase):
                 self.assertNotIn("description", f)
                 marked = "待 harness 補：description（攻擊情境、影響、缺失控制）" in (f.get("notes") or "")
                 self.assertEqual(marked, f["location"]["kind"] == "architecture")
+
+
+class MalformedInputTest(ReportsTestCase):
+    """JSON 語法正確、但形狀不對的選填輸入（CI 的 artifact）：不能崩潰（退出碼 0、四份照寫），不合格的那一筆不輸出，
+    所屬閘門記 incomplete（#318 code review）。"""
+
+    def safe_build(self, **inputs):
+        try:
+            return build_reports.build(inputs, self.ctx)
+        except Exception as e:   # 紅燈要是 FAIL
+            self.fail(f"build() 不應該因為輸入形狀不對而崩潰：{type(e).__name__}：{e}")
+
+    def test_malformed_g0_entries(self):
+        doc = g0_doc()
+        doc["findings"] += [{"x": 1}, "not-a-dict"]
+        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings=doc)
+        self.assertEqual(len(out["findings"]["findings"]), 4)
+        got = out["incomplete"].get("G0") or []
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("g0-findings 第 5 筆", got[0])
+        self.assertIn("rule_id", got[0])
+        self.assertIn("g0-findings 第 6 筆", got[1])
+
+    def test_g0_findings_not_a_list(self):
+        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings={"findings": "xyz"})
+        self.assertEqual(out["findings"]["findings"], [])
+        got = out["incomplete"].get("G0") or []
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("findings 不是清單", got[0])
+
+    def test_malformed_review_entries(self):
+        cases = [{"x": 1}, review_finding(id="not-an-id"), review_finding(opinions="x"), review_finding(requires_human="yes")]
+        out = self.safe_build(gates={"G4": gate_json("G4")}, sarif=[], review_findings=review_doc(review_finding(), *cases))
+        self.assertEqual([f["id"] for f in out["findings"]["findings"]], ["VS-20261005-9f3e2a1c"])
+        got = out["incomplete"].get("G4") or []
+        self.assertEqual(len(got), 4, got)
+        self.assertTrue(all("審查發現第" in x and "發現不輸出" in x for x in got), got)
+
+    def test_malformed_verdict_is_a_verdict_problem(self):
+        for v in ({"gates": [{"status": "incomplete"}], "exit_code": 0, "reason": "r"}, {"gates": "x"},
+                  {"gates": [{"gate": "G9", "status": "pass"}], "exit_code": 0, "reason": "r"}, {"gates": [], "exit_code": "0", "reason": "r"},
+                  {"gates": [{"gate": "G3", "status": "pass", "blocking": True, "advisory": 0}], "exit_code": 0, "reason": "r"}):
+            with self.subTest(v=v):
+                out = self.safe_build(gates={"G3": gate_json("G3")}, sarif=[], verdict=v)
+                head = md_heading(out["summary_md"], 7) or ""
+                self.assertTrue(head.startswith("## 7. Exit code: — — 判定 JSON 無法讀取（判定 JSON 格式不符"), head)
+                self.assertEqual(out["risk_register"]["summary"], {"blocking": None, "advisory": None, "incomplete_gates": None})
+
+    def test_valid_verdict_is_accepted(self):
+        out = self.safe_build(gates={"G3": gate_json("G3")}, sarif=[], verdict=verdict_doc())
+        self.assertEqual(md_heading(out["summary_md"], 7), "## 7. Exit code: 0 — shadow")
+
+
+class CommitMismatchTest(ReportsTestCase):
+    def test_different_commits_make_every_gate_incomplete_and_commit_null(self):
+        other = "89abcdef" + COMMIT[8:]
+        out = build_reports.build({"gates": {"G1": gate_json("G1"), "G3": gate_json("G3", commit=other)}, "sarif": []}, self.ctx)
+        self.assertIsNone(out["findings"]["commit"])
+        self.assertIsNone(out["risk_register"]["commit"])
+        self.assertTrue((out["summary_md"].splitlines() or [""])[0].startswith("# VibeSec Summary — multiagentdelta @ —  "))
+        for g in ("G1", "G3"):
+            got = out["incomplete"].get(g) or []
+            self.assertEqual(got, ["gate JSON 的 commit 不一致（G1 0123456、G3 89abcde），無法確定是同一次執行"], g)
+
+    def test_same_commit_is_fine(self):
+        out = build_reports.build({"gates": {"G1": gate_json("G1"), "G3": gate_json("G3")}, "sarif": []}, self.ctx)
+        self.assertEqual(out["findings"]["commit"], COMMIT)
+        self.assertNotIn("G1", out["incomplete"])
 
 
 if __name__ == "__main__":

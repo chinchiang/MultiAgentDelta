@@ -42,7 +42,7 @@ role: harness
    g. Score：CVSS v4.0 向量（工具提供或 reviewer 提議；reviewer 提議者 `notes` 標 `cvss proposed by reviewer, pending human confirmation`）、EPSS / KEV 查詢（失敗填 `null` + `notes`）、E 等級、validation_status、P 查表、`due_date`。
    h. 寫 `coverage[]`：本閘門適用控制逐一 `pass / fail / pending / untested / not_applicable(+reason)`。
    i. 推導 `status`，寫 `reports/gates/G<N>.json`，記 `finished_at`。
-6. **WriteReports**：先以 `scripts/gate_verdict.py enforce --json-out` 取得判定 JSON，再以 `scripts/build_reports.py`（報告彙整，docs/08 §9）產生 `reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md`。不手寫這四份；之後只補 `notes` 標記「待 harness 補」的欄位，其他欄位不改。
+6. **WriteReports**：先以 `scripts/gate_verdict.py enforce --json-out` 取得判定 JSON，再以 `scripts/build_reports.py`（報告彙整，docs/08 §9）產生 `reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md`。不手寫這四份；之後只補 `notes` 標記「待 harness 補」的欄位，補完把那段標記從 `notes` 刪掉；其他欄位不改。
 7. **ExitCode**：§8。
 
 ## 4. 閘門指令與 incomplete 條件

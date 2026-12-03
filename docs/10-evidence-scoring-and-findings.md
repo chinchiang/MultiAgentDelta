@@ -158,7 +158,7 @@
 
 ## 7. SARIF 2.1.0 對映
 
-`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；G2 的 run 移除所有 `snippet` 與 `contextRegion`（AGENTS.md 規則 7）。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
+`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；G2 的 run 移除所有 `snippet` 與 `contextRegion`，`results` 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
 
 下表是「從 Finding 產生 SARIF」的對映規格（只匯出 `location.kind ∈ {code, dependency, config}` 的發現、每個工具一個 `run`）。報告彙整目前不用它，也沒有程式產生這些欄位。
 

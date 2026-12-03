@@ -8,7 +8,7 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       [--threat-model docs/threat-model.yaml] [--not-included-reason 文字] [--scope diff|full] --out-dir reports/
   python3 scripts/build_reports.py selftest
   退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗 → 2；
-  不使用 1（不做判定）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同，tier 與 gate JSON 的計數同源）。
+  不使用 1（不做判定；selftest 子命令失敗除外）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同，tier 與 gate JSON 的計數同源）。
 
 公開入口（interface）：
   context(policy, *, project_root, scope) -> Context
@@ -27,7 +27,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         threat_model         解析過的威脅模型（risk_register 的 threat_model_open_threats；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
-      加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion（AGENTS.md 規則 7：祕密只留遮罩與指紋）。
+      加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion，results 內的 message 改成固定文字
+      （AGENTS.md 規則 7：祕密只留遮罩與指紋）。
       回傳的 incomplete 是 {閘門: [原因…]}（依閘門排序）：報告層級的未完成原因，寫進 summary.md 的 INCOMPLETE 節。
       vibesec.yaml 中 enabled: true 的閘門每一個都要列出：參數指定的檔案缺席或無法解析、SARIF 缺席或無法解析、
       缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
@@ -95,6 +96,61 @@ def _start_line(r: dict) -> int | None:
 REVIEW_TOOL = "vibesec-g4-review"
 
 
+def _append_notes(*parts) -> str | None:
+    """notes 以「；」串接，略過空值（附加 notes 的寫法只有一份）。"""
+    return "；".join(x for x in parts if x) or None
+
+
+FINDING_ID = re.compile(r"^VS-\d{8}-[0-9a-f]{8}$")   # AGENTS.md「Finding ID」
+_is_int = lambda v: isinstance(v, int) and not isinstance(v, bool)
+_str_or_none = lambda v: v is None or isinstance(v, str)
+G0_ENTRY = {"rule_id": lambda v: isinstance(v, str) and v, "policy_tier": lambda v: isinstance(v, str)}
+REVIEW_ENTRY = {"id": lambda v: isinstance(v, str) and FINDING_ID.match(v), "rule_id": lambda v: isinstance(v, str) and v,
+                "title": lambda v: isinstance(v, str), "evidence_grade": lambda v: isinstance(v, str),
+                "policy_tier": lambda v: isinstance(v, str), "validation_status": lambda v: isinstance(v, str),
+                "opinions": lambda v: isinstance(v, list) and all(isinstance(o, dict) for o in v),
+                "requires_human": lambda v: isinstance(v, bool), "ruling_ref": _str_or_none}
+
+
+def _entries(doc: dict, label: str, shape: dict, reject) -> list[dict]:
+    """選填輸入（g0-findings、審查發現）的 findings[]：JSON 語法正確、但形狀不對的那一筆不輸出，reject 讓所屬閘門
+    incomplete（不崩潰，退出碼仍為 0；#318 code review）。findings 不是清單 → 整份不採用。"""
+    items = doc.get("findings")
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        reject(f"{label}：findings 不是清單，發現不輸出")
+        return []
+    out = []
+    for i, f in enumerate(items, 1):
+        bad = sorted(k for k, ok in shape.items() if not isinstance(f, dict) or not ok(f.get(k)))
+        if bad:
+            reject(f"{label}第 {i} 筆的欄位缺席或不合法（{'、'.join(bad)}），發現不輸出")
+        else:
+            out.append(f)
+    return out
+
+
+def verdict_problem(v) -> str | None:
+    """判定 JSON（gate_verdict enforce --json-out）的形狀：不合格 → 原因（比照讀不到，第 7 節寫明，不照抄）。"""
+    def bad():
+        if not isinstance(v, dict) or not isinstance(v.get("gates"), list):
+            return "gates 不是清單"
+        for i, r in enumerate(v["gates"]):
+            if not (isinstance(r, dict) and isinstance(r.get("gate"), str) and re.match(r"^G[0-6]$", r["gate"])
+                    and isinstance(r.get("status"), str) and _str_or_none(r.get("status_reason"))
+                    and all(r.get(k) is None or _is_int(r[k]) for k in ("blocking", "advisory"))):
+                return f"gates[{i}] 的欄位缺席或不合法"
+        if not _is_int(v.get("exit_code")) or not _str_or_none(v.get("reason")):
+            return "exit_code 或 reason 不合法"
+        h = v.get("hypothetical")
+        if h is not None and not (isinstance(h, dict) and _is_int(h.get("exit_code")) and _str_or_none(h.get("reason"))):
+            return "hypothetical 不合法"
+        return None
+    why = bad()
+    return f"判定 JSON 格式不符：{why}" if why else None
+
+
 def _finding_or_reject(label: str, reject, **fields) -> dict | None:
     """gate_result.finding 拒絕的發現（ValueError：ID 不在目錄、列舉值不合法、#349 的欄位不一致）不輸出：
     reject(說明) 讓所屬閘門記 incomplete，原因點名是哪一筆並照抄錯誤訊息；同一個閘門的其他發現照常（#318 的補充留言第 1 點）。"""
@@ -128,7 +184,7 @@ def _g0_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict]:
     title、cwe 查 cwe-map；E1（對威脅模型宣告的靜態分析）；created_at 與 commit 取 G0 gate JSON；notes 是 G0 的 reason。"""
     tm = doc.get("threat_model")
     out = []
-    for f in doc.get("findings") or []:
+    for f in _entries(doc, "g0-findings ", G0_ENTRY, reject):
         meta = ctx.rules.get(f["rule_id"]) or {}
         notes = ([f"agent：{f['agent']}"] if f.get("agent") else []) + ([f["reason"]] if f.get("reason") else [])
         loc = {"kind": "architecture", "path": g0_path(tm, f), "start_line": None}
@@ -137,7 +193,7 @@ def _g0_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict]:
             gate="G0", rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"], evidence_grade="E1",
             policy_tier=f["policy_tier"], sources={"tool": G0_TOOL, "tool_version": None}, location=loc,
             commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"), control_id=f.get("control_id"),
-            evidence_refs=[{"kind": "tool_output", "ref": tm}] if tm else [], notes="；".join(notes) or None,
+            evidence_refs=[{"kind": "tool_output", "ref": tm}] if tm else [], notes=_append_notes(*notes),
             exception=f.get("exception")))
     return [f for f in out if f is not None]
 
@@ -151,7 +207,7 @@ def _control_fields(meta: dict) -> tuple[str | None, list[str]]:
 def _review_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict]:
     """G4 審查發現（有效狀態）→ Finding。有效狀態（tier、驗證狀態、requires_human、裁決）照抄，不重新評估紀錄。"""
     out = []
-    for f in doc.get("findings") or []:
+    for f in _entries(doc, "審查發現", REVIEW_ENTRY, reject):
         meta = ctx.rules.get(f["rule_id"]) or {}
         control_id, notes = _control_fields(meta)
         finding = _finding_or_reject(
@@ -163,7 +219,7 @@ def _review_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict
             commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"), control_id=control_id,
             evidence_refs=[{"kind": "model_review", "ref": doc["record"]}] if doc.get("record") else [],
             review={"opinions": f["opinions"], "requires_human": f["requires_human"], "ruling_ref": f["ruling_ref"]},
-            notes="；".join([x for x in (f.get("notes"),) if x] + notes) or None)
+            notes=_append_notes(f.get("notes"), *notes))
         if finding is None:
             continue
         # 唯一的例外：發現 ID 沿用審查紀錄的 ID，不由 gate_result 重算。人工裁決（rulings/）以這個 ID 指向發現，
@@ -300,6 +356,27 @@ def _strip(value):
     return value
 
 
+REMOVED = "原文已移除，AGENTS.md 規則 7"
+
+
+def _redact_messages(value, label: str):
+    """results 內所有 message（result、relatedLocations、codeFlows…）改成固定文字：工具的訊息可能帶祕密原文。"""
+    if isinstance(value, dict):
+        return {k: ({"text": f"{label}（{REMOVED}）" if label else f"（{REMOVED}）"} if k == "message" else _redact_messages(v, ""))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_messages(v, label) for v in value]
+    return value
+
+
+def _secret_run(run: dict) -> dict:
+    """G2 的 run：移除 snippet／contextRegion，results 內的 message 改成「<ruleId>（原文已移除…）」（#318 code review）。"""
+    run = _strip(run)
+    if isinstance(run.get("results"), list):
+        run["results"] = [_redact_messages(r, str(r.get("ruleId") or "")) if isinstance(r, dict) else r for r in run["results"]]
+    return run
+
+
 def merged_sarif(entries: list[dict]) -> dict:
     """vibesec.sarif：見模組說明。read_sarif 拒絕的（results 為 None）或沒有原始 SARIF 的輸入不串接。"""
     runs = []
@@ -310,7 +387,7 @@ def merged_sarif(entries: list[dict]) -> dict:
         for run in doc.get("runs") or []:
             if not isinstance(run, dict):
                 continue
-            run = _strip(run) if entry["gate"] in SECRET_GATES else copy.deepcopy(run)
+            run = _secret_run(run) if entry["gate"] in SECRET_GATES else copy.deepcopy(run)
             props = run.get("properties") if isinstance(run.get("properties"), dict) else {}
             run["properties"] = {**props, "vibesec_gate": entry["gate"]}
             runs.append(run)
@@ -347,7 +424,7 @@ def _ordered_unique(findings: list[dict]) -> list[dict]:
         if not srcs:
             continue
         f = kept[fid]
-        f["notes"] = "；".join(x for x in (f.get("notes"), "其他來源：" + "、".join(srcs)) if x)
+        f["notes"] = _append_notes(f.get("notes"), "其他來源：" + "、".join(srcs))
     return list(kept.values())
 
 
@@ -413,15 +490,13 @@ def _tools(gate: dict | None) -> str:
 
 def _matrix(gate_ids: list[str], gates: dict, verdict: dict | None) -> list[str]:
     """Status／Blocking／Advisory 照抄判定 JSON（沒有判定 → —）；Scope／Tools／Coverage 取 gate JSON。
-    啟用但完全沒有輸入、判定也沒有列的閘門：Status 寫 incomplete。"""
+    沒有 gate JSON、判定也沒有列（或沒有判定 JSON）的閘門：Status 寫 incomplete。"""
     rows = {r.get("gate"): r for r in (verdict or {}).get("gates") or []}
     dash = lambda v: NONE if v is None else _cell(v)
     out = ["| Gate | Status | Scope | Tools | Blocking | Advisory | Coverage |", "|---|---|---|---|---|---|---|"]
     for g in gate_ids:
         gate, row = gates.get(g), rows.get(g)
-        if verdict is None:
-            status, blocking, advisory = NONE, NONE, NONE
-        elif row is None:
+        if row is None:   # 沒有可照抄的判定：沒有任何輸入的閘門寫 incomplete（不是判定，是缺輸入的事實），否則 —
             status, blocking, advisory = ("incomplete" if gate is None else NONE), NONE, NONE
         else:
             status, blocking, advisory = dash(row.get("status")), dash(row.get("blocking")), dash(row.get("advisory"))
@@ -577,13 +652,15 @@ def _mark_harness_todo(f: dict) -> None:
     """程式決定不了的欄位：架構類發現的敘述（docs/10 §3）。schema 的 description 只能是字串 → 省略，notes 標「待 harness 補」；
     harness 只補有這個標記的欄位，不改其他欄位（#318 brief）。"""
     if (f.get("location") or {}).get("kind") == "architecture" and "description" not in f:
-        f["notes"] = "；".join(x for x in (f.get("notes"), HARNESS_TODO) if x)
+        f["notes"] = _append_notes(f.get("notes"), HARNESS_TODO)
 
 
 def build(inputs: dict, ctx: Context) -> dict:
     """報告彙整的純函式（見模組說明）。回傳 {"findings", "risk_register", "sarif", "summary_md", "incomplete"}。"""
     gates = inputs.get("gates") or {}
     problems = inputs.get("gate_problems") or {}
+    if inputs.get("verdict") is not None and verdict_problem(inputs["verdict"]):
+        inputs = {**inputs, "verdict": None, "verdict_problem": verdict_problem(inputs["verdict"])}
     incomplete: dict[str, list[str]] = {}
     add = lambda g, why: incomplete.setdefault(g, []).append(why)
     for g, whys in sorted(problems.items()):
@@ -624,6 +701,12 @@ def build(inputs: dict, ctx: Context) -> dict:
             add(g, inputs.get("not_included_reason") or NOT_INCLUDED)
     finished = sorted(g["finished_at"] for g in gates.values() if g.get("finished_at"))
     commits = sorted({g.get("commit") for g in gates.values() if g.get("commit")})
+    if len(commits) > 1:   # 混到不同執行的產物：不猜哪一個對，報告的 commit 填 null，每個有 gate JSON 的閘門都 incomplete
+        why = ("gate JSON 的 commit 不一致（" + "、".join(f"{g} {(gates[g].get('commit') or '—')[:7]}" for g in sorted(gates))
+               + "），無法確定是同一次執行")
+        for g in sorted(gates):
+            add(g, why)
+        commits = []
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.mode, "risk_tier": ctx.risk_tier,
            "findings": _ordered_unique(findings)}
@@ -753,7 +836,7 @@ def render(out: dict) -> dict[str, str]:
 
 def main(argv=None, *, policy_root: pathlib.Path = ROOT) -> int:
     """退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、讀不到受信任的政策、目錄或 schema、寫檔失敗 → 2。
-    不使用 1（報告彙整不做判定）。"""
+    不使用 1（報告彙整不做判定）；selftest 子命令失敗是 1（與其他腳本相同）。"""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["selftest"]:
         fails = selftest()
