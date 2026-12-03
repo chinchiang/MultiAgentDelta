@@ -2,6 +2,14 @@
 """VibeSec 報告彙整（report aggregation，#318）：把閘門結果、工具 SARIF、審查發現與判定結果，確定性地轉成
 findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定（GLOSSARY.md「報告彙整」）。
 
+用法（CI 以受信任樹的副本執行：python3 -I _trusted/scripts/build_reports.py …）：
+  python3 scripts/build_reports.py --gate G3=reports/g3-gate.json --sarif G3:semgrep=semgrep.sarif \\
+      [--g0-findings g0-findings.json] [--review-findings G4=g4-review-findings.json] [--verdict verdict.json] \\
+      [--threat-model docs/threat-model.yaml] [--not-included-reason 文字] [--scope diff|full] --out-dir reports/
+  python3 scripts/build_reports.py selftest
+  退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗 → 2；
+  不使用 1（不做判定）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同，tier 與 gate JSON 的計數同源）。
+
 公開入口（interface）：
   context(policy, *, project_root, scope) -> Context
       外層：讀受信任樹的目錄與政策脈絡（sarif_gate.load_context、cwe-map、CWE 目錄、啟用的閘門），綁定受驗樹的政策例外。
@@ -11,10 +19,11 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         gates  {閘門: gate JSON}
         sarif  [{gate, tool, path, version, results, error, doc}]：results／error 是外層 sarif_gate.read_sarif 的結果，
                doc 是原始 SARIF（檔案缺席或無法解析時為 null），串接進 vibesec.sarif
-        gate_problems        {閘門: 原因}：參數指定了 gate JSON，但檔案缺席或無法解析（外層填入）
+        gate_problems        {閘門: 原因或原因清單}：參數指定的 gate JSON、G0 的發現、威脅模型或審查發現，檔案缺席或無法解析（外層填入）
         g0_findings          g0-findings.json（G0 的發現；沒有則省略）
         review_findings      g4_review gate --findings-out 的輸出（有效狀態的審查發現；沒有則省略）
         verdict              gate_verdict enforce --json-out 的輸出（risk_register 的 summary 照抄；沒有則省略）
+        verdict_problem      參數指定了判定 JSON，但檔案缺席或無法解析（外層填入；summary.md 第 7 節寫明）
         threat_model         解析過的威脅模型（risk_register 的 threat_model_open_threats；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
@@ -24,13 +33,13 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
 """
 from __future__ import annotations
-import copy, dataclasses, pathlib, re, sys
+import argparse, copy, dataclasses, json, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
-from gate_verdict import _cell  # noqa: E402  Markdown 跳脫只有一份（gate-status.md 也用它）
+from gate_verdict import _cell, _load_gates  # noqa: E402  Markdown 跳脫與 gate JSON 的 schema 驗證只有一份（判定也用它）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
@@ -432,7 +441,9 @@ def _incomplete_lines(incomplete: dict[str, list[str]], verdict: dict | None) ->
     return lines or ["無"]
 
 
-def _exit_code(verdict: dict | None) -> tuple[str, list[str]]:
+def _exit_code(verdict: dict | None, problem: str | None = None) -> tuple[str, list[str]]:
+    if verdict is None and problem:
+        return f"## 7. Exit code: {NONE} — 判定 JSON 無法讀取（{_cell(problem)}；報告彙整不做判定）", []
     if verdict is None:
         return f"## 7. Exit code: {NONE} — 未提供判定 JSON（報告彙整不做判定）", []
     head = f"## 7. Exit code: {verdict.get('exit_code')} — {_cell(verdict.get('reason'))}"
@@ -545,7 +556,7 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
                       | {r.get("gate") for r in (verdict or {}).get("gates") or [] if r.get("gate")})
     commit = (findings_doc["commit"] or "")[:7] or NONE
     g0_included = "G0" in gates or "G0" in (inputs.get("gate_problems") or {}) or inputs.get("g0_findings") is not None
-    exit_head, exit_body = _exit_code(verdict)
+    exit_head, exit_body = _exit_code(verdict, inputs.get("verdict_problem"))
     sections = [
         [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}"],
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
@@ -565,13 +576,16 @@ def build(inputs: dict, ctx: Context) -> dict:
     problems = inputs.get("gate_problems") or {}
     incomplete: dict[str, list[str]] = {}
     add = lambda g, why: incomplete.setdefault(g, []).append(why)
-    for g, why in sorted(problems.items()):
-        add(g, why)
+    for g, whys in sorted(problems.items()):
+        for why in [whys] if isinstance(whys, str) else whys:   # 外層可能給一個閘門多個原因（gate JSON、G0 的發現與威脅模型）
+            add(g, why)
     findings = []
     for entry in inputs.get("sarif") or []:
         if entry.get("results") is None:   # SARIF 缺席或無法解析（read_sarif 回傳 None）
             add(entry["gate"], f"{entry['tool']}：{entry.get('error') or 'SARIF 缺席或無法解析'}")
             continue
+        if entry.get("error"):   # 工具自報執行失敗：結果可能不完整，發現照列，但不算跑完（incomplete ≠ pass）
+            add(entry["gate"], f"{entry['tool']}：{entry['error']}（發現照列）")
         gate = gates.get(entry["gate"])
         if gate is None:   # 發現的 created_at 取 gate JSON 的 finished_at：沒有就無法決定，不輸出（不猜時間）
             add(entry["gate"], f"缺 gate JSON，無法決定 created_at：{entry['tool']} 的 SARIF 發現不輸出")
@@ -604,3 +618,209 @@ def build(inputs: dict, ctx: Context) -> dict:
     incomplete = {g: incomplete[g] for g in sorted(incomplete)}
     return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []),
             "summary_md": summary_md(doc, incomplete, inputs, ctx, violations), "incomplete": incomplete}
+
+
+OUTPUTS = {"findings": "findings.json", "risk_register": "risk_register.json", "sarif": "vibesec.sarif",
+           "summary_md": "summary.md"}
+GATE_SPEC = re.compile(r"^(G[0-6])=(.+)$")
+SARIF_SPEC = re.compile(r"^(G[0-6]):([A-Za-z0-9._-]+)=(.+)$")
+
+
+class UsageError(Exception):
+    pass
+
+
+def _parse_args(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
+    ap.add_argument("--gate", action="append", default=[], help="G<N>=<gate JSON>")
+    ap.add_argument("--sarif", action="append", default=[], help="G<N>:<tool>=<SARIF>")
+    ap.add_argument("--g0-findings")
+    ap.add_argument("--review-findings", help="G4=<g4_review gate --findings-out 的輸出>")
+    ap.add_argument("--verdict", help="gate_verdict enforce --json-out 的輸出")
+    ap.add_argument("--threat-model")
+    ap.add_argument("--not-included-reason")
+    ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff")
+    ap.add_argument("--out-dir", required=True)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:   # argparse 的錯誤一律是退出碼 2（不讓 SystemExit 穿出 main）
+        raise UsageError("參數不合法") if e.code else e
+    gates = {}
+    for spec in a.gate:
+        m = GATE_SPEC.match(spec)
+        if not m:
+            raise UsageError(f"--gate {spec!r}：格式是 G<N>=<路徑>，N 為 0–6")
+        if m.group(1) in gates:
+            raise UsageError(f"--gate {m.group(1)} 指定了兩次")
+        gates[m.group(1)] = m.group(2)
+    sarifs = []
+    for spec in a.sarif:
+        m = SARIF_SPEC.match(spec)
+        if not m:
+            raise UsageError(f"--sarif {spec!r}：格式是 G<N>:<工具>=<路徑>")
+        sarifs.append(m.groups())
+    review = None
+    if a.review_findings is not None:
+        m = GATE_SPEC.match(a.review_findings)
+        if not m or m.group(1) != "G4":
+            raise UsageError(f"--review-findings {a.review_findings!r}：格式是 G4=<路徑>（只有 G4 有審查發現）")
+        review = m.group(2)
+    return a, gates, sarifs, review
+
+
+def _read_json(path: str) -> tuple[dict | None, str | None]:
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return None, f"{path} 不存在"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return None, f"{path} 無法解析（{type(e).__name__}）"
+    return (data, None) if isinstance(data, dict) else (None, f"{path} 不是 JSON 物件")
+
+
+def _read_yaml(path: str) -> tuple[dict | None, str | None]:
+    import yaml
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return None, f"{path} 不存在"
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        return None, f"{path} 無法解析（{type(e).__name__}）"
+    return (data, None) if isinstance(data, dict) else (None, f"{path} 不是 YAML 對映")
+
+
+def _sarif_version(doc: dict | None) -> str | None:
+    runs = (doc or {}).get("runs") if isinstance(doc, dict) else None
+    run = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else {}
+    driver = (run.get("tool") or {}).get("driver") if isinstance(run.get("tool"), dict) else None
+    driver = driver if isinstance(driver, dict) else {}
+    return driver.get("version") or driver.get("semanticVersion") or None
+
+
+def read_inputs(gate_specs: dict, sarifs: list, review: str | None, a) -> dict:
+    """讀檔（外層）：參數指定的檔案缺席或無法解析 → gate_problems（該閘門 incomplete），不拋例外、不略過。"""
+    problems: dict[str, list[str]] = {}
+    gates = {}
+    for g, v in _load_gates([f"{g}={p}" for g, p in gate_specs.items()], ROOT).items():
+        if v is None:
+            problems.setdefault(g, []).append(f"{gate_specs[g]} 不存在（incomplete ≠ pass）")
+        elif isinstance(v, dict):
+            gates[g] = v
+        else:
+            problems.setdefault(g, []).append(f"{gate_specs[g]}：{v.reason}")
+    entries = []
+    for g, tool, path in sarifs:
+        results, error = sarif_gate.read_sarif(pathlib.Path(path))
+        doc = _read_json(path)[0] if results is not None else None
+        entries.append({"gate": g, "tool": tool, "path": path, "version": _sarif_version(doc),
+                        "results": results, "error": error, "doc": doc})
+    inputs = {"gates": gates, "sarif": entries, "not_included_reason": a.not_included_reason}
+    for key, gate, path, reader in (("g0_findings", "G0", a.g0_findings, _read_json),
+                                    ("review_findings", "G4", review, _read_json),
+                                    ("threat_model", "G0", a.threat_model, _read_yaml)):
+        if path is None:
+            continue
+        data, problem = reader(path)
+        if problem:
+            problems.setdefault(gate, []).append(problem)
+        else:
+            inputs[key] = data
+    if a.verdict is not None:
+        inputs["verdict"], inputs["verdict_problem"] = _read_json(a.verdict)
+    inputs["gate_problems"] = problems
+    return inputs
+
+
+def render(out: dict) -> dict[str, str]:
+    """四份報告的檔案內容（確定性：鍵的順序固定、不排序、結尾換行）。"""
+    dump = lambda v: json.dumps(v, ensure_ascii=False, indent=2) + "\n"
+    return {name: (out[key] if key == "summary_md" else dump(out[key])) for key, name in OUTPUTS.items()}
+
+
+def main(argv=None, *, policy_root: pathlib.Path = ROOT) -> int:
+    """退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、讀不到受信任的政策、目錄或 schema、寫檔失敗 → 2。
+    不使用 1（報告彙整不做判定）。"""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["selftest"]:
+        fails = selftest()
+        for f in fails:
+            print(f"FAIL {f}")
+        print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
+        return 1 if fails else 0
+    try:
+        a, gate_specs, sarifs, review = _parse_args(argv)
+    except UsageError as e:
+        print(f"build_reports：{e}", file=sys.stderr)
+        return 2
+    from vibesec_policy import load_policy
+    policy, problem = load_policy(policy_root)
+    if problem:
+        print(f"build_reports：受信任的政策讀不到（{problem}）", file=sys.stderr)
+        return 2
+    try:   # 受信任樹的目錄與 schema：讀不到就不能產生報告（不是某個閘門 incomplete）
+        ctx = context(policy, project_root=policy.root, scope=a.scope)
+        gate_result._finding_validator()
+        json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"build_reports：受信任的目錄或 schema 讀不到（{type(e).__name__}：{e}）", file=sys.stderr)
+        return 2
+    out = build(read_inputs(gate_specs, sarifs, review, a), ctx)
+    try:
+        d = pathlib.Path(a.out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in render(out).items():
+            (d / name).write_text(text, encoding="utf-8")
+    except OSError as e:
+        print(f"build_reports：寫檔失敗（{type(e).__name__}：{e}）", file=sys.stderr)
+        return 2
+    print(f"build_reports：寫出 {len(OUTPUTS)} 份報告到 {a.out_dir}；發現 {len(out['findings']['findings'])} 筆；"
+          f"incomplete 閘門：{'、'.join(out['incomplete']) or '無'}")
+    return 0
+
+
+def selftest() -> list[str]:
+    """同一組輸入跑兩次，四份輸出逐位元組相同；findings.json 每筆通過 finding schema；缺檔仍是 0、參數錯誤是 2。
+    完整的行為測試在 tests/test_build_reports.py。"""
+    import contextlib, io, tempfile
+    from vibesec_policy import temp_policy_root
+    fails = []
+    gate = {"gate": "G3", "status": "pass", "status_reason": None, "mode": "shadow", "risk_tier": "L3", "scope": "diff",
+            "diff_base": None, "commit": "0" * 40, "started_at": "2026-12-03T04:00:00+00:00",
+            "finished_at": "2026-12-03T04:05:06+00:00", "tools": [], "findings_count": {"blocking": 0, "advisory": 1},
+            "coverage": []}
+    sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "semgrep", "version": "1.179.0"}}, "results": [
+        {"ruleId": "vibesec.g3.actions-curl-pipe-shell", "message": {"text": "a|b`c"},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": "x|`y.yml"}, "region": {"startLine": 3}}}]}]}]}
+    with temp_policy_root() as root, tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        t = pathlib.Path(d)
+        (t / "g3.json").write_text(json.dumps(gate), encoding="utf-8")
+        (t / "s.sarif").write_text(json.dumps(sarif), encoding="utf-8")
+        args = ["--gate", f"G3={t / 'g3.json'}", "--gate", f"G2={t / 'nope.json'}", "--sarif", f"G3:semgrep={t / 's.sarif'}"]
+        rcs = [main([*args, "--out-dir", str(t / o)], policy_root=root) for o in ("a", "b")]
+        if rcs != [0, 0]:
+            fails.append(f"缺 G2 gate JSON 時退出碼應為 0：{rcs}")
+        for name in OUTPUTS.values():
+            a, b = t / "a" / name, t / "b" / name
+            if not (a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes()):
+                fails.append(f"{name}：兩次輸出不是逐位元組相同")
+        try:
+            validator = gate_result._finding_validator()
+            for f in json.loads((t / "a/findings.json").read_text(encoding="utf-8"))["findings"]:
+                errs = [e.message for e in validator.iter_errors(f)]
+                if errs:
+                    fails.append(f"{f.get('id')} 不符合 finding schema：{errs[:2]}")
+        except Exception as e:
+            fails.append(f"findings.json 無法驗證：{type(e).__name__}")
+        md = (t / "a/summary.md").read_text(encoding="utf-8") if (t / "a/summary.md").is_file() else ""
+        if "- G2：" not in md:
+            fails.append("缺 G2 gate JSON 時 INCOMPLETE 節沒有 G2")
+        if main(["--gate", "G9=x", "--out-dir", str(t / "c")], policy_root=root) != 2:
+            fails.append("參數不合法時退出碼應為 2")
+    return fails
+
+
+if __name__ == "__main__":
+    sys.exit(main())

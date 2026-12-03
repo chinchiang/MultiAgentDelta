@@ -944,5 +944,147 @@ class SummaryMdSectionsTest(ReportsTestCase):
 
 
 
+class ToolReportedFailureTest(ReportsTestCase):
+    def test_sarif_with_results_but_tool_error_is_incomplete(self):
+        """read_sarif 回傳 (results, 錯誤)：工具自報執行失敗，發現照列，但閘門要記 incomplete（AGENTS.md 規則 2）。"""
+        inputs = {"gates": {"G3": gate_json("G3")}, "sarif": [{
+            "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": "executionSuccessful=false",
+            "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(len(out["findings"].get("findings") or []), 1)
+        self.assertEqual((out.get("incomplete") or {}).get("G3"), ["semgrep：executionSuccessful=false（發現照列）"])
+
+
+SARIF_DOC = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "semgrep", "version": "1.179.0"}},
+             "results": [{"ruleId": "vibesec.g3.actions-curl-pipe-shell", "message": {"text": "m"},
+                          "locations": [{"physicalLocation": {"artifactLocation": {"uri": ".github/workflows/ci.yml"},
+                                                              "region": {"startLine": 8}}}]}]}]}
+OUTPUTS = ("findings.json", "risk_register.json", "vibesec.sarif", "summary.md")
+
+
+class CliTest(unittest.TestCase):
+    """CLI 外層：明確參數指定輸入，寫出四份檔案就是 0；參數錯誤、受信任的政策讀不到、寫檔失敗是 2（不使用 1）。"""
+
+    def setUp(self):
+        import tempfile
+        self.policy_root = self.enterContext(temp_policy_root())
+        self.d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.write("g3.json", gate_json("G3"))
+        self.write("semgrep.sarif", SARIF_DOC)
+        self.write("verdict.json", verdict_doc())
+
+    def write(self, name, data) -> str:
+        p = self.d / name
+        p.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return str(p)
+
+    def run_cli(self, *extra, out="out", base=True):
+        args = ["--gate", f"G3={self.d / 'g3.json'}", "--sarif", f"G3:semgrep={self.d / 'semgrep.sarif'}",
+                "--verdict", str(self.d / "verdict.json")] if base else []
+        if not hasattr(build_reports, "main"):
+            self.fail("build_reports 沒有 main()")
+        import contextlib, io
+        try:
+            self.err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.err):
+                return build_reports.main([*args, *extra, "--out-dir", str(self.d / out)], policy_root=self.policy_root)
+        except SystemExit as e:   # 紅燈要是 FAIL：argparse 的錯誤也要變成回傳值 2
+            self.fail(f"main() 不應該 SystemExit（{e.code}）")
+
+    def summary(self, out="out") -> str:
+        p = self.d / out / "summary.md"
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+    def test_writes_four_files(self):
+        self.assertEqual(self.run_cli(), 0)
+        self.assertEqual(sorted(p.name for p in (self.d / "out").iterdir()) if (self.d / "out").is_dir() else [], sorted(OUTPUTS))
+        doc = json.loads((self.d / "out/findings.json").read_text(encoding="utf-8"))
+        self.assertEqual([(f["rule_id"], f["sources"]) for f in doc["findings"]],
+                         [("vibesec.g3.actions-curl-pipe-shell", {"tool": "semgrep", "tool_version": "1.179.0"})])
+        self.assertEqual(doc["findings"][0]["evidence_refs"], [{"kind": "tool_output", "ref": str(self.d / "semgrep.sarif")}])
+        self.assertEqual(md_heading(self.summary(), 7), "## 7. Exit code: 0 — shadow")
+
+    def test_same_inputs_same_bytes(self):
+        self.assertEqual(self.run_cli(out="a"), 0)
+        self.assertEqual(self.run_cli(out="b"), 0)
+        for name in OUTPUTS:
+            a, b = self.d / "a" / name, self.d / "b" / name
+            self.assertTrue(a.is_file(), name)
+            self.assertEqual(a.read_bytes(), b.read_bytes(), name)
+
+    def test_missing_or_corrupt_inputs_are_incomplete_with_exit_0(self):
+        bad = self.write("bad.sarif", "{not json")
+        rc = self.run_cli("--gate", f"G2={self.d / 'nope.json'}", "--sarif", f"G3:checkov={bad}",
+                          "--gate", f"G1={self.write('g1.json', '{x')}")
+        self.assertEqual(rc, 0)
+        lines = md_section(self.summary(), 2)
+        self.assertTrue(any(x.startswith("- G2：") and "不存在" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("- G1：") and "無法解析" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("- G3：checkov：") for x in lines), lines)
+
+    def test_optional_inputs_missing_are_incomplete(self):
+        rc = self.run_cli("--g0-findings", str(self.d / "g0.json"), "--review-findings", f"G4={self.d / 'r.json'}",
+                          "--threat-model", str(self.d / "tm.yaml"))
+        self.assertEqual(rc, 0)
+        lines = md_section(self.summary(), 2)
+        for g, name in (("G0", "g0.json"), ("G4", "r.json"), ("G0", "tm.yaml")):
+            self.assertEqual(len([x for x in lines if x.startswith(f"- {g}：") and name in x]), 1, (g, name, lines))
+        self.assertEqual(len([x for x in lines if x.startswith("- G0：")]), 2, lines)   # 一個原因一行，不擠在一起
+
+    def test_threat_model_and_g0_findings_are_read(self):
+        self.write("g0.json", {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": []})
+        self.write("g0-gate.json", gate_json("G0"))
+        (self.d / "tm.yaml").write_text("agents:\n  - id: a\n    accesses_private_data: true\nthreats: []\n", encoding="utf-8")
+        rc = self.run_cli("--gate", f"G0={self.d / 'g0-gate.json'}", "--g0-findings", str(self.d / "g0.json"),
+                          "--threat-model", str(self.d / "tm.yaml"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(md_section(self.summary(), 3), ["- `a`：私有資料 ✓、不受信任內容 ?、對外通訊 ?；leg_cut：—；mitigations：—"])
+        reg = json.loads((self.d / "out/risk_register.json").read_text(encoding="utf-8"))
+        self.assertEqual(reg["threat_model_open_threats"], [])
+
+    def test_unreadable_verdict_is_reported_not_silently_absent(self):
+        rc = self.run_cli("--verdict", self.write("v2.json", "[1"), base=False)
+        self.assertEqual(rc, 0)
+        head = md_heading(self.summary(), 7) or ""
+        self.assertTrue(head.startswith("## 7. Exit code: — — 判定 JSON 無法讀取"), head)
+
+    def test_bad_arguments_exit_2(self):
+        for extra in (["--gate", "G9=x"], ["--gate", "G3"], ["--sarif", "G3=x"], ["--sarif", "X:semgrep=x"],
+                      ["--review-findings", "G3=x"], ["--gate", "G3=a", "--gate", "G3=b"], ["--nope"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_cli(*extra, base=False), 2)
+                self.assertFalse((self.d / "out").exists())
+
+    def test_unreadable_trusted_policy_exits_2(self):
+        from vibesec_policy import broken_policy_root
+        self.policy_root = self.enterContext(broken_policy_root())
+        self.assertEqual(self.run_cli(), 2)
+        self.assertIn("受信任的政策讀不到", self.err.getvalue())
+        self.assertFalse((self.d / "out").exists())
+
+    def test_scope_is_passed_to_policy(self):
+        """--scope 照傳給政策例外：diff 範圍的 G2 不套用路徑型例外（#163），full 才套用。"""
+        exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
+               "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+        self.policy_root = self.enterContext(temp_policy_root(exceptions=[exc]))
+        self.write("g2.json", gate_json("G2"))
+        self.write("gl.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [
+            {"ruleId": "generic-api-key", "message": {"text": "m"},
+             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"}, "region": {"startLine": 1}}}]}]}]})
+        tiers = {}
+        for scope in ("diff", "full"):
+            rc = self.run_cli("--gate", f"G2={self.d / 'g2.json'}", "--sarif", f"G2:gitleaks={self.d / 'gl.sarif'}",
+                              *(["--scope", scope] if scope == "full" else []), out=scope, base=False)
+            self.assertEqual(rc, 0)
+            doc = json.loads((self.d / scope / "findings.json").read_text(encoding="utf-8"))
+            tiers[scope] = [f["policy_tier"] for f in doc["findings"]]
+        self.assertEqual(tiers, {"diff": ["blocking"], "full": ["advisory"]})
+
+    def test_write_failure_exits_2(self):
+        self.write("out", "我是檔案，不是目錄")
+        self.assertEqual(self.run_cli(), 2)
+
+
+
 if __name__ == "__main__":
     unittest.main()
