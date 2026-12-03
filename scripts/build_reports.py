@@ -102,6 +102,36 @@ def merged_sarif(entries: list[dict]) -> dict:
     return {"$schema": gate_result.SARIF_SCHEMA, "version": "2.1.0", "runs": runs}
 
 
+def _sort_key(f: dict) -> tuple:
+    loc = f.get("location") or {}
+    src = f.get("sources") or {}
+    return (f["gate"], f["rule_id"], loc.get("path") or "", loc.get("start_line") or 0,
+            src.get("tool") or "", src.get("tool_version") or "")
+
+
+def _ordered_unique(findings: list[dict]) -> list[dict]:
+    """依閘門、rule_id、path、start_line 排序（工具名稱與版本只用來讓結果確定）；發現 ID 重複時只留排序最前面的一筆，
+    其他來源的工具與版本寫進 notes。tier 取最嚴：升為 blocking 時拿掉 exception（例外只把 blocking 降為 advisory）。
+    注意：ID 相同 ＝ 規則、路徑、行號相同，而 tier 只由規則與路徑決定（project.classify），所以重複的發現 tier 目前一定相同；
+    取最嚴是防禦性的寫法，以免日後 tier 的來源改變時悄悄取到較寬的那筆。"""
+    kept: dict[str, dict] = {}
+    others: dict[str, list[str]] = {}
+    for f in sorted(findings, key=_sort_key):
+        first = kept.get(f["id"])
+        if first is None:
+            kept[f["id"]] = f
+            continue
+        src = f.get("sources") or {}
+        others.setdefault(f["id"], []).append(" ".join(x for x in (src.get("tool"), src.get("tool_version")) if x))
+        if f["policy_tier"] == "blocking" and first["policy_tier"] != "blocking":
+            first["policy_tier"] = "blocking"
+            first.pop("exception", None)
+    for fid, srcs in others.items():
+        f = kept[fid]
+        f["notes"] = "；".join(x for x in (f.get("notes"), "其他來源：" + "、".join(srcs)) if x)
+    return list(kept.values())
+
+
 def build(inputs: dict, ctx: dict) -> dict:
     gates = inputs.get("gates") or {}
     problems = inputs.get("gate_problems") or {}
@@ -127,5 +157,5 @@ def build(inputs: dict, ctx: dict) -> dict:
     commits = sorted({g.get("commit") for g in gates.values() if g.get("commit")})
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.get("mode"), "risk_tier": ctx.get("risk_tier"),
-           "findings": findings}
+           "findings": _ordered_unique(findings)}
     return {"findings": doc, "sarif": merged_sarif(inputs.get("sarif") or []), "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}

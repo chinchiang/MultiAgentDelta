@@ -281,5 +281,53 @@ class MergedSarifTest(unittest.TestCase):
         self.assertNotIn(SECRET_TEXT, json.dumps(g2, ensure_ascii=False))
 
 
+
+class OrderAndDuplicatesTest(unittest.TestCase):
+    """發現依閘門、rule_id、path、start_line 排序；發現 ID 重複（不同工具在同一個位置命中同一條規則）只輸出一筆，
+    取排序最前面的那筆，其他來源的工具與版本寫進 notes（#318 brief）。"""
+
+    def setUp(self):
+        self._root = temp_policy_root()
+        root = self._root.__enter__()
+        policy, problem = load_policy(root)
+        self.assertIsNone(problem)
+        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
+
+    def tearDown(self):
+        self._root.__exit__(None, None, None)
+
+    @staticmethod
+    def entry(gate, tool, version, results):
+        return {"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": version, "results": results,
+                "error": None, "doc": None}
+
+    def test_same_rule_at_same_location_from_two_tools_is_one_finding(self):
+        r = lambda: sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)
+        inputs = {"gates": {"G3": gate_json("G3")},
+                  "sarif": [self.entry("G3", "semgrep", "1.179.0", [r()]), self.entry("G3", "checkov", "3.2.0", [r()])]}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["sources"], {"tool": "checkov", "tool_version": "3.2.0"})   # 工具名稱排序最前面
+        self.assertEqual(findings[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+
+    def test_findings_are_sorted_by_gate_rule_path_and_line(self):
+        g3 = [sarif_result("vibesec.g3.sql-string-concat", "b.py", 9), sarif_result("vibesec.g3.sql-string-concat", "b.py", 2),
+              sarif_result("vibesec.g3.command-injection", "z.py", 1), sarif_result("vibesec.g3.sql-string-concat", "a.py", 5),
+              {"ruleId": "vibesec.g3.sql-string-concat", "message": {"text": "m"}, "locations": []}]
+        g2 = [sarif_result("generic-api-key", "k.py", 1)]
+        inputs = {"gates": {"G2": gate_json("G2"), "G3": gate_json("G3")},
+                  "sarif": [self.entry("G3", "semgrep", "1", g3), self.entry("G2", "gitleaks", "8", g2)]}
+        got = [(f["gate"], f["rule_id"], f["location"]["path"], f["location"]["start_line"])
+               for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []]
+        self.assertEqual(got, [
+            ("G2", "vibesec.g2.hardcoded-secret", "k.py", 1),
+            ("G3", "vibesec.g3.command-injection", "z.py", 1),
+            ("G3", "vibesec.g3.sql-string-concat", None, None),
+            ("G3", "vibesec.g3.sql-string-concat", "a.py", 5),
+            ("G3", "vibesec.g3.sql-string-concat", "b.py", 2),
+            ("G3", "vibesec.g3.sql-string-concat", "b.py", 9),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
