@@ -28,7 +28,8 @@
 
 CLI（workflow 以受信任樹的這支執行；PR head 只提供 gate JSON）：
   python3 scripts/gate_verdict.py enforce --trusted-root _trusted --gate G1=reports/g1-gate.json … \\
-      [--mode enforce] [--report-only 理由] [--title 標題] [--markdown-out P] [--github-output P]
+      [--mode enforce] [--report-only 理由] [--title 標題] [--markdown-out P] [--json-out P] [--github-output P]
+      --json-out：機器可讀的判定（to_json；報告彙整照抄，#318）。--markdown-out 的內容不變。
   python3 scripts/gate_verdict.py blackbox --trusted-root _trusted --gate G5=… --gate G6=… [--lab] \\
       [--job-result success] [--github-output P]
   python3 scripts/gate_verdict.py selftest
@@ -253,26 +254,46 @@ def enforce(gates, *, mode, incomplete_blocking_gates, report_only=None, title="
     # 判定行寫實際結果（#336）：enforce 下有阻擋原因或 errors 時 code 必不為 0，與以前相同；
     # 實際不擋（shadow、靶場只報告）時 errors（設定錯誤：shadow 下是政策讀不到，靶場只報告時也可能是 mode 讀不到或 --mode 不合法）
     # 改印設定錯誤警告，不讓它看起來像正常通過（規則 2）
+    # 判定行的理由（跳脫前的原文）：Markdown 與 --json-out 共用同一段文字（#318）
     if code:
-        md.append("**判定：阻擋** — " + _cell("；".join(errors + block)))
+        reason = "；".join(errors + block)
+        md.append("**判定：阻擋** — " + _cell(reason))
     else:
         if errors:
             md.append(CONFIG_ERROR_PREFIX + _cell("；".join(errors)))
         why = "shadow 只報告" if mode == "shadow" else (report_only or "沒有 blocking 發現")
+        reason = "；".join([why] + notes)
         md.append(f"**判定：不阻擋**（{_cell(why)}）" + ("；" + _cell("；".join(notes)) if notes else ""))
+    hypo_reason = None
     if hypo:
         head = f"**假設為 enforce**：exit {hypo['code']}"
         if hypo["code"]:
-            md.append(f"{head} — " + _cell("；".join(errors + hypo["block"])))
+            hypo_reason = "；".join(errors + hypo["block"])
+            md.append(f"{head} — " + _cell(hypo_reason))
         else:
-            md.append(f"{head}（" + _cell("；".join(["沒有 blocking 發現"] + hypo["notes"])) + "）")
+            hypo_reason = "；".join(["沒有 blocking 發現"] + hypo["notes"])
+            md.append(f"{head}（" + _cell(hypo_reason) + "）")
     outputs = {}
     for r in rows:
         k = r["gate"].lower()
         outputs[f"{k}_status"] = r["label"]
         outputs[f"{k}_blocking"] = "" if r["blocking"] is None else str(r["blocking"])
     return {"code": code, "mode": mode, "rows": rows, "block": block, "notes": notes, "errors": errors,
-            "hypothetical": hypo, "markdown": "\n".join(md), "outputs": outputs}
+            "hypothetical": hypo, "reason": reason, "hypothetical_reason": hypo_reason,
+            "report_only": report_only or None, "markdown": "\n".join(md), "outputs": outputs}
+
+
+def to_json(d: dict) -> dict:
+    """enforce 的機器可讀判定（--json-out，#318）：報告彙整照抄，不自己判定。
+    gates：每個閘門的狀態、status_reason（沒有則 null）、blocking／advisory（缺席或無法解析則 null）；
+    exit_code 與 reason 是實際判定；hypothetical 是 shadow 下的假設判定（其餘情況為 null）。"""
+    return {"mode": d["mode"], "report_only": d["report_only"],
+            "gates": [{"gate": r["gate"], "status": r["status"], "status_reason": r["reason"] or None,
+                       "blocking": r["blocking"], "advisory": r["advisory"]} for r in d["rows"]],
+            "exit_code": d["code"], "reason": d["reason"],
+            "hypothetical": ({"exit_code": d["hypothetical"]["code"], "reason": d["hypothetical_reason"]}
+                             if d["hypothetical"] else None),
+            "errors": list(d["errors"]), "notes": list(d["notes"])}
 
 
 def _judge(rows, incomplete_blocking_gates, errors) -> dict:
@@ -433,7 +454,7 @@ def main(argv=None) -> int:
         p.add_argument("--github-output")
     e = sub.choices["enforce"]
     e.add_argument("--mode"); e.add_argument("--report-only"); e.add_argument("--title", default="VibeSec 閘門狀態")
-    e.add_argument("--markdown-out")
+    e.add_argument("--markdown-out"); e.add_argument("--json-out")
     b = sub.choices["blackbox"]
     b.add_argument("--lab", action="store_true"); b.add_argument("--job-result", default="success")
     a = ap.parse_args(argv)
@@ -445,6 +466,8 @@ def main(argv=None) -> int:
         print(d["markdown"])
         if a.markdown_out:
             pathlib.Path(a.markdown_out).write_text(d["markdown"] + "\n", encoding="utf-8")
+        if a.json_out:
+            pathlib.Path(a.json_out).write_text(json.dumps(to_json(d), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         _write_outputs(a.github_output, d["outputs"])
         return d["code"]
     cfg = _read_settings(a.trusted_root, None)[2]
@@ -760,6 +783,7 @@ def selftest() -> list[str]:
         line = out.read_text().strip()
         if not line.startswith("blackbox_problems=") or not json.loads(line.split("=", 1)[1]):
             fails.append(f"CLI blackbox：問題清單以 JSON 寫入 blackbox_problems（得到 {line!r}）")
+    fails += _json_out_selftest()
     # 待裁決的 blocking 發現（GLOSSARY.md、#214）：閘門 pending 卻有 blocking 計數 → enforce 依計數擋（code 1）。summary 的表格
     # 與阻擋理由標成「pending（blocking N，待裁決）」，不再看起來像矛盾；也不再附「依政策只報告」（已經被計數擋下）。
     # label 與 outputs（<gate>_status）不變：staging 的 issue 腳本讀它們
@@ -778,6 +802,52 @@ def selftest() -> list[str]:
     d = enforce({"G4": dict(pr_gate, findings_count={"blocking": 0, "advisory": 0})}, mode="enforce", incomplete_blocking_gates={"G1", "G2"})
     if d["code"] != 0 or "待裁決" in d["markdown"].split("| G4 |")[1].split("|")[1] or not any("依政策只報告" in n for n in d["notes"]):
         fails.append(f"pending 但計數為 0 → 不標待裁決、照舊依政策只報告（得到 {d['code']}、{d['notes']}）")
+    return fails
+
+
+def _json_out_selftest() -> list[str]:
+    """enforce --json-out（#318）：報告彙整照抄的機器可讀判定。預期值寫成字面值，不從程式推導。"""
+    import contextlib, io, tempfile
+    from vibesec_policy import tree_copy
+    fails: list[str] = []
+    base = {"mode": "shadow", "scope": "diff", "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
+            "tools": [], "coverage": []}
+    g3 = {**base, "gate": "G3", "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 2}}
+    g2 = {**base, "gate": "G2", "status": "fail", "status_reason": None, "findings_count": {"blocking": 1, "advisory": 0}}
+    want_gates = [
+        {"gate": "G3", "status": "pass", "status_reason": None, "blocking": 0, "advisory": 2},
+        {"gate": "G2", "status": "fail", "status_reason": None, "blocking": 1, "advisory": 0},
+        {"gate": "G4", "status": "incomplete", "status_reason": "沒有產出閘門結果（incomplete ≠ pass）",
+         "blocking": None, "advisory": None},
+    ]
+    cases = [
+        ("shadow", 0, "shadow 只報告", {"exit_code": 1, "reason": "G2 fail（blocking 1）"}),
+        ("enforce", 1, "G2 fail（blocking 1）", None),
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        D = pathlib.Path(d)
+        (D / "g3.json").write_text(json.dumps(g3)); (D / "g2.json").write_text(json.dumps(g2))
+        for mode, code, reason, hypo in cases:
+            with tree_copy(f"mode: {mode}") as tree:
+                out = D / f"verdict-{mode}.json"
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        rc = main(["enforce", "--trusted-root", str(tree), "--gate", "G3=" + str(D / "g3.json"),
+                                   "--gate", "G2=" + str(D / "g2.json"), "--gate", "G4=" + str(D / "none.json"),
+                                   "--json-out", str(out)])
+                except SystemExit as e:
+                    fails.append(f"--json-out（{mode}）：CLI 不接受（SystemExit {e.code}）"); continue
+                try:
+                    got = json.loads(out.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    fails.append(f"--json-out（{mode}）：沒有寫出可解析的 JSON（{type(e).__name__}）"); continue
+                want = {"mode": mode, "report_only": None, "gates": want_gates, "exit_code": code, "reason": reason,
+                        "hypothetical": hypo}
+                diff = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
+                if rc != code or diff:
+                    fails.append(f"--json-out（{mode}）：退出碼 {rc}（應為 {code}）；不符的欄位（得到, 應為）：{diff}")
+                if "notes" not in got or "errors" not in got:
+                    fails.append(f"--json-out（{mode}）：要有 notes 與 errors 欄位（得到 {sorted(got)}）")
     return fails
 
 
