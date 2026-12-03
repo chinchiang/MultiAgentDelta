@@ -30,6 +30,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
+from gate_verdict import _cell  # noqa: E402  Markdown 跳脫只有一份（gate-status.md 也用它）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
@@ -380,8 +381,87 @@ def risk_register(findings_doc: dict, inputs: dict, ctx: Context) -> dict:
             "entries": entries, "threat_model_open_threats": _open_threats(inputs.get("threat_model"))}
 
 
+NONE = "—"
+COVERED = ("pass", "fail")
+COUNTED = ("pass", "fail", "pending", "untested")   # 覆蓋率的分母（not_applicable 不算）
+
+
+def _coverage(gate: dict | None) -> str:
+    """(pass+fail)/(pass+fail+pending+untested)：只寫分數，不換算百分比；沒有 gate JSON → —。"""
+    if gate is None:
+        return NONE
+    states = [c.get("state") for c in gate.get("coverage") or []]
+    return f"{sum(s in COVERED for s in states)}/{sum(s in COUNTED for s in states)}"
+
+
+def _tools(gate: dict | None) -> str:
+    out = []
+    for t in (gate or {}).get("tools") or []:
+        label = " ".join(str(x) for x in (t.get("name"), t.get("version")) if x)
+        out.append(label if t.get("state") == "ran" else f"{label}（{t.get('state')}）")
+    return _cell("、".join(out)) if out else NONE
+
+
+def _matrix(gate_ids: list[str], gates: dict, verdict: dict | None) -> list[str]:
+    """Status／Blocking／Advisory 照抄判定 JSON（沒有判定 → —）；Scope／Tools／Coverage 取 gate JSON。
+    啟用但完全沒有輸入、判定也沒有列的閘門：Status 寫 incomplete。"""
+    rows = {r.get("gate"): r for r in (verdict or {}).get("gates") or []}
+    dash = lambda v: NONE if v is None else _cell(v)
+    out = ["| Gate | Status | Scope | Tools | Blocking | Advisory | Coverage |", "|---|---|---|---|---|---|---|"]
+    for g in gate_ids:
+        gate, row = gates.get(g), rows.get(g)
+        if verdict is None:
+            status, blocking, advisory = NONE, NONE, NONE
+        elif row is None:
+            status, blocking, advisory = ("incomplete" if gate is None else NONE), NONE, NONE
+        else:
+            status, blocking, advisory = dash(row.get("status")), dash(row.get("blocking")), dash(row.get("advisory"))
+        out.append(f"| {g} | {status} | {dash((gate or {}).get('scope'))} | {_tools(gate)} | {blocking} | {advisory} | {_coverage(gate)} |")
+    return out
+
+
+def _incomplete_lines(incomplete: dict[str, list[str]], verdict: dict | None) -> list[str]:
+    """彙整記下的原因，加上判定 JSON 中 incomplete 的閘門與 status_reason；依閘門排序，原文相同只寫一次。"""
+    merged: dict[str, list[str]] = {g: list(w) for g, w in incomplete.items()}
+    for r in (verdict or {}).get("gates") or []:
+        if r.get("status") == "incomplete":
+            why = r.get("status_reason") or "incomplete（判定 JSON 沒有 status_reason）"
+            if why not in merged.setdefault(r["gate"], []):
+                merged[r["gate"]].append(why)
+    lines = [f"- {g}：{_cell(w)}" for g in sorted(merged) for w in merged[g]]
+    return lines or ["無"]
+
+
+def _exit_code(verdict: dict | None) -> tuple[str, list[str]]:
+    if verdict is None:
+        return f"## 7. Exit code: {NONE} — 未提供判定 JSON（報告彙整不做判定）", []
+    head = f"## 7. Exit code: {verdict.get('exit_code')} — {_cell(verdict.get('reason'))}"
+    hypo = verdict.get("hypothetical")
+    return head, ([f"假設判定（enforce）：{hypo.get('exit_code')} — {_cell(hypo.get('reason'))}"] if hypo else [])
+
+
+def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context) -> str:
+    """summary.md：config/harness/harness-agent.md §7 的七節固定版面（章節不可省略，INCOMPLETE 節永遠存在）。"""
+    gates, verdict = inputs.get("gates") or {}, inputs.get("verdict")
+    gate_ids = sorted(set(ctx.enabled_gates) | set(gates) | set(incomplete)
+                      | {r.get("gate") for r in (verdict or {}).get("gates") or [] if r.get("gate")})
+    commit = (findings_doc["commit"] or "")[:7] or NONE
+    exit_head, exit_body = _exit_code(verdict)
+    sections = [
+        [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}"],
+        ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
+        ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict)],
+        ["## 3. 致命三要素（G0）"],
+        ["## 4. 發現（依 priority）"],
+        ["## 5. 控制覆蓋率"],
+        ["## 6. 需人工裁決"],
+        [exit_head, *exit_body],
+    ]
+    return "\n\n".join("\n".join(sec) for sec in sections) + "\n"
+
+
 def build(inputs: dict, ctx: Context) -> dict:
-    """報告彙整的純函式（見模組說明）。回傳 {"findings", "risk_register", "sarif", "incomplete"}。"""
+    """報告彙整的純函式（見模組說明）。回傳 {"findings", "risk_register", "sarif", "summary_md", "incomplete"}。"""
     gates = inputs.get("gates") or {}
     problems = inputs.get("gate_problems") or {}
     incomplete: dict[str, list[str]] = {}
@@ -422,4 +502,6 @@ def build(inputs: dict, ctx: Context) -> dict:
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.mode, "risk_tier": ctx.risk_tier,
            "findings": _ordered_unique(findings)}
-    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []), "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}
+    incomplete = {g: incomplete[g] for g in sorted(incomplete)}
+    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []),
+            "summary_md": summary_md(doc, incomplete, inputs, ctx), "incomplete": incomplete}

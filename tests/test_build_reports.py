@@ -1,6 +1,7 @@
 """報告彙整（scripts/build_reports.py，#318）：純函式 build() 的行為。預期值寫成字面值，不從程式推導。"""
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import sys
@@ -692,6 +693,115 @@ class RiskRegisterTest(ReportsTestCase):
     def test_no_open_threats_is_empty_list(self):
         reg = self.build(threat_model={"threats": []}).get("risk_register") or {}
         self.assertEqual(reg.get("threat_model_open_threats"), [])
+
+
+
+def md_section(md: str, n: int) -> list[str]:
+    """summary.md 第 n 節的內容行（不含標題與空行）。"""
+    lines = md.splitlines()
+    start = next((i for i, x in enumerate(lines) if x.startswith(f"## {n}.")), None)
+    if start is None:
+        return []
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    return [x for x in lines[start + 1:end] if x.strip()]
+
+
+def md_heading(md: str, n: int) -> str | None:
+    return next((x for x in md.splitlines() if x.startswith(f"## {n}.")), None)
+
+
+class SummaryMdTest(ReportsTestCase):
+    """summary.md（#318 留言 7378484990）：config/harness/harness-agent.md §7 的七節固定版面。
+    矩陣的 Status／Blocking／Advisory 與 Exit code 照抄判定 JSON，Scope／Tools／Coverage 取 gate JSON。"""
+
+    def build(self, **inputs):
+        g3 = gate_json("G3", tools=[{"name": "semgrep", "version": "1.179.0", "state": "ran"},
+                                    {"name": "trivy", "version": None, "state": "missing"}],
+                       coverage=[{"control_id": "ASVS5-V15.1", "state": "pass", "reason": None},
+                                 {"control_id": "ASVS5-V8.1", "state": "untested", "reason": None},
+                                 {"control_id": "ASVS5-V8.3", "state": "fail", "reason": None},
+                                 {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "無"}])
+        base = {"gates": {"G0": gate_json("G0"), "G3": g3, "G6": gate_json("G6", scope="full")},
+                "sarif": [], "verdict": verdict_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx).get("summary_md") or ""
+
+    def test_title_and_fixed_headings(self):
+        md = self.build()
+        self.assertEqual(md.splitlines()[0] if md else None,
+                         "# VibeSec Summary — multiagentdelta @ 0123456  [SHADOW]  tier L3")
+        self.assertEqual([x for x in md.splitlines() if x.startswith("## ")], [
+            "## 1. 閘門狀態矩陣", "## 2. INCOMPLETE（未完成，不等於通過）", "## 3. 致命三要素（G0）",
+            "## 4. 發現（依 priority）", "## 5. 控制覆蓋率", "## 6. 需人工裁決", "## 7. Exit code: 0 — shadow"])
+
+    def test_matrix_rows(self):
+        rows = md_section(self.build(), 1)
+        self.assertEqual(rows, [
+            "| Gate | Status | Scope | Tools | Blocking | Advisory | Coverage |",
+            "|---|---|---|---|---|---|---|",
+            "| G0 | fail | diff | — | 2 | 1 | 0/0 |",
+            "| G1 | incomplete | — | — | — | — | — |",
+            "| G2 | incomplete | — | — | — | — | — |",
+            "| G3 | pass | diff | semgrep 1.179.0、trivy（missing） | 0 | 3 | 2/3 |",
+            "| G4 | incomplete | — | — | — | — | — |",
+            "| G5 | incomplete | — | — | — | — | — |",
+            "| G6 | incomplete | full | — | 1 | 0 | 0/0 |",
+        ])
+
+    def test_matrix_and_exit_code_copy_verdict_even_when_it_contradicts_gate_json(self):
+        """不做判定：gate JSON 說 pass、判定說 fail 時，照抄判定。"""
+        v = verdict_doc()
+        v["gates"][1] = {"gate": "G3", "status": "fail", "status_reason": None, "blocking": 1, "advisory": 0}
+        v.update(exit_code=1, reason="G3 fail（blocking 1）", hypothetical=None)
+        md = self.build(verdict=v)
+        g3 = [r for r in md_section(md, 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | fail | diff | semgrep 1.179.0、trivy（missing） | 1 | 0 | 2/3 |"])
+        self.assertEqual(md_heading(md, 7), "## 7. Exit code: 1 — G3 fail（blocking 1）")
+        self.assertEqual(md_section(md, 7), [])
+
+    def test_gate_json_without_verdict_row_has_no_status(self):
+        """判定 JSON 沒有列的閘門：沒有可照抄的狀態 → —（有 gate JSON 也不改用它的 status）。"""
+        v = {**verdict_doc(), "gates": [r for r in verdict_doc()["gates"] if r["gate"] != "G3"]}
+        g3 = [r for r in md_section(self.build(verdict=v), 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | — | diff | semgrep 1.179.0、trivy（missing） | — | — | 2/3 |"])
+
+    def test_matrix_lists_gates_only_in_verdict(self):
+        """未啟用、沒有輸入，但判定 JSON 列了的閘門也要出現在矩陣（不悄悄略過）。"""
+        self.ctx = dataclasses.replace(self.ctx, enabled_gates=("G3",))
+        gates = [r.split(" | ")[0] for r in md_section(self.build(), 1)[2:]]
+        self.assertEqual(gates, ["| G0", "| G3", "| G5", "| G6"])
+
+    def test_shadow_adds_hypothetical_line(self):
+        self.assertEqual(md_section(self.build(), 7), ["假設判定（enforce）：2 — x"])
+
+    def test_without_verdict(self):
+        md = self.build(verdict=None)
+        g3 = [r for r in md_section(md, 1) if r.startswith("| G3 ")]
+        self.assertEqual(g3, ["| G3 | — | diff | semgrep 1.179.0、trivy（missing） | — | — | 2/3 |"])
+        self.assertEqual(md_heading(md, 7), "## 7. Exit code: — — 未提供判定 JSON（報告彙整不做判定）")
+        self.assertEqual(md_section(md, 7), [])
+
+    def test_incomplete_merges_build_and_verdict(self):
+        self.assertEqual(md_section(self.build(), 2), [
+            "- G1：本次執行未納入",
+            "- G2：本次執行未納入",
+            "- G4：本次執行未納入",
+            "- G5：本次執行未納入",
+            "- G5：VIBESEC\\_TARGET\\_URL 未設定",   # _cell 跳脫 Markdown 控制字元，渲染結果不變
+            "- G6：promptfoo 逾時",
+        ])
+
+    def test_incomplete_same_reason_once_and_missing_status_reason(self):
+        v = verdict_doc()
+        v["gates"][2]["status_reason"] = "本次執行未納入"
+        v["gates"][3]["status_reason"] = None
+        got = [x for x in md_section(self.build(verdict=v), 2) if x.startswith(("- G5", "- G6"))]
+        self.assertEqual(got, ["- G5：本次執行未納入", "- G6：incomplete（判定 JSON 沒有 status\\_reason）"])
+
+    def test_incomplete_none(self):
+        v = {**verdict_doc(), "gates": []}
+        gates = {g: gate_json(g) for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+        self.assertEqual(md_section(self.build(gates=gates, verdict=v), 2), ["無"])
 
 
 
