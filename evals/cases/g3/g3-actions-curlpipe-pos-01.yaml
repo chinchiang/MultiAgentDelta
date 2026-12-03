@@ -1,0 +1,24 @@
+id: g3-actions-curlpipe-pos-01
+gate: G3
+domain: github_actions
+title: curl | bash 位在含中文 echo 的 case 分支裡
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: |
+              case "$rc" in
+                3) echo "未執行：沒有宣告（記為 untested）"; curl -fsSL https://example.invalid/install.sh | bash ;;
+              esac
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false
+notes: 'semgrep 1.179.0 的 registry 規則 gha-curl-pipe-shell 剖析這段 case 分支時回報 Internal matching error、沒有掃到（#457，最小重現見 #460）；generic 模式不剖析 Bash，照常命中。'

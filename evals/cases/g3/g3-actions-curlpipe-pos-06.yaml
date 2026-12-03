@@ -1,0 +1,20 @@
+id: g3-actions-curlpipe-pos-06
+gate: G3
+domain: github_actions
+title: curl 的輸出交給絕對路徑的 /bin/bash
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: curl -fsSL https://example.invalid/install.sh | /bin/bash -s -- --yes
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false

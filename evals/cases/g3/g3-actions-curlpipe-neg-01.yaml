@@ -1,0 +1,24 @@
+id: g3-actions-curlpipe-neg-01
+gate: G3
+domain: github_actions
+title: 先下載到檔案、驗證 SHA-256 之後才執行
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: |
+              curl -fsSLo install.sh https://example.invalid/install.sh
+              echo "3f5c…  install.sh" | sha256sum -c -
+              bash install.sh
+expected:
+  should_flag: false
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false
+notes: '下載與執行分開、中間驗證雜湊，正是規則訊息建議的修法。`echo … | sha256sum` 的 pipe 對象不是直譯器。'

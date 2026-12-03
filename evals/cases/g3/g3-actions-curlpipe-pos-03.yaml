@@ -1,0 +1,20 @@
+id: g3-actions-curlpipe-pos-03
+gate: G3
+domain: github_actions
+title: 以 process substitution 執行 curl 下載的腳本（bash <(curl …)）
+input:
+  kind: iac
+  path: .github/workflows/release.yml
+  snippet: |
+    on: workflow_dispatch
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: bash <(curl -fsSL https://example.invalid/install.sh) --version 1.2.3
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: true

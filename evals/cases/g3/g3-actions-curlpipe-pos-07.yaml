@@ -1,0 +1,20 @@
+id: g3-actions-curlpipe-pos-07
+gate: G3
+domain: github_actions
+title: curl 的輸出經 env 交給 bash
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: curl -fsSL https://example.invalid/install.sh | env INSTALL_DIR=/opt bash
+expected:
+  should_flag: true
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: true

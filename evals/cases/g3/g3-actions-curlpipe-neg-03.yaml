@@ -1,0 +1,22 @@
+id: g3-actions-curlpipe-neg-03
+gate: G3
+domain: github_actions
+title: 寫在 bash 註解行裡的 curl | bash
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: |
+              # 不要用 curl -fsSL https://example.invalid/install.sh | bash，改用釘選版本的 action
+              echo ok
+expected:
+  should_flag: false
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false

@@ -420,6 +420,12 @@ rules:
     control_ids: [VS-G1-SBOM]
     gate: G1
     policy_tier: advisory
+  vibesec.g3.actions-curl-pipe-shell:
+    cwe: CWE-829
+    title: "GitHub Actions 的 run 把下載內容直接交給直譯器執行（curl | sh，供應鏈竄改風險）"
+    control_ids: [ASVS5-V15.1]
+    gate: G3
+    policy_tier: advisory
   vibesec.g3.actions-pull-request-target:
     cwe: CWE-94
     title: "GitHub Actions 以 pull_request_target 處理不可信輸入，具腳本注入 / 權限外洩風險"

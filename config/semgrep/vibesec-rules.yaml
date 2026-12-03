@@ -761,6 +761,38 @@ rules:
     # 擷取 owner/repo[/path]@ref；ref 不是 40 位十六進位 SHA 就命中
     pattern-regex: (?m)^[ \t]*-?[ \t]*uses:[ \t]*["']?([A-Za-z0-9][\w.\-]*/[\w.\-/]+)@(?![0-9a-fA-F]{40}(?![\w.\-]))([^\s"'#]+)
 
+  - id: vibesec.g3.actions-curl-pipe-shell
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      [G3] workflow／composite action 的 run 把下載的內容直接交給直譯器執行（`$1`）：遠端被竄改或 URL 被劫持，
+      runner 就會執行任意程式。請先下載到檔案、驗證 SHA-256 或簽章，再執行。
+    metadata:
+      cwe: "CWE-829"
+      control_ids: ["ASVS5-V15.1"]
+      policy_tier: advisory
+      gate: G3
+      vibesec_rule_id: vibesec.g3.actions-curl-pipe-shell
+      category: security
+      technology: [github-actions]
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - ".github/actions/**/action.yml"
+        - ".github/actions/**/action.yaml"
+      exclude:
+        - "docs/**"
+        - "**/*.md"
+    # 註解行（# 開頭）不算。三種寫法：
+    #   1. curl／wget 的輸出經 pipe 交給 shell 或 python：可加 sudo（與它的選項）、env（與 VAR=值）、絕對路徑（/bin/bash）；
+    #      python 帶 -m 或 -c 時 stdin 只是資料（例如 python3 -m json.tool），不算
+    #   2. shell 以 process substitution 執行 curl／wget 的輸出（bash <(curl …)）
+    #   3. shell -c 的參數是 curl／wget 的 command substitution（bash -c "$(curl …)"）
+    # 單行比對：curl … | tee f | bash、以 \ 續行後在下一行才接 | bash 不會命中
+    # generic 模式不剖析 Bash，不受 semgrep 的 Bash 剖析失敗影響（#457）
+    pattern-regex: (?m)^(?![ \t]*#)[^\n]*?(\b(?:curl|wget)\b[^\n|]*\|[ \t]*(?:sudo[ \t]+(?:-\S+[ \t]+)*)?(?:env[ \t]+(?:\S+=\S*[ \t]+)*)?(?:/[^\s|]*/)?(?:(?:ba|z|da)?sh\b|python[0-9.]*\b(?![ \t]+-[mc]\b))|\b(?:ba|z|da)?sh[ \t]+(?:-\S+[ \t]+)*<\([ \t]*(?:curl|wget)\b|\b(?:ba|z|da)?sh[ \t]+-c[ \t]+["']?\$\([ \t]*(?:curl|wget)\b)
+
   - id: vibesec.g3.actions-pull-request-target
     languages: [generic]
     severity: WARNING

@@ -20,7 +20,8 @@ CWE_MAP = ROOT / "config/catalogs/cwe-map.yaml"
 AUTHZ_CONTROL_PREFIX = "ASVS5-V8."
 AGENT_TOOL_CONTROL = "VS-G4-AGENT-TOOL-ALLOWLIST"
 # 供應鏈發布信任類（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺／冷卻期套件）：明確的規則 ID 清單，
-# 2026-11-29 維護者確認（#407）。改清單 ＝ 改需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
+# 2026-11-29 維護者確認（#407）；2026-12-03 維護者在 #457 的 triage 決定加入 actions-curl-pipe-shell。
+# 改清單 ＝ 改需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
 # 規則都在 G1／G3：G4 審查紀錄（schemas/g4-review.schema.json）只收 vibesec.g4.*，所以 g4_review 不會遇到；
 # 執行點是 #318 的彙整程式（#423）
 RELEASE_TRUST_RULES = frozenset({
@@ -30,6 +31,7 @@ RELEASE_TRUST_RULES = frozenset({
     "vibesec.g1.low-download-package",         # registry 信任的訊號（下載量、發布歷史）
     "vibesec.g1.postinstall-egress",           # 安裝鉤子外連
     "vibesec.g1.sbom-missing-provenance",      # 產物簽章／provenance
+    "vibesec.g3.actions-curl-pipe-shell",      # Actions 下載後直接執行（#457）
     "vibesec.g3.actions-pull-request-target",  # Actions 高權限工作處理不可信輸入
     "vibesec.g3.actions-unpinned-action",      # 第三方 Action 未釘 SHA
 })
