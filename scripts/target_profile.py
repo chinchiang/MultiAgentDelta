@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""G5 受測服務宣告（target profile）的 loader（#319、ADR 0005）。
+"""受測服務宣告（target profile）的 loader（#319、ADR 0005），G5 與 G6 共用（G6 的 llm 區塊，#320）。
 
-宣告檔 config/g5-targets.yaml 放在受信任樹，受 CODEOWNERS 保護；不由受測方提供（例如不讀 /.well-known/）。
-G5 與 G6 共用（G6 的 llm 區塊，#320）。#453 改名的過渡期：同時認得新檔名 config/target-profiles.yaml 與
-schemas/target-profile.schema.json；只有其中一個 → 讀那一個，新舊並存 → 宣告檔無效（fail-closed），訊息寫實際讀到的檔名。
+宣告檔 config/target-profiles.yaml 放在受信任樹，受 CODEOWNERS 保護；不由受測方提供（例如不讀 /.well-known/）。
+#453 以前叫 config/g5-targets.yaml（schema 是 schemas/g5-target.schema.json）：只有舊檔名時宣告檔無效，訊息提示已改名；
+舊檔名留在樹裡由 validate.py 報錯（legacy_profile_files）。
 鍵是正規化後的 origin（scheme://host:port），必須完全相同才算對上：不用萬用字元，也不做後綴比對。
 宣告只描述「怎麼測」：允許清單仍只由 config/targets.yaml 與 target_guard 決定，宣告不能讓目標變成允許。
 
   load_target_profile(root, target_url) → TargetProfile | NoProfile | InvalidProfile
   profile.for_check(check)              → NotApplicable | 探針使用的值 | None（未宣告）
   file_problems(root)                   → 宣告檔的問題清單（validate.py 用；空清單＝合法）
-  profile_source(root)                  → 實際會讀的宣告檔（相對路徑；validate.py 的訊息用）
+  legacy_profile_files(root)            → 樹裡還存在的舊檔名（validate.py 用，#453）
   legacy_protected_paths(cfg)           → vibesec.yaml 仍出現 protected_paths 的位置（validate.py 用）
 """
 from __future__ import annotations
@@ -20,11 +20,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from target_guard import parse_origin  # noqa: E402
 import yaml  # noqa: E402
 
-PROFILE_REL: typing.Final[str] = "config/g5-targets.yaml"
-SCHEMA_REL: typing.Final[str] = "schemas/g5-target.schema.json"
-# #453：改名後的檔名。改名 PR 合併前，loader 同時認得新舊兩個檔名；PROFILE_REL、SCHEMA_REL 仍指向舊檔名
-NEW_PROFILE_REL: typing.Final[str] = "config/target-profiles.yaml"
-NEW_SCHEMA_REL: typing.Final[str] = "schemas/target-profile.schema.json"
+PROFILE_REL: typing.Final[str] = "config/target-profiles.yaml"
+SCHEMA_REL: typing.Final[str] = "schemas/target-profile.schema.json"
+# #453 改名前的檔名：只用來提示已改名、偵測殘留，不會被讀
+LEGACY_PROFILE_REL: typing.Final[str] = "config/g5-targets.yaml"
+LEGACY_SCHEMA_REL: typing.Final[str] = "schemas/g5-target.schema.json"
+RENAMED: typing.Final[typing.Mapping[str, str]] = types.MappingProxyType(
+    {LEGACY_PROFILE_REL: PROFILE_REL, LEGACY_SCHEMA_REL: SCHEMA_REL})   # 舊檔名 → 新檔名
 
 
 @dataclasses.dataclass(frozen=True)
@@ -217,14 +219,13 @@ def _validate(root: pathlib.Path, data: object, profile_rel: str) -> list[str]:
         from jsonschema import Draft202012Validator
     except ImportError:
         return ["jsonschema 未安裝，無法驗證受測服務宣告"]
-    schema_rel, conflict = _pick(pathlib.Path(root), SCHEMA_REL, NEW_SCHEMA_REL)
-    if conflict:
-        return [conflict]
+    if hint := _renamed(pathlib.Path(root), SCHEMA_REL, LEGACY_SCHEMA_REL):
+        return [hint]
     try:
-        schema = json.loads((pathlib.Path(root) / schema_rel).read_text(encoding="utf-8"))
+        schema = json.loads((pathlib.Path(root) / SCHEMA_REL).read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
     except Exception as e:  # noqa: BLE001 — 讀不到、不是 JSON、不是合法 schema 都一樣：無法判定宣告是否合法
-        return [f"{schema_rel} 無法使用（{type(e).__name__}）"]
+        return [f"{SCHEMA_REL} 無法使用（{type(e).__name__}）"]
     problems = [f"{profile_rel} 不符 schema：{e.message} @ {list(e.absolute_path)}"
                 for e in sorted(Draft202012Validator(schema).iter_errors(data), key=str)]
     if not problems:
@@ -234,29 +235,19 @@ def _validate(root: pathlib.Path, data: object, profile_rel: str) -> list[str]:
     return problems
 
 
-def _pick(root: pathlib.Path, old: str, new: str) -> tuple[str | None, str | None]:
-    """#453 改名的過渡期：(實際要讀的檔案（相對路徑）, 衝突)。新舊兩個檔名同時存在 → (None, 衝突的說明)：
-    不知道哪一份才是要用的，以任一份為準，另一份被改了也不會生效（fail-closed）。檔名回傳 None，
-    呼叫端漏查衝突時會在讀檔時失敗，不會默默讀其中一份。宣告檔與 schema 各自判斷，可以一新一舊
-    （改名 PR 的中間狀態也需要這種組合）。"""
-    if (root / old).exists() and (root / new).exists():
-        return None, f"{old} 與 {new} 同時存在：已改名為 {new}（#453），刪掉 {old}"
-    return (new if (root / new).exists() else old), None
-
-
-def profile_source(root: pathlib.Path) -> str:
-    """訊息用的宣告檔名（相對路徑）：只有新檔名時是新檔名，否則是舊檔名（#453 改名的過渡期）。
-    只用在訊息，不用來讀檔（讀檔走 _read）。新舊並存時回傳要保留的新檔名；這時 file_problems 會回報衝突，宣告檔無效。"""
-    rel, _conflict = _pick(pathlib.Path(root), PROFILE_REL, NEW_PROFILE_REL)
-    return rel or NEW_PROFILE_REL
+def _renamed(root: pathlib.Path, rel: str, legacy: str) -> str | None:
+    """新檔名不在、舊檔名在 → 提示已改名（#453）。不默默讀舊檔，也不只寫「讀不到」。"""
+    if not (root / rel).exists() and (root / legacy).exists():
+        return f"{legacy} 已改名為 {rel}（#453）：把檔案改名，不要留舊檔名"
+    return None
 
 
 def _read(root: pathlib.Path) -> tuple[dict | None, list[str], str]:
     """讀宣告檔並驗證；回傳 (內容, 問題清單, 讀的宣告檔)。有問題時內容為 None。"""
     root = pathlib.Path(root)
-    rel, conflict = _pick(root, PROFILE_REL, NEW_PROFILE_REL)
-    if conflict:
-        return None, [conflict], NEW_PROFILE_REL
+    rel = PROFILE_REL
+    if hint := _renamed(root, rel, LEGACY_PROFILE_REL):
+        return None, [hint], rel
     try:
         raw = (root / rel).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -290,6 +281,12 @@ def load_target_profile(root: pathlib.Path, target_url: str | None) -> ProfileLo
     return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)), source=source)
 
 
+def legacy_profile_files(root: pathlib.Path) -> list[str]:
+    """樹裡還存在的舊檔名（#453 改名前的宣告檔與 schema），依序：宣告檔、schema。loader 不讀它們：
+    舊檔被改了也不會生效，所以 validate.py 對每一筆報錯（例如 rebase 時被帶回來）。"""
+    return [rel for rel in RENAMED if (pathlib.Path(root) / rel).exists()]
+
+
 def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
     """cfg（vibesec.yaml 的內容）裡所有 protected_paths 鍵的位置。protected_paths 已搬到受測服務宣告（#319），
     再出現就是設定錯放的地方：探針不會讀它，會誤以為已設定。"""
@@ -309,7 +306,7 @@ def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
 def make_profile(root: pathlib.Path, origin: str, entry: object) -> ProfileLookup:
     """不經宣告檔、直接以 entry 建立 origin 的宣告（評測的整合情境用：stub 在隨機埠，宣告檔對不到）。
     entry 照樣以 root 的 schema 驗證，不合法 → InvalidProfile。"""
-    source = profile_source(root)   # entry 不是從檔案讀的；訊息寫 root 裡實際的宣告檔名
+    source = PROFILE_REL   # entry 不是從檔案讀的；訊息寫 root 的宣告檔名
     problems = _validate(root, {"targets": {origin: entry}}, source)
     if problems:
         return InvalidProfile("；".join(problems))

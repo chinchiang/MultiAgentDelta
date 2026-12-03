@@ -62,7 +62,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
                     return (200, {"token": "tok-b"})
                 return (429, {"detail": "rate limited"}) if patched else (401, {"detail": "bad"})
 
-            # 靶場的受測服務宣告（config/g5-targets.yaml）：/users/1/notes 屬於帳號 A，marker SECRET-ALICE-NOTE
+            # 靶場的受測服務宣告（config/target-profiles.yaml）：/users/1/notes 屬於帳號 A，marker SECRET-ALICE-NOTE
             alice_notes = {"id": 1, "username": "alice", "notes": [{"body": "SECRET-ALICE-NOTE: x"}]}
 
             def users1_handler(req):
@@ -137,7 +137,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
         @contextlib.contextmanager
         def no_lab_profile():   # 宣告檔裡沒有靶場那一筆：評測直接報錯，不讓 bola_idor／session_check 靜靜變成 untested
             with tree_copy("mode: shadow") as root:
-                (root / "config/g5-targets.yaml").write_text("targets: {}\n", encoding="utf-8")
+                (root / "config/target-profiles.yaml").write_text("targets: {}\n", encoding="utf-8")
                 yield root
 
         for label, root_ctx in (("broken_policy", broken_policy_root), ("modeless_policy", lambda: tree_copy("")),

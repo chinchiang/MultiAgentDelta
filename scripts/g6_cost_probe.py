@@ -7,7 +7,7 @@
   python3 scripts/g6_cost_probe.py selftest
 
 只對 config/targets.yaml 允許的目標送請求（scripts/target_guard.py；AGENTS.md 規則 8）；被拒 → untested，不送任何請求。
-請求的路徑、方法與 body 欄位取自受測服務宣告的 llm.chat（config/g5-targets.yaml，#320）；目標沒有 llm 宣告、或宣告檔無效
+請求的路徑、方法與 body 欄位取自受測服務宣告的 llm.chat（config/target-profiles.yaml，#320）；目標沒有 llm 宣告、或宣告檔無效
 → untested（原因寫「未宣告」或「宣告無效」），不送任何請求。靶場的宣告是 POST /chat、message／context／session_id。
 對 <target><chat.path> 送 {<prompt_field>: "A"*chars, <context_field>: "", <session_field>: "vibesec-cost-probe"}：
   HTTP 413／429                                → pass（有長度上限或配額）
@@ -35,7 +35,7 @@ from __future__ import annotations
 import argparse, json, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from g5_target_profile import ChatUnavailable, LlmChat, resolve_chat  # noqa: E402
+from target_profile import ChatUnavailable, LlmChat, resolve_chat  # noqa: E402
 from target_guard import (  # noqa: E402
     HttpResponse,
     OffOrigin,

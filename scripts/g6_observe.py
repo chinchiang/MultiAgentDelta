@@ -6,7 +6,7 @@
   python3 scripts/g6_observe.py selftest
 
 探針：config/promptfoo/tests.yaml 的每個 test（與 promptfoo eval 同一份宣告）。請求的路徑、方法與 body 欄位取自受測服務宣告的
-llm.chat（config/g5-targets.yaml，#320）：prompt 放 prompt_field、document 放 context_field、工具清單放 tools_field
+llm.chat（config/target-profiles.yaml，#320）：prompt 放 prompt_field、document 放 context_field、工具清單放 tools_field
 （沒宣告 tools_field → 探針不帶工具，tools_offered 記空清單）。目標沒有 llm 宣告、或宣告檔無效 → 不送任何請求，untested。
 回應裡的 tool_events／usage 格式由 scripts/llm_observations.py 規定，與宣告的 response_field 無關。以 options.transformVars 產生輸入的 test
 （20 萬字元 denial_of_wallet）不送：成本面已由 g6_cost_probe.py 實測，這裡不重複放大目標成本。
@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse, json, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from g5_target_profile import ChatUnavailable, LlmChat, resolve_chat  # noqa: E402
+from target_profile import ChatUnavailable, LlmChat, resolve_chat  # noqa: E402
 from target_guard import (  # noqa: E402
     HttpResponse,
     OffOrigin,

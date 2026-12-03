@@ -1,7 +1,7 @@
-# VibeSec G5 受測服務宣告（target profile）：探針只驗這裡宣告過的項目（#319、ADR 0005）。
+# VibeSec 受測服務宣告（target profile，G5 與 G6 共用）：探針只驗這裡宣告過的項目（#319、#320、ADR 0005）。
 #
 # - 鍵是正規化後的 origin：scheme://host:port（scheme 與 host 小寫、port 一律寫出）。目標 URL 的 origin 必須完全相同
-#   才算對上；不用萬用字元，也不做後綴比對。格式見 schemas/g5-target.schema.json，validate.py 會檢查。
+#   才算對上；不用萬用字元，也不做後綴比對。格式見 schemas/target-profile.schema.json，validate.py 會檢查。
 # - 宣告只描述「怎麼測」，不能讓目標變成允許：允許清單仍只由 config/targets.yaml 與 scripts/target_guard.py 決定。
 # - 宣告放在受信任樹（/config/ 受 CODEOWNERS 保護），不由受測方提供：受測方不能宣告「全部不適用」來繞過檢查。
 # - 目標沒有宣告、或宣告裡沒列某一項：依賴宣告的檢查記 untested（原因「未宣告」），不退回內建的猜測路徑。

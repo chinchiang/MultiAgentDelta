@@ -245,7 +245,7 @@ jobs:
           PROMPTFOO_DISABLE_TELEMETRY: "1"
         run: |
           mkdir -p reports
-          # 設定依受測服務宣告產生（#320）：目標 URL、body 欄位、回應欄位、canary 等都取自 config/g5-targets.yaml 的 llm 區塊；
+          # 設定依受測服務宣告產生（#320）：目標 URL、body 欄位、回應欄位、canary 等都取自 config/target-profiles.yaml 的 llm 區塊；
           # 缺少宣告的測試不產生，寫進略過清單（g6_gate.py --profile-skips 記 untested）。
           # 退出碼：0 已產生；3 目標沒有 llm 宣告、2 宣告檔或範本無效 → 不執行 promptfoo，不送出任何請求
           set +e

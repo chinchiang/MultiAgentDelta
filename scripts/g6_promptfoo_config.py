@@ -23,7 +23,7 @@ import argparse, copy, dataclasses, json, pathlib, sys, typing
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from g5_target_profile import (  # noqa: E402
+from target_profile import (  # noqa: E402
     G6_CHECKS,
     InvalidProfile,
     LlmDecl,

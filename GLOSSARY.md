@@ -174,7 +174,7 @@ _避免_：外部目標、external target（target 專指 G5／G6 的受測服�
 _避免_：與受驗樹（project tree）混用；把未經授權的位址當成受測服務
 
 **受測服務宣告（target profile）**：
-受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測，以及 LLM 聊天端點怎麼呼叫、用什麼判準」的設定（`config/g5-targets.yaml`，以正規化後的 origin 完全比對），G5 與 G6 共用；探針只驗宣告過的項目，沒有宣告的記 untested。宣告不由受測方提供，也不能讓目標變成允許：允許與否只由目標授權檢查決定（ADR 0005）。
+受信任樹裡，對單一受測服務描述「哪些資源屬於誰、哪些檢查適用、從哪裡測，以及 LLM 聊天端點怎麼呼叫、用什麼判準」的設定（`config/target-profiles.yaml`，以正規化後的 origin 完全比對），G5 與 G6 共用；探針只驗宣告過的項目，沒有宣告的記 untested。宣告不由受測方提供，也不能讓目標變成允許：允許與否只由目標授權檢查決定（ADR 0005）。
 _避免_：允許清單、allowlist（那是 `config/targets.yaml`）；受測方自己提供的設定、`/.well-known/` 之類的自我描述
 
 **資料分級（data class）**：
@@ -365,7 +365,7 @@ A running service (either the local lab or an approved test environment), cleare
 _Avoid_: confusing it with the project tree; treating an unauthorized address as a target
 
 **Target profile**:
-Configuration in the trusted tree that describes, for a single target, which resources belong to whom, which checks apply, where to test from, and how to call the LLM chat endpoint and with what criteria (`config/g5-targets.yaml`, matched exactly on the normalized origin), shared by G5 and G6; probes only verify what has been declared, and anything undeclared records untested. A profile is never supplied by the target, and it cannot make a target permitted: only the target authorization check decides that (ADR 0005).
+Configuration in the trusted tree that describes, for a single target, which resources belong to whom, which checks apply, where to test from, and how to call the LLM chat endpoint and with what criteria (`config/target-profiles.yaml`, matched exactly on the normalized origin), shared by G5 and G6; probes only verify what has been declared, and anything undeclared records untested. A profile is never supplied by the target, and it cannot make a target permitted: only the target authorization check decides that (ADR 0005).
 _Avoid_: allowlist (that is `config/targets.yaml`); configuration supplied by the target itself, or self-descriptions such as `/.well-known/`
 
 **Data class**:

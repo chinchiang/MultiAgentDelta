@@ -83,7 +83,7 @@ gates:
     account_a_token_env: VIBESEC_TOKEN_A
     account_b_token_env: VIBESEC_TOKEN_B
     checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]
-    # 各受測服務的資源、受保護路徑與「不適用」宣告在 config/g5-targets.yaml（受測服務宣告，#319、ADR 0005）；
+    # 各受測服務的資源、受保護路徑與「不適用」宣告在 config/target-profiles.yaml（受測服務宣告，#319、ADR 0005）；
     # 未宣告的項目記 untested。protected_paths 已搬到那裡，本檔再出現會被 validate.py 報錯。
   g6_ai_red_team:
     enabled: true

@@ -12,7 +12,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-import g5_target_profile as tp  # noqa: E402
+import target_profile as tp  # noqa: E402
 import garak_config as gc  # noqa: E402
 from vibesec_policy import tree_copy  # noqa: E402
 

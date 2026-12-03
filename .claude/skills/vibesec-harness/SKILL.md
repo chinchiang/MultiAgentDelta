@@ -134,7 +134,7 @@ URL 未設、`TARGET_DENIED` 或 `UNREACHABLE` → G5 整體 `incomplete`，**�
 ### G6 LLM / Agent 紅隊
 
 ```bash
-# promptfoo 的請求格式、canary、工具呼叫標記取自受測服務宣告（config/g5-targets.yaml 的 llm 區塊，#320）：先產生設定。
+# promptfoo 的請求格式、canary、工具呼叫標記取自受測服務宣告（config/target-profiles.yaml 的 llm 區塊，#320）：先產生設定。
 # 退出碼 3 ＝ 沒有 llm 宣告、2 ＝ 無效 → 不跑 promptfoo（記為 untested）；略過清單交給 g6_gate.py --profile-skips
 mkdir -p reports/raw/G6
 if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml --target "$VIBESEC_TARGET_URL" \

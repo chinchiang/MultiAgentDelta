@@ -120,7 +120,7 @@ flowchart LR
 ## 快速上手
 
 1. 複製 `docs/templates/threat-model.yaml` 填寫 G0，決定 `risk_tier`（L1 / L2 / L3）並寫入 `vibesec.yaml`。
-2. 把 `.github/workflows/` 的五條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/g5-targets.yaml` 新增該目標的受測服務宣告（沒有宣告時 G5 大多數檢查是 `untested`，docs/06），在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
+2. 把 `.github/workflows/` 的五條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/target-profiles.yaml` 新增該目標的受測服務宣告（沒有宣告時 G5 大多數檢查是 `untested`，docs/06），在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
 3. 在 Claude Code 中執行 `/vibesec-harness`：harness agent 會依 `vibesec.yaml` 執行閘門、呼叫四個 reviewer sub-agent，並把報告寫到 `reports/`。
 4. 試點期維持 `mode: shadow`（只報告）；驗收後改 `mode: enforce`，命中 `config/policy/blocking-policy.yaml` 的發現即擋 PR。
 5. 要驗證黑箱閘門，先啟動靶場：`uv run --project examples/vulnapp uvicorn app.main:app --port 8000`。
@@ -139,7 +139,7 @@ flowchart LR
 | `docs/12-pilot-and-evaluation.md` | 四週試點、固定評測案例（數量見 `evals/README.md`）、三組比較、驗收門檻 |
 | `docs/13-roadmap-governance-compliance.md` | 12 個月路線圖、ASVS 5.0 / NIST AI RMF / EU CRA / CSL-PIPL 對齊、MAESTRO 對接 |
 | `docs/templates/` | G0 威脅模型模板、G0 報告模板、finding 與 risk register 範例、g4-review 與人工裁決範例 |
-| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`g5-target` JSON Schema |
+| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile` JSON Schema |
 | `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示 |
 | `.claude/skills/vibesec-harness/` | `/vibesec-harness` skill：harness agent 的操作流程 |
 | `.claude/agents/` | 四個 reviewer sub-agent：architecture、appsec、identity、supplychain |
@@ -186,7 +186,7 @@ MultiAgentDelta/
 │   ├── policy/blocking-policy.yaml# blocking 清單、tier_overrides、exceptions（人類獨立 PR 才能改）
 │   ├── providers.yaml             # 模型 provider：family、allowed_data_classes、金鑰環境變數
 │   ├── targets.yaml               # G5/G6 授權目標允許清單（預設只允許本機靶場；AGENTS.md 規則 8）
-│   ├── g5-targets.yaml            # G5 受測服務宣告：各目標的資源、受保護路徑與「不適用」（ADR 0005）
+│   ├── target-profiles.yaml       # 受測服務宣告（G5、G6 共用）：各目標的資源、受保護路徑、「不適用」與 LLM 聊天端點（ADR 0005）
 │   ├── harness/                   # harness 系統提示與 4 個角色 prompt（sub-agent 與外部 provider 共用）
 │   ├── slopsquat/                 # G1：allowlist、blacklist、冷卻期、popular npm/PyPI 清單
 │   ├── gitleaks.toml              # G2
@@ -230,7 +230,7 @@ MultiAgentDelta/
 │   ├── run_evals.py               # 評測：召回率 / 精確率，對照 baseline
 │   └── validate.py                # 本 repo 自我驗證
 ├── tests/                         # unittest（validate.py 會執行），目前涵蓋 Bedrock provider、G1 清單解析、HTTPS 傳輸層、套件登錄庫與套件判定、Git 接縫（含真 git 的契約測試）、快篩的範圍解析（Request／Env／resolve_scope）
-├── schemas/                       # finding、gate-result、threat-model、g4-review、human-ruling、g5-target
+├── schemas/                       # finding、gate-result、threat-model、g4-review、human-ruling、target-profile
 ├── docs/
 │   ├── 00-overview.md … 13-roadmap-governance-compliance.md
 │   ├── threat-model.yaml          # 本 repo 的真實威脅模型（G0 輸入）

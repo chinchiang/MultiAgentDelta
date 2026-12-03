@@ -1,4 +1,4 @@
-"""G5 受測服務宣告（scripts/g5_target_profile.py）的 loader、schema 與 validate 用檢查（#319）。"""
+"""受測服務宣告（scripts/target_profile.py）的 loader、schema 與 validate 用檢查（#319）。"""
 from __future__ import annotations
 
 import pathlib
@@ -8,7 +8,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-import g5_target_profile as tp  # noqa: E402
+import target_profile as tp  # noqa: E402
 from vibesec_policy import tree_copy  # noqa: E402
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -211,73 +211,31 @@ class LegacyProtectedPathsTests(unittest.TestCase):
         self.assertEqual(tp.legacy_protected_paths(cfg), [])
 
 
-class ProfileFileNamesTests(unittest.TestCase):
-    """#453 prefactor：loader 同時認得新舊檔名；兩者並存時宣告檔無效（fail-closed）。"""
+LEGACY_PROFILE, NEW_PROFILE = "config/g5-targets.yaml", "config/target-profiles.yaml"   # #453 改名前後
+LEGACY_SCHEMA, NEW_SCHEMA = "schemas/g5-target.schema.json", "schemas/target-profile.schema.json"
 
-    def test_old_and_new_profile_files_together_are_invalid(self):
+
+class RenamedProfileTests(unittest.TestCase):
+    """#453 PR 2：只認新檔名；樹裡只有舊檔名時宣告檔無效，訊息提示已改名（不默默讀舊檔，也不只寫「讀不到」）。"""
+
+    def test_only_the_legacy_profile_file_is_invalid_and_says_it_was_renamed(self):
         with tree_copy("mode: shadow") as root:
-            (root / tp.NEW_PROFILE_REL).write_text((root / tp.PROFILE_REL).read_text(encoding="utf-8"), encoding="utf-8")
+            if (root / NEW_PROFILE).exists():          # 改名後的 repo：把新檔放回舊檔名
+                (root / NEW_PROFILE).rename(root / LEGACY_PROFILE)
             got = tp.load_target_profile(root, LAB)
             self.assertIsInstance(got, tp.InvalidProfile)
-            self.assertIn(tp.PROFILE_REL, got.reason)
-            self.assertIn(tp.NEW_PROFILE_REL, got.reason)
+            self.assertIn(f"已改名為 {NEW_PROFILE}", getattr(got, "reason", ""))
             self.assertTrue(tp.file_problems(root))
 
-    def test_only_the_new_profile_file_is_read_and_errors_name_it(self):
+    def test_legacy_files_left_in_the_tree_are_listed(self):
+        """改名後，舊檔名的宣告檔或 schema 又出現（例如 rebase 帶回來）：loader 不讀它，validate.py 要報錯。"""
         with tree_copy("mode: shadow") as root:
-            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
-            self.assertEqual(tp.file_problems(root), [])
-            self.assertIsInstance(tp.load_target_profile(root, LAB), tp.TargetProfile)
-            (root / tp.NEW_PROFILE_REL).write_text("targets: [", encoding="utf-8")
-            got = tp.load_target_profile(root, LAB)
-            self.assertIsInstance(got, tp.InvalidProfile)
-            self.assertIn(tp.NEW_PROFILE_REL, got.reason)
-            self.assertNotIn(tp.PROFILE_REL, got.reason)
-
-    def test_schema_follows_the_same_rule(self):
-        with tree_copy("mode: shadow") as root:
-            schema = (root / tp.SCHEMA_REL).read_text(encoding="utf-8")
-            (root / tp.NEW_SCHEMA_REL).write_text(schema, encoding="utf-8")
-            got = tp.load_target_profile(root, LAB)
-            self.assertIsInstance(got, tp.InvalidProfile)
-            self.assertIn(tp.SCHEMA_REL, got.reason)
-            self.assertIn(tp.NEW_SCHEMA_REL, got.reason)
-            (root / tp.SCHEMA_REL).unlink()
-            self.assertEqual(tp.file_problems(root), [])   # 只有新的 schema：照常驗證
-            (root / tp.NEW_SCHEMA_REL).write_text("{not json", encoding="utf-8")
-            problems = tp.file_problems(root)
-            self.assertTrue(any(tp.NEW_SCHEMA_REL in p for p in problems), problems)
-
-    def test_undeclared_reasons_name_the_file_actually_read(self):
-        with tree_copy("mode: shadow") as root:
-            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
-            missing = tp.load_target_profile(root, "http://127.0.0.1:9")
-            declared = tp.load_target_profile(root, LAB)
-            self.assertIsInstance(missing, tp.NoProfile)      # 先確認讀到了新檔，否則下面的呼叫不成立
-            self.assertIsInstance(declared, tp.TargetProfile)
-            for prof in (missing, declared):
-                with self.subTest(kind=type(prof).__name__):
-                    reason = prof.undeclared_reason("graphql_introspection")
-                    self.assertIn(tp.NEW_PROFILE_REL, reason)
-                    self.assertNotIn(tp.PROFILE_REL, reason)
-
-    def test_make_profile_names_the_profile_file_of_its_root(self):
-        """評測以 make_profile 直接建宣告（不讀宣告檔）：訊息照樣寫 root 裡實際的宣告檔名。"""
-        entry = {"name": "t", "checks": {}}
-        with tree_copy("mode: shadow") as root:
-            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
-            got = tp.make_profile(root, LAB, entry)
-            self.assertIsInstance(got, tp.TargetProfile)
-            self.assertIn(tp.NEW_PROFILE_REL, got.undeclared_reason("graphql_introspection"))
-
-    def test_profile_source_reports_the_file_that_will_be_read(self):
-        with tree_copy("mode: shadow") as root:
-            self.assertEqual(tp.profile_source(root), tp.PROFILE_REL)
-            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
-            self.assertEqual(tp.profile_source(root), tp.NEW_PROFILE_REL)
-            (root / tp.PROFILE_REL).write_text("targets: {}\n", encoding="utf-8")   # 並存：訊息寫要保留的新檔名
-            self.assertEqual(tp.profile_source(root), tp.NEW_PROFILE_REL)
-            self.assertTrue(tp.file_problems(root))
+            self.assertEqual(tp.legacy_profile_files(root), [])
+            (root / LEGACY_PROFILE).write_text("targets: {}\n", encoding="utf-8")
+            self.assertEqual(tp.legacy_profile_files(root), [LEGACY_PROFILE])
+            (root / LEGACY_SCHEMA).write_text("{}", encoding="utf-8")
+            self.assertEqual(tp.legacy_profile_files(root), [LEGACY_PROFILE, LEGACY_SCHEMA])
+            self.assertIsInstance(tp.load_target_profile(root, LAB), tp.TargetProfile)   # 新檔仍是唯一的來源
 
 
 if __name__ == "__main__":

@@ -628,19 +628,23 @@ def _check_threat_model():
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
 
-# --- G5 受測服務宣告（#319）：config/g5-targets.yaml 符合 schema、鍵是正規化後的 origin；
+# --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
-def _check_g5_target_profiles():
-    from g5_target_profile import file_problems, legacy_protected_paths, profile_source
+def _check_target_profiles():
+    from target_profile import PROFILE_REL, RENAMED, file_problems, legacy_profile_files, legacy_protected_paths
     problems = file_problems(ROOT)
     for m in problems:
         err(m)
+    # #453：舊檔名留在樹裡 → 報錯。loader 不讀它，舊檔被改了也不會生效
+    _old = legacy_profile_files(ROOT)
+    for rel in _old:
+        err(f"{rel}：已改名為 {RENAMED[rel]}（#453），刪掉舊檔名（loader 不讀它）")
     _legacy = legacy_protected_paths(load_yaml(ROOT / "vibesec.yaml"))
     for where in _legacy:
-        err(f"vibesec.yaml 的 {where}：protected_paths 已搬到 {profile_source(ROOT)}（受測服務宣告，#319），探針不會讀這裡")
-    if not problems and not _legacy:
-        ok(f"G5 受測服務宣告 ok: {profile_source(ROOT)}")   # 實際讀到的檔名（#453 改名的過渡期）
-_check_g5_target_profiles()
+        err(f"vibesec.yaml 的 {where}：protected_paths 已搬到 {PROFILE_REL}（受測服務宣告，#319），探針不會讀這裡")
+    if not problems and not _legacy and not _old:
+        ok(f"受測服務宣告 ok: {PROFILE_REL}")
+_check_target_profiles()
 
 # --- tier 一致性：blocking-policy 是唯一來源（scripts/vibesec_policy.py）；cwe-map／semgrep metadata／evals／docs 政策表
 #     的 tier 必須等於政策的「基礎 tier」（不含 tier_overrides），否則文件說會擋、CI 實際不擋（或相反）。
