@@ -28,17 +28,18 @@ def sarif_result(rule_id: str, path: str, line: int) -> dict:
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": path}, "region": {"startLine": line}}}]}
 
 
-class BuildFindingsTest(unittest.TestCase):
+class ReportsTestCase(unittest.TestCase):
+    """共用：暫存政策（不依賴 repo 現有的例外與到期日；EXCEPTIONS 指定這個類別要用的例外），ctx 為 diff 範圍。"""
+    EXCEPTIONS: tuple = ()
+
     def setUp(self):
-        self._root = temp_policy_root()   # 沒有任何政策例外，不依賴 repo 現有的例外與到期日
-        root = self._root.__enter__()
+        root = self.enterContext(temp_policy_root(exceptions=list(self.EXCEPTIONS)))
         policy, problem = load_policy(root)
         self.assertIsNone(problem)
         self.ctx = build_reports.context(policy, project_root=root, scope="diff")
 
-    def tearDown(self):
-        self._root.__exit__(None, None, None)
 
+class BuildFindingsTest(ReportsTestCase):
     def test_one_sarif_result_becomes_one_finding(self):
         inputs = {
             "gates": {"G3": gate_json("G3")},
@@ -85,26 +86,16 @@ class BuildFindingsTest(unittest.TestCase):
 
 
 
-class IncompleteGatesTest(unittest.TestCase):
+class IncompleteGatesTest(ReportsTestCase):
     """缺 gate JSON、gate JSON 無法解析、SARIF 損壞、閘門沒有提供輸入 → 該閘門記 incomplete（不能略過）。
     enabled: true 的閘門每一個都要列出（#318 brief；#350 的 --not-included-reason）。"""
-
-    def setUp(self):
-        self._root = temp_policy_root()
-        root = self._root.__enter__()
-        policy, problem = load_policy(root)
-        self.assertIsNone(problem)
-        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
-
-    def tearDown(self):
-        self._root.__exit__(None, None, None)
 
     def sarif(self, results, error=None):
         return {"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
                 "results": results, "error": error}
 
     def test_all_seven_gates_are_enabled_in_this_repo(self):
-        self.assertEqual(self.ctx.get("enabled_gates"), ["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
+        self.assertEqual(self.ctx.enabled_gates, ("G0", "G1", "G2", "G3", "G4", "G5", "G6"))
 
     def test_gate_json_that_could_not_be_read_is_incomplete(self):
         out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [],
@@ -149,21 +140,12 @@ class IncompleteGatesTest(unittest.TestCase):
 
 
 
-class TierAndExceptionTest(unittest.TestCase):
+class TierAndExceptionTest(ReportsTestCase):
     """tier 只來自 sarif_gate.to_findings（與阻擋判定同一個來源）：政策例外讓 tier 和 cwe-map 的 policy_tier 不同時，
     以 to_findings 為準，命中的例外原樣帶進發現（#318 brief：不另寫 tier 邏輯）。"""
     EXC = {"rule_id": "vibesec.g3.sql-string-concat", "path_glob": "app/legacy/**", "reason": "舊程式，排程重寫",
            "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
-
-    def setUp(self):
-        self._root = temp_policy_root(exceptions=[self.EXC])
-        root = self._root.__enter__()
-        policy, problem = load_policy(root)
-        self.assertIsNone(problem)
-        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
-
-    def tearDown(self):
-        self._root.__exit__(None, None, None)
+    EXCEPTIONS = (EXC,)
 
     def test_exception_lowers_tier_and_is_carried_into_the_finding(self):
         inputs = {"gates": {"G3": gate_json("G3")},
@@ -224,19 +206,9 @@ def g2_result() -> dict:
                                                        "region": {"startLine": 2, "snippet": {"text": SECRET_TEXT}}}}]}
 
 
-class MergedSarifTest(unittest.TestCase):
+class MergedSarifTest(ReportsTestCase):
     """vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties 加上 vibesec_gate；
     G2 的 run 移除所有 snippet 與 contextRegion（規則 7）。findings.json 的 G2 發現不含 message 與 snippet 原文。"""
-
-    def setUp(self):
-        self._root = temp_policy_root()
-        root = self._root.__enter__()
-        policy, problem = load_policy(root)
-        self.assertIsNone(problem)
-        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
-
-    def tearDown(self):
-        self._root.__exit__(None, None, None)
 
     def inputs(self):
         g3_result = sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)
@@ -258,6 +230,17 @@ class MergedSarifTest(unittest.TestCase):
         runs = doc.get("runs") or []
         self.assertEqual([(r["tool"]["driver"]["name"], r.get("properties")) for r in runs],
                          [("gitleaks", {"vibesec_gate": "G2"}), ("semgrep", {"keep": "me", "vibesec_gate": "G3"})])
+
+    def test_sarif_rejected_by_read_sarif_is_not_concatenated(self):
+        """read_sarif 拒絕（results 為 None）的 SARIF：閘門記 incomplete，它的 runs 也不串接（不把無法驗證的內容當成產物）。"""
+        inputs = self.inputs()
+        inputs["sarif"].append({"gate": "G3", "tool": "trivy", "path": "reports/trivy.sarif", "version": None, "results": None,
+                                "error": "trivy.sarif 的 results 不是陣列（不是有效的 SARIF）",
+                                "doc": {"version": "2.1.0", "runs": [raw_run("trivy", "not-a-list")]}})
+        out = build_reports.build(inputs, self.ctx)
+        names = [r["tool"]["driver"]["name"] for r in (out.get("sarif") or {}).get("runs") or []]
+        self.assertEqual(names, ["gitleaks", "semgrep"])
+        self.assertIn("trivy：trivy.sarif 的 results 不是陣列（不是有效的 SARIF）", (out.get("incomplete") or {}).get("G3") or [])
 
     def test_g2_runs_have_no_snippet_or_context_region(self):
         runs = (build_reports.build(self.inputs(), self.ctx).get("sarif") or {}).get("runs") or []
@@ -282,19 +265,9 @@ class MergedSarifTest(unittest.TestCase):
 
 
 
-class OrderAndDuplicatesTest(unittest.TestCase):
+class OrderAndDuplicatesTest(ReportsTestCase):
     """發現依閘門、rule_id、path、start_line 排序；發現 ID 重複（不同工具在同一個位置命中同一條規則）只輸出一筆，
     取排序最前面的那筆，其他來源的工具與版本寫進 notes（#318 brief）。"""
-
-    def setUp(self):
-        self._root = temp_policy_root()
-        root = self._root.__enter__()
-        policy, problem = load_policy(root)
-        self.assertIsNone(problem)
-        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
-
-    def tearDown(self):
-        self._root.__exit__(None, None, None)
 
     @staticmethod
     def entry(gate, tool, version, results):
@@ -309,6 +282,17 @@ class OrderAndDuplicatesTest(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["sources"], {"tool": "checkov", "tool_version": "3.2.0"})   # 工具名稱排序最前面
         self.assertEqual(findings[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+
+    def test_same_tool_reporting_twice_is_not_an_other_source(self):
+        r = lambda: sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)
+        only_semgrep = {"gates": {"G3": gate_json("G3")}, "sarif": [self.entry("G3", "semgrep", "1.179.0", [r(), r()])]}
+        f = (build_reports.build(only_semgrep, self.ctx)["findings"].get("findings") or [{}])
+        self.assertEqual(len(f), 1)
+        self.assertNotIn("其他來源", f[0].get("notes") or "")
+        mixed = {"gates": {"G3": gate_json("G3")},
+                 "sarif": [self.entry("G3", "semgrep", "1.179.0", [r(), r()]), self.entry("G3", "checkov", "3.2.0", [r()])]}
+        f = build_reports.build(mixed, self.ctx)["findings"].get("findings") or [{}]
+        self.assertEqual(f[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
 
     def test_findings_are_sorted_by_gate_rule_path_and_line(self):
         g3 = [sarif_result("vibesec.g3.sql-string-concat", "b.py", 9), sarif_result("vibesec.g3.sql-string-concat", "b.py", 2),
@@ -327,6 +311,84 @@ class OrderAndDuplicatesTest(unittest.TestCase):
             ("G3", "vibesec.g3.sql-string-concat", "b.py", 2),
             ("G3", "vibesec.g3.sql-string-concat", "b.py", 9),
         ])
+
+
+
+class SarifFieldsTest(ReportsTestCase):
+    """SARIF 轉 Finding 的欄位：control_ids、工具自帶的 CWE、文字型嚴重度、location.kind（#318 brief；code review 修正）。"""
+
+    def one(self, gate, tool, result, rules=()):
+        doc = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool, "version": "1", "rules": list(rules)}},
+                                              "results": [result]}]}
+        inputs = {"gates": {gate: gate_json(gate)},
+                  "sarif": [{"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": "1",
+                             "results": [result], "error": None, "doc": doc}]}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(len(findings), 1)
+        return findings[0]
+
+    def test_all_control_ids_are_listed_when_there_are_several(self):
+        f = self.one("G3", "checkov", sarif_result("vibesec.g3.imdsv1-allowed", "infra/main.tf", 4))
+        self.assertEqual(f["control_id"], "ASVS5-V13.2")
+        self.assertIn("control_ids：ASVS5-V13.2、MAESTRO-L4", f["notes"] or "")
+
+
+    def test_text_severity_from_result_or_rule_properties(self):
+        rid = "vibesec.g3.sql-string-concat"
+        rule = lambda sev: {"id": rid, "properties": {"severity": sev}}
+        with_props = lambda props: dict(sarif_result(rid, "app/db.py", 3), properties=props)
+        cases = [
+            ("result 的 properties", with_props({"severity": "high"}), [], "high"),
+            ("rule 的 properties", sarif_result(rid, "app/db.py", 3), [rule("medium")], "medium"),
+            ("兩者都有時 result 優先", with_props({"severity": "low"}), [rule("critical")], "low"),
+            ("數值型 security-severity 不換算", with_props({"security-severity": "9.8"}), [], None),
+            ("不屬於 schema 列舉值（大小寫不同也不換算）", with_props({"severity": "HIGH"}), [], None),
+            ("不是文字", with_props({"severity": 3}), [], None),
+        ]
+        for label, result, rules, want in cases:
+            with self.subTest(label):
+                f = self.one("G3", "semgrep", result, rules)
+                self.assertEqual(f["severity"], want)
+                if want is None:
+                    self.assertIn(build_reports.SEVERITY_NOTE, f["notes"] or "")
+                else:
+                    self.assertNotIn(build_reports.SEVERITY_NOTE, f["notes"] or "")
+
+
+    def test_tool_cwe_tag_is_used_only_when_the_rule_is_not_in_cwe_map(self):
+        ext = "python.lang.security.audit.formatted-sql-query"   # 不在 cwe-map 的外部規則
+        tagged = lambda *tags: [{"id": ext, "properties": {"tags": ["security", *tags]}}]
+        r = lambda rid=ext: sarif_result(rid, "app/db.py", 3)
+        f = self.one("G3", "semgrep", r(), tagged("CWE-89: Improper Neutralization of Special Elements used in an SQL Command"))
+        self.assertEqual((f["rule_id"], f["cwe"]), ("semgrep:" + ext, "CWE-89"))
+        self.assertIn("cwe：規則不在 cwe-map，取自工具自帶的 CWE 標籤", f["notes"] or "")
+        f = self.one("G3", "semgrep", r(), tagged("CWE-502: Deserialization of Untrusted Data"))
+        self.assertIsNone(f["cwe"])
+        self.assertIn("CWE-502 不在 config/catalogs/ 的 CWE 目錄", f["notes"] or "")
+        f = self.one("G3", "semgrep", r(), tagged())
+        self.assertIsNone(f["cwe"])
+        self.assertIn("cwe：規則不在 cwe-map，工具也沒有 CWE 標籤", f["notes"] or "")
+        f = self.one("G3", "semgrep", dict(r("vibesec.g3.sql-string-concat"), properties={"tags": ["CWE-79"]}))
+        self.assertEqual(f["cwe"], "CWE-89")   # 規則在 cwe-map：一律用 cwe-map，不理會工具的標籤
+        self.assertNotIn("cwe：", f["notes"] or "")
+
+
+    def test_location_kind_depends_on_gate_and_tool(self):
+        cases = [
+            ("G1", "grype", "vibesec.g1.hallucinated-package", "dependency"),
+            ("G1", "trivy", "vibesec.g1.cooldown-violation", "dependency"),
+            ("G2", "gitleaks", "generic-api-key", "code"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "code"),
+            ("G3", "checkov", "vibesec.g3.imdsv1-allowed", "config"),
+            ("G3", "trivy", "vibesec.g3.imdsv1-allowed", "config"),   # PR 的 G3 用 trivy 掃設定檔
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "http"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", "http"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "prompt"),
+        ]
+        for gate, tool, rid, kind in cases:
+            with self.subTest(f"{gate} {tool}"):
+                f = self.one(gate, tool, sarif_result(rid, "x/y.py", 1))
+                self.assertEqual(f["location"]["kind"], kind)
 
 
 if __name__ == "__main__":

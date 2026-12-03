@@ -1059,8 +1059,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check"); c.add_argument("record"); c.add_argument("--head", default="HEAD"); c.add_argument("--no-git", action="store_true")
     g = sub.add_parser("gate"); g.add_argument("--static", required=True); g.add_argument("--head", required=True)
-    g.add_argument("--out"); g.add_argument("--comment")
-    g.add_argument("--findings-out", help="有效狀態的審查發現（JSON），給報告彙整讀（#318）")   # 退出碼依受信任政策的 mode，沒有 --mode（ADR 0002、#203）
+    g.add_argument("--out"); g.add_argument("--comment")   # 退出碼依受信任政策的 mode，沒有 --mode（ADR 0002、#203）
+    g.add_argument("--findings-out", help="有效狀態的審查發現（JSON），給報告彙整讀（#318）")
     g.add_argument("--base", help="PR base SHA；有值時檢查紀錄是否由本 PR 新增／修改")
     g.add_argument("--pr-author", default="")
     g.add_argument("--approvers", default="", help="在目前 head SHA 上 approve 的帳號，逗號分隔")

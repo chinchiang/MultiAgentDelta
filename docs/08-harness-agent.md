@@ -204,7 +204,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 
 | 檔案 | 內容 | 消費者 |
 |---|---|---|
-| `reports/vibesec.sarif` | SARIF 2.1.0，只含 `location.kind` 為 `code / dependency / config` 的發現；每個 run 對應一個工具；`rule.id` 為 `rule_id`，`properties` 帶 vibesec 欄位（對映表見 docs/10 §7） | GitHub Code Scanning |
+| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；G2 的 run 移除 `snippet` 與 `contextRegion`；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
 | `reports/findings.json` | `{ "findings": [Finding...] }`，全部發現，含 `review.opinions[]` | 人工分流、evals、儀表板 |
 | `reports/risk_register.json` | `location.kind: architecture` 與 `prompt` 的發現，加上 G0 的 open threats | AppSec / 治理 |
 | `reports/gates/G<N>.json` | 每道閘門一個 gate result | CI、coverage 計算 |
