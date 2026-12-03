@@ -147,5 +147,61 @@ class IncompleteGatesTest(unittest.TestCase):
         self.assertEqual(list(out.get("incomplete") or {}), ["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
 
 
+
+class TierAndExceptionTest(unittest.TestCase):
+    """tier 只來自 sarif_gate.to_findings（與阻擋判定同一個來源）：政策例外讓 tier 和 cwe-map 的 policy_tier 不同時，
+    以 to_findings 為準，命中的例外原樣帶進發現（#318 brief：不另寫 tier 邏輯）。"""
+    EXC = {"rule_id": "vibesec.g3.sql-string-concat", "path_glob": "app/legacy/**", "reason": "舊程式，排程重寫",
+           "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+
+    def setUp(self):
+        self._root = temp_policy_root(exceptions=[self.EXC])
+        root = self._root.__enter__()
+        policy, problem = load_policy(root)
+        self.assertIsNone(problem)
+        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
+
+    def tearDown(self):
+        self._root.__exit__(None, None, None)
+
+    def test_exception_lowers_tier_and_is_carried_into_the_finding(self):
+        inputs = {"gates": {"G3": gate_json("G3")},
+                  "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                             "results": [sarif_result("vibesec.g3.sql-string-concat", "app/legacy/db.py", 12),
+                                         sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)],
+                             "error": None}]}
+        by_path = {f["location"]["path"]: f for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []}
+        self.assertEqual(sorted(by_path), ["app/db.py", "app/legacy/db.py"])
+        legacy, other = by_path["app/legacy/db.py"], by_path["app/db.py"]
+        self.assertEqual(legacy["policy_tier"], "advisory")   # cwe-map 寫 blocking；例外降為 advisory
+        self.assertEqual(legacy.get("exception"), {"path_glob": "app/legacy/**", "reason": "舊程式，排程重寫",
+                                                   "approved_by": "appsec-lead@example.com", "expires": "2099-12-31",
+                                                   "agent_id": None})
+        self.assertEqual(other["policy_tier"], "blocking")
+        self.assertNotIn("exception", other)
+        validator = gate_result._finding_validator()
+        for f in (legacy, other):
+            self.assertEqual([e.message for e in validator.iter_errors(f)], [])
+
+
+    def test_g2_path_exception_only_applies_to_full_scope(self):
+        """diff 範圍的 G1／G2 不套用路徑型例外（#163）：scope 要照呼叫端給的值傳下去。"""
+        exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
+               "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
+        tiers = {}
+        for scope in ("diff", "full"):
+            with temp_policy_root(exceptions=[exc]) as root:
+                policy, problem = load_policy(root)
+                self.assertIsNone(problem)
+                ctx = build_reports.context(policy, project_root=root, scope=scope)
+                inputs = {"gates": {"G2": gate_json("G2", scope=scope)},
+                          "sarif": [{"gate": "G2", "tool": "gitleaks", "path": "reports/gitleaks.sarif", "version": "8.28.0",
+                                     "results": [sarif_result("generic-api-key", "fixtures/k.py", 1)], "error": None}]}
+                f = (build_reports.build(inputs, ctx)["findings"].get("findings") or [{}])[0]
+                tiers[scope] = (f.get("rule_id"), f.get("policy_tier"), "exception" in f)
+        self.assertEqual(tiers, {"diff": ("vibesec.g2.hardcoded-secret", "blocking", False),
+                                 "full": ("vibesec.g2.hardcoded-secret", "advisory", True)})
+
+
 if __name__ == "__main__":
     unittest.main()

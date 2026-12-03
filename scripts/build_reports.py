@@ -67,7 +67,8 @@ def _sarif_findings(entry: dict, gate: dict, ctx: dict) -> list[dict]:
                 location={"kind": "code", "path": f["location"] or None, "start_line": line},
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"),
                 control_id=controls[0] if controls else None,
-                evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes=SEVERITY_NOTE))
+                evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes=SEVERITY_NOTE,
+                exception=f.get("exception")))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
     return out
 
 
