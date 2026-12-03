@@ -604,5 +604,96 @@ class InvalidFindingTest(ReportsTestCase):
         self.assertIn("E9", got[0])
 
 
+def verdict_doc() -> dict:
+    """gate_verdict enforce --json-out 的輸出（to_json 的形狀）。"""
+    return {"mode": "shadow", "report_only": True, "gates": [
+        {"gate": "G0", "status": "fail", "status_reason": None, "blocking": 2, "advisory": 1},
+        {"gate": "G3", "status": "pass", "status_reason": None, "blocking": 0, "advisory": 3},
+        {"gate": "G5", "status": "incomplete", "status_reason": "VIBESEC_TARGET_URL 未設定", "blocking": None, "advisory": None},
+        {"gate": "G6", "status": "incomplete", "status_reason": "promptfoo 逾時", "blocking": 1, "advisory": 0},
+    ], "exit_code": 0, "reason": "shadow", "hypothetical": {"exit_code": 2, "reason": "x"}, "errors": [], "notes": []}
+
+
+def threat_model_doc() -> dict:
+    return {"threats": [
+        {"id": "T-1", "category": "STRIDE-E", "status": "mitigated", "gate": "G3"},
+        {"id": "T-2", "category": "LLM01:2025", "status": "open", "gate": "G6", "description": "不輸出"},
+        {"id": "T-3", "category": "STRIDE-T", "status": "open", "gate": "G0"},
+        {"id": "T-4", "category": "STRIDE-I", "status": "accepted", "gate": "G5"},
+    ]}
+
+
+class RiskRegisterTest(ReportsTestCase):
+    """risk_register.json（#318 留言 7378217002）：形狀照 docs/templates/risk-register.example.json；entries 只收
+    location.kind 為 architecture 或 prompt 的發現；summary 照抄判定 JSON；threat_model_open_threats 取自威脅模型。"""
+
+    def build(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3"), "G6": gate_json("G6")},
+                "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                           "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)],
+                           "error": None},
+                          {"gate": "G6", "tool": "promptfoo", "path": "reports/promptfoo.sarif", "version": "0.1",
+                           "results": [sarif_result("promptfoo:prompt-injection", "evals/redteam.yaml", 3)],
+                           "error": None}],
+                "g0_findings": g0_doc(), "verdict": verdict_doc(), "threat_model": threat_model_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx)
+
+    def register(self, **inputs) -> dict:
+        return self.build(**inputs).get("risk_register") or {}
+
+    def test_top_level_fields(self):
+        reg = self.register()
+        self.assertEqual({k: v for k, v in reg.items() if k not in ("entries",)}, {
+            "generated_at": FINISHED, "project": "multiagentdelta", "mode": "shadow", "risk_tier": "L3",
+            "commit": COMMIT,
+            "summary": {"blocking": 3, "advisory": 4, "incomplete_gates": ["G5", "G6"]},
+            "threat_model_open_threats": [{"id": "T-2", "category": "LLM01:2025", "gate": "G6", "status": "open"},
+                                          {"id": "T-3", "category": "STRIDE-T", "gate": "G0", "status": "open"}],
+        })
+
+    def test_entries_are_architecture_and_prompt_findings_in_findings_order(self):
+        out = self.build()
+        reg = out.get("risk_register") or {}
+        want = [f["id"] for f in out["findings"]["findings"] if f["location"]["kind"] in ("architecture", "prompt")]
+        self.assertEqual(len(want), 5)   # G0 四筆 + G6 一筆；G3 的程式碼發現不收
+        self.assertEqual([e.get("finding_id") for e in reg.get("entries") or []], want)
+
+    def test_entry_fields(self):
+        entries = self.register().get("entries") or [{}]
+        self.assertEqual(entries[0], {
+            "finding_id": "VS-20261203-21d3d33f", "gate": "G0", "control_id": "VS-G0-LETHAL-TRIFECTA",
+            "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
+            "policy_tier": "advisory", "priority": None, "severity": None, "evidence_grade": "E1",
+            "validation_status": "pending", "owner": None, "due_date": None, "retest_result": None,
+            "note": "agent：a；agent 'a' 三要素皆成立",
+        })
+
+    def test_note_only_when_finding_has_notes(self):
+        doc = {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": [
+            {"rule_id": "vibesec.g0.maestro-missing", "control_id": "MAESTRO-L7", "policy_tier": "advisory", "reason": ""}]}
+        out = self.build(g0_findings=doc, sarif=[])
+        f = (out["findings"].get("findings") or [{}])[0]
+        self.assertFalse(f.get("notes"))   # 前提：這筆發現沒有 notes
+        entry = ((out.get("risk_register") or {}).get("entries") or [{}])[0]
+        self.assertEqual(entry.get("finding_id"), f.get("id"))
+        self.assertNotIn("note", entry)
+
+    def test_without_verdict_summary_counts_are_null(self):
+        """沒有判定 JSON：照抄判定、不自行計算，三個值都是 null（不是從發現算出來的 0）。"""
+        reg = self.build(verdict=None).get("risk_register") or {}
+        self.assertEqual(reg.get("summary"), {"blocking": None, "advisory": None, "incomplete_gates": None})
+
+    def test_without_threat_model_open_threats_is_null(self):
+        reg = self.build(threat_model=None).get("risk_register") or {}
+        self.assertIn("threat_model_open_threats", reg)
+        self.assertIsNone(reg.get("threat_model_open_threats"))
+
+    def test_no_open_threats_is_empty_list(self):
+        reg = self.build(threat_model={"threats": []}).get("risk_register") or {}
+        self.assertEqual(reg.get("threat_model_open_threats"), [])
+
+
+
 if __name__ == "__main__":
     unittest.main()

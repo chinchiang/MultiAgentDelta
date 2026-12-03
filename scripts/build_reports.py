@@ -14,6 +14,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         gate_problems        {閘門: 原因}：參數指定了 gate JSON，但檔案缺席或無法解析（外層填入）
         g0_findings          g0-findings.json（G0 的發現；沒有則省略）
         review_findings      g4_review gate --findings-out 的輸出（有效狀態的審查發現；沒有則省略）
+        verdict              gate_verdict enforce --json-out 的輸出（risk_register 的 summary 照抄；沒有則省略）
+        threat_model         解析過的威脅模型（risk_register 的 threat_model_open_threats；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
       加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion（AGENTS.md 規則 7：祕密只留遮罩與指紋）。
@@ -40,6 +42,7 @@ SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數�
 class Context:
     """build() 需要的政策與目錄（context() 建立）。"""
     pol: dict                 # sarif_gate.load_context：to_findings 的規則對應與 tier
+    project_name: str | None  # vibesec.yaml 的 project.name（risk_register.json 的 project）
     project: object           # Policy.for_project：受驗樹的政策例外（ProjectPolicy）
     rules: dict               # cwe-map 的 rules（規則 → title、cwe、control_ids）
     cwes: frozenset           # CWE 目錄（config/catalogs/）
@@ -54,7 +57,8 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
     """policy：vibesec_policy.load_policy 的結果（受信任樹）；project_root：受驗樹（政策例外）；scope：diff／full。"""
     rules = (sarif_gate._yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules") or {})
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
-    return Context(pol=sarif_gate.load_context(policy), project=policy.for_project(project_root, scope=scope),
+    return Context(pol=sarif_gate.load_context(policy),
+                   project_name=(((cfg or {}).get("project") or {}).get("name") or None), project=policy.for_project(project_root, scope=scope),
                    rules=rules, cwes=frozenset(gate_result.known_cwes()), mode=policy.mode, risk_tier=policy.risk_tier,
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
                    min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2))
@@ -337,8 +341,47 @@ def _ordered_unique(findings: list[dict]) -> list[dict]:
     return list(kept.values())
 
 
+REGISTER_KINDS = ("architecture", "prompt")   # 風險登錄收的發現：沒有程式位置、要人追蹤的架構與 prompt 類
+REGISTER_FIELDS = ("finding_id", "gate", "control_id", "title", "policy_tier", "priority", "severity", "evidence_grade",
+                   "validation_status", "owner", "due_date", "retest_result")
+
+
+def _summary(verdict: dict | None) -> dict:
+    """照抄判定 JSON（不自行判定）：blocking／advisory 是各閘門計數的加總（計數為 null 的閘門不加，它一定列在
+    incomplete_gates）；沒有判定 JSON → 三個值都是 null。"""
+    if verdict is None:
+        return {"blocking": None, "advisory": None, "incomplete_gates": None}
+    rows = verdict.get("gates") or []
+    total = lambda k: sum(r[k] for r in rows if isinstance(r.get(k), int))
+    return {"blocking": total("blocking"), "advisory": total("advisory"),
+            "incomplete_gates": [r["gate"] for r in rows if r.get("status") == "incomplete"]}
+
+
+def _open_threats(threat_model: dict | None) -> list[dict] | None:
+    """威脅模型中 status: open 的威脅；沒有提供威脅模型 → null（沒有資料），與空清單（沒有 open threat）分開。"""
+    if threat_model is None:
+        return None
+    return [{k: t.get(k) for k in ("id", "category", "gate", "status")}
+            for t in threat_model.get("threats") or [] if isinstance(t, dict) and t.get("status") == "open"]
+
+
+def risk_register(findings_doc: dict, inputs: dict, ctx: Context) -> dict:
+    """risk_register.json：形狀照 docs/templates/risk-register.example.json，另加 threat_model_open_threats（docs/10 §8）。"""
+    entries = []
+    for f in findings_doc["findings"]:
+        if (f.get("location") or {}).get("kind") not in REGISTER_KINDS:
+            continue
+        e = {k: f.get("id" if k == "finding_id" else k) for k in REGISTER_FIELDS}
+        if f.get("notes"):
+            e["note"] = f["notes"]
+        entries.append(e)
+    return {"generated_at": findings_doc["generated_at"], "project": ctx.project_name, "mode": ctx.mode,
+            "risk_tier": ctx.risk_tier, "commit": findings_doc["commit"], "summary": _summary(inputs.get("verdict")),
+            "entries": entries, "threat_model_open_threats": _open_threats(inputs.get("threat_model"))}
+
+
 def build(inputs: dict, ctx: Context) -> dict:
-    """報告彙整的純函式（見模組說明）。回傳 {"findings", "sarif", "incomplete"}。"""
+    """報告彙整的純函式（見模組說明）。回傳 {"findings", "risk_register", "sarif", "incomplete"}。"""
     gates = inputs.get("gates") or {}
     problems = inputs.get("gate_problems") or {}
     incomplete: dict[str, list[str]] = {}
@@ -379,4 +422,4 @@ def build(inputs: dict, ctx: Context) -> dict:
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.mode, "risk_tier": ctx.risk_tier,
            "findings": _ordered_unique(findings)}
-    return {"findings": doc, "sarif": merged_sarif(inputs.get("sarif") or []), "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}
+    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []), "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}
