@@ -1,6 +1,6 @@
 """受測服務宣告（scripts/target_profile.py）的 loader、schema 與 validate 用檢查（#319）。"""
 # 檔名維持 test_g5_target_profile.py（#453 改名時沒有跟著改）：validate.py 規定 default branch 有的測試檔不得在受驗樹中被刪除，
-# 改名會被判成刪除。要不要讓這條規則認得改名，另開 issue 由人類決定。
+# 改名會被判成刪除。要不要讓這條規則認得改名，由人類在 #464 決定。
 from __future__ import annotations
 
 import pathlib
