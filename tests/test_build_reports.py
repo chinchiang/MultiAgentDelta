@@ -569,5 +569,40 @@ class G0FindingsTest(ReportsTestCase):
                          ["reports/g0-gate.json 不存在", "缺 gate JSON，無法決定 created_at：G0 的發現不輸出"])
 
 
+
+class InvalidFindingTest(ReportsTestCase):
+    """gate_result.finding 拒絕的發現（ValueError：欄位不在目錄、列舉值不合法，以及 #349 之後的欄位不一致）：
+    那一筆不輸出，同一個閘門的其他發現照常；閘門記 incomplete，原因點名是哪一筆並照抄錯誤訊息（#318 的補充留言第 1 點）。"""
+
+    def safe_build(self, inputs):
+        try:
+            return build_reports.build(inputs, self.ctx)
+        except ValueError as e:   # 新測試的紅燈要是 FAIL，不是崩潰
+            self.fail(f"build() 不應該因為單筆發現不合法而拋出例外：{e}")
+
+    def test_invalid_g0_finding_is_dropped_and_gate_is_incomplete(self):
+        doc = g0_doc()
+        doc["findings"][2]["control_id"] = "ASVS5-V99.99"   # 不在 config/catalogs/
+        out = self.safe_build({"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": doc})
+        rules = [f["rule_id"] for f in out["findings"].get("findings") or []]
+        self.assertEqual(rules, ["vibesec.g0.lethal-trifecta-open", "vibesec.g0.lethal-trifecta-open",
+                                 "vibesec.g0.model-tree-mismatch"])
+        got = (out.get("incomplete") or {}).get("G0") or []
+        self.assertEqual(len(got), 1)
+        self.assertIn("vibesec.g0.threat-gate-disabled（docs/threat-model.yaml#threat:T-3）", got[0])
+        self.assertIn("ASVS5-V99.99", got[0])
+        self.assertIn("發現不輸出", got[0])
+
+    def test_invalid_review_finding_is_dropped_and_gate_is_incomplete(self):
+        bad = review_finding(id="VS-20261005-00000000", evidence_grade="E9")
+        out = self.safe_build({"gates": {"G4": gate_json("G4")}, "sarif": [],
+                               "review_findings": review_doc(review_finding(), bad)})
+        self.assertEqual([f["id"] for f in out["findings"].get("findings") or []], ["VS-20261005-9f3e2a1c"])
+        got = (out.get("incomplete") or {}).get("G4") or []
+        self.assertEqual(len(got), 1)
+        self.assertIn("VS-20261005-00000000", got[0])
+        self.assertIn("E9", got[0])
+
+
 if __name__ == "__main__":
     unittest.main()
