@@ -45,6 +45,7 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 逐
 ```
 
 - 判準是 `compare_evals.py` exit 0，不是絕對數字。
+- `compare_evals.py` 逐欄完全比對、不正規化；評測輸出的可重現性由 `run_evals` 負責。整合層情境在隨機埠啟動的本機服務（G5 的 stub、canary，G1 的 proxy），位址在寫進案例列之前就換成 `<評測 stub>` 這類固定的佔位字串，所以同一份程式連跑兩次是逐案相同（#476）。出現每次執行都不同的值時，要修 `run_evals`，不是在比對時忽略。
 - `evals/baseline.yaml` 是 nightly 完整環境的契約。本機缺工具時，`run_evals --baseline` 一定會報退步、exit 1，這是正常的。
 - 兩邊全部都是 untested 時，比對結果也會是逐案相同，但這只代表環境沒有跑到那些案例。被比對的閘門要有實際執行的案例（summary 的 `executed` 大於 0）。
 - run_evals 會讀這些工具：`VIBESEC_GITLEAKS` 或 PATH 上的 `gitleaks`、`VIBESEC_CHECKOV` 或 PATH 上的 `checkov`，以及 PATH 上的 `semgrep`、`docker`、`uv`、`git`。缺的工具會讓對應的案例變成 untested。
@@ -149,6 +150,7 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 ide
 ```
 
 - The criterion is `compare_evals.py` exiting 0, not the absolute numbers.
+- `compare_evals.py` compares every field exactly, with no normalization; `run_evals` is responsible for reproducible output. Integration scenarios start local services on random ports (the G5 stub and canary, the G1 proxy), and their addresses are replaced with fixed placeholders such as `<評測 stub>` before they are written into case rows, so two runs of the same code compare as identical (#476). If a value changes from run to run, fix `run_evals` instead of ignoring the value when comparing.
 - `evals/baseline.yaml` is the contract for nightly's full environment. When local tools are missing, `run_evals --baseline` always reports regressions and exits 1; that is expected.
 - Two runs where every case is untested also compare as identical, but that only means the environment ran none of those cases. The gates under comparison must have executed cases (`executed` greater than 0 in the summary).
 - run_evals uses these tools: `VIBESEC_GITLEAKS` or `gitleaks` on PATH, `VIBESEC_CHECKOV` or `checkov` on PATH, and `semgrep`, `docker`, `uv`, and `git` on PATH. A missing tool turns its cases into untested.

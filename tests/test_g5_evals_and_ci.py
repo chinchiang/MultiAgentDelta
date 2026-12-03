@@ -163,7 +163,7 @@ class RunEvalsG5MigrationTests(unittest.TestCase):
             runner = run_evals.IntegrationRunner(policy_root=policy_root)
             for case in (case_405, case_off):
                 self.assertIsNone(runner.handles(case))
-                hits, err, gate = runner.run(case)
+                hits, err, gate, _shown = runner.run(case)   # 第 4 個是寫進案例列前的本機位址佔位（#476）
                 self.assertIsNone(err, msg=f"{case['id']} 出現錯誤：{err}")
                 ok, detail = run_evals.check_gate(case, hits or set(), gate)
                 self.assertTrue(ok, msg=f"{case['id']} 閘門檢查未過：{detail}")
