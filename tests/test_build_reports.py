@@ -447,7 +447,7 @@ class ReviewFindingsTest(ReportsTestCase):
             "evidence_refs": [{"kind": "model_review", "ref": "reviews/g4/0123456.yaml"}],
             "review": {"opinions": OPINIONS, "requires_human": True, "ruling_ref": None},
             "retest_result": None, "sources": {"tool": "vibesec-g4-review", "tool_version": None},
-            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6",
+            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6；待 harness 補：description（攻擊情境、影響、缺失控制）",
         }])
         validator = gate_result._finding_validator()
         self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
@@ -550,7 +550,7 @@ class G0FindingsTest(ReportsTestCase):
             "location": {"kind": "architecture", "path": "docs/threat-model.yaml#agent:a", "start_line": None},
             "evidence_refs": [{"kind": "tool_output", "ref": "docs/threat-model.yaml"}],
             "review": None, "retest_result": None, "sources": {"tool": "vibesec-g0", "tool_version": None},
-            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立", "exception": EXC_A,
+            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）", "exception": EXC_A,
         })
         validator = gate_result._finding_validator()
         for f in findings:
@@ -667,17 +667,17 @@ class RiskRegisterTest(ReportsTestCase):
             "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
             "policy_tier": "advisory", "priority": None, "severity": None, "evidence_grade": "E1",
             "validation_status": "pending", "owner": None, "due_date": None, "retest_result": None,
-            "note": "agent：a；agent 'a' 三要素皆成立",
+            "note": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）",
         })
 
     def test_note_only_when_finding_has_notes(self):
         doc = {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": [
             {"rule_id": "vibesec.g0.maestro-missing", "control_id": "MAESTRO-L7", "policy_tier": "advisory", "reason": ""}]}
-        out = self.build(g0_findings=doc, sarif=[])
-        f = (out["findings"].get("findings") or [{}])[0]
-        self.assertFalse(f.get("notes"))   # 前提：這筆發現沒有 notes
-        entry = ((out.get("risk_register") or {}).get("entries") or [{}])[0]
-        self.assertEqual(entry.get("finding_id"), f.get("id"))
+        findings = self.build(g0_findings=doc, sarif=[])["findings"]
+        for f in findings["findings"]:   # 架構類發現一定有「待 harness 補」：直接給 risk_register 沒有 notes 的發現
+            f["notes"] = None
+        entry = (build_reports.risk_register(findings, {}, self.ctx).get("entries") or [{}])[0]
+        self.assertEqual(entry.get("finding_id"), findings["findings"][0]["id"])
         self.assertNotIn("note", entry)
 
     def test_without_verdict_summary_counts_are_null(self):
@@ -1084,6 +1084,22 @@ class CliTest(unittest.TestCase):
         self.write("out", "我是檔案，不是目錄")
         self.assertEqual(self.run_cli(), 2)
 
+
+
+class HarnessTodoTest(ReportsTestCase):
+    """程式決定不了的欄位：架構類發現的敘述（description：攻擊情境、影響、缺失控制，docs/10 §3）。schema 的 description
+    只能是字串，所以省略，並在 notes 標「待 harness 補」；harness 只補有這個標記的欄位（#318 brief）。"""
+
+    def test_architecture_findings_are_marked_and_others_are_not(self):
+        inputs = {"gates": {"G0": gate_json("G0"), "G3": gate_json("G3"), "G4": gate_json("G4")},
+                  "g0_findings": g0_doc(), "review_findings": review_doc(review_finding(notes="紀錄的備註")),
+                  "sarif": [{"gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": None,
+                             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
+        for f in build_reports.build(inputs, self.ctx)["findings"].get("findings") or []:
+            with self.subTest(rule=f["rule_id"], kind=f["location"]["kind"]):
+                self.assertNotIn("description", f)
+                marked = "待 harness 補：description（攻擊情境、影響、缺失控制）" in (f.get("notes") or "")
+                self.assertEqual(marked, f["location"]["kind"] == "architecture")
 
 
 if __name__ == "__main__":

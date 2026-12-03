@@ -570,6 +570,16 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
     return "\n\n".join("\n".join(sec) for sec in sections) + "\n"
 
 
+HARNESS_TODO = "待 harness 補：description（攻擊情境、影響、缺失控制）"
+
+
+def _mark_harness_todo(f: dict) -> None:
+    """程式決定不了的欄位：架構類發現的敘述（docs/10 §3）。schema 的 description 只能是字串 → 省略，notes 標「待 harness 補」；
+    harness 只補有這個標記的欄位，不改其他欄位（#318 brief）。"""
+    if (f.get("location") or {}).get("kind") == "architecture" and "description" not in f:
+        f["notes"] = "；".join(x for x in (f.get("notes"), HARNESS_TODO) if x)
+
+
 def build(inputs: dict, ctx: Context) -> dict:
     """報告彙整的純函式（見模組說明）。回傳 {"findings", "risk_register", "sarif", "summary_md", "incomplete"}。"""
     gates = inputs.get("gates") or {}
@@ -603,6 +613,8 @@ def build(inputs: dict, ctx: Context) -> dict:
             add("G4", "缺 gate JSON，無法決定 created_at：審查發現不輸出")
         else:
             findings += _review_findings(review, gates["G4"], ctx, lambda why: add("G4", why))
+    for f in findings:
+        _mark_harness_todo(f)
     violations = family_violations(findings, ctx)
     for g, _fid, why in violations:
         add(g, why)
