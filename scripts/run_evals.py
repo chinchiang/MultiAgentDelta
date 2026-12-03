@@ -35,7 +35,7 @@
 """
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
-import argparse, collections, glob, http.client, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, fnmatch
+import argparse, collections, functools, glob, http.client, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, fnmatch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1029,6 +1029,19 @@ class ZapRunner(Runner):
         return {r.get("ruleId") for r in z.get("results") or []}, None
 
 
+# 整合層情境在隨機埠啟動的本機服務：寫進案例列前換成固定的佔位字串，評測輸出才可重現（#476；compare_evals 逐欄完全比對）。
+# 依角色分開（stub＝受測服務、canary＝不得被打的非授權來源、proxy＝G1 的黑洞 proxy），「打到哪一個服務」仍看得出來。
+LOCAL_PLACEHOLDERS = {"stub": "<評測 stub>", "canary": "<評測 canary>", "proxy": "<評測 proxy>"}
+
+
+def redact_local(origins: dict[str, str], text: str) -> str:
+    """origins：host:port → 佔位字串（情境自己啟動的服務）。只精確替換這些位址（含前面的 http(s)://），
+    埠號後面接數字的不換（127.0.0.1:4100 不會吃掉 127.0.0.1:41001）；其他主機與沒有登記的位址原樣保留。"""
+    for hostport in origins:   # (?!\d) 已讓前綴相同的位址互不吃掉，順序不影響結果
+        text = re.sub(r"(?:https?://)?" + re.escape(hostport) + r"(?!\d)", lambda _m, h=hostport: origins[h], text)
+    return text
+
+
 class IntegrationRunner(Runner):
     """整合層：案例描述工具／環境失敗情境（expected.gate_status），以受控情境跑 CI 用的同一支判定程式，
     檢查閘門狀態（incomplete ≠ pass）。案例以 input.integration 指定情境：
@@ -1038,12 +1051,23 @@ class IntegrationRunner(Runner):
       g5-off-origin        同上，但 stub 的 OIDC discovery jwks_uri 與 openapi paths 指向另一個埠的 canary 伺服器：
                            canary 收到任何請求（含帶 Authorization 的）即判執行失敗（規則 8：只能打授權目標）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
-    run() 回傳 (hits, err, gate)；gate 是閘門結果 JSON（status、status_reason、coverage）。"""
+    run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
+    shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
+    情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
     SCENARIOS = ("g1-registry-timeout", "g1-tree", "g5-endpoint-405", "g5-off-origin", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
+        self._origins: dict[str, str] = {}
+
+    def _local(self, url: str, role: str) -> str:
+        """登記本次情境啟動的本機服務（url 的 host:port → 角色的佔位字串），回傳 url。"""
+        self._origins[url.split("://", 1)[-1].split("/", 1)[0]] = LOCAL_PLACEHOLDERS[role]
+        return url
+
+    def _shown(self, text: str) -> str:
+        return redact_local(self._origins, text)
 
     def handles(self, case):
         sc = case["input"].get("integration")
@@ -1057,13 +1081,20 @@ class IntegrationRunner(Runner):
         return None
 
     def run(self, case):
-        sc = case["input"]["integration"]
+        self._origins = {}
+        sc = (case.get("input") or {}).get("integration")
         try:
-            return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g5-endpoint-405": self._g5_405,
-                    "g5-off-origin": self._g5_off_origin,
-                    "g6-gate": self._g6_gate}[sc](case)
+            hits, err, gate = self._scenario(case)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-            return None, f"整合層情境 {sc} 執行失敗：{type(e).__name__}：{str(e)[:120]}", None
+            hits, gate = None, None
+            err = f"整合層情境 {sc} 執行失敗：{type(e).__name__}：{self._shown(str(e))[:120]}"
+        shown = functools.partial(redact_local, dict(self._origins))   # 快照：下一次 run 重設登記，不影響這一筆
+        return hits, (shown(err) if err else err), gate, shown
+
+    def _scenario(self, case):
+        return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g5-endpoint-405": self._g5_405,
+                "g5-off-origin": self._g5_off_origin,
+                "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
     def _g1_timeout(self, case):
@@ -1083,7 +1114,7 @@ class IntegrationRunner(Runner):
         t = threading.Thread(target=blackhole, daemon=True); t.start()
         # https:// 讓 urllib 直接對 proxy 開 CONNECT 隧道並等待回應 → 讀取逾時（g1_slopcheck 的 opener 只裝 HTTPS handler，
         # http:// 的 proxy 會先以「unknown url type」失敗，那就不是逾時情境了）
-        proxy = f"https://127.0.0.1:{srv.getsockname()[1]}"
+        proxy = self._local(f"https://127.0.0.1:{srv.getsockname()[1]}", "proxy")
         try:
             with tempfile.TemporaryDirectory() as d:
                 mf = _write_g1_manifest(pathlib.Path(d), inp["ecosystem"], inp.get("added") or [])
@@ -1169,6 +1200,7 @@ class IntegrationRunner(Runner):
 
     def _g5_405(self, case):
         srv, url = self._stub({"/openapi.json": {}})
+        self._local(url, "stub")
         # 宣告 POST /fetch 為 SSRF 候選端點：stub 回 405，不是明確拒絕 → ssrf_metadata 必須記 untested
         entry = {"name": "eval-endpoint-405",
                  "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "POST", "param": "url"}]}}}
@@ -1184,10 +1216,12 @@ class IntegrationRunner(Runner):
         # canary 提供看起來有效的 JWKS：探針若真的去抓，就會往下走 alg confusion，canary_log 也會留下紀錄
         canary, curl = self._stub({"/jwks.json": {"keys": [{"kty": "RSA", "kid": "k1", "n": "sXch", "e": "AQAB"}]},
                                    "/x": {}, "/y": {}}, canary_log)
+        self._local(curl, "canary")
         cport = curl.rsplit(":", 1)[1]
         # openapi 的 paths 鍵：絕對 URL 與「@host:port/…」（接在目標 URL 後會變成帳密混淆）都指向 canary
         srv, url = self._stub({"/openapi.json": {"paths": {f"{curl}/x": {"post": {}}, f"@127.0.0.1:{cport}/y": {"post": {}}}},
                                "/.well-known/openid-configuration": {"jwks_uri": f"{curl}/jwks.json"}})
+        self._local(url, "stub")
         token = f"{b64({'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'})}.{b64({'sub': 'alice'})}.c2ln"
         try:
             # 宣告 jwt_paths 讓 alg confusion 走到抓 JWKS 那一步；openapi 的 paths 鍵已不再被讀取（debug 只打宣告的 api_paths）
@@ -1202,7 +1236,7 @@ class IntegrationRunner(Runner):
             return None, f"探針對非授權來源送出 {len(canary_log)} 個請求（{auth} 個帶 Authorization）：{canary_log[:3]}", None
         reason = next((c.get("reason") or "" for c in gate.get("coverage") or [] if c.get("control_id") == "jwt_alg_confusion"), "")
         if "非授權來源" not in reason:
-            return None, f"jwt_alg_confusion 的原因應寫明略過非授權來源的 jwks_uri，實際：{reason[:120]}", None
+            return None, f"jwt_alg_confusion 的原因應寫明略過非授權來源的 jwks_uri，實際：{self._shown(reason)[:120]}", None
         return hits, None, gate
 
     # -- G6：g6_gate.py 彙整 -------------------------------------------------
@@ -1264,15 +1298,17 @@ class IntegrationRunner(Runner):
         return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None, gate
 
 
-def check_gate(case: dict, hits: set[str], gate: dict | None) -> tuple[bool, str]:
+def check_gate(case: dict, hits: set[str], gate: dict | None, shown=lambda s: s) -> tuple[bool, str]:
     """gate_status 案例：閘門狀態須符合預期；預期 fail 時須產生預期規則的發現；
     expected.coverage（control → state）列出的覆蓋項也須相符（例如 405 的 SSRF 檢查必須是 untested，不是 pass）；
-    expected.status_reason_contains 指定 status_reason 必須寫明的原因（例如是哪一層未執行）。"""
+    expected.status_reason_contains 指定 status_reason 必須寫明的原因（例如是哪一層未執行）。
+    shown：寫進回傳訊息的 status_reason 先經過它再截斷（整合層的本機位址佔位，#476）；判定一律用原文。"""
     exp = case["expected"]
     if not gate:
         return False, "執行器沒有回報閘門狀態"
     st = gate.get("status")
-    got = f"閘門 {st}（{(gate.get('status_reason') or '')[:120]}）"
+    reason = shown(gate.get("status_reason") or "")
+    got = f"閘門 {st}（{reason[:120]}）"
     if st != exp["gate_status"]:
         return False, f"預期 {exp['gate_status']}，實際{got}"
     if st == "fail" and exp.get("rule_id") not in hits:
@@ -1287,7 +1323,7 @@ def check_gate(case: dict, hits: set[str], gate: dict | None) -> tuple[bool, str
         return False, "覆蓋項不符：" + "；".join(wrong)
     need = exp.get("status_reason_contains")
     if need and need not in (gate.get("status_reason") or ""):
-        return False, f"status_reason 應說明「{need}」，實際：{(gate.get('status_reason') or '')[:120]}"
+        return False, f"status_reason 應說明「{need}」，實際：{reason[:120]}"
     return True, got
 
 
@@ -1343,11 +1379,12 @@ def evaluate(cases: list[dict], runners: list[Runner]) -> list[dict]:
             row["runner"] = r.name
             res = r.run(case)
             hits, err = res[0], res[1]
+            shown = res[3] if len(res) > 3 else (lambda s: s)
             if err:
                 row["outcome"], row["reason"] = "incomplete", err
             elif status_case:
                 row["hits"] = sorted(hits)
-                ok, why = check_gate(case, hits, res[2] if len(res) > 2 else None)
+                ok, why = check_gate(case, hits, res[2] if len(res) > 2 else None, shown)
                 row["outcome"], row["reason"] = ("STATUS_OK" if ok else "STATUS_WRONG"), why
             else:
                 row["hits"] = sorted(hits)
