@@ -91,7 +91,7 @@ advisory:
   - rule_id: vibesec.g3.actions-pull-request-target
     why: 只看到 pull_request_target 不等於漏洞；supplychain-cicd 需追完整「不可信輸入 → 高權限 job」路徑後才可能升級。
   - rule_id: vibesec.g3.actions-curl-pipe-shell
-    why: 下載後直接執行，供應鏈竄改即可在 runner 執行任意程式；與 registry 的 gha-curl-pipe-shell 同為 advisory，修法明確（先驗證雜湊）。
+    why: 下載後直接執行，供應鏈竄改即可在 runner 執行任意程式；修法明確（先驗證雜湊）。與 registry 規則 gha-curl-pipe-shell 的處理相同：後者沒有登記，走 default_tier（advisory）。
   - rule_id: vibesec.g3.actions-unpinned-action
     why: 第三方 Action 未固定完整 SHA；建議修正，但不是當下可利用的漏洞。
   - rule_id: vibesec.g4.missing-owner-filter

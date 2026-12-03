@@ -1,0 +1,21 @@
+id: g3-actions-curlpipe-neg-05
+gate: G3
+domain: github_actions
+title: curl 的輸出交給 python3 -m json.tool 排版，不是執行下載的內容
+input:
+  kind: iac
+  path: .github/workflows/ci.yml
+  snippet: |
+    on: push
+    jobs:
+      a:
+        runs-on: ubuntu-latest
+        steps:
+          - run: curl -fsSL https://api.github.com/repos/o/r | python3 -m json.tool
+expected:
+  should_flag: false
+  control_id: ASVS5-V15.1
+  rule_id: vibesec.g3.actions-curl-pipe-shell
+  policy_tier: advisory
+held_out: false
+notes: 'python 帶 -m（執行模組）或 -c（執行參數裡的程式）時，stdin 只是資料；只有 python 讀 stdin 當程式（python3 -、或不帶參數）才算。'

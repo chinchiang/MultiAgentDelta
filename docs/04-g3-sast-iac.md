@@ -94,7 +94,7 @@ USER app             # ← 最後一個 USER 不得為 root
 | `vibesec.g3.jwt-alg-confusion`（py / js） | `algorithms` 同時含 HS256 與 RS256 | CWE-347 | advisory |
 | `vibesec.g3.actions-unpinned-action` | `uses: owner/repo@ref`，ref 非 40 位 commit SHA（workflow 與 composite `action.yml`；`./` 與 `docker://` 除外） | CWE-829 | advisory |
 | `vibesec.g3.actions-pull-request-target` | `pull_request_target` 觸發卻引用 PR head／title／body／`head_ref` | CWE-94 | advisory |
-| `vibesec.g3.actions-curl-pipe-shell` | workflow 與 composite `action.yml` 的 `run` 把 `curl`／`wget` 的輸出直接交給 shell 或 python（`\| bash`、`\| sudo sh`、`bash <(curl …)`、`bash -c "$(curl …)"`）；`generic` 模式，不受 semgrep 的 Bash 剖析失敗影響（#457） | CWE-829 | advisory |
+| `vibesec.g3.actions-curl-pipe-shell` | workflow 與 composite `action.yml` 的 `run` 把 `curl`／`wget` 的輸出直接交給 shell 或 python（`\| bash`、`\| sudo sh`、`\| /bin/bash`、`\| env … bash`、`bash <(curl …)`、`bash -c "$(curl …)"`；`python -m`／`-c` 不算）；`generic` 模式，不受 semgrep 的 Bash 剖析失敗影響（#457） | CWE-829 | advisory |
 | `vibesec.g2.hardcoded-llm-key` | 同一規則檔內的 G2 第二道 | CWE-798 | blocking |
 | `vibesec.g4.*` | G4 的靜態部分（owner filter、RLS、agent tool）也由這支規則檔執行；本機 `scripts/g3_sast.py` 與 CI 都併入 G3 gate，規則 ID 保留 `vibesec.g4.*`；`scripts/g4_static.py` 不讀 semgrep 的結果 | — | — |
 
