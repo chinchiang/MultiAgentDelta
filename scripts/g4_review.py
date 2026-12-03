@@ -4,7 +4,8 @@
 子命令：
   check <record.yaml> [--head <sha>] [--no-git]       驗證紀錄（schema + 規則），並報告對 head 是否仍有效
   gate  --static reports/g4-gate.json --head <sha>    找出對 head 有效的紀錄，推導 G4 狀態並寫回 gate JSON 與 PR 留言
-        [--out reports/g4-gate.json] [--comment reports/g4-comment.md]
+        [--out reports/g4-gate.json] [--comment reports/g4-comment.md] [--findings-out reports/g4-llm-findings.json]
+                                                      --findings-out：有效狀態的審查發現（findings_out），給報告彙整讀（#318）
   external-trust --base <sha> --head <sha> --pr-author <login> --reviews <reviews.json>
                                                       本 PR 新增／修改的 reviews/g4/external/*.yaml 不能自證：
                                                       recorded_by 須是在目前 head 上 approve 的非作者（CI 用）
@@ -354,6 +355,24 @@ def derive_gate(static: dict, record: dict | None, ev: dict | None, fresh_reason
         coverage = [dict(c, state="pending", reason=f"審查紀錄未獲信任：{trust_problems[0]}")
                     if c["control_id"] == LLM_CONTROL and c["state"] == "pass" else c for c in coverage]
     return build(coverage, trust_problems).result(), (list(ev["findings"]) if ev else [])
+
+
+def findings_out(record: dict | None, ev: dict | None, record_ref: str | None, reason: str | None) -> dict:
+    """gate --findings-out（#318）：有效狀態的審查發現，給報告彙整讀，彙整不自己重新評估紀錄。
+    每筆照抄紀錄的發現，policy_tier、validation_status、requires_human 換成有效狀態（裁決優先、tier 不得降級），
+    並加上 high_risk（理由或 null）。沒有可用的紀錄 → findings 為空、record／commit 為 null、reason 寫明原因。
+    政策讀不到時 evaluate 不產出有效發現（只驗證），這裡也就沒有發現。"""
+    if record is None or ev is None:
+        return {"gate": "G4", "record": None, "commit": None, "reason": reason, "findings": []}
+    by_id = {f["id"]: f for f in record["findings"]}
+    out = []
+    for e in ev["findings"]:
+        f = by_id[e["id"]]
+        out.append({"id": e["id"], "rule_id": f["rule_id"], "title": f["title"], "policy_tier": e["policy_tier"],
+                    "evidence_grade": f["evidence_grade"], "validation_status": e["validation_status"],
+                    "requires_human": e["requires_human"], "ruling_ref": e["ruling_ref"], "high_risk": e["high_risk"],
+                    "opinions": f["opinions"], "notes": f.get("notes")})
+    return {"gate": "G4", "record": record_ref, "commit": record["commit"], "reason": None, "findings": out}
 
 
 def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers: list[str]) -> str | None:
@@ -966,6 +985,71 @@ def selftest() -> list[str]:
     want = f"高風險：{r['findings'][0]['id']}（Authorization 類（ASVS5-V8.3）"
     if want not in out.getvalue():
         fails.append(f"check 子指令要逐筆列出高風險的理由（應含「{want}」，得到 {out.getvalue()[-300:]!r}）")
+    fails += _findings_out_selftest()
+    return fails
+
+
+def _findings_out_selftest() -> list[str]:
+    """gate --findings-out（#318）：寫出有效狀態的審查發現，報告彙整讀這一份、不自己重新評估紀錄。
+    find_record 暫時換成回傳固定的紀錄（不碰 reviews/g4/ 與 git）；預期值寫成字面值。"""
+    import contextlib, io, tempfile as _tf
+    fails: list[str] = []
+    cfg = load_cfg(); controls = known_controls()
+    rec = _example()
+    ev = evaluate(rec, cfg, controls, None)
+    fid = rec["findings"][0]["id"]
+    ruled = copy.deepcopy(rec)
+    ruled["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory")   # 規則在政策上是 blocking
+    ev_ruled = evaluate(ruled, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    if ev_ruled["errors"]:
+        fails.append(f"gate --findings-out：測試用的裁決紀錄應通過驗證（{ev_ruled['errors']}）")
+    # 有效狀態和紀錄不同：紀錄寫 advisory／pending／requires_human，但政策是 blocking（紀錄不得降級）、裁決 confirm。
+    # 直接測 findings_out（紀錄＋有效狀態 → 輸出）：經 CLI 會另外讀 rulings/ 的檔案，那是 ruling_caps 的範圍
+    want_ruled = {"gate": "G4", "record": "reviews/g4/y.yaml", "commit": "0123456789abcdef0123456789abcdef01234567", "reason": None,
+          "findings": [{"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter",
+                        "title": "GET /users/{id}/notes 未將 id 綁定當前主體", "policy_tier": "blocking", "evidence_grade": "E1",
+                        "validation_status": "confirmed", "requires_human": False,
+                        "ruling_ref": "rulings/VS-20261005-9f3e2a1c.yaml", "high_risk": "blocking",
+                        "opinions": rec["findings"][0]["opinions"], "notes": None}]}
+    try:
+        got_ruled = findings_out(ruled, ev_ruled, "reviews/g4/y.yaml", None)
+    except Exception as e:   # 新測試的紅燈要是 FAIL，不是崩潰
+        got_ruled = {"例外": f"{type(e).__name__}: {e}"}
+    if got_ruled != want_ruled:
+        fails.append(f"findings_out（有效狀態和紀錄不同）：得到 {got_ruled}")
+    real_find = find_record
+    g = globals()
+    cases = [
+        ("有效紀錄", (rec, ev, "reviews/g4/x.yaml", None),
+         {"gate": "G4", "record": "reviews/g4/x.yaml", "commit": "0123456789abcdef0123456789abcdef01234567", "reason": None,
+          "findings": [{"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter",
+                        "title": "GET /users/{id}/notes 未將 id 綁定當前主體", "policy_tier": "blocking", "evidence_grade": "E1",
+                        "validation_status": "pending", "requires_human": True, "ruling_ref": None, "high_risk": "blocking",
+                        "opinions": rec["findings"][0]["opinions"], "notes": None}]}),
+        ("沒有可用的紀錄", (None, None, None, "沒有紀錄的理由"),
+         {"gate": "G4", "record": None, "commit": None, "reason": "沒有紀錄的理由", "findings": []}),
+    ]
+    try:
+        with _tf.TemporaryDirectory() as d:
+            sp = pathlib.Path(d, "static.json"); sp.write_text(json.dumps(_static()), encoding="utf-8")
+            for label, found, want in cases:
+                g["find_record"] = lambda *a, _found=found, **k: _found
+                out = pathlib.Path(d, "llm-findings.json")
+                out.unlink(missing_ok=True)
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        main(["gate", "--static", str(sp), "--head", "HEAD", "--findings-out", str(out)])
+                except SystemExit as e:
+                    fails.append(f"gate --findings-out（{label}）：CLI 不接受（SystemExit {e.code}）"); continue
+                try:
+                    got = json.loads(out.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    fails.append(f"gate --findings-out（{label}）：沒有寫出可解析的 JSON（{type(e).__name__}）"); continue
+                if got != want:
+                    diff = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
+                    fails.append(f"gate --findings-out（{label}）：不符的欄位（得到, 應為）：{diff}；多出的欄位：{sorted(set(got) - set(want))}")
+    finally:
+        g["find_record"] = real_find
     return fails
 
 
@@ -975,7 +1059,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check"); c.add_argument("record"); c.add_argument("--head", default="HEAD"); c.add_argument("--no-git", action="store_true")
     g = sub.add_parser("gate"); g.add_argument("--static", required=True); g.add_argument("--head", required=True)
-    g.add_argument("--out"); g.add_argument("--comment")   # 退出碼依受信任政策的 mode，沒有 --mode（ADR 0002、#203）
+    g.add_argument("--out"); g.add_argument("--comment")
+    g.add_argument("--findings-out", help="有效狀態的審查發現（JSON），給報告彙整讀（#318）")   # 退出碼依受信任政策的 mode，沒有 --mode（ADR 0002、#203）
     g.add_argument("--base", help="PR base SHA；有值時檢查紀錄是否由本 PR 新增／修改")
     g.add_argument("--pr-author", default="")
     g.add_argument("--approvers", default="", help="在目前 head SHA 上 approve 的帳號，逗號分隔")
@@ -1053,6 +1138,9 @@ def main(argv=None) -> int:
         pathlib.Path(a.out).write_text(json.dumps(gate, ensure_ascii=False, indent=2), encoding="utf-8")
     if a.comment:
         pathlib.Path(a.comment).write_text(md, encoding="utf-8")
+    if a.findings_out:
+        pathlib.Path(a.findings_out).write_text(
+            json.dumps(findings_out(record, ev, ref, reason), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"G4 {gate['status']}：{gate.get('status_reason')}")
     # 退出碼依受信任政策的 mode（#201；以前取 --mode、預設 shadow）。政策讀不到 → mode 不明 → 視同 enforce（較嚴）
     from vibesec_policy import effective_mode, load_policy
