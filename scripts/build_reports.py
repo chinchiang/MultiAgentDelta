@@ -9,15 +9,18 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       純函式：不讀檔、不碰 git、不取執行當下的時間（可重現：同一組輸入，輸出相同）。
       inputs：
         gates  {閘門: gate JSON}
-        sarif  [{gate, tool, path, version, results, error}]：results／error 是外層 sarif_gate.read_sarif 的結果
+        sarif  [{gate, tool, path, version, results, error, doc}]：results／error 是外層 sarif_gate.read_sarif 的結果，
+               doc 是原始 SARIF（檔案缺席或無法解析時為 null），串接進 vibesec.sarif
         gate_problems        {閘門: 原因}：參數指定了 gate JSON，但檔案缺席或無法解析（外層填入）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
+      回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
+      加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion（AGENTS.md 規則 7：祕密只留遮罩與指紋）。
       回傳的 incomplete 是 {閘門: [原因…]}（依閘門排序）：報告層級的未完成原因，寫進 summary.md 的 INCOMPLETE 節。
       vibesec.yaml 中 enabled: true 的閘門每一個都要列出：參數指定的檔案缺席或無法解析、SARIF 缺席或無法解析、
       缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
 """
 from __future__ import annotations
-import pathlib, re, sys
+import copy, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
@@ -25,6 +28,8 @@ import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
+SECRET_GATES = ("G2",)                       # 這些閘門的 SARIF run 不得帶原文片段進 vibesec.sarif
+STRIP_KEYS = frozenset({"snippet", "contextRegion"})
 SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
 
 
@@ -72,6 +77,31 @@ def _sarif_findings(entry: dict, gate: dict, ctx: dict) -> list[dict]:
     return out
 
 
+def _strip(value):
+    """遞迴移除 STRIP_KEYS（不論出現在 region、relatedLocations、codeFlows 或其他位置）。"""
+    if isinstance(value, dict):
+        return {k: _strip(v) for k, v in value.items() if k not in STRIP_KEYS}
+    if isinstance(value, list):
+        return [_strip(v) for v in value]
+    return value
+
+
+def merged_sarif(entries: list[dict]) -> dict:
+    runs = []
+    for entry in sorted(entries, key=lambda e: (e["gate"], e["tool"])):
+        doc = entry.get("doc")
+        if not isinstance(doc, dict):
+            continue
+        for run in doc.get("runs") or []:
+            if not isinstance(run, dict):
+                continue
+            run = _strip(run) if entry["gate"] in SECRET_GATES else copy.deepcopy(run)
+            props = run.get("properties") if isinstance(run.get("properties"), dict) else {}
+            run["properties"] = {**props, "vibesec_gate": entry["gate"]}
+            runs.append(run)
+    return {"$schema": gate_result.SARIF_SCHEMA, "version": "2.1.0", "runs": runs}
+
+
 def build(inputs: dict, ctx: dict) -> dict:
     gates = inputs.get("gates") or {}
     problems = inputs.get("gate_problems") or {}
@@ -98,4 +128,4 @@ def build(inputs: dict, ctx: dict) -> dict:
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.get("mode"), "risk_tier": ctx.get("risk_tier"),
            "findings": findings}
-    return {"findings": doc, "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}
+    return {"findings": doc, "sarif": merged_sarif(inputs.get("sarif") or []), "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}

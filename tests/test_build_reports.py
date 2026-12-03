@@ -1,6 +1,7 @@
 """報告彙整（scripts/build_reports.py，#318）：純函式 build() 的行為。預期值寫成字面值，不從程式推導。"""
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import unittest
@@ -201,6 +202,83 @@ class TierAndExceptionTest(unittest.TestCase):
                 tiers[scope] = (f.get("rule_id"), f.get("policy_tier"), "exception" in f)
         self.assertEqual(tiers, {"diff": ("vibesec.g2.hardcoded-secret", "blocking", False),
                                  "full": ("vibesec.g2.hardcoded-secret", "advisory", True)})
+
+
+
+SECRET_TEXT = "AKIA-FAKE-REDACTED-SNIPPET"   # 測試用的假字串（不是金鑰格式）：用來確認原文沒有被複製
+
+
+def raw_run(tool: str, results: list, **props) -> dict:
+    run = {"tool": {"driver": {"name": tool, "version": "1"}}, "results": results}
+    if props:
+        run["properties"] = dict(props)
+    return run
+
+
+def g2_result() -> dict:
+    region = {"startLine": 1, "snippet": {"text": SECRET_TEXT}}
+    return {"ruleId": "generic-api-key", "message": {"text": "found " + SECRET_TEXT},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"}, "region": region,
+                                                "contextRegion": {"startLine": 1, "snippet": {"text": SECRET_TEXT}}}}],
+            "relatedLocations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"},
+                                                       "region": {"startLine": 2, "snippet": {"text": SECRET_TEXT}}}}]}
+
+
+class MergedSarifTest(unittest.TestCase):
+    """vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties 加上 vibesec_gate；
+    G2 的 run 移除所有 snippet 與 contextRegion（規則 7）。findings.json 的 G2 發現不含 message 與 snippet 原文。"""
+
+    def setUp(self):
+        self._root = temp_policy_root()
+        root = self._root.__enter__()
+        policy, problem = load_policy(root)
+        self.assertIsNone(problem)
+        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
+
+    def tearDown(self):
+        self._root.__exit__(None, None, None)
+
+    def inputs(self):
+        g3_result = sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)
+        g3_result["locations"][0]["physicalLocation"]["region"]["snippet"] = {"text": "curl x | sh"}
+        g3_doc = {"version": "2.1.0", "runs": [raw_run("semgrep", [g3_result], keep="me")]}
+        g2_doc = {"version": "2.1.0", "runs": [raw_run("gitleaks", [g2_result()])]}
+        return {"gates": {"G2": gate_json("G2"), "G3": gate_json("G3")},
+                "sarif": [{"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1",
+                           "results": [g3_result], "error": None, "doc": g3_doc},
+                          {"gate": "G2", "tool": "gitleaks", "path": "reports/gitleaks.sarif", "version": "1",
+                           "results": [g2_result()], "error": None, "doc": g2_doc},
+                          {"gate": "G3", "tool": "checkov", "path": "reports/checkov.sarif", "version": None,
+                           "results": None, "error": "checkov.sarif 不存在", "doc": None}]}
+
+    def test_runs_are_concatenated_in_gate_and_tool_order_with_vibesec_gate(self):
+        doc = build_reports.build(self.inputs(), self.ctx).get("sarif") or {}
+        self.assertEqual(doc.get("version"), "2.1.0")
+        self.assertEqual(doc.get("$schema"), gate_result.SARIF_SCHEMA)
+        runs = doc.get("runs") or []
+        self.assertEqual([(r["tool"]["driver"]["name"], r.get("properties")) for r in runs],
+                         [("gitleaks", {"vibesec_gate": "G2"}), ("semgrep", {"keep": "me", "vibesec_gate": "G3"})])
+
+    def test_g2_runs_have_no_snippet_or_context_region(self):
+        runs = (build_reports.build(self.inputs(), self.ctx).get("sarif") or {}).get("runs") or []
+        g2 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G2"])
+        self.assertNotIn('"snippet"', g2)
+        self.assertNotIn('"contextRegion"', g2)
+        self.assertIn('"startLine": 2', g2)   # 只拿掉 snippet，relatedLocations 的位置保留
+        g3 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"])
+        self.assertIn("curl x | sh", g3)   # G2 以外照原樣
+
+    def test_inputs_are_not_modified(self):
+        inputs = self.inputs()
+        before = json.dumps(inputs, sort_keys=True)
+        build_reports.build(inputs, self.ctx)
+        self.assertEqual(json.dumps(inputs, sort_keys=True), before)
+
+    def test_g2_findings_do_not_copy_message_or_snippet(self):
+        findings = build_reports.build(self.inputs(), self.ctx)["findings"].get("findings") or []
+        g2 = [f for f in findings if f["gate"] == "G2"]
+        self.assertEqual(len(g2), 1)
+        self.assertNotIn(SECRET_TEXT, json.dumps(g2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
