@@ -133,8 +133,9 @@ class Runner:
         """回傳 None 表示可執行；否則回傳不可執行的原因。"""
         raise NotImplementedError
 
-    def run(self, case: dict) -> tuple[set[str] | None, str | None]:
-        """回傳 (命中的規則 ID 集合, 錯誤原因)。錯誤時集合為 None。"""
+    def run(self, case: dict) -> tuple:
+        """回傳 (命中的規則 ID 集合, 錯誤原因)。錯誤時集合為 None。
+        IntegrationRunner 另回傳閘門結果與 shown：(hits, err, gate, shown)，見該類別的說明；evaluate 依長度取用。"""
         raise NotImplementedError
 
 
@@ -1035,10 +1036,11 @@ LOCAL_PLACEHOLDERS = {"stub": "<評測 stub>", "canary": "<評測 canary>", "pro
 
 
 def redact_local(origins: dict[str, str], text: str) -> str:
-    """origins：host:port → 佔位字串（情境自己啟動的服務）。只精確替換這些位址（含前面的 http(s)://），
-    埠號後面接數字的不換（127.0.0.1:4100 不會吃掉 127.0.0.1:41001）；其他主機與沒有登記的位址原樣保留。"""
-    for hostport in origins:   # (?!\d) 已讓前綴相同的位址互不吃掉，順序不影響結果
-        text = re.sub(r"(?:https?://)?" + re.escape(hostport) + r"(?!\d)", lambda _m, h=hostport: origins[h], text)
+    """origins：host:port → 佔位字串（情境自己啟動的服務）。只精確替換這些位址（含前面的 http(s)://）：
+    前面接數字或點、後面接數字的不是同一個位址，不換（10.127.0.0.1:4100、127.0.0.1:41001 都不是 127.0.0.1:4100）；
+    其他主機與沒有登記的位址原樣保留。邊界已排除前後綴互相吃掉，所以替換順序不影響結果。"""
+    for hostport in origins:
+        text = re.sub(r"(?:https?://)?(?<![\d.])" + re.escape(hostport) + r"(?!\d)", lambda _m, h=hostport: origins[h], text)
     return text
 
 
@@ -1062,12 +1064,16 @@ class IntegrationRunner(Runner):
         self._origins: dict[str, str] = {}
 
     def _local(self, url: str, role: str) -> str:
-        """登記本次情境啟動的本機服務（url 的 host:port → 角色的佔位字串），回傳 url。"""
-        self._origins[url.split("://", 1)[-1].split("/", 1)[0]] = LOCAL_PLACEHOLDERS[role]
+        """登記本次情境啟動的本機服務（url 的 host:port → 角色的佔位字串），回傳 url。role 必須是 LOCAL_PLACEHOLDERS 的鍵。"""
+        import urllib.parse
+        self._origins[urllib.parse.urlsplit(url).netloc] = LOCAL_PLACEHOLDERS[role]
         return url
 
-    def _shown(self, text: str) -> str:
-        return redact_local(self._origins, text)
+    def _clip(self, text: str, n: int = 120, *, tail: bool = False) -> str:
+        """寫進案例列的文字：先把本次登記的本機位址換成佔位字串，再截斷（tail：取最後 n 個字元）。
+        順序不能反過來：位址長度不同時，先截斷會讓截斷位置移動，或留下半截的位址（#476）。"""
+        text = redact_local(self._origins, text)
+        return text[-n:] if tail else text[:n]
 
     def handles(self, case):
         sc = case["input"].get("integration")
@@ -1087,7 +1093,7 @@ class IntegrationRunner(Runner):
             hits, err, gate = self._scenario(case)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
             hits, gate = None, None
-            err = f"整合層情境 {sc} 執行失敗：{type(e).__name__}：{self._shown(str(e))[:120]}"
+            err = f"整合層情境 {sc} 執行失敗：{type(e).__name__}：{self._clip(str(e))}"
         shown = functools.partial(redact_local, dict(self._origins))   # 快照：下一次 run 重設登記，不影響這一筆
         return hits, (shown(err) if err else err), gate, shown
 
@@ -1124,7 +1130,7 @@ class IntegrationRunner(Runner):
                 p = subprocess.run([sys.executable, str(SLOPCHECK), "--manifest", str(mf), "--gate", str(gp)],
                                    capture_output=True, text=True, timeout=180, cwd=ROOT, env=env)
                 if not gp.exists():
-                    return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}", None
+                    return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
                 gate = json.loads(gp.read_text(encoding="utf-8"))
                 out = json.loads(p.stdout or "{}")
         finally:
@@ -1149,7 +1155,7 @@ class IntegrationRunner(Runner):
             p = subprocess.run([sys.executable, str(SLOPCHECK), "--target", str(dp), "--gate", str(gp)],
                                capture_output=True, text=True, timeout=180, cwd=ROOT)
             if not gp.exists():
-                return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}", None
+                return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
             gate = json.loads(gp.read_text(encoding="utf-8"))
             out = json.loads(p.stdout or "{}")
         return {f.get("rule_id") for f in out.get("findings", [])}, None, gate
@@ -1236,7 +1242,7 @@ class IntegrationRunner(Runner):
             return None, f"探針對非授權來源送出 {len(canary_log)} 個請求（{auth} 個帶 Authorization）：{canary_log[:3]}", None
         reason = next((c.get("reason") or "" for c in gate.get("coverage") or [] if c.get("control_id") == "jwt_alg_confusion"), "")
         if "非授權來源" not in reason:
-            return None, f"jwt_alg_confusion 的原因應寫明略過非授權來源的 jwks_uri，實際：{self._shown(reason)[:120]}", None
+            return None, f"jwt_alg_confusion 的原因應寫明略過非授權來源的 jwks_uri，實際：{self._clip(reason)}", None
         return hits, None, gate
 
     # -- G6：g6_gate.py 彙整 -------------------------------------------------

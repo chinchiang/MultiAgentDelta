@@ -3,6 +3,7 @@ run_evals 在截斷之前，把情境自己啟動的位址精確換成固定的�
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
 import unittest
 
@@ -24,15 +25,15 @@ class FakeIntegration(run_evals.IntegrationRunner):
     """回傳固定 gate 的整合層：origins 是「這個情境自己啟動的服務」（url → 角色），模擬 _local 的登記。"""
     name = "fake-integration"
 
-    def __init__(self, gate: dict, origins: dict[str, str], err: str | None = None):
+    def __init__(self, gate: dict, started: dict[str, str], err: str | None = None):
         super().__init__()
-        self.gate, self.origins, self.err = gate, origins, err
+        self.gate, self.started, self.err = gate, started, err   # started：url → 角色
 
     def handles(self, case):
         return None
 
     def _scenario(self, case):
-        for url, role in self.origins.items():
+        for url, role in self.started.items():
             self._local(url, role)
         return set(), self.err, self.gate
 
@@ -65,8 +66,6 @@ class RedactionTest(unittest.TestCase):
     """evaluate + 假的整合層：替換的時機與範圍。"""
 
     def evaluate(self, case, runner):
-        if not hasattr(run_evals, "LOCAL_PLACEHOLDERS"):
-            self.fail("run_evals 沒有 LOCAL_PLACEHOLDERS")
         try:
             return run_evals.evaluate([case], [runner])
         except Exception as e:   # 紅燈要是 FAIL
@@ -124,14 +123,42 @@ class RedactionTest(unittest.TestCase):
         self.assertNotIn("127.0.0.1", rows[0]["reason"])
         self.assertIn(run_evals.LOCAL_PLACEHOLDERS["stub"], rows[0]["reason"])
 
+    def test_address_inside_a_longer_address_is_kept(self):
+        """前面接數字或點的不是同一個位址（10.127.0.0.1:4100 不是 127.0.0.1:4100）。"""
+        gate = {"status": "incomplete", "status_reason": "a 10.127.0.0.1:4100 b", "coverage": []}
+        _, reason = self.reason(gate, {"http://127.0.0.1:4100": "stub"})
+        self.assertIn("10.127.0.0.1:4100", reason)
+
     def test_origins_do_not_leak_between_runs(self):
         """登記只對當次 run 有效：上一個情境的位址不能影響下一個情境。"""
         runner = FakeIntegration({"status": "incomplete", "status_reason": "http://127.0.0.1:43213", "coverage": []},
                                  {"http://127.0.0.1:43213": "stub"})
         self.evaluate(status_case(), runner)
-        runner.origins = {}
+        runner.started = {}
         rows = self.evaluate(status_case(), runner)
         self.assertIn("http://127.0.0.1:43213", rows[0]["reason"])
+
+
+class G1ErrorTextTest(unittest.TestCase):
+    """G1 的錯誤訊息取 stderr 的最後 120 個字元：替換要在截斷之前（#476 code review）。"""
+
+    def test_proxy_address_straddling_the_cut_is_replaced(self):
+        from unittest import mock
+
+        def fake_run(args, **kw):   # slopcheck 沒寫出閘門結果，stderr 帶 proxy 位址、而且剛好跨過最後 120 個字元的邊界
+            proxy = kw["env"]["HTTPS_PROXY"]
+            # 最後 120 個字元從 proxy 的第 12 個字元起算（切掉「https://127.」）：先截斷再替換，會留下「0.0.1:<埠號>」
+            return subprocess.CompletedProcess(args, 2, "", "e" * 50 + proxy + "z" * (120 - len(proxy) + 12))
+
+        case = {"id": "g1t", "gate": "G1", "domain": "d", "held_out": False,
+                "input": {"kind": "manifest", "integration": "g1-registry-timeout", "ecosystem": "npm", "added": ["x"]},
+                "expected": {"gate_status": "incomplete"}}
+        with mock.patch.object(run_evals.subprocess, "run", side_effect=fake_run):
+            rows = run_evals.evaluate([case], [run_evals.IntegrationRunner()])
+        self.assertEqual(rows[0]["outcome"], "incomplete")
+        self.assertNotIn("0.0.1:", rows[0]["reason"])
+        self.assertIn(run_evals.LOCAL_PLACEHOLDERS["proxy"], rows[0]["reason"])
+        self.assertNotIn("eeeee", rows[0]["reason"])   # 取的是 stderr 的最後一段（錯誤通常在最後），不是開頭
 
 
 if __name__ == "__main__":
