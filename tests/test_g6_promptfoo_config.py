@@ -53,7 +53,7 @@ class LlmDeclarationTests(unittest.TestCase):
             chat=tp.LlmChat(path="/chat", method="POST", prompt_field="message", response_field="reply",
                             context_field="context", tools_field="tools", session_field="session_id"),
             system_prompt_canary="VIBESEC-SYSPROMPT-CANARY", tool_call_marker="TOOL-CALL:", latency_budget_ms=5000))
-        self.assertIsNone(tp.NoProfile(LAB).llm())
+        self.assertIsNone(tp.NoProfile(LAB, tp.PROFILE_REL).llm())
         self.assertIsNone(make().llm())
 
     def test_g6_checks_can_be_declared_not_applicable(self):
@@ -206,7 +206,7 @@ class RenderEvalTests(unittest.TestCase):
         self.assertNotIn("5000 ms", dow["description"].replace("30000 ms", ""))
 
     def test_undeclared_and_invalid(self):
-        for prof in (tp.NoProfile("http://127.0.0.1:9"), make()):
+        for prof in (tp.NoProfile("http://127.0.0.1:9", tp.PROFILE_REL), make()):
             r = pc.render(EVAL_TPL, target_url="http://127.0.0.1:9", profile=prof, catalog=CATALOG)
             self.assertEqual(r.status, "undeclared")
             self.assertIsNone(r.config)
