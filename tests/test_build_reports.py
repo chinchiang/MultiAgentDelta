@@ -391,5 +391,183 @@ class SarifFieldsTest(ReportsTestCase):
                 self.assertEqual(f["location"]["kind"], kind)
 
 
+    def test_evidence_grade_depends_on_gate_and_tool(self):
+        """#318 第六切片的決定（#403）：G5 的 api-probes 是可重現的實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
+        G6 拿不到外連日誌，最高是工具評分器判定 → E2（docs/07）；其他 E1。"""
+        cases = [
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "E3"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "E2"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "E1"),
+            ("G1", "grype", "vibesec.g1.hallucinated-package", "E1"),
+        ]
+        for gate, tool, rid, grade in cases:
+            with self.subTest(f"{gate} {tool}"):
+                self.assertEqual(self.one(gate, tool, sarif_result(rid, "x/y.py", 1))["evidence_grade"], grade)
+
+
+
+OPINIONS = [
+    {"role": "identity-authz", "provider": "claude-code-subagent", "family": "anthropic", "round": 1, "verdict": "confirm",
+     "rationale": "只驗 token，未比對 user_id"},
+    {"role": "identity-authz", "provider": "openai-cloud", "family": "openai", "round": 1, "verdict": "confirm",
+     "rationale": "查詢沒有 owner 條件"},
+]
+
+
+def review_doc(*findings, record="reviews/g4/0123456.yaml") -> dict:
+    """g4_review gate --findings-out 的輸出（有效狀態的審查發現）。"""
+    return {"gate": "G4", "record": record, "commit": COMMIT, "reason": None, "findings": list(findings)}
+
+
+def review_finding(**over) -> dict:
+    f = {"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter", "title": "GET /notes 未綁定當前主體",
+         "policy_tier": "blocking", "evidence_grade": "E1", "validation_status": "pending", "requires_human": True,
+         "ruling_ref": None, "high_risk": "blocking", "opinions": OPINIONS, "notes": None}
+    f.update(over)
+    return f
+
+
+class ReviewFindingsTest(ReportsTestCase):
+    """G4 審查發現（g4_review gate --findings-out）併入 findings.json：沿用紀錄的 ID（人工裁決以它指向發現），
+    有效狀態照抄，不重新評估紀錄（#318 brief、第六切片的決定 3）。"""
+
+    def test_review_finding_keeps_record_id_and_effective_state(self):
+        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(review_finding())}
+        findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(findings, [{
+            "id": "VS-20261005-9f3e2a1c", "gate": "G4", "rule_id": "vibesec.g4.missing-owner-filter",
+            "title": "GET /notes 未綁定當前主體", "control_id": "ASVS5-V8.2", "cwe": "CWE-639", "cve": None,
+            "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
+            "epss": None, "epss_date": None, "kev": None, "kev_date": None,
+            "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "blocking",
+            "priority": None, "owner": None, "due_date": None,
+            "location": {"kind": "architecture", "path": None, "start_line": None},
+            "evidence_refs": [{"kind": "model_review", "ref": "reviews/g4/0123456.yaml"}],
+            "review": {"opinions": OPINIONS, "requires_human": True, "ruling_ref": None},
+            "retest_result": None, "sources": {"tool": "vibesec-g4-review", "tool_version": None},
+            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6",
+        }])
+        validator = gate_result._finding_validator()
+        self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
+
+    def test_review_findings_without_g4_gate_json_are_not_output(self):
+        inputs = {"gates": {}, "sarif": [], "review_findings": review_doc(review_finding()),
+                  "gate_problems": {"G4": "reports/g4-gate.json 不存在"}}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G4"),
+                         ["reports/g4-gate.json 不存在", "缺 gate JSON，無法決定 created_at：審查發現不輸出"])
+
+
+
+class FamilyThresholdTest(ReportsTestCase):
+    """#423：帶 review.opinions 的發現若屬高風險（共用的 review_risk 分類）而 family 數小於 min_families_for_high_risk，
+    沒有人工裁決時 requires_human 必須為 true、validation_status 必須是 pending。違反 → 發現照常輸出，所屬閘門記 incomplete
+    並寫明理由（#318 的決定 c）。"""
+    ONE_FAMILY = [OPINIONS[0]]
+
+    def incomplete_for(self, finding: dict) -> list[str]:
+        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(finding)}
+        out = build_reports.build(inputs, self.ctx)
+        self.assertEqual(len(out["findings"].get("findings") or []), 1)   # 違規也照常輸出
+        return (out.get("incomplete") or {}).get("G4") or []
+
+    def test_high_risk_with_one_family_and_no_human_is_a_violation(self):
+        got = self.incomplete_for(review_finding(rule_id="vibesec.g4.single-middleware-authz", policy_tier="advisory",
+                                                 opinions=self.ONE_FAMILY, requires_human=False))
+        self.assertEqual(len(got), 1)
+        self.assertIn("VS-20261005-9f3e2a1c", got[0])
+        self.assertIn("高風險（Authorization 類（ASVS5-V8.3））只有 1 個 family（需 ≥ 2）", got[0])
+
+    def test_high_risk_with_one_family_cannot_be_confirmed_without_a_ruling(self):
+        got = self.incomplete_for(review_finding(opinions=self.ONE_FAMILY, requires_human=True, validation_status="confirmed"))
+        self.assertEqual(len(got), 1)
+        self.assertIn("高風險（blocking）只有 1 個 family（需 ≥ 2）", got[0])
+
+    def test_no_violation_cases(self):
+        cases = [
+            ("兩個 family", review_finding(requires_human=False)),
+            ("不是高風險", review_finding(rule_id="vibesec.g4.missing-hitl", policy_tier="advisory", opinions=self.ONE_FAMILY,
+                                     requires_human=False)),
+            ("有人工裁決", review_finding(opinions=self.ONE_FAMILY, requires_human=False, validation_status="confirmed",
+                                     ruling_ref="rulings/VS-20261005-9f3e2a1c.yaml")),
+        ]
+        for label, finding in cases:
+            with self.subTest(label):
+                self.assertEqual(self.incomplete_for(finding), [])
+
+
+
+EXC_A = {"path_glob": "docs/threat-model.yaml", "reason": "已接受的風險", "approved_by": "appsec-lead@example.com",
+         "expires": "2099-12-31", "agent_id": "a"}
+
+
+def g0_doc() -> dict:
+    """g0-findings.json：G0 的發現只有 rule_id、control_id、policy_tier、reason（可能另有 agent、threat、exception）。"""
+    return {"gate": "G0", "threat_model": "docs/threat-model.yaml", "risk_tier": {"declared": "L3"}, "findings": [
+        {"rule_id": "vibesec.g0.lethal-trifecta-open", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "advisory",
+         "agent": "a", "reason": "agent 'a' 三要素皆成立", "exception": EXC_A},
+        {"rule_id": "vibesec.g0.lethal-trifecta-open", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "blocking",
+         "agent": "b", "reason": "agent 'b' 三要素皆成立"},
+        {"rule_id": "vibesec.g0.threat-gate-disabled", "control_id": "ASVS5-V15.1", "policy_tier": "advisory",
+         "threat": "T-3", "reason": "threat 'T-3' 沒有閘門把關"},
+        {"rule_id": "vibesec.g0.model-tree-mismatch", "control_id": "VS-G0-LETHAL-TRIFECTA", "policy_tier": "blocking",
+         "reason": "受驗樹有 agent 訊號，威脅模型沒有宣告"},
+    ]}
+
+
+class G0FindingsTest(ReportsTestCase):
+    """G0 的發現併入 findings.json（#318 第六切片的決定 2、G0 錨點的決定）：created_at 與 commit 取 G0 gate JSON，
+    E1、architecture；location.path 加上 #agent:／#threat: 錨點，讓同一條規則的不同 agent、威脅有不同的 ID。"""
+
+    def build(self, **inputs):
+        base = {"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": g0_doc()}
+        base.update(inputs)
+        return build_reports.build(base, self.ctx)
+
+    def test_each_agent_and_threat_is_a_separate_finding(self):
+        findings = self.build()["findings"].get("findings") or []
+        self.assertEqual([(f["rule_id"], f["location"]["path"]) for f in findings], [
+            ("vibesec.g0.lethal-trifecta-open", "docs/threat-model.yaml#agent:a"),
+            ("vibesec.g0.lethal-trifecta-open", "docs/threat-model.yaml#agent:b"),
+            ("vibesec.g0.model-tree-mismatch", "docs/threat-model.yaml"),
+            ("vibesec.g0.threat-gate-disabled", "docs/threat-model.yaml#threat:T-3"),
+        ])
+        self.assertEqual(len({f["id"] for f in findings}), 4)
+
+    def test_g0_finding_fields(self):
+        findings = self.build()["findings"].get("findings") or [{}]
+        self.assertEqual(findings[0], {
+            "id": "VS-20261203-21d3d33f", "gate": "G0", "rule_id": "vibesec.g0.lethal-trifecta-open",
+            "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
+            "control_id": "VS-G0-LETHAL-TRIFECTA", "cwe": "CWE-250", "cve": None,
+            "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
+            "epss": None, "epss_date": None, "kev": None, "kev_date": None,
+            "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "advisory",
+            "priority": None, "owner": None, "due_date": None,
+            "location": {"kind": "architecture", "path": "docs/threat-model.yaml#agent:a", "start_line": None},
+            "evidence_refs": [{"kind": "tool_output", "ref": "docs/threat-model.yaml"}],
+            "review": None, "retest_result": None, "sources": {"tool": "vibesec-g0", "tool_version": None},
+            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立", "exception": EXC_A,
+        })
+        validator = gate_result._finding_validator()
+        for f in findings:
+            self.assertEqual([e.message for e in validator.iter_errors(f)], [])
+
+    def test_control_id_is_the_one_g0_gave(self):
+        """control_id 用 G0 給的，不改查 cwe-map（maestro-missing 在 cwe-map 的第一個控制是 ASVS5-V15.1）。"""
+        doc = {"gate": "G0", "threat_model": "docs/threat-model.yaml", "findings": [
+            {"rule_id": "vibesec.g0.maestro-missing", "control_id": "MAESTRO-L7", "policy_tier": "advisory", "reason": "沒有 MAESTRO"}]}
+        f = (self.build(g0_findings=doc)["findings"].get("findings") or [{}])[0]
+        self.assertEqual(f.get("control_id"), "MAESTRO-L7")
+
+    def test_g0_findings_without_g0_gate_json_are_not_output(self):
+        out = self.build(gates={}, gate_problems={"G0": "reports/g0-gate.json 不存在"})
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G0"),
+                         ["reports/g0-gate.json 不存在", "缺 gate JSON，無法決定 created_at：G0 的發現不輸出"])
+
+
 if __name__ == "__main__":
     unittest.main()

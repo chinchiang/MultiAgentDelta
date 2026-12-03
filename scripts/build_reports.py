@@ -12,6 +12,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         sarif  [{gate, tool, path, version, results, error, doc}]：results／error 是外層 sarif_gate.read_sarif 的結果，
                doc 是原始 SARIF（檔案缺席或無法解析時為 null），串接進 vibesec.sarif
         gate_problems        {閘門: 原因}：參數指定了 gate JSON，但檔案缺席或無法解析（外層填入）
+        g0_findings          g0-findings.json（G0 的發現；沒有則省略）
+        review_findings      g4_review gate --findings-out 的輸出（有效狀態的審查發現；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
       加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion（AGENTS.md 規則 7：祕密只留遮罩與指紋）。
@@ -25,6 +27,7 @@ import copy, dataclasses, pathlib, re, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
+import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
@@ -43,6 +46,8 @@ class Context:
     mode: str | None
     risk_tier: str | None
     enabled_gates: tuple      # vibesec.yaml 中 enabled: true 的閘門 ID
+    rule_controls: dict | None   # review_risk.rule_controls()：規則 → control_ids；None ＝ cwe-map 讀不到（高風險判斷從嚴）
+    min_families: int         # vibesec.yaml review.min_families_for_high_risk（AGENTS.md 規則 6）
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
@@ -51,7 +56,8 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
     return Context(pol=sarif_gate.load_context(policy), project=policy.for_project(project_root, scope=scope),
                    rules=rules, cwes=frozenset(gate_result.known_cwes()), mode=policy.mode, risk_tier=policy.risk_tier,
-                   enabled_gates=tuple(enabled_gates(cfg)))
+                   enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
+                   min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2))
 
 
 def enabled_gates(cfg: dict) -> list[str]:
@@ -70,6 +76,89 @@ def _start_line(r: dict) -> int | None:
         if isinstance(line, int) and not isinstance(line, bool) and line >= 1:
             return line
     return None
+
+
+REVIEW_TOOL = "vibesec-g4-review"
+G0_TOOL = "vibesec-g0"
+
+
+def g0_path(threat_model: str | None, f: dict) -> str | None:
+    """G0 發現的 location.path：威脅模型檔加上錨點（#agent:<id>，沒有 agent 時 #threat:<id>）。同一條規則會對不同 agent、
+    威脅各產生一筆，發現 ID 的公式只看規則、路徑、行號與 commit，沒有錨點就會撞成同一個 ID 而被合併（#318 的 G0 錨點決定）。"""
+    if not threat_model:
+        return None
+    if f.get("agent"):
+        return f"{threat_model}#agent:{f['agent']}"
+    if f.get("threat"):
+        return f"{threat_model}#threat:{f['threat']}"
+    return threat_model
+
+
+def _g0_findings(doc: dict, gate: dict, ctx: "Context") -> list[dict]:
+    """g0-findings.json → Finding（#318 第六切片的決定 2）：tier 與 control_id 照 G0 給的（G0 已依政策分類），
+    title、cwe 查 cwe-map；E1（對威脅模型宣告的靜態分析）；created_at 與 commit 取 G0 gate JSON；notes 是 G0 的 reason。"""
+    tm = doc.get("threat_model")
+    out = []
+    for f in doc.get("findings") or []:
+        meta = ctx.rules.get(f["rule_id"]) or {}
+        notes = ([f"agent：{f['agent']}"] if f.get("agent") else []) + ([f["reason"]] if f.get("reason") else [])
+        out.append(gate_result.finding(
+            gate="G0", rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"], evidence_grade="E1",
+            policy_tier=f["policy_tier"], sources={"tool": G0_TOOL, "tool_version": None},
+            location={"kind": "architecture", "path": g0_path(tm, f), "start_line": None},
+            commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"), control_id=f.get("control_id"),
+            evidence_refs=[{"kind": "tool_output", "ref": tm}] if tm else [], notes="；".join(notes) or None,
+            exception=f.get("exception")))
+    return out
+
+
+def _control_fields(meta: dict) -> tuple[str | None, list[str]]:
+    """control_id 只能放一個：取 cwe-map control_ids 的第一個，有多個時 notes 列出全部（#318 brief）。"""
+    controls = list(meta.get("control_ids") or [])
+    return (controls[0] if controls else None), (["control_ids：" + "、".join(controls)] if len(controls) > 1 else [])
+
+
+def _review_findings(doc: dict, gate: dict, ctx: "Context") -> list[dict]:
+    """G4 審查發現（有效狀態）→ Finding。有效狀態（tier、驗證狀態、requires_human、裁決）照抄，不重新評估紀錄。"""
+    out = []
+    for f in doc.get("findings") or []:
+        meta = ctx.rules.get(f["rule_id"]) or {}
+        control_id, notes = _control_fields(meta)
+        finding = gate_result.finding(
+            gate="G4", rule_id=f["rule_id"], title=f["title"], evidence_grade=f["evidence_grade"],
+            policy_tier=f["policy_tier"], validation_status=f["validation_status"],
+            sources={"tool": REVIEW_TOOL, "tool_version": None},
+            location={"kind": "architecture", "path": None, "start_line": None},
+            commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"), control_id=control_id,
+            evidence_refs=[{"kind": "model_review", "ref": doc["record"]}] if doc.get("record") else [],
+            review={"opinions": f["opinions"], "requires_human": f["requires_human"], "ruling_ref": f["ruling_ref"]},
+            notes="；".join([x for x in (f.get("notes"),) if x] + notes) or None)
+        # 唯一的例外：發現 ID 沿用審查紀錄的 ID，不由 gate_result 重算。人工裁決（rulings/）以這個 ID 指向發現，
+        # 重算的 ID 不會相同（#318 第六切片的決定 3）
+        finding["id"] = f["id"]
+        out.append(finding)
+    return out
+
+
+def family_violations(findings: list[dict], ctx: "Context") -> dict[str, list[str]]:
+    """#423：帶 review.opinions 的高風險發現，family 數小於 min_families 而沒有人工裁決（ruling_ref）時，
+    requires_human 必須為 true、validation_status 必須是 pending（AGENTS.md 規則 6：不多數決、分歧交人工）。
+    回傳 {閘門: [違規說明]}；違規不刪發現，只讓閘門 incomplete（#318 的決定 c）。"""
+    out: dict[str, list[str]] = {}
+    for f in findings:
+        review = f.get("review") or {}
+        opinions = review.get("opinions") or []
+        if not opinions or review.get("ruling_ref"):
+            continue
+        risk = review_risk.high_risk_reason(f["rule_id"], f["policy_tier"], ctx.rule_controls)
+        families = {o.get("family") for o in opinions}
+        if risk is None or len(families) >= ctx.min_families:
+            continue
+        if review.get("requires_human") is not True or f["validation_status"] != "pending":
+            out.setdefault(f["gate"], []).append(
+                f"{f['id']}：高風險（{risk}）只有 {len(families)} 個 family（需 ≥ {ctx.min_families}），沒有人工裁決時"
+                f"requires_human 必須為 true、validation_status 必須是 pending（AGENTS.md 規則 6）")
+    return out
 
 
 def _rules_by_id(doc) -> dict[str, dict]:
@@ -102,6 +191,16 @@ def _severity(result: dict, rule: dict | None) -> str | None:
 # （G1 的 trivy 掃相依套件、G3 的 trivy 掃設定檔），所以鍵是（閘門, 工具）
 KIND_BY_GATE = {"G1": "dependency", "G5": "http", "G6": "prompt"}
 KIND_BY_TOOL = {("G3", "checkov"): "config", ("G3", "trivy"): "config"}
+
+
+# evidence_grade（#318 第六切片的決定、#403）：程式不自動升級，只依來源決定。G5 的 api-probes 是可重現的實證（docs/06）→ E3；
+# ZAP 是掃描器的啟發式告警 → E1；G6 拿不到外連日誌，最高只能算工具評分器判定（docs/07）→ E2；其他 E1
+GRADE_BY_TOOL = {("G5", "vibesec-g5-api-probes"): "E3"}
+GRADE_BY_GATE = {"G6": "E2"}
+
+
+def evidence_grade(gate: str, tool: str) -> str:
+    return GRADE_BY_TOOL.get((gate, tool)) or GRADE_BY_GATE.get(gate) or "E1"
 
 
 def location_kind(gate: str, tool: str) -> str:
@@ -138,20 +237,20 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context) -> list[dict]:
         severity = _severity(r, rules.get(r.get("ruleId")))
         for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, ctx.project):
             meta = ctx.rules.get(f["rule_id"]) or {}
-            controls = list(meta.get("control_ids") or [])
+            control_id, control_notes = _control_fields(meta)
             notes = [] if severity else [SEVERITY_NOTE]
             cwe = meta.get("cwe")
             if not meta:
                 cwe, why = _tool_cwe(r, rules.get(r.get("ruleId")), ctx.cwes)
                 notes.append(why)
-            if len(controls) > 1:   # control_id 只能放一個：取第一個，notes 列出全部（#318 brief）
-                notes.append("control_ids：" + "、".join(controls))
+            notes += control_notes
             out.append(gate_result.finding(
-                gate=entry["gate"], rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"], evidence_grade="E1",
+                gate=entry["gate"], rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"],
+                evidence_grade=evidence_grade(entry["gate"], entry["tool"]),
                 policy_tier=f["policy_tier"], sources={"tool": entry["tool"], "tool_version": entry.get("version")},
                 location={"kind": location_kind(entry["gate"], entry["tool"]), "path": f["location"] or None, "start_line": line},
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=cwe, severity=severity,
-                control_id=controls[0] if controls else None,
+                control_id=control_id,
                 evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes="；".join(notes) or None,
                 exception=f.get("exception")))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
     return out
@@ -235,7 +334,22 @@ def build(inputs: dict, ctx: Context) -> dict:
             add(entry["gate"], f"缺 gate JSON，無法決定 created_at：{entry['tool']} 的 SARIF 發現不輸出")
             continue
         findings += _sarif_findings(entry, gate, ctx)
-    provided = set(gates) | set(problems) | {e["gate"] for e in inputs.get("sarif") or []}
+    g0 = inputs.get("g0_findings")
+    if g0 is not None:
+        if gates.get("G0") is None:
+            add("G0", "缺 gate JSON，無法決定 created_at：G0 的發現不輸出")
+        else:
+            findings += _g0_findings(g0, gates["G0"], ctx)
+    review = inputs.get("review_findings")
+    if review is not None:
+        if gates.get("G4") is None:
+            add("G4", "缺 gate JSON，無法決定 created_at：審查發現不輸出")
+        else:
+            findings += _review_findings(review, gates["G4"], ctx)
+    for g, whys in family_violations(findings, ctx).items():
+        for why in whys:
+            add(g, why)
+    provided = set(gates) | set(problems) | {e["gate"] for e in inputs.get("sarif") or []} | ({"G4"} if review else set()) | ({"G0"} if g0 else set())
     for g in ctx.enabled_gates:
         if g not in provided:
             add(g, inputs.get("not_included_reason") or NOT_INCLUDED)
