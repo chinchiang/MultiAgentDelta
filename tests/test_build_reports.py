@@ -83,5 +83,69 @@ class BuildFindingsTest(unittest.TestCase):
         self.assertIsNone(doc.get("generated_at"))
 
 
+
+class IncompleteGatesTest(unittest.TestCase):
+    """缺 gate JSON、gate JSON 無法解析、SARIF 損壞、閘門沒有提供輸入 → 該閘門記 incomplete（不能略過）。
+    enabled: true 的閘門每一個都要列出（#318 brief；#350 的 --not-included-reason）。"""
+
+    def setUp(self):
+        self._root = temp_policy_root()
+        root = self._root.__enter__()
+        policy, problem = load_policy(root)
+        self.assertIsNone(problem)
+        self.ctx = build_reports.context(policy, project_root=root, scope="diff")
+
+    def tearDown(self):
+        self._root.__exit__(None, None, None)
+
+    def sarif(self, results, error=None):
+        return {"gate": "G3", "tool": "semgrep", "path": "reports/semgrep.sarif", "version": "1.179.0",
+                "results": results, "error": error}
+
+    def test_all_seven_gates_are_enabled_in_this_repo(self):
+        self.assertEqual(self.ctx.get("enabled_gates"), ["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
+
+    def test_gate_json_that_could_not_be_read_is_incomplete(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [],
+                                   "gate_problems": {"G2": "reports/g2-gate.json 無法解析（JSONDecodeError）"}}, self.ctx)
+        self.assertEqual((out.get("incomplete") or {}).get("G2"), ["reports/g2-gate.json 無法解析（JSONDecodeError）"])
+
+    def test_sarif_without_gate_json_is_not_output_and_gate_is_incomplete(self):
+        result = sarif_result("vibesec.g3.actions-curl-pipe-shell", ".github/workflows/ci.yml", 8)
+        out = build_reports.build({"gates": {}, "sarif": [self.sarif([result])],
+                                   "gate_problems": {"G3": "reports/g3-gate.json 不存在"}}, self.ctx)
+        self.assertEqual(out["findings"].get("findings"), [])
+        self.assertEqual((out.get("incomplete") or {}).get("G3"),
+                         ["reports/g3-gate.json 不存在", "缺 gate JSON，無法決定 created_at：semgrep 的 SARIF 發現不輸出"])
+
+    def test_unreadable_sarif_is_incomplete(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")},
+                                   "sarif": [self.sarif(None, "semgrep.sarif 不存在")]}, self.ctx)
+        self.assertEqual((out.get("incomplete") or {}).get("G3"), ["semgrep：semgrep.sarif 不存在"])
+
+    def test_enabled_gate_without_input_uses_default_reason(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": []}, self.ctx)
+        self.assertEqual(out.get("incomplete"), {g: ["本次執行未納入"] for g in ("G0", "G1", "G2", "G4", "G5", "G6")})
+
+    def test_not_included_reason_applies_only_to_gates_without_input(self):
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [],
+                                   "gate_problems": {"G2": "reports/g2-gate.json 不存在"},
+                                   "not_included_reason": "nightly 不執行此閘門"}, self.ctx)
+        self.assertEqual(out.get("incomplete"), {
+            "G0": ["nightly 不執行此閘門"], "G1": ["nightly 不執行此閘門"], "G2": ["reports/g2-gate.json 不存在"],
+            "G4": ["nightly 不執行此閘門"], "G5": ["nightly 不執行此閘門"], "G6": ["nightly 不執行此閘門"]})
+
+
+    def test_only_gates_with_enabled_true_are_listed(self):
+        cfg = {"gates": {"g5_dast_api": {"enabled": False}, "g1_supply_chain": {"enabled": True},
+                         "g6_ai_red_team": {}, "g0_threat_model": {"enabled": "true"}, "notes": {"enabled": True}}}
+        self.assertEqual(build_reports.enabled_gates(cfg), ["G1"])
+
+    def test_incomplete_is_ordered_by_gate(self):
+        out = build_reports.build({"gates": {}, "sarif": [self.sarif(None, "x")],
+                                   "gate_problems": {"G5": "a", "G1": "b"}}, self.ctx)
+        self.assertEqual(list(out.get("incomplete") or {}), ["G0", "G1", "G2", "G3", "G4", "G5", "G6"])
+
+
 if __name__ == "__main__":
     unittest.main()

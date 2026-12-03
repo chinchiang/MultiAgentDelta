@@ -10,23 +10,40 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       inputs：
         gates  {閘門: gate JSON}
         sarif  [{gate, tool, path, version, results, error}]：results／error 是外層 sarif_gate.read_sarif 的結果
+        gate_problems        {閘門: 原因}：參數指定了 gate JSON，但檔案缺席或無法解析（外層填入）
+        not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
+      回傳的 incomplete 是 {閘門: [原因…]}（依閘門排序）：報告層級的未完成原因，寫進 summary.md 的 INCOMPLETE 節。
+      vibesec.yaml 中 enabled: true 的閘門每一個都要列出：參數指定的檔案缺席或無法解析、SARIF 缺席或無法解析、
+      缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
 """
 from __future__ import annotations
-import pathlib, sys
+import pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
 SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> dict:
     """policy：vibesec_policy.load_policy 的結果（受信任樹）；project_root：受驗樹（政策例外）；scope：diff／full。"""
     rules = (sarif_gate._yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules") or {})
+    cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
     return {"pol": sarif_gate.load_context(policy), "project": policy.for_project(project_root, scope=scope),
-            "rules": rules, "mode": policy.mode, "risk_tier": policy.risk_tier}
+            "rules": rules, "mode": policy.mode, "risk_tier": policy.risk_tier, "enabled_gates": enabled_gates(cfg)}
+
+
+def enabled_gates(cfg: dict) -> list[str]:
+    """vibesec.yaml 的 gates.g<N>_<名稱>.enabled 為 true 的閘門 ID（G<N>），依編號排序。"""
+    out = []
+    for key, meta in ((cfg or {}).get("gates") or {}).items():
+        m = re.match(r"^g(\d)_", str(key))
+        if m and isinstance(meta, dict) and meta.get("enabled") is True:
+            out.append(f"G{m.group(1)}")
+    return sorted(set(out))
 
 
 def _start_line(r: dict) -> int | None:
@@ -56,15 +73,28 @@ def _sarif_findings(entry: dict, gate: dict, ctx: dict) -> list[dict]:
 
 def build(inputs: dict, ctx: dict) -> dict:
     gates = inputs.get("gates") or {}
+    problems = inputs.get("gate_problems") or {}
+    incomplete: dict[str, list[str]] = {}
+    add = lambda g, why: incomplete.setdefault(g, []).append(why)
+    for g, why in sorted(problems.items()):
+        add(g, why)
     findings = []
     for entry in inputs.get("sarif") or []:
+        if entry.get("results") is None:   # SARIF 缺席或無法解析（read_sarif 回傳 None）
+            add(entry["gate"], f"{entry['tool']}：{entry.get('error') or 'SARIF 缺席或無法解析'}")
+            continue
         gate = gates.get(entry["gate"])
-        if gate is None:
+        if gate is None:   # 發現的 created_at 取 gate JSON 的 finished_at：沒有就無法決定，不輸出（不猜時間）
+            add(entry["gate"], f"缺 gate JSON，無法決定 created_at：{entry['tool']} 的 SARIF 發現不輸出")
             continue
         findings += _sarif_findings(entry, gate, ctx)
+    provided = set(gates) | set(problems) | {e["gate"] for e in inputs.get("sarif") or []}
+    for g in ctx.get("enabled_gates") or []:
+        if g not in provided:
+            add(g, inputs.get("not_included_reason") or NOT_INCLUDED)
     finished = sorted(g["finished_at"] for g in gates.values() if g.get("finished_at"))
     commits = sorted({g.get("commit") for g in gates.values() if g.get("commit")})
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.get("mode"), "risk_tier": ctx.get("risk_tier"),
            "findings": findings}
-    return {"findings": doc}
+    return {"findings": doc, "incomplete": {g: incomplete[g] for g in sorted(incomplete)}}
