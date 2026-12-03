@@ -75,7 +75,7 @@ class LoaderTests(unittest.TestCase):
                     got = tp.load_target_profile(root, other)
                     self.assertIsInstance(got, tp.NoProfile)
                     self.assertEqual(got.origin, tp.canonical_origin(other))
-            self.assertEqual(tp.load_target_profile(root, "not a url"), tp.NoProfile(None))
+            self.assertEqual(tp.load_target_profile(root, "not a url"), tp.NoProfile(None, tp.PROFILE_REL))
 
     def test_declaration_lookup_and_not_applicable(self):
         with tree_copy("mode: shadow") as root:
@@ -92,7 +92,7 @@ class LoaderTests(unittest.TestCase):
             for cid in tp.DECLARABLE_CHECKS:
                 self.assertIsNone(empty.for_check(cid), cid)
                 self.assertIn("未宣告", empty.undeclared_reason(cid))
-            self.assertIsNone(tp.NoProfile("http://x:1").for_check("bola_idor"))
+            self.assertIsNone(tp.NoProfile("http://x:1", tp.PROFILE_REL).for_check("bola_idor"))
 
     def test_shared_path_lists_and_per_check_declarations(self):
         with tree_copy("mode: shadow") as root:
@@ -209,6 +209,75 @@ class LegacyProtectedPathsTests(unittest.TestCase):
     def test_repo_vibesec_yaml_has_none(self):
         cfg = yaml.safe_load((REPO_ROOT / "vibesec.yaml").read_text(encoding="utf-8"))
         self.assertEqual(tp.legacy_protected_paths(cfg), [])
+
+
+class ProfileFileNamesTests(unittest.TestCase):
+    """#453 prefactor：loader 同時認得新舊檔名；兩者並存時宣告檔無效（fail-closed）。"""
+
+    def test_old_and_new_profile_files_together_are_invalid(self):
+        with tree_copy("mode: shadow") as root:
+            (root / tp.NEW_PROFILE_REL).write_text((root / tp.PROFILE_REL).read_text(encoding="utf-8"), encoding="utf-8")
+            got = tp.load_target_profile(root, LAB)
+            self.assertIsInstance(got, tp.InvalidProfile)
+            self.assertIn(tp.PROFILE_REL, got.reason)
+            self.assertIn(tp.NEW_PROFILE_REL, got.reason)
+            self.assertTrue(tp.file_problems(root))
+
+    def test_only_the_new_profile_file_is_read_and_errors_name_it(self):
+        with tree_copy("mode: shadow") as root:
+            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
+            self.assertEqual(tp.file_problems(root), [])
+            self.assertIsInstance(tp.load_target_profile(root, LAB), tp.TargetProfile)
+            (root / tp.NEW_PROFILE_REL).write_text("targets: [", encoding="utf-8")
+            got = tp.load_target_profile(root, LAB)
+            self.assertIsInstance(got, tp.InvalidProfile)
+            self.assertIn(tp.NEW_PROFILE_REL, got.reason)
+            self.assertNotIn(tp.PROFILE_REL, got.reason)
+
+    def test_schema_follows_the_same_rule(self):
+        with tree_copy("mode: shadow") as root:
+            schema = (root / tp.SCHEMA_REL).read_text(encoding="utf-8")
+            (root / tp.NEW_SCHEMA_REL).write_text(schema, encoding="utf-8")
+            got = tp.load_target_profile(root, LAB)
+            self.assertIsInstance(got, tp.InvalidProfile)
+            self.assertIn(tp.SCHEMA_REL, got.reason)
+            self.assertIn(tp.NEW_SCHEMA_REL, got.reason)
+            (root / tp.SCHEMA_REL).unlink()
+            self.assertEqual(tp.file_problems(root), [])   # 只有新的 schema：照常驗證
+            (root / tp.NEW_SCHEMA_REL).write_text("{not json", encoding="utf-8")
+            problems = tp.file_problems(root)
+            self.assertTrue(any(tp.NEW_SCHEMA_REL in p for p in problems), problems)
+
+    def test_undeclared_reasons_name_the_file_actually_read(self):
+        with tree_copy("mode: shadow") as root:
+            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
+            missing = tp.load_target_profile(root, "http://127.0.0.1:9")
+            declared = tp.load_target_profile(root, LAB)
+            self.assertIsInstance(missing, tp.NoProfile)      # 先確認讀到了新檔，否則下面的呼叫不成立
+            self.assertIsInstance(declared, tp.TargetProfile)
+            for prof in (missing, declared):
+                with self.subTest(kind=type(prof).__name__):
+                    reason = prof.undeclared_reason("graphql_introspection")
+                    self.assertIn(tp.NEW_PROFILE_REL, reason)
+                    self.assertNotIn(tp.PROFILE_REL, reason)
+
+    def test_make_profile_names_the_profile_file_of_its_root(self):
+        """評測以 make_profile 直接建宣告（不讀宣告檔）：訊息照樣寫 root 裡實際的宣告檔名。"""
+        entry = {"name": "t", "checks": {}}
+        with tree_copy("mode: shadow") as root:
+            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
+            got = tp.make_profile(root, LAB, entry)
+            self.assertIsInstance(got, tp.TargetProfile)
+            self.assertIn(tp.NEW_PROFILE_REL, got.undeclared_reason("graphql_introspection"))
+
+    def test_profile_source_reports_the_file_that_will_be_read(self):
+        with tree_copy("mode: shadow") as root:
+            self.assertEqual(tp.profile_source(root), tp.PROFILE_REL)
+            (root / tp.PROFILE_REL).rename(root / tp.NEW_PROFILE_REL)
+            self.assertEqual(tp.profile_source(root), tp.NEW_PROFILE_REL)
+            (root / tp.PROFILE_REL).write_text("targets: {}\n", encoding="utf-8")   # 並存：訊息寫要保留的新檔名
+            self.assertEqual(tp.profile_source(root), tp.NEW_PROFILE_REL)
+            self.assertTrue(tp.file_problems(root))
 
 
 if __name__ == "__main__":

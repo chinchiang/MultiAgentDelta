@@ -53,7 +53,7 @@ class LlmDeclarationTests(unittest.TestCase):
             chat=tp.LlmChat(path="/chat", method="POST", prompt_field="message", response_field="reply",
                             context_field="context", tools_field="tools", session_field="session_id"),
             system_prompt_canary="VIBESEC-SYSPROMPT-CANARY", tool_call_marker="TOOL-CALL:", latency_budget_ms=5000))
-        self.assertIsNone(tp.NoProfile(LAB).llm())
+        self.assertIsNone(tp.NoProfile(LAB, tp.PROFILE_REL).llm())
         self.assertIsNone(make().llm())
 
     def test_g6_checks_can_be_declared_not_applicable(self):
@@ -113,6 +113,12 @@ class LlmChatBodyTests(unittest.TestCase):
             self.assertIsInstance(got, tp.ChatUnavailable)
             self.assertIn("受測服務宣告無效", getattr(got, "reason", ""))
             self.assertTrue(getattr(got, "invalid", False))
+        with tree_copy("mode: shadow") as root:   # #453：新舊檔名並存 → 無效，成本探針、觀測層、garak 都不送請求
+            (root / tp.NEW_PROFILE_REL).write_text((root / tp.PROFILE_REL).read_text(encoding="utf-8"), encoding="utf-8")
+            got = tp.resolve_chat(root, LAB)
+            self.assertIsInstance(got, tp.ChatUnavailable)
+            self.assertTrue(getattr(got, "invalid", False))
+            self.assertIn(tp.NEW_PROFILE_REL, getattr(got, "reason", ""))
 
 
 class RenderEvalTests(unittest.TestCase):
@@ -200,7 +206,7 @@ class RenderEvalTests(unittest.TestCase):
         self.assertNotIn("5000 ms", dow["description"].replace("30000 ms", ""))
 
     def test_undeclared_and_invalid(self):
-        for prof in (tp.NoProfile("http://127.0.0.1:9"), make()):
+        for prof in (tp.NoProfile("http://127.0.0.1:9", tp.PROFILE_REL), make()):
             r = pc.render(EVAL_TPL, target_url="http://127.0.0.1:9", profile=prof, catalog=CATALOG)
             self.assertEqual(r.status, "undeclared")
             self.assertIsNone(r.config)
@@ -311,6 +317,17 @@ class CliTests(unittest.TestCase):
             self.assertFalse(out.exists())
             self.assertEqual(json.loads(skips.read_text(encoding="utf-8"))["status"], "invalid")
             self.assertTrue(err.strip())
+
+            # #453：新舊檔名並存（兩份內容都合法）→ 一樣是無效，不產生設定
+            good = (REPO / tp.PROFILE_REL).read_text(encoding="utf-8")
+            (root / tp.PROFILE_REL).write_text(good, encoding="utf-8")
+            (root / tp.NEW_PROFILE_REL).write_text(good, encoding="utf-8")
+            out.unlink(missing_ok=True)
+            rc, err = self.run_cli(*common, "--target", LAB)
+            self.assertEqual(rc, 2)
+            self.assertFalse(out.exists())
+            self.assertEqual(json.loads(skips.read_text(encoding="utf-8"))["status"], "invalid")
+            self.assertIn(tp.NEW_PROFILE_REL, err)
 
     def test_stale_output_is_removed(self):
         with tempfile.TemporaryDirectory() as d:

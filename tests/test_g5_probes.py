@@ -897,7 +897,10 @@ class TargetProfileProbeTests(_ProbeTestBase):
                                "http://localhost:9000": {"name": "bad", "checks": {"bola_idor": {"resources": []}}}}}
             (root / tp.PROFILE_REL).write_text(yaml.safe_dump(doc), encoding="utf-8")
 
-        for breaker in (broken_yaml, na_without_reason, missing, other_entry_invalid):
+        def old_and_new_together(root):   # #453 改名的過渡期：新舊檔名並存 → 不知道哪份才算數
+            (root / tp.NEW_PROFILE_REL).write_text((root / tp.PROFILE_REL).read_text(encoding="utf-8"), encoding="utf-8")
+
+        for breaker in (broken_yaml, na_without_reason, missing, other_entry_invalid, old_and_new_together):
             with self.subTest(case=breaker.__name__), tree_copy("mode: shadow") as root:
                 breaker(root)
                 out, tx = self._probe(self._guess_routes(), tokens=self.TOKENS, policy_root=root)

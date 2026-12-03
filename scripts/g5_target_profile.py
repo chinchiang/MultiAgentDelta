@@ -2,12 +2,15 @@
 """G5 受測服務宣告（target profile）的 loader（#319、ADR 0005）。
 
 宣告檔 config/g5-targets.yaml 放在受信任樹，受 CODEOWNERS 保護；不由受測方提供（例如不讀 /.well-known/）。
+G5 與 G6 共用（G6 的 llm 區塊，#320）。#453 改名的過渡期：同時認得新檔名 config/target-profiles.yaml 與
+schemas/target-profile.schema.json；只有其中一個 → 讀那一個，新舊並存 → 宣告檔無效（fail-closed），訊息寫實際讀到的檔名。
 鍵是正規化後的 origin（scheme://host:port），必須完全相同才算對上：不用萬用字元，也不做後綴比對。
 宣告只描述「怎麼測」：允許清單仍只由 config/targets.yaml 與 target_guard 決定，宣告不能讓目標變成允許。
 
   load_target_profile(root, target_url) → TargetProfile | NoProfile | InvalidProfile
   profile.for_check(check)              → NotApplicable | 探針使用的值 | None（未宣告）
   file_problems(root)                   → 宣告檔的問題清單（validate.py 用；空清單＝合法）
+  profile_source(root)                  → 實際會讀的宣告檔（相對路徑；validate.py 的訊息用）
   legacy_protected_paths(cfg)           → vibesec.yaml 仍出現 protected_paths 的位置（validate.py 用）
 """
 from __future__ import annotations
@@ -19,6 +22,9 @@ import yaml  # noqa: E402
 
 PROFILE_REL: typing.Final[str] = "config/g5-targets.yaml"
 SCHEMA_REL: typing.Final[str] = "schemas/g5-target.schema.json"
+# #453：改名後的檔名。改名 PR 合併前，loader 同時認得新舊兩個檔名；PROFILE_REL、SCHEMA_REL 仍指向舊檔名
+NEW_PROFILE_REL: typing.Final[str] = "config/target-profiles.yaml"
+NEW_SCHEMA_REL: typing.Final[str] = "schemas/target-profile.schema.json"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,6 +127,7 @@ class TargetProfile:
     origin: str
     name: str
     entry: typing.Mapping[str, typing.Any]   # 這個目標的宣告（已通過 schema）
+    source: str                              # 實際讀到的宣告檔（#453 改名的過渡期；訊息寫這個檔名）
 
     def for_check(self, check: str) -> object:
         """check 的宣告：NotApplicable、探針使用的值（例如 bola_idor 是 BolaResource 的 tuple、
@@ -149,7 +156,7 @@ class TargetProfile:
 
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)
-        return f"未宣告：{self.origin} 的受測服務宣告沒有列 {where}（{PROFILE_REL}）"
+        return f"未宣告：{self.origin} 的受測服務宣告沒有列 {where}（{self.source}）"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,6 +164,7 @@ class NoProfile:
     """目標沒有宣告；origin 是正規化後的目標 origin（目標 URL 無法解析時為 None）。
     與 TargetProfile 有同名的查詢方法，一律回傳 None（未宣告），呼叫端不必分辨兩者。"""
     origin: str | None
+    source: str   # 實際讀到的宣告檔（#453）
 
     def for_check(self, check: str) -> None:
         return None
@@ -165,7 +173,7 @@ class NoProfile:
         return None
 
     def undeclared_reason(self, check: str) -> str:
-        return f"未宣告：{PROFILE_REL} 沒有 {self.origin or '（無法解析的目標 URL）'} 的受測服務宣告"
+        return f"未宣告：{self.source} 沒有 {self.origin or '（無法解析的目標 URL）'} 的受測服務宣告"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -203,33 +211,56 @@ def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
-def _validate(root: pathlib.Path, data: object) -> list[str]:
-    """data（整份宣告檔的內容）不符 schema、或鍵不是正規化後的 origin 時的問題清單。"""
+def _validate(root: pathlib.Path, data: object, profile_rel: str) -> list[str]:
+    """data（整份宣告檔 profile_rel 的內容）不符 schema、或鍵不是正規化後的 origin 時的問題清單。"""
     try:
         from jsonschema import Draft202012Validator
     except ImportError:
         return ["jsonschema 未安裝，無法驗證受測服務宣告"]
+    schema_rel, conflict = _pick(pathlib.Path(root), SCHEMA_REL, NEW_SCHEMA_REL)
+    if conflict:
+        return [conflict]
     try:
-        schema = json.loads((pathlib.Path(root) / SCHEMA_REL).read_text(encoding="utf-8"))
+        schema = json.loads((pathlib.Path(root) / schema_rel).read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
     except Exception as e:  # noqa: BLE001 — 讀不到、不是 JSON、不是合法 schema 都一樣：無法判定宣告是否合法
-        return [f"{SCHEMA_REL} 無法使用（{type(e).__name__}）"]
-    problems = [f"{PROFILE_REL} 不符 schema：{e.message} @ {list(e.absolute_path)}"
+        return [f"{schema_rel} 無法使用（{type(e).__name__}）"]
+    problems = [f"{profile_rel} 不符 schema：{e.message} @ {list(e.absolute_path)}"
                 for e in sorted(Draft202012Validator(schema).iter_errors(data), key=str)]
     if not problems:
         for key in data["targets"]:
             if canonical_origin(key) != key:
-                problems.append(f"{PROFILE_REL} 的鍵 {key!r} 不是正規化後的 origin（應為 {canonical_origin(key)!r}）")
+                problems.append(f"{profile_rel} 的鍵 {key!r} 不是正規化後的 origin（應為 {canonical_origin(key)!r}）")
     return problems
 
 
-def _read(root: pathlib.Path) -> tuple[dict | None, list[str]]:
-    """讀宣告檔並驗證；回傳 (內容, 問題清單)。有問題時內容為 None。"""
+def _pick(root: pathlib.Path, old: str, new: str) -> tuple[str | None, str | None]:
+    """#453 改名的過渡期：(實際要讀的檔案（相對路徑）, 衝突)。新舊兩個檔名同時存在 → (None, 衝突的說明)：
+    不知道哪一份才是要用的，以任一份為準，另一份被改了也不會生效（fail-closed）。檔名回傳 None，
+    呼叫端漏查衝突時會在讀檔時失敗，不會默默讀其中一份。宣告檔與 schema 各自判斷，可以一新一舊
+    （改名 PR 的中間狀態也需要這種組合）。"""
+    if (root / old).exists() and (root / new).exists():
+        return None, f"{old} 與 {new} 同時存在：已改名為 {new}（#453），刪掉 {old}"
+    return (new if (root / new).exists() else old), None
+
+
+def profile_source(root: pathlib.Path) -> str:
+    """訊息用的宣告檔名（相對路徑）：只有新檔名時是新檔名，否則是舊檔名（#453 改名的過渡期）。
+    只用在訊息，不用來讀檔（讀檔走 _read）。新舊並存時回傳要保留的新檔名；這時 file_problems 會回報衝突，宣告檔無效。"""
+    rel, _conflict = _pick(pathlib.Path(root), PROFILE_REL, NEW_PROFILE_REL)
+    return rel or NEW_PROFILE_REL
+
+
+def _read(root: pathlib.Path) -> tuple[dict | None, list[str], str]:
+    """讀宣告檔並驗證；回傳 (內容, 問題清單, 讀的宣告檔)。有問題時內容為 None。"""
     root = pathlib.Path(root)
+    rel, conflict = _pick(root, PROFILE_REL, NEW_PROFILE_REL)
+    if conflict:
+        return None, [conflict], NEW_PROFILE_REL
     try:
-        raw = (root / PROFILE_REL).read_text(encoding="utf-8")
+        raw = (root / rel).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
-        return None, [f"{PROFILE_REL} 讀不到（{type(e).__name__}）"]
+        return None, [f"{rel} 讀不到（{type(e).__name__}）"], rel
     try:
         loader = _UniqueKeyLoader(raw)   # 同 yaml.safe_load 的流程，只多了重複鍵檢查
         try:
@@ -237,9 +268,9 @@ def _read(root: pathlib.Path) -> tuple[dict | None, list[str]]:
         finally:
             loader.dispose()
     except yaml.YAMLError as e:
-        return None, [f"{PROFILE_REL} 無法解析（{str(e).splitlines()[0] if str(e) else type(e).__name__}）"]
-    problems = _validate(root, data)
-    return (None, problems) if problems else (data, [])
+        return None, [f"{rel} 無法解析（{str(e).splitlines()[0] if str(e) else type(e).__name__}）"], rel
+    problems = _validate(root, data, rel)
+    return (None, problems, rel) if problems else (data, [], rel)
 
 
 def file_problems(root: pathlib.Path) -> list[str]:
@@ -249,14 +280,14 @@ def file_problems(root: pathlib.Path) -> list[str]:
 
 def load_target_profile(root: pathlib.Path, target_url: str | None) -> ProfileLookup:
     """受信任樹 root 裡、目標 target_url 的宣告。宣告檔有任何問題 → InvalidProfile（不論問題是否在這個目標的那一筆）。"""
-    data, problems = _read(root)
+    data, problems, source = _read(root)
     if problems:
         return InvalidProfile("；".join(problems))
     origin = canonical_origin(target_url)
     entry = data["targets"].get(origin) if origin is not None else None
     if entry is None:
-        return NoProfile(origin)
-    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)))
+        return NoProfile(origin, source)
+    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)), source=source)
 
 
 def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
@@ -278,11 +309,12 @@ def legacy_protected_paths(cfg: object, _where: str = "") -> list[str]:
 def make_profile(root: pathlib.Path, origin: str, entry: object) -> ProfileLookup:
     """不經宣告檔、直接以 entry 建立 origin 的宣告（評測的整合情境用：stub 在隨機埠，宣告檔對不到）。
     entry 照樣以 root 的 schema 驗證，不合法 → InvalidProfile。"""
-    problems = _validate(root, {"targets": {origin: entry}})
+    source = profile_source(root)   # entry 不是從檔案讀的；訊息寫 root 裡實際的宣告檔名
+    problems = _validate(root, {"targets": {origin: entry}}, source)
     if problems:
         return InvalidProfile("；".join(problems))
     assert isinstance(entry, dict)
-    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)))
+    return TargetProfile(origin=origin, name=entry["name"], entry=types.MappingProxyType(dict(entry)), source=source)
 
 
 def resolve_chat(root: pathlib.Path, target_url: str | None, chat: LlmChat | None = None) -> LlmChat | ChatUnavailable:
