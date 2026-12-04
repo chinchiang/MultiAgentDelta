@@ -298,6 +298,30 @@ class CompareG3ParseFailuresTests(unittest.TestCase):
         self.assertTrue(any("#249" in ln and "讀不到" in ln for ln in rep.lines), rep.lines)
         self.assertTrue(any(x.startswith("閘門 G3 的列不同") for x in rep.unexplained), rep.unexplained)
 
+    G3_CLAUSE = "；G3 incomplete 依政策只報告（不在 incomplete\\_gate\\_is\\_blocking\\_in\\_enforce）"
+    HYPO = "**假設為 enforce**：exit 0（沒有 blocking 發現{g3}；G4 incomplete 依政策只報告（不在 incomplete\\_gate\\_is\\_blocking\\_in\\_enforce））"
+
+    def hypo_compare(self, base_hypo, pr_hypo, base_rows=PR_GATES_ROWS, nightly_rows=PR_GATES_ROWS):
+        pr = cc._fx_side(250, summary=cc._fx_summary(hypo=pr_hypo))
+        base = cc._fx_side(249, summary=cc._fx_summary(g3=g3_incomplete(n=len(base_rows)), notes=base_rows, hypo=base_hypo))
+        return cc.compare(pr, base, cc._fx_nightly(notes=nightly_rows))
+
+    def test_hypothetical_differing_only_by_the_explained_g3_clause_is_expected(self):
+        """#484 的實例：G3 從 incomplete 變成 pass，假設判定只少了 G3 那一句 → 和 G3 列是同一件事（code review 後補上）。"""
+        rep = self.hypo_compare(self.HYPO.format(g3=self.G3_CLAUSE), self.HYPO.format(g3=""))
+        self.assertFalse([x for x in rep.unexplained if "假設判定" in x], rep.unexplained)
+        self.assertTrue(any("假設判定" in x and "G3" in x for x in rep.expected), rep.expected)
+
+    def test_hypothetical_with_another_difference_stays_unexplained(self):
+        pr_hypo = self.HYPO.format(g3="").replace("exit 0（", "exit 2（")
+        rep = self.hypo_compare(self.HYPO.format(g3=self.G3_CLAUSE), pr_hypo)
+        self.assertTrue(any(x.startswith("假設判定不同") for x in rep.unexplained), rep.unexplained)
+
+    def test_hypothetical_g3_clause_is_not_excused_when_the_g3_row_is_not_explained(self):
+        extra = PR_GATES_ROWS + [("Other syntax error", "", "config/new.yaml")]   # 基準的清單超出 nightly
+        rep = self.hypo_compare(self.HYPO.format(g3=self.G3_CLAUSE), self.HYPO.format(g3=""), base_rows=extra)
+        self.assertTrue(any(x.startswith("假設判定不同") for x in rep.unexplained), rep.unexplained)
+
     def test_identical_rows_without_notifications_add_nothing(self):
         rep = self.run_compare()
         self.assertFalse([x for x in rep.unexplained + rep.expected if "G3" in x], (rep.unexplained, rep.expected))

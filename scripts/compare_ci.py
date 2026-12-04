@@ -18,6 +18,7 @@ workflow 文件「判準」的 CI 一節：check 數量與閘門表格要和最�
   - 假設判定只在 PR 有（基準的受信任樹在 #334 之前），或只在基準有而 PR 的模式是 enforce（不輸出假設判定）
   - G3 的工具通知都在 nightly 的清單裡；G3 列的差異只來自 semgrep 的工具剖析失敗（blocking、advisory 相同，說明只有
     「N 則工具執行通知、其中 N 則是工具剖析失敗」與 semgrep 負責的未實測控制，N 等於清單則數），而且兩邊的清單都在 nightly 裡
+  - 假設判定只差在「G3 incomplete 依政策只報告（…）」那一句，而且 G3 列的差異已依上一條歸為預期內
 
 用法：
   python3 -I scripts/compare_ci.py <PR> --baseline <PR>
@@ -245,7 +246,10 @@ def compare(pr: dict, base: dict, nightly: dict) -> Report:
     _compare_gate_tables(acc, P, parse_gate_table(pr["logs"]["summary"]), pg,
                          B, parse_gate_table(base["logs"]["summary"]), bg, nightly, nightly_known, notes)
     _compare_g3_notes(acc, P, B, notes, nightly)
-    _compare_hypothetical(acc, P, parse_hypothetical(pr["logs"]["summary"]), B, parse_hypothetical(base["logs"]["summary"]))
+    pt3, bt3 = parse_gate_table(pr["logs"]["summary"]).get("G3"), parse_gate_table(base["logs"]["summary"]).get("G3")
+    g3_explained = bool(pt3 and bt3 and pt3 != bt3 and notes.explain_g3_rows(pt3, bt3))
+    _compare_hypothetical(acc, P, parse_hypothetical(pr["logs"]["summary"]), B, parse_hypothetical(base["logs"]["summary"]),
+                          g3_explained)
     _compare_g1(acc, P, pg, B, bg, nightly, nightly_known)
     _compare_validate(acc, P, parse_validate(pr["logs"]["validate"]), B, parse_validate(base["logs"]["validate"]))
     acc.out.append("## 結論")
@@ -380,7 +384,11 @@ def _compare_gate_tables(acc: _Acc, P: str, pt: dict, pg: G1Info, B: str, bt: di
             _compare_g1_row(acc, (P, a, pg), (B, b, bg), nightly, nightly_known)
 
 
-def _compare_hypothetical(acc: _Acc, P: str, ph: Hypothetical, B: str, bh: Hypothetical) -> None:
+# 假設判定裡 G3 incomplete 的那一句（gate_verdict 的措辭）：G3 列的差異已歸為預期內時，這一句的有無是同一件事（#456）
+_HYPO_G3_CLAUSE = re.compile(r"；G3 incomplete 依政策只報告（[^（）]*）|(?<=（)G3 incomplete 依政策只報告（[^（）]*）；?")
+
+
+def _compare_hypothetical(acc: _Acc, P: str, ph: Hypothetical, B: str, bh: Hypothetical, g3_explained: bool = False) -> None:
     """假設判定（#334）：shadow 觀察期要數的就是這一行，兩邊都輸出。只有 PR 有（基準的受信任樹在 #334 之前），
     或 PR 已是 enforce（不輸出假設判定）→ 預期內；其餘不同 → 需要說明。"""
     pa, pmode, ba = ph.line, ph.mode, bh.line
@@ -394,6 +402,8 @@ def _compare_hypothetical(acc: _Acc, P: str, ph: Hypothetical, B: str, bh: Hypot
         acc.expected.append(f"假設判定只在 {B}：{P} 的模式是 enforce，不輸出假設判定")
     elif not pa:
         acc.unexplained.append(f"{P} 的 summary 沒有假設判定（{B} 有）")
+    elif g3_explained and _HYPO_G3_CLAUSE.sub("", pa) == _HYPO_G3_CLAUSE.sub("", ba):
+        acc.expected.append("假設判定只差在 G3 incomplete 那一句：和上面已歸為預期內的 G3 列是同一個差異")
     else:
         acc.unexplained.append(f"假設判定不同：{B}「{ba}」→ {P}「{pa}」")
 
