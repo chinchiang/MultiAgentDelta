@@ -35,7 +35,7 @@ notes: 靶場 examples/vulnapp 可重現。
 - `domain` 使用 14 審查領域的固定代碼：`application_architecture`、`general_vulnerabilities`、`xss`、`csp`、`authentication`、`authorization`、`dependency`、`build_supply_chain`、`github_actions`、`secret_exposure`、`input_validation`、`error_handling`、`data_integrity`、`ai_agent_security`。
 - `gate_status` 案例驗證閘門在工具／環境失敗時回報的狀態：例如「incomplete ≠ pass」（工具或環境無法完成時，閘門必須回報 incomplete，而非 pass），或「已實測的失敗不得因其他層缺金鑰而被改寫成 incomplete」（`gate_status: fail`）。以 `input.integration` 指定整合層情境；`expected.coverage`（控制 → 狀態）與 `expected.status_reason_contains` 可進一步要求某個覆蓋項的狀態與 status_reason 的內容。
 - 含隱形字元或假金鑰的 fixture 以 YAML 跳脫或佔位值表示，避免觸發本 repo 自身的 G2／G4 掃描。
-- `scripts/validate.py` 檢查：id 與檔名一致、gate 與目錄一致、split 與 `held_out` 欄位一致、held_out ≥ 1/3、每個閘門與領域都有 held-out 案例、每領域正反例、ID 存在於 catalogs、`expected.control_id` 屬於該規則在 `cwe-map.yaml` 的 `control_ids`、每條 `vibesec.*` 規則至少一正例一反例（無法以案例重現者列在 `validate.py` 的 `_EVAL_EXEMPT` 並寫明由哪個 selftest 覆蓋）。
+- `scripts/validate.py` 檢查：id 與檔名一致、gate 與目錄一致、split 與 `held_out` 欄位一致、每個案例都列在 `evals/baseline.yaml`（baseline 也不得列出不存在的案例，#469）、held_out ≥ 1/3、每個閘門與領域都有 held-out 案例、每領域正反例、ID 存在於 catalogs、`expected.control_id` 屬於該規則在 `cwe-map.yaml` 的 `control_ids`、每條 `vibesec.*` 規則至少一正例一反例（無法以案例重現者列在 `validate.py` 的 `_EVAL_EXEMPT` 並寫明由哪個 selftest 覆蓋）。
 - `expected.control_id` / `rule_id` 必須存在於 `config/catalogs/` 與規則集，否則評測視為設定錯誤。
 
 ## 三組比較
@@ -86,4 +86,4 @@ python3 scripts/run_evals.py --no-network                                       
 
 任一 nightly job 失敗或被取消時，`notify` job 會開一張追蹤 issue（已有未關閉的就改成留言，不重複開），內容列出各 job 結果、相對 baseline 的退步清單和 run 連結；之後 nightly 恢復全綠時會自動留言並關閉。只在 `main` 上執行，分支上的手動試跑不會開 issue。
 
-新增可執行的案例後，先跑 `python3 scripts/run_evals.py --write-baseline evals/baseline.yaml` 重新產生 baseline，人工檢查差異後再提交。從 baseline 移除案例等於放寬檢查，必須由人類在獨立 PR 中決定。
+**每個案例都必須列在 baseline 裡**，沒有例外清單（#469）。新增案例時，除了 `evals/split.yaml`，也要把它的 ID 補進 `evals/baseline.yaml` 的 `executed`（維持排序，只新增），`scripts/validate.py` 會擋下漏列的案例。補之前，在有對應工具的環境確認它是 TP／TN：`run_evals.py --cases '<glob>'` 可以只跑這幾個案例。`run_evals.py --write-baseline <暫存檔>` 可以產生比對用的清單，但**不要直接覆蓋** `evals/baseline.yaml`：它只寫出本次是 TP／TN 的案例，本機缺工具時會漏掉案例，覆蓋上去就等於縮減 baseline。從 baseline 移除案例，或設例外，都等於放寬檢查，必須由人類在獨立 PR 中決定（AGENTS.md 規則 1）。

@@ -29,7 +29,7 @@
 用法：
   python3 scripts/run_evals.py [--cases 'evals/cases/**/*.yaml'] [--split held_out|held_in|all]
                                [--json reports/evals.json] [--md reports/evals.md] [--no-network] [--no-target]
-                               [--baseline evals/baseline.yaml] [--write-baseline evals/baseline.yaml]
+                               [--baseline evals/baseline.yaml] [--write-baseline <暫存檔>]
 退出碼：0 已產出結果；2 無任何可執行案例或執行器全部缺席；
         1 指定 --baseline 且退步：任何 FP／FN／STATUS_WRONG，或 baseline 中應實測的案例變成 untested／incomplete（nightly 用）。
 """
@@ -1455,7 +1455,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-network", action="store_true")
     ap.add_argument("--no-target", action="store_true", help="不啟動本機靶場（G5／G6 案例記 untested）")
     ap.add_argument("--baseline", help="退步比對：列於 executed 的案例必須仍實測且判定正確")
-    ap.add_argument("--write-baseline", help="以本次 TP／TN 案例寫出 baseline（人工審閱後提交）")
+    ap.add_argument("--write-baseline", help="以本次 TP／TN 案例寫出比對用的清單；不要直接覆蓋 evals/baseline.yaml（本機缺工具時會漏掉案例，等於縮減 baseline；見 evals/README，#469）")
     a = ap.parse_args(argv)
 
     cases = [load_yaml(pathlib.Path(f)) for f in sorted(glob.glob(a.cases, recursive=True))]
@@ -1492,6 +1492,16 @@ def main(argv=None) -> int:
     if regressions:
         return 1
     return 0 if summary.get("ALL", {}).get("executed") else 2
+
+
+def baseline_gaps(case_ids, baseline: dict | None) -> tuple[list[str], list[str]]:
+    """baseline（evals/baseline.yaml）與評測案例的落差（#469），由 validate.py 呼叫，兩個方向都算錯誤：
+    (baseline 列出、但沒有這個案例的 ID, 有這個案例、但 baseline 沒有列的 ID)，各自排序。
+    每個案例都必須列在 baseline 裡，沒有例外清單：漏列的案例變成未實測時，nightly 不會失敗（規則 2）；
+    要設例外屬於放寬，依 AGENTS.md 規則 1 由人類在獨立 PR 決定。"""
+    listed = set((baseline or {}).get("executed") or [])
+    cases = set(case_ids)
+    return sorted(listed - cases), sorted(cases - listed)
 
 
 def regressions_vs_baseline(rows: list[dict], baseline: dict) -> list[str]:
@@ -1582,6 +1592,9 @@ def selftest() -> list[str]:
         fails.append(f"regressions：FP 與 FN 都應列為退步：{regs}")
     if "none：應實測但為 untested" not in joined or "missing-id：baseline 案例不存在" not in joined:
         fails.append(f"regressions：baseline 要求實測卻 untested／消失應列退步：{regs}")
+    # baseline_gaps（#469）：兩個方向都要列出——baseline 多出的 ID、漏列的案例
+    if baseline_gaps(["a", "new"], {"executed": ["a", "old"]}) != (["old"], ["new"]):
+        fails.append(f"baseline_gaps：應回報 (['old'], ['new'])，得到 {baseline_gaps(['a', 'new'], {'executed': ['a', 'old']})}")
     if any("tp：" in r for r in regs):
         fails.append("regressions：TP 不應算退步")
 

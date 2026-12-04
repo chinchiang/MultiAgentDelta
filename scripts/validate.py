@@ -482,13 +482,18 @@ def _check_evals():
                 err(f"evals/README.md 寫「目前 {_rm.group(1)}」，實際 {len(cases)} 案例")
             else:
                 ok(f"evals/README.md 案例數與實際一致（{len(cases)}）")
-            # baseline 列出的案例必須存在：不存在的 ID 會讓 nightly 退步比對失真
-            _bl = (load_yaml(ROOT / "evals/baseline.yaml") or {}).get("executed") or []
-            _gone = sorted(set(_bl) - set(cases))
+            # baseline 與案例兩個方向都要一致（#469）：列出不存在的 ID 會讓 nightly 退步比對失真；漏列的案例變成
+            # 未實測時 nightly 不會失敗。沒有例外清單：要設例外屬於放寬，依 AGENTS.md 規則 1 由人類在獨立 PR 決定
+            from run_evals import baseline_gaps
+            _bl = load_yaml(ROOT / "evals/baseline.yaml") or {}
+            _gone, _missing = baseline_gaps(cases, _bl)
             if _gone:
                 err(f"evals/baseline.yaml 列出不存在的案例：{_gone}")
-            else:
-                ok(f"evals/baseline.yaml {len(_bl)} 案例皆存在")
+            if _missing:
+                err(f"evals/baseline.yaml 漏列 {len(_missing)} 個案例：{_missing}；請把它們補進 executed（維持排序，只新增）。"
+                    "可以用 run_evals.py --write-baseline 產生比對用的清單，但不要整份覆蓋：它只寫出本次是 TP／TN 的案例")
+            if not _gone and not _missing:
+                ok(f"evals/baseline.yaml 與 {len(cases)} 個案例一致（兩個方向）")
 _check_evals()
 
 # --- 人工裁決：schema、範例、規則自我測試、rulings/*.yaml ---
