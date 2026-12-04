@@ -231,7 +231,7 @@ python3 scripts/build_reports.py --gate G0=reports/gates/G0.json ... --sarif G3:
 ```
 
 - 每個跑過的閘門都要給 `--gate`，每份工具 SARIF 都要給 `--sarif`；沒給的啟用閘門會記成 incomplete（「本次執行未納入」），不要為了讓摘要好看而省略。
-- 退出碼 `2`（參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗）→ 照實回報，不要改用手寫報告。
+- 退出碼 `2`（參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema、寫檔失敗）→ 照實回報，不要改用手寫報告。
 - 產生之後只補 `notes` 標記「待 harness 補」的欄位（架構類發現的 `description`：攻擊情境、影響、缺失控制），補完把那段標記刪掉；**其他欄位不改**（ID、tier、證據等級、驗證狀態、計數、判定都來自程式）。補完再跑一次上面的 schema 驗證。
 - `reports/gates/G<N>.json`：每閘門一份。
 - `reports/g4-review.yaml`：G4 LLM 審查紀錄（`schemas/g4-review.schema.json`，範例 `docs/templates/g4-review.example.yaml`）：`commit` = 審查時的 HEAD（40 碼）、`data_class` = 送審內容的資料分級（每個 `ran` 的 provider 都必須允許，含 sub-agent 比照 `anthropic-cloud` 只收 `public, internal`）、實際呼叫的 providers 與狀態（缺席照實記 missing／timeout／error；資料分級不允許、未送出記 refused）、coverage（至少 `VS-G4-LLM-REVIEW`）、每個 G4 發現的全部意見（含 minority；分歧 → `requires_human: true`、`validation_status: pending`，不多數決）、`recorded_by.handle` 留空字串由人填（空白 = 未經人確認，check 會列為缺口，CI 不採信）。寫完跑 `python3 scripts/g4_review.py check reports/g4-review.yaml`。`--target` 指向外部專案時，`commit` 填目標的 HEAD；目標自己的 `reviews/g4`、`rulings` 不採信（不得自證），由人確認後複製為**本 repo** 的 `reviews/g4/external/<commit>.yaml` 提交（裁決放本 repo 的 `rulings/`），只在目標 HEAD 仍是該 commit 且沒有未提交修改時採用。**你不得把它寫進 `reviews/`**（見本 skill「禁止」第 9 條）：由人確認後複製為 `reviews/g4/<commit>.yaml` 提交，CI 的 G4 job 才會把 `VS-G4-LLM-REVIEW` 從 pending 推進到結論；之後若再改 `reviews/g4/`、`rulings/` 以外的檔案，紀錄即過期。

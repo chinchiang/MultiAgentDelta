@@ -591,7 +591,8 @@ jobs:
         run: |
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py gate --static reports/g4-gate.json --head "$HEAD_SHA" \
             --base "$BASE_SHA" --pr-author "$PR_AUTHOR" --approvers "$APPROVERS" \
-            --out reports/g4-gate.json --comment reports/g4-comment.md   # 退出碼依受信任政策的 mode（ADR 0002）
+            --out reports/g4-gate.json --comment reports/g4-comment.md \
+            --findings-out reports/g4-llm-findings.json   # 退出碼依受信任政策的 mode（ADR 0002）
 
       - name: Upload G4 static SARIF
         if: always() && hashFiles('reports/g4-static.sarif') != ''
@@ -601,7 +602,8 @@ jobs:
           sarif_file: reports/g4-static.sarif
           category: vibesec-g4-static
 
-      - name: Upload G4 reports（gate JSON 供 summary 彙整）
+      # --findings-out 的審查發現（g4-llm-findings.json）也在 reports/，隨這份 artifact 交給 summary 的報告彙整（#318）
+      - name: Upload G4 reports（gate JSON 與審查發現供 summary 彙整）
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -818,7 +820,7 @@ jobs:
           python3 _trusted/scripts/gate_verdict.py enforce --trusted-root _trusted \
             --gate G1=reports/g1-gate.json --gate G2=reports/g2-gate.json \
             --gate G3=reports/g3-gate.json --gate G4=reports/g4-gate.json \
-            --markdown-out reports/gate-status.md || rc=$?
+            --markdown-out reports/gate-status.md --json-out reports/verdict.json || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/gate-status.md ]; then cat reports/gate-status.md >> "$GITHUB_STEP_SUMMARY"; fi
           case "$rc" in
             0) ;;
@@ -826,6 +828,36 @@ jobs:
             2) echo "::error::enforce 模式下 blocking 閘門 incomplete，或 mode／政策讀不到 → exit 2" ;;
             *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
           esac
+          exit "$rc"
+
+      # 報告彙整（GLOSSARY.md「報告彙整」、docs/08 §9、#318）：受信任的 scripts/build_reports.py 把 gate JSON、工具 SARIF、
+      # G4 審查發現與判定 JSON 確定性地轉成 findings.json、risk_register.json、vibesec.sarif、summary.md，併進 vibesec-pr-summary。
+      # 不做判定：job 的結論仍是上一步 gate_verdict 的退出碼；if: always()：判定 exit 1／2 時也要產生報告。
+      # SARIF 只給 gate JSON 列出的工具（tools[].name），發現與計數同源；grype.sarif、trivy-fs.sarif 沒有被 G1 計數，不併入。
+      # 參數指定的檔案缺席 → 該閘門在報告記 incomplete（不略過）。退出碼 2（參數不合法、受信任的政策／目錄／schema 讀不到、
+      # 發現不符合 finding schema、寫檔失敗）是程式錯誤 → 步驟失敗，shadow 也一樣。summary.md 不寫進 step summary。
+      # scripts/ci_invariants.py build_reports_wiring 擋下改呼叫工作區的 scripts/、拿掉 -I、diff 以外的 --scope。
+      - name: 產生報告（scripts/build_reports.py）
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p reports
+          A=_artifacts
+          rc=0
+          python3 -I _trusted/scripts/build_reports.py \
+            --gate G1=reports/g1-gate.json --gate G2=reports/g2-gate.json \
+            --gate G3=reports/g3-gate.json --gate G4=reports/g4-gate.json \
+            --sarif G1:vibesec-slopcheck=$A/vibesec-g1-reports/g1-slopcheck.sarif \
+            --sarif G1:vibesec-g1-sbom=$A/vibesec-g1-reports/g1-sbom.sarif \
+            --sarif G1:vibesec-g1-kev=$A/vibesec-g1-reports/g1-kev.sarif \
+            --sarif G2:gitleaks=$A/vibesec-g2-reports/gitleaks.sarif \
+            --sarif G3:semgrep=$A/vibesec-g3-semgrep-reports/semgrep.sarif \
+            --sarif G3:checkov=$A/vibesec-g3-iac-reports/results_sarif.sarif \
+            --sarif G3:trivy=$A/vibesec-g3-iac-reports/trivy-config.sarif \
+            --sarif G4:vibesec-g4-static=$A/vibesec-g4-reports/g4-static.sarif \
+            --review-findings G4=$A/vibesec-g4-reports/g4-llm-findings.json \
+            --verdict reports/verdict.json --scope diff --out-dir reports || rc=$?
+          [ "$rc" -eq 0 ] || echo "::error::build_reports 失敗（exit $rc），報告未產生"
           exit "$rc"
 
       - name: Upload 彙整 reports
