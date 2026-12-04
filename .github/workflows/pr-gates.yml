@@ -789,8 +789,10 @@ jobs:
       # （#478）。先列出本 run 的 artifact：剛好一份才以 ID 下載；同名多份或列不出 → 不下載，下面的 apply 把依賴它的閘門記
       # incomplete 並寫明原因。每個 artifact 一個下載步驟、固定 path：只下載到 1 份時 download-artifact 直接解壓到 path；
       # artifact-ids 為空字串時會退回下載全部，所以 if 必須擋住空值（scripts/ci_invariants.py artifact_download_wiring）。
+      # continue-on-error：plan 本身失敗（退出碼 2）時不下載任何一份，後面的推導、apply、判定仍要執行，閘門記 incomplete
       - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
         id: artifacts
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -864,10 +866,12 @@ jobs:
             --tool trivy=$A/vibesec-g3-iac-reports/trivy-config.sarif --out reports/g3-gate.json
 
       # 同名多份或列不出 artifact 的閘門（#478）：把 reports/g<N>-gate.json 改寫成 incomplete 並寫明原因（G4 是全樹掃描）。
-      # 放在推導 G2／G3 之後、判定之前；if: always()：前面的步驟失敗時也要執行（plan 讀不到 → 每個閘門都 incomplete）。
+      # 放在推導 G2／G3 之後、判定之前；if: always()：前面的步驟失敗時也要執行（plan 讀不到 → apply 把每個閘門都記 incomplete）。
+      # continue-on-error：apply 本身失敗時判定仍要執行；沒有下載的 artifact 照「缺席 → incomplete」處理，仍是 fail-closed。
       # 判定步驟只在 artifact 有下載時才複製 G1／G4 的 gate 檔，所以不會蓋掉這裡寫的結果。
       - name: 同名多份的閘門記 incomplete（scripts/artifact_guard.py apply）
         if: always()
+        continue-on-error: true
         env:
           COMMIT_SHA: ${{ github.sha }}
         run: |
