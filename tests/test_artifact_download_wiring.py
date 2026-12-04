@@ -32,10 +32,7 @@ def wf(j=None, **jobs):
 
 class ArtifactDownloadWiringTest(unittest.TestCase):
     def problems(self, doc):
-        fn = getattr(ci_invariants, "artifact_download_wiring", None)
-        if fn is None:
-            self.fail("ci_invariants 沒有 artifact_download_wiring")
-        return fn(doc, CALL)
+        return ci_invariants.artifact_download_wiring(doc, CALL)
 
     def mutate(self, f):
         j = job()
@@ -78,6 +75,13 @@ class ArtifactDownloadWiringTest(unittest.TestCase):
                     else:
                         j["steps"][2]["if"] = cond
                 self.assertEqual(len(self.mutate(f)), 1)
+
+    def test_guard_bypassed_with_or_is_reported(self):
+        """if 以 || 串接時，空的 artifact-ids 仍可能下載：守衛必須是 && 的一項（code review）。"""
+        for cond in ("always() || steps.artifacts.outputs.id_vibesec_nightly_g1 != ''",
+                     "steps.artifacts.outputs.id_vibesec_nightly_g1 != '' || true"):
+            with self.subTest(cond=cond):
+                self.assertEqual(len(self.mutate(lambda j: j["steps"][2].update({"if": cond}))), 1)
 
     def test_always_combined_with_guard_passes(self):
         cond = "always() && steps.artifacts.outputs.id_vibesec_nightly_g1 != ''"

@@ -450,7 +450,8 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
       - 權限有 actions: read（列出 artifact 用）；
       - 在第一個下載步驟之前，有一個帶 id 的步驟以 `<call> plan` 執行受信任的 artifact_guard.py；
       - 每個下載步驟都不用 name／pattern，artifact-ids 是 `${{ steps.<plan 的 id>.outputs.id_… }}`，
-        if 含 `steps.<plan 的 id>.outputs.<同一個 key> != ''`（artifact-ids 為空字串時 download-artifact 會退回下載全部）。
+        if 含 `steps.<plan 的 id>.outputs.<同一個 key> != ''` 而且沒有 `||`（artifact-ids 為空字串時 download-artifact 會
+        退回下載全部；以 || 串接時守衛不一定成立）。
     call：nightly 是 `python3 -I scripts/artifact_guard.py`（main 自己的 checkout），pr-gates 是 _trusted/ 的副本。"""
     out = []
     for name, job in (wf.get("jobs") or {}).items():
@@ -478,7 +479,8 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
                 out.append(f"{label}的 artifact-ids 不是 artifact_guard plan 步驟的輸出（沒有 artifact-ids 就是下載全部）")
                 continue
             guard = re.compile(rf"steps\.{re.escape(m.group(1))}\.outputs\.{re.escape(m.group(2))}\s*!=\s*''")
-            if not guard.search(str(st.get("if") or "")):
+            cond = str(st.get("if") or "")
+            if not guard.search(cond) or "||" in cond:   # 守衛必須是 && 的一項：以 || 串接時空值仍可能下載全部
                 out.append(f"{label}的 if 沒有擋住空的 artifact-ids（{m.group(2)} != ''）：空字串會退回下載全部")
     return out
 

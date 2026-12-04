@@ -21,11 +21,12 @@
       incomplete，原因寫明（controls 不使用舊內容；mode、tier 取自受信任的政策；scope 預設 diff，--full-scope 的閘門為 full）。
       沒有受影響的閘門不動。plan 裡某個名稱是零份（缺席）時不改寫：照現行行為由後續步驟記 incomplete。
   python3 scripts/artifact_guard.py selftest
-退出碼：0 已寫出結果（即使有名稱或閘門被擋下）；2 參數不合法、寫檔失敗、受信任的政策讀不到（apply）；selftest 失敗是 1。
+退出碼：0 已寫出結果（即使有名稱或閘門被擋下）；2 參數不合法（含兩個名稱對到同一個輸出名稱）、寫檔失敗、受信任的政策
+讀不到（apply）；selftest 失敗是 1。
 token 不寫進任何輸出（AGENTS.md 規則 7）。
 """
 from __future__ import annotations
-import argparse, json, pathlib, re, sys, time, urllib.error
+import argparse, http.client, json, pathlib, re, sys, time, urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import https_only  # noqa: E402  只走 HTTPS、驗證憑證、不跟隨轉址；5xx 重試
@@ -80,17 +81,17 @@ def list_artifacts(api: str, repo: str, run_id: str, *, transport, sleep) -> lis
             doc = https_only.get_json(url, timeout=20, retries=3, backoff=3, transport=transport, sleep=sleep)
         except urllib.error.HTTPError as e:
             raise ListProblem(f"HTTP {e.code}") from None
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             raise ListProblem(f"{type(e).__name__}") from None
         items = doc.get("artifacts") if isinstance(doc, dict) else None
         count = doc.get("total_count") if isinstance(doc, dict) else None
         if not isinstance(items, list) or not isinstance(count, int) or isinstance(count, bool):
             raise ListProblem("回應的形狀不對（artifacts／total_count）")
-        for a in items:
-            if not (isinstance(a, dict) and isinstance(a.get("id"), int) and not isinstance(a.get("id"), bool)
-                    and isinstance(a.get("name"), str)):
+        for item in items:
+            if not (isinstance(item, dict) and isinstance(item.get("id"), int) and not isinstance(item.get("id"), bool)
+                    and isinstance(item.get("name"), str)):
                 raise ListProblem("回應的形狀不對（artifact 缺 id 或 name）")
-            out.append(a)
+            out.append(item)
         total = count
         if len(out) >= total or not items:
             break
@@ -121,50 +122,62 @@ def decide(names, artifacts: list[dict] | None, problem: str | None) -> dict:
 def _parse(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False, exit_on_error=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("plan", allow_abbrev=False, exit_on_error=False)
-    p.add_argument("--repo", required=True)
-    p.add_argument("--run-id", required=True)
-    p.add_argument("--name", action="append", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--github-output")
-    q = sub.add_parser("apply", allow_abbrev=False, exit_on_error=False)
-    q.add_argument("--plan", required=True)
-    q.add_argument("--gate", action="append", required=True)
-    q.add_argument("--reports-dir", required=True)
-    q.add_argument("--commit", required=True)
-    q.add_argument("--full-scope", action="append", default=[])
+    plan_ap = sub.add_parser("plan", allow_abbrev=False, exit_on_error=False)
+    plan_ap.add_argument("--repo", required=True)
+    plan_ap.add_argument("--run-id", required=True)
+    plan_ap.add_argument("--name", action="append", required=True)
+    plan_ap.add_argument("--out", required=True)
+    plan_ap.add_argument("--github-output")
+    apply_ap = sub.add_parser("apply", allow_abbrev=False, exit_on_error=False)
+    apply_ap.add_argument("--plan", required=True)
+    apply_ap.add_argument("--gate", action="append", required=True)
+    apply_ap.add_argument("--reports-dir", required=True)
+    apply_ap.add_argument("--commit", required=True)
+    apply_ap.add_argument("--full-scope", action="append", default=[])
     try:
-        a = ap.parse_args(argv)
+        args = ap.parse_args(argv)
     except (argparse.ArgumentError, SystemExit) as e:
         raise UsageError(str(e)) from None
-    if a.cmd == "plan":
-        if not REPO_RE.match(a.repo):
-            raise UsageError(f"--repo 不合法：{a.repo!r}")
-        if not a.run_id.isdigit():
-            raise UsageError(f"--run-id 不合法：{a.run_id!r}")
-        for n in a.name:
+    if args.cmd == "plan":
+        if not REPO_RE.match(args.repo):
+            raise UsageError(f"--repo 不合法：{args.repo!r}")
+        if not args.run_id.isdigit():
+            raise UsageError(f"--run-id 不合法：{args.run_id!r}")
+        for n in args.name:
             if not NAME_RE.match(n):
                 raise UsageError(f"--name 不合法：{n!r}")
-        if len(set(a.name)) != len(a.name):
+        if len(set(args.name)) != len(args.name):
             raise UsageError("--name 重複")
+        if len({output_key(n) for n in args.name}) != len(args.name):   # args-b 與 args.b 都是 id_a_b：GITHUB_OUTPUT 會互相覆蓋
+            raise UsageError(f"--name 對到相同的輸出名稱：{args.name}")
     else:
-        a.gates = {}
-        for spec in a.gate:
+        args.gates = {}
+        for spec in args.gate:
             m = GATE_SPEC.match(spec)
             names = m.group(2).split(",") if m else []
             if not m or not all(NAME_RE.match(n) for n in names):
                 raise UsageError(f"--gate 不合法：{spec!r}（G<N>=<artifact>[,<artifact>…]）")
-            if m.group(1) in a.gates:
+            if m.group(1) in args.gates:
                 raise UsageError(f"--gate {m.group(1)} 重複")
-            a.gates[m.group(1)] = names
-        if not SHA_RE.match(a.commit):
-            raise UsageError(f"--commit 不是 40 碼 SHA：{a.commit!r}")
-        if any(g not in a.gates for g in a.full_scope):
-            raise UsageError(f"--full-scope 的閘門沒有對應的 --gate：{a.full_scope}")
-    return a
+            args.gates[m.group(1)] = names
+        if not SHA_RE.match(args.commit):
+            raise UsageError(f"--commit 不是 40 碼 SHA：{args.commit!r}")
+        if any(g not in args.gates for g in args.full_scope):
+            raise UsageError(f"--full-scope 的閘門沒有對應的 --gate：{args.full_scope}")
+    return args
 
 
-def plan_cmd(a, *, env, transport, sleep) -> int:
+def _write_all(write) -> bool:
+    """寫檔失敗（OSError）→ stderr 寫明、回傳 False（呼叫端退出碼 2）。plan 與 apply 共用。"""
+    try:
+        write()
+        return True
+    except OSError as e:
+        print(f"artifact_guard：寫檔失敗（{type(e).__name__}：{e}）", file=sys.stderr)
+        return False
+
+
+def plan_cmd(args, *, env, transport, sleep) -> int:
     api = (env.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
     artifacts, problem = None, None
     if not api.startswith("https://"):
@@ -175,22 +188,21 @@ def plan_cmd(a, *, env, transport, sleep) -> int:
             problem = "缺 GITHUB_TOKEN"
         else:
             try:
-                artifacts = list_artifacts(api, a.repo, a.run_id, transport=transport, sleep=sleep)
+                artifacts = list_artifacts(api, args.repo, args.run_id, transport=transport, sleep=sleep)
             except ListProblem as e:
                 problem = str(e)
-    plan = decide(a.name, artifacts, problem)
-    doc = {"run_id": int(a.run_id), "list_problem": problem, "artifacts": plan}
-    try:
-        pathlib.Path(a.out).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        if a.github_output:
-            with open(a.github_output, "a", encoding="utf-8") as fh:
-                for name in a.name:
+    plan = decide(args.name, artifacts, problem)
+    doc = {"run_id": int(args.run_id), "list_problem": problem, "artifacts": plan}
+    def write():
+        pathlib.Path(args.out).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.github_output:
+            with open(args.github_output, "a", encoding="utf-8") as fh:
+                for name in args.name:
                     entry = plan[name]
                     fh.write(f"{output_key(name)}={entry['id'] if entry['id'] is not None else ''}\n")
-    except OSError as e:
-        print(f"artifact_guard：寫檔失敗（{type(e).__name__}：{e}）", file=sys.stderr)
+    if not _write_all(write):
         return 2
-    for name in a.name:
+    for name in args.name:
         entry = plan[name]
         if entry["reason"]:
             print(f"::error::{entry['reason']}")
@@ -234,27 +246,26 @@ def gate_problems(gates: dict, arts: dict | None, problem: str | None) -> dict[s
     return out
 
 
-def apply_cmd(a, *, policy_root: pathlib.Path) -> int:
+def apply_cmd(args, *, policy_root: pathlib.Path) -> int:
     import gate_result
     from vibesec_policy import load_policy
     policy, problem = load_policy(policy_root)
     if problem:
         print(f"artifact_guard：受信任的政策讀不到（{problem}）", file=sys.stderr)
         return 2
-    arts, plan_problem = read_plan(a.plan)
-    affected = gate_problems(a.gates, arts, plan_problem)
+    arts, plan_problem = read_plan(args.plan)
+    affected = gate_problems(args.gates, arts, plan_problem)
     docs = {}
     for g, why in sorted(affected.items()):
-        run = gate_result.GateRun(g, controls=[], mode=policy.mode, scope="full" if g in a.full_scope else "diff",
-                                  commit=a.commit, risk_tier=policy.risk_tier)
+        run = gate_result.GateRun(g, controls=[], mode=policy.mode, scope="full" if g in args.full_scope else "diff",
+                                  commit=args.commit, risk_tier=policy.risk_tier)
         docs[g] = run.unreadable("；".join(why), tool_name=TOOL_NAME, version=VERSION)
-    try:
-        d = pathlib.Path(a.reports_dir)
+    def write():
+        d = pathlib.Path(args.reports_dir)
         d.mkdir(parents=True, exist_ok=True)
         for g, doc in docs.items():
             (d / f"{g.lower()}-gate.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    except OSError as e:
-        print(f"artifact_guard：寫檔失敗（{type(e).__name__}：{e}）", file=sys.stderr)
+    if not _write_all(write):
         return 2
     for g, why in sorted(affected.items()):
         print(f"::error::{g} 記為 incomplete：{'；'.join(why)}")
@@ -274,13 +285,13 @@ def main(argv=None, *, env=None, transport=None, sleep=time.sleep, policy_root: 
         print("selftest " + ("通過" if not fails else f"失敗 {len(fails)} 項"))
         return 1 if fails else 0
     try:
-        a = _parse(argv)
+        args = _parse(argv)
     except UsageError as e:
         print(f"artifact_guard：{e}", file=sys.stderr)
         return 2
-    if a.cmd == "apply":
-        return apply_cmd(a, policy_root=policy_root)
-    return plan_cmd(a, env=env, transport=transport, sleep=sleep)
+    if args.cmd == "apply":
+        return apply_cmd(args, policy_root=policy_root)
+    return plan_cmd(args, env=env, transport=transport, sleep=sleep)
 
 
 def selftest() -> list[str]:

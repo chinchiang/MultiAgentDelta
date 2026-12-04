@@ -52,8 +52,6 @@ class PlanTest(unittest.TestCase):
         args = ["plan", "--repo", "o/r", "--run-id", "123", *[a for n in names for a in ("--name", n)],
                 "--out", str(self.d / "plan.json"), "--github-output", str(self.d / "gh-output"), *extra]
         out, err = io.StringIO(), io.StringIO()
-        if not hasattr(artifact_guard, "main"):
-            self.fail("artifact_guard 沒有 main()")
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = artifact_guard.main(args, env=env, transport=self.transport, sleep=lambda s: None)
@@ -155,6 +153,17 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.read_plan()["artifacts"]["vibesec-g1-reports"]["id"], 7)
 
+    def test_truncated_transfer_blocks_every_name(self):
+        """http.client.HTTPException（例如 IncompleteRead）重試用完後也要寫出 plan，不能 traceback（code review）。"""
+        import http.client
+        self.assertEqual(self.plan([http.client.IncompleteRead(b"{")]), 0)
+        self.assert_all_blocked("IncompleteRead")
+
+    def test_names_mapping_to_the_same_output_key_exit_2(self):
+        """a-b 與 a.b 都對到 id_a_b：GITHUB_OUTPUT 會互相覆蓋，參數錯誤（code review）。"""
+        self.assertEqual(self.plan([{"total_count": 0, "artifacts": []}], names=("a-b", "a.b")), 2)
+        self.assertFalse((self.d / "plan.json").exists())
+
     def test_malformed_response_blocks_every_name(self):
         for body in ({"artifacts": "x"}, {"total_count": 1, "artifacts": [{"id": "1", "name": "vibesec-g1-reports"}]},
                      {"total_count": 1, "artifacts": [{"id": 1}]}, [1, 2]):
@@ -207,13 +216,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.transport.urls, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
-
-class ApplyTest(unittest.TestCase):
-    """apply：依賴的 artifact 有原因（同名多份、列不出）或 plan 讀不到的閘門，gate JSON 改寫成 incomplete 並寫明原因；
-    其他閘門不動。gate_verdict 讀到的狀態與原因要照這份。"""
+class ApplyCase(unittest.TestCase):
+    """apply 測試的共用設定（沒有測試）：暫存政策、reports/ 裡四份佔位的 gate JSON、寫 plan、執行 apply。"""
 
     COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
@@ -250,8 +255,13 @@ class ApplyTest(unittest.TestCase):
 
     def verdict(self) -> dict:
         import gate_verdict
+        import shutil
+        from vibesec_policy import set_mode_line
         out = self.d / "verdict.json"
-        root = pathlib.Path(artifact_guard.__file__).resolve().parent.parent
+        repo = pathlib.Path(artifact_guard.__file__).resolve().parent.parent
+        root = self.policy_root   # 不依賴 repo 的 vibesec.yaml：mode 固定 shadow，schema 取自本 repo
+        set_mode_line(root / "vibesec.yaml", "mode: shadow")
+        shutil.copytree(repo / "schemas", root / "schemas", dirs_exist_ok=True)
         with contextlib.redirect_stdout(io.StringIO()):
             gate_verdict.main(["enforce", "--trusted-root", str(root),
                                *[a for g in ("g1", "g4") for a in ("--gate", f"{g.upper()}={self.reports / f'{g}-gate.json'}")],
@@ -261,11 +271,17 @@ class ApplyTest(unittest.TestCase):
     OK = {"id": 1, "count": 1, "reason": None}
 
     def plan_with_g4_duplicate(self):
-        dup = artifact_guard.dup_reason("vibesec-g4-reports", 2) if hasattr(artifact_guard, "dup_reason") else "dup"
+        dup = artifact_guard.dup_reason("vibesec-g4-reports", 2)
         self.write_plan({"vibesec-g1-reports": self.OK, "vibesec-g2-reports": self.OK,
                          "vibesec-g3-semgrep-reports": self.OK, "vibesec-g3-iac-reports": self.OK,
                          "vibesec-g4-reports": {"id": None, "count": 2, "reason": dup}})
         return dup
+
+
+
+class ApplyTest(ApplyCase):
+    """apply：依賴的 artifact 有原因（同名多份、列不出）或 plan 讀不到的閘門，gate JSON 改寫成 incomplete 並寫明原因；
+    其他閘門不動。gate_verdict 讀到的狀態與原因要照這份。"""
 
     def test_duplicate_makes_only_dependent_gate_incomplete(self):
         dup = self.plan_with_g4_duplicate()
@@ -305,7 +321,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((self.reports / "g1-gate.json").read_text(encoding="utf-8"), self.original["g1"])
 
     def test_list_failure_makes_every_gate_incomplete(self):
-        reason = artifact_guard.list_reason("HTTP 403") if hasattr(artifact_guard, "list_reason") else "x"
+        reason = artifact_guard.list_reason("HTTP 403")
         self.write_plan({n: {"id": None, "count": None, "reason": reason} for n in (
             "vibesec-g1-reports", "vibesec-g2-reports", "vibesec-g3-semgrep-reports", "vibesec-g3-iac-reports",
             "vibesec-g4-reports")}, list_problem="HTTP 403")
@@ -345,7 +361,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((self.reports / "g4-gate.json").read_text(encoding="utf-8"), self.original["g4"])
 
 
-class ApplyScopeTest(ApplyTest):
+class ApplyScopeTest(ApplyCase):
     """--full-scope：全樹掃描的閘門（PR 上的 G4）改寫後仍是 full；其他閘門是 diff。"""
 
     def test_full_scope_gate_keeps_full_and_others_are_diff(self):
@@ -359,3 +375,7 @@ class ApplyScopeTest(ApplyTest):
     def test_full_scope_without_gate_exits_2(self):
         self.plan_with_g4_duplicate()
         self.assertEqual(self.apply("--full-scope", "G5"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
