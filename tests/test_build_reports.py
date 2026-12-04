@@ -976,7 +976,7 @@ OUTPUTS = ("findings.json", "risk_register.json", "vibesec.sarif", "summary.md")
 
 
 class CliTest(unittest.TestCase):
-    """CLI 外層：明確參數指定輸入，寫出四份檔案就是 0；參數錯誤、受信任的政策讀不到、寫檔失敗是 2（不使用 1）。"""
+    """CLI 外層：明確參數指定輸入，寫出四份檔案就是 0；參數錯誤、受信任的政策讀不到、發現不符合 finding schema、寫檔失敗是 2（不使用 1）。"""
 
     def setUp(self):
         import tempfile
@@ -1096,6 +1096,28 @@ class CliTest(unittest.TestCase):
     def test_write_failure_exits_2(self):
         self.write("out", "我是檔案，不是目錄")
         self.assertEqual(self.run_cli(), 2)
+
+    def strict_validator(self):
+        """比 finding schema 多要求一個不存在的欄位：每一筆發現都不合格（正常輸入產生不了不合法的發現）。"""
+        from jsonschema import Draft202012Validator
+        return lambda: Draft202012Validator({"type": "object", "required": ["no_such_field"]})
+
+    def test_finding_failing_schema_exits_2_and_writes_nothing(self):
+        """寫檔前以受信任的 finding schema 驗證每一筆（#318 PR B）：不合格 → 2，四份都不寫出（不輸出沒驗證過的發現，#185）。"""
+        from unittest import mock
+        with mock.patch.object(build_reports.gate_result, "_finding_validator", self.strict_validator()):
+            self.assertEqual(self.run_cli(), 2)
+        self.assertFalse((self.d / "out").exists())
+        self.assertIn("不符合 finding schema", self.err.getvalue())
+        self.assertIn("no_such_field", self.err.getvalue())
+
+    def test_missing_jsonschema_exits_2_and_writes_nothing(self):
+        from unittest import mock
+        def missing():
+            raise ModuleNotFoundError("No module named 'jsonschema'")
+        with mock.patch.object(build_reports.gate_result, "_finding_validator", missing):
+            self.assertEqual(self.run_cli(), 2)
+        self.assertFalse((self.d / "out").exists())
 
 
 

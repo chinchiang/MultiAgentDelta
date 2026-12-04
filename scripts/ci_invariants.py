@@ -111,13 +111,16 @@ def _step_runs(wf: dict, job: str, step_id: str | None = None, name: str | None 
     return None
 
 
+VERDICT_STEP = "彙整 gate-status 矩陣"
+
+
 def verdict_wiring(pr_gates: dict, staging: dict) -> list[str]:
     """閘門判定必須交給受信任樹的 scripts/gate_verdict.py（docs/08 §8）：以前 summary、staging 各自 inline 一份規則，
     順序不一致（#120、#121）。改回 inline 判定，或 staging 沒把 blackbox_problems 交給 notify → 回報。"""
     out = []
-    run = _step_runs(pr_gates, "summary", name="彙整 gate-status 矩陣")
+    run = _step_runs(pr_gates, "summary", name=VERDICT_STEP)
     if run is None or "_trusted/scripts/gate_verdict.py enforce" not in run:
-        out.append("pr-gates.yml summary 的「彙整 gate-status 矩陣」沒有以 _trusted/scripts/gate_verdict.py enforce 判定")
+        out.append(f"pr-gates.yml summary 的「{VERDICT_STEP}」沒有以 _trusted/scripts/gate_verdict.py enforce 判定")
     run = _step_runs(staging, "blackbox", step_id="verdict")
     for cmd in ("blackbox", "enforce"):
         if run is None or f"_trusted/scripts/gate_verdict.py {cmd}" not in run:
@@ -394,6 +397,47 @@ def pr_scope_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+BUILD_REPORTS_CALL = "python3 -I _trusted/scripts/build_reports.py"
+_CMD_SEP = re.compile(r"\n|;|&&|\|\|?")
+
+
+def build_reports_wiring(pr_gates: dict) -> list[str]:
+    """報告彙整必須以隔離模式執行受信任樹的 scripts/build_reports.py（#318 PR B）：目錄、政策、schema 都取自 _trusted/，
+    PR head 只提供資料。所以 pr-gates.yml 裡：
+      - summary job 恰有一個呼叫 build_reports.py 的步驟，在「彙整 gate-status 矩陣」之後，if 含 always()
+        （判定 exit 1／2 時也要產生報告）；
+      - 任何 job 呼叫 build_reports.py 的每一行都是 `python3 -I _trusted/scripts/build_reports.py`（工作區的 scripts/、
+        拿掉 -I 都擋下）；不得傳 diff 以外的 --scope（以變數傳也不行，#163）；不得 inline 程式碼。
+    註解行不算。"""
+    out = []
+    for name, job in (pr_gates.get("jobs") or {}).items():
+        for st in ((job or {}).get("steps") or []):
+            code = _code_lines(st)
+            # 以 ;、&&、||、| 串接的每一段各自檢查：同一行先寫受信任的呼叫、再串一個工作區的呼叫也要擋下
+            calls = [seg for seg in _CMD_SEP.split(code) if "build_reports.py" in seg]
+            if not calls:
+                continue
+            label = f"{name}「{st.get('name', '?')}」"
+            if any(BUILD_REPORTS_CALL not in ln for ln in calls):
+                out.append(f"{label}沒有以 `{BUILD_REPORTS_CALL}` 執行報告彙整")
+            for m in _SCOPE_ARG.finditer("\n".join(calls)):
+                if m.group(1).strip("\"'") != "diff":
+                    out.append(f"{label}以 --scope {m.group(1)} 呼叫 build_reports.py：PR 的報告只能是 diff 範圍")
+            if _has_inline_python(code):
+                out.append(f"{label}含 inline 程式碼（heredoc／stdin），報告彙整必須在受信任的腳本內")
+    steps = ((pr_gates.get("jobs") or {}).get("summary") or {}).get("steps") or []
+    idx = [i for i, st in enumerate(steps) if "build_reports.py" in _code_lines(st)]
+    if len(idx) != 1:
+        return out + [f"pr-gates.yml summary 應恰有一個呼叫 build_reports.py 的步驟（得到 {len(idx)} 個）"]
+    st = steps[idx[0]]
+    if "always()" not in str(st.get("if") or ""):
+        out.append(f"summary「{st.get('name', '?')}」的 if 沒有 always()：判定失敗時就不會產生報告")
+    verdict = [i for i, s in enumerate(steps) if s.get("name") == VERDICT_STEP]
+    if not verdict or idx[0] < verdict[0]:
+        out.append(f"summary「{st.get('name', '?')}」不在「{VERDICT_STEP}」之後：報告要照抄判定 JSON")
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -627,14 +671,14 @@ def selftest() -> list[str]:
         got = self_sarif_uploads_without_hashfiles({"jobs": {"a": {"steps": steps}}})
         if got != want:
             fails.append(f"self_sarif_uploads_without_hashfiles（{label}）：預期 {want}，得到 {got}")
-    pr_ok = {"jobs": {"summary": {"steps": [{"name": "彙整 gate-status 矩陣",
+    pr_ok = {"jobs": {"summary": {"steps": [{"name": VERDICT_STEP,
                                              "run": "python3 _trusted/scripts/gate_verdict.py enforce --trusted-root _trusted"}]}}}
     st_ok = {"jobs": {"blackbox": {"outputs": {"blackbox_problems": "${{ steps.verdict.outputs.blackbox_problems }}"},
                                    "steps": [{"id": "verdict", "run": "python3 _trusted/scripts/gate_verdict.py blackbox\n"
                                                                      "python3 _trusted/scripts/gate_verdict.py enforce"}]}}}
     if verdict_wiring(pr_ok, st_ok):
         fails.append(f"verdict_wiring：都接上時不應回報（得到 {verdict_wiring(pr_ok, st_ok)}）")
-    inline = {"jobs": {"summary": {"steps": [{"name": "彙整 gate-status 矩陣", "run": "python3 -I - <<'EOF'"}]}}}
+    inline = {"jobs": {"summary": {"steps": [{"name": VERDICT_STEP, "run": "python3 -I - <<'EOF'"}]}}}
     st_bad = {"jobs": {"blackbox": {"steps": [{"id": "verdict", "run": "python3 _trusted/scripts/gate_verdict.py enforce"}]}}}
     if len(verdict_wiring(inline, st_bad)) != 3:
         fails.append(f"verdict_wiring：inline summary、staging 缺 blackbox 與 outputs 應各回報一項（得到 {verdict_wiring(inline, st_bad)}）")
@@ -652,6 +696,21 @@ def selftest() -> list[str]:
     ]:
         if len(g4_static_wiring(wf)) != want:
             fails.append(f"g4_static_wiring「{label}」應回報 {want} 項（得到 {g4_static_wiring(wf)}）")
+    # build_reports_wiring（#318 PR B）：summary 在判定之後以 python3 -I 執行受信任樹的 build_reports.py
+    br_ok = "python3 -I _trusted/scripts/build_reports.py --verdict reports/verdict.json --scope diff --out-dir reports\n"
+    br = lambda run=br_ok, cond="always()": {"jobs": {"summary": {"steps": [
+        {"name": VERDICT_STEP, "run": "python3 _trusted/scripts/gate_verdict.py enforce\n"},
+        {"name": "產生報告", "run": run, **({"if": cond} if cond else {})}]}}}
+    for label, wf, want in [
+        ("受信任腳本、判定之後、always()", br(), 0),
+        ("從工作區呼叫", br(run=br_ok.replace("_trusted/scripts/", "scripts/")), 1),
+        ("拿掉 -I", br(run=br_ok.replace("python3 -I ", "python3 ")), 1),
+        ("--scope full", br(run=br_ok.replace("--scope diff", "--scope full")), 1),
+        ("沒有 always()", br(cond=None), 1),
+        ("步驟缺席", {"jobs": {"summary": {"steps": []}}}, 1),
+    ]:
+        if len(build_reports_wiring(wf)) != want:
+            fails.append(f"build_reports_wiring「{label}」應回報 {want} 項（得到 {build_reports_wiring(wf)}）")
     # pr_scope_wiring（#163）：PR 的判定只能是 diff 範圍（diff 範圍的 G1／G2 不套用路徑型例外）
     g1_ok = "VIBESEC_PROJECT_ROOT=\"$GITHUB_WORKSPACE\" python3 _trusted/scripts/g1_slopcheck.py --target . \\\n  --changed-files reports/_changed-files.txt \\\n  --base \"$DIFF_BASE\" --gate reports/g1-gate.json\n"
     sg = lambda extra="": f"python3 _trusted/scripts/sarif_gate.py --gate G2 --tool gitleaks=$A/g.sarif {extra}--out reports/g2-gate.json\n"

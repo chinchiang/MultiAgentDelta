@@ -2,7 +2,7 @@
 
 ## 一、12 個月分階段落地路線圖
 
-> **現況（2026-10）**：G0–G6 皆已有實作並在 CI 執行（PR、nightly、staging 每週），但 `vibesec.yaml` 仍為 `mode: shadow`（尚未 enforce）。尚未實作：標準化 OPA 政策（`config/policy/` 只有 `blocking-policy.yaml`，無 `.rego`）、集團風險儀表板、CVSS 計算器、`findings.json` 等報告的 CI 自動產出（彙整程式 `scripts/build_reports.py` 已有，summary job 尚未呼叫，#318）。
+> **現況（2026-10）**：G0–G6 皆已有實作並在 CI 執行（PR、nightly、staging 每週），但 `vibesec.yaml` 仍為 `mode: shadow`（尚未 enforce）。尚未實作：標準化 OPA 政策（`config/policy/` 只有 `blocking-policy.yaml`，無 `.rego`）、集團風險儀表板、CVSS 計算器。`findings.json` 等四份報告自 2026-12 起由 PR 的 summary job 以 `scripts/build_reports.py` 產生（#318）；nightly 尚未產出（#350）。
 
 | 階段 | 重點閘門 | 任務 |
 |---|---|---|

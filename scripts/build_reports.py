@@ -7,7 +7,7 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       [--g0-findings g0-findings.json] [--review-findings G4=g4-review-findings.json] [--verdict verdict.json] \\
       [--threat-model docs/threat-model.yaml] [--not-included-reason 文字] [--scope diff|full] --out-dir reports/
   python3 scripts/build_reports.py selftest
-  退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、寫檔失敗 → 2；
+  退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema（四份都不寫出）、寫檔失敗 → 2；
   不使用 1（不做判定；selftest 子命令失敗除外）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同，tier 與 gate JSON 的計數同源）。
 
 公開入口（interface）：
@@ -835,7 +835,7 @@ def render(out: dict) -> dict[str, str]:
 
 
 def main(argv=None, *, policy_root: pathlib.Path = ROOT) -> int:
-    """退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、讀不到受信任的政策、目錄或 schema、寫檔失敗 → 2。
+    """退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、讀不到受信任的政策、目錄或 schema、發現不符合 finding schema（四份都不寫出）、寫檔失敗 → 2。
     不使用 1（報告彙整不做判定）；selftest 子命令失敗是 1（與其他腳本相同）。"""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["selftest"]:
@@ -856,12 +856,18 @@ def main(argv=None, *, policy_root: pathlib.Path = ROOT) -> int:
         return 2
     try:   # 受信任樹的目錄與 schema：讀不到就不能產生報告（不是某個閘門 incomplete）
         ctx = context(policy, project_root=policy.root, scope=a.scope)
-        gate_result._finding_validator()
+        validator = gate_result._finding_validator()
         json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8"))
     except Exception as e:
         print(f"build_reports：受信任的目錄或 schema 讀不到（{type(e).__name__}：{e}）", file=sys.stderr)
         return 2
     out = build(read_inputs(gate_specs, sarifs, review, a), ctx)
+    # 寫檔前以受信任的 finding schema 驗證每一筆（#318 PR B）：不合格是程式錯誤，四份都不寫出（不輸出沒驗證過的發現，#185）
+    bad = [f"{f.get('id')}：{e.message} @ {list(e.path)}" for f in out["findings"]["findings"]
+           for e in sorted(validator.iter_errors(f), key=str)]
+    if bad:
+        print(f"build_reports：{len(bad)} 項不符合 finding schema，報告未寫出：" + "；".join(bad[:5]), file=sys.stderr)
+        return 2
     try:
         d = pathlib.Path(a.out_dir)
         d.mkdir(parents=True, exist_ok=True)
