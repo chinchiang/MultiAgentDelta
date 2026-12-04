@@ -880,6 +880,11 @@ def _check_ci_invariants():
         for _name, _text in sorted(_wf.items()):   # 所有 workflow：之後新增的 semgrep 呼叫也要經 semgrep_registry.py
             for _m in _ci.semgrep_registry_wiring(yaml.safe_load(_text) or {}, int(_sg_jobs.group(1))):
                 err(f".github/workflows/{_name}：{_m}（#374）"); _n_ci += 1
+    # semgrep 的 baseline 不得以環境變數設定：沒有 base_ref 時值是 origin/，semgrep 失敗（#480）。所有 workflow，
+    # 不依賴上面 g3_sast.py 是否讀得到
+    for _name, _text in sorted(_wf.items()):
+        for _m in _ci.semgrep_baseline_env(yaml.safe_load(_text) or {}):
+            err(f".github/workflows/{_name}：{_m}（#480）"); _n_ci += 1
     # artifact 下載要先檢查同名份數（#478）：nightly 從 main 自己的 checkout 執行 artifact_guard.py
     if "nightly-full.yml" not in _wf:
         err(".github/workflows/nightly-full.yml 不存在：無法檢查 artifact 下載的 CI 不變式（#478）"); _n_ci += 1

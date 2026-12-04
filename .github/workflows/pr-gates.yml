@@ -362,9 +362,12 @@ jobs:
       - name: Semgrep（vibesec 規則 + OWASP Top Ten + security-audit，diff-aware）
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         shell: bash
+        # baseline 只由下面有保護的 --baseline-commit 傳入：PR 為 origin/<base>（diff-aware），workflow_dispatch 沒有 base_ref
+        # → 不設 baseline、全量掃描（#480）。不得在 env 設 SEMGREP_BASELINE_REF／SEMGREP_BASELINE_COMMIT：semgrep 會把它們當成
+        # --baseline-commit，沒有 base_ref 時值是 origin/，semgrep 失敗、G3 incomplete（ci_invariants.semgrep_baseline_env）。
+        # 全量掃描時 G3 的 scope 仍標 diff：pr_scope_wiring（#163）不允許 pr-gates 傳其他 --scope；diff 不套用路徑型例外，較嚴。
         env:
           BASE_REF: ${{ github.base_ref }}
-          SEMGREP_BASELINE_REF: origin/${{ github.base_ref }}
         run: |
           mkdir -p reports
           BASELINE=""

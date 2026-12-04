@@ -538,6 +538,33 @@ def artifact_apply_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+SEMGREP_BASELINE_ENVS = ("SEMGREP_BASELINE_COMMIT", "SEMGREP_BASELINE_REF")
+
+
+def semgrep_baseline_env(wf: dict) -> list[str]:
+    """semgrep 的 baseline 不得以環境變數設定（#480）：semgrep 1.179 的 --baseline-commit 會讀 SEMGREP_BASELINE_COMMIT、
+    SEMGREP_BASELINE_REF（cli/src/semgrep/commands/ci.py:131）。在 env 寫 `origin/${{ github.base_ref }}` 時，
+    workflow_dispatch 沒有 base_ref，值變成 `origin/`，semgrep 的 BaselineHandler 失敗、G3 incomplete。
+    baseline 只能由 run 內有保護的 --baseline-commit 傳入。檢查 workflow／job／step 的 env，以及 run 的程式碼
+    （行內設定、export、寫進 $GITHUB_ENV）；註解行不算。"""
+    out = []
+    names = re.compile(rf"\b({'|'.join(SEMGREP_BASELINE_ENVS)})\b")
+    hit = lambda env: sorted(k for k in (env or {}) if k in SEMGREP_BASELINE_ENVS) if isinstance(env, dict) else []
+    for k in hit(wf.get("env")):
+        out.append(f"workflow 層級的 env 設了 {k}")
+    for jname, job in (wf.get("jobs") or {}).items():
+        for k in hit((job or {}).get("env")):
+            out.append(f"{jname}：job 層級的 env 設了 {k}")
+        for st in ((job or {}).get("steps") or []):
+            label = f"{jname}「{st.get('name', '?')}」"
+            for k in hit(st.get("env")):
+                out.append(f"{label}的 env 設了 {k}")
+            for k in sorted(set(names.findall(_code_lines(st)))):
+                out.append(f"{label}的 run 設定了 {k}")
+    return [f"{m}：semgrep 會把它當成 --baseline-commit，沒有 base_ref 時會失敗；baseline 只能經 run 內有保護的 --baseline-commit 傳入"
+            for m in out]
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -831,6 +858,19 @@ def selftest() -> list[str]:
         got = artifact_apply_wiring(wf)
         if len(got) != want:
             fails.append(f"artifact_apply_wiring「{label}」應回報 {want} 項（得到 {got}）")
+    # semgrep_baseline_env（#480）：baseline 不得以環境變數設定
+    sb = lambda **kw: {"jobs": {"g3": {"steps": [{"name": "Semgrep", "run": kw.get("run", "semgrep ci ${BASELINE}\n"),
+                                                  **({"env": kw["env"]} if "env" in kw else {})}]}}}
+    for label, wf, want in [
+        ("只用有保護的 --baseline-commit", sb(env={"BASE_REF": "x"}), 0),
+        ("step env 設 SEMGREP_BASELINE_REF", sb(env={"SEMGREP_BASELINE_REF": "origin/x"}), 1),
+        ("step env 設 SEMGREP_BASELINE_COMMIT", sb(env={"SEMGREP_BASELINE_COMMIT": "x"}), 1),
+        ("run 行內設定", sb(run="SEMGREP_BASELINE_REF=origin/main semgrep ci\n"), 1),
+        ("註解不算", sb(run="# SEMGREP_BASELINE_REF（#480）\nsemgrep ci\n"), 0),
+    ]:
+        got = semgrep_baseline_env(wf)
+        if len(got) != want:
+            fails.append(f"semgrep_baseline_env「{label}」應回報 {want} 項（得到 {got}）")
     # build_reports_wiring（#318 PR B）：summary 在判定之後以 python3 -I 執行受信任樹的 build_reports.py
     br_ok = "python3 -I _trusted/scripts/build_reports.py --verdict reports/verdict.json --scope diff --out-dir reports\n"
     br = lambda run=br_ok, cond="always()": {"jobs": {"summary": {"steps": [
