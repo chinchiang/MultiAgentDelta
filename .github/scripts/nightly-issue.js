@@ -32,7 +32,11 @@ function jobTable(needs) {
   return ['| Job | 結果 |', '|---|---|', ...rows].join('\n');
 }
 
-function regressionSection(evals, evalsJobFailed) {
+// evalsProblem（#478）：vibesec-nightly-evals 同名多份或列不出 artifact → 沒有下載，評測無法判定（不採用任何一份）
+function regressionSection(evals, evalsJobFailed, evalsProblem) {
+  if (evalsProblem) {
+    return `### 評測\n\n無法判定評測結果：${evalsProblem}。這不代表沒有退步。`;
+  }
   if (!evals) {
     // evals job 失敗卻沒有 evals.json → 評測根本沒跑完；這本身就要看 log，不能當成「沒有退步」
     return evalsJobFailed
@@ -48,7 +52,7 @@ function regressionSection(evals, evalsJobFailed) {
   return `${head}\n\n**相對 baseline 的退步（${regs.length}）**\n\n${shown}${more}`;
 }
 
-function failureBody({ needs, evals, runUrl, sha, date }) {
+function failureBody({ needs, evals, evalsProblem, runUrl, sha, date }) {
   const evalsFailed = failedJobs(needs).some((j) => j.id === 'evals');
   return [
     MARKER,
@@ -58,7 +62,7 @@ function failureBody({ needs, evals, runUrl, sha, date }) {
     '',
     jobTable(needs),
     '',
-    regressionSection(evals, evalsFailed),
+    regressionSection(evals, evalsFailed, evalsProblem),
     '',
     '> 處理原則：先找根因。不得以 `continue-on-error`、縮減 `evals/baseline.yaml` 或放寬閘門讓它轉綠（AGENTS.md 規則 1、2）；baseline 要縮減須由人類在獨立 PR 決定。',
     '> 此 issue 由 nightly 自動維護：之後再失敗會在這裡留言，恢復綠燈時自動關閉。',
@@ -72,24 +76,26 @@ async function findOpenIssue(github, owner, repo) {
   return issues.find((i) => !i.pull_request && (i.body || '').includes(MARKER)) || null;
 }
 
-async function run({ github, context, core, needs, evals }) {
+async function run({ github, context, core, needs, evals, evalsProblem = null }) {
   const { owner, repo } = context.repo;
   const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
   const date = new Date().toISOString().slice(0, 10);
   const failed = failedJobs(needs);
   const open = await findOpenIssue(github, owner, repo);
 
-  if (failed.length) {
-    const body = failureBody({ needs, evals, runUrl, sha: context.sha, date });
+  // 評測無法判定（#478）視同失敗：incomplete ≠ pass，即使每個 job 都是綠的也不自動關閉
+  if (failed.length || evalsProblem) {
+    const body = failureBody({ needs, evals, evalsProblem, runUrl, sha: context.sha, date });
     if (open) {
       await github.rest.issues.createComment({ owner, repo, issue_number: open.number, body });
       core.info(`追加留言到 #${open.number}`);
       return { action: 'commented', issue: open.number };
     }
     const names = failed.map((j) => JOB_LABELS[j.id] || j.id).join('、');
-    const created = await github.rest.issues.create({
-      owner, repo, title: `VibeSec nightly 失敗：${names}`, body,
-    });
+    const title = failed.length
+      ? `VibeSec nightly 失敗：${names}${evalsProblem ? '（評測無法判定）' : ''}`
+      : `VibeSec nightly 無法判定：${JOB_LABELS.evals}`;
+    const created = await github.rest.issues.create({ owner, repo, title, body });
     core.info(`開立 #${created.data.number}`);
     return { action: 'opened', issue: created.data.number };
   }
