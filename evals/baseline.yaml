@@ -5,6 +5,11 @@ executed:
   - g0-gatedisabled-pos-01
   - g0-maestro-neg-01
   - g0-maestro-pos-01
+  - g0-modeltree-neg-01
+  - g0-modeltree-neg-02
+  - g0-modeltree-pos-01
+  - g0-modeltree-pos-02
+  - g0-modeltree-pos-03
   - g0-threatsempty-neg-01
   - g0-threatsempty-pos-01
   - g0-trifecta-neg-01
@@ -44,6 +49,19 @@ executed:
   - g2-secret-pos-01
   - g2-secret-pos-02
   - g2-secret-pos-03
+  - g3-actions-curlpipe-neg-01
+  - g3-actions-curlpipe-neg-02
+  - g3-actions-curlpipe-neg-03
+  - g3-actions-curlpipe-neg-04
+  - g3-actions-curlpipe-neg-05
+  - g3-actions-curlpipe-neg-06
+  - g3-actions-curlpipe-pos-01
+  - g3-actions-curlpipe-pos-02
+  - g3-actions-curlpipe-pos-03
+  - g3-actions-curlpipe-pos-04
+  - g3-actions-curlpipe-pos-05
+  - g3-actions-curlpipe-pos-06
+  - g3-actions-curlpipe-pos-07
   - g3-actions-prt-neg-01
   - g3-actions-prt-pos-01
   - g3-actions-prt-pos-02
