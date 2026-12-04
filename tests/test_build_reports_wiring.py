@@ -24,10 +24,7 @@ def wf(run=OK_RUN, cond="always()", order="after", job="summary", extra_jobs=Non
 
 class BuildReportsWiringTest(unittest.TestCase):
     def problems(self, doc) -> list[str]:
-        fn = getattr(ci_invariants, "build_reports_wiring", None)
-        if fn is None:
-            self.fail("ci_invariants 沒有 build_reports_wiring")
-        return fn(doc)
+        return ci_invariants.build_reports_wiring(doc)
 
     def test_trusted_isolated_call_after_verdict_passes(self):
         self.assertEqual(self.problems(wf()), [])
@@ -40,6 +37,14 @@ class BuildReportsWiringTest(unittest.TestCase):
                     "python3 -I ./scripts/build_reports.py --out-dir reports\n"):
             with self.subTest(run=run):
                 self.assertEqual(len(self.problems(wf(run=run))), 1, self.problems(wf(run=run)))
+
+    def test_workspace_call_chained_after_trusted_call_is_reported(self):
+        """同一行以 ;、&&、||、| 串接：每一段呼叫都要是受信任的寫法（code review）。"""
+        for sep in ("; ", " && ", " || ", " | "):
+            run = OK_RUN.rstrip("\n") + f"{sep}python3 scripts/build_reports.py --out-dir r\n"
+            with self.subTest(sep=sep):
+                got = self.problems(wf(run=run))
+                self.assertEqual(len([m for m in got if "沒有以" in m]), 1, got)
 
     def test_call_without_isolation_flag_is_reported(self):
         got = self.problems(wf(run=OK_RUN.replace("python3 -I ", "python3 ")))

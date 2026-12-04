@@ -111,13 +111,16 @@ def _step_runs(wf: dict, job: str, step_id: str | None = None, name: str | None 
     return None
 
 
+VERDICT_STEP = "彙整 gate-status 矩陣"
+
+
 def verdict_wiring(pr_gates: dict, staging: dict) -> list[str]:
     """閘門判定必須交給受信任樹的 scripts/gate_verdict.py（docs/08 §8）：以前 summary、staging 各自 inline 一份規則，
     順序不一致（#120、#121）。改回 inline 判定，或 staging 沒把 blackbox_problems 交給 notify → 回報。"""
     out = []
-    run = _step_runs(pr_gates, "summary", name="彙整 gate-status 矩陣")
+    run = _step_runs(pr_gates, "summary", name=VERDICT_STEP)
     if run is None or "_trusted/scripts/gate_verdict.py enforce" not in run:
-        out.append("pr-gates.yml summary 的「彙整 gate-status 矩陣」沒有以 _trusted/scripts/gate_verdict.py enforce 判定")
+        out.append(f"pr-gates.yml summary 的「{VERDICT_STEP}」沒有以 _trusted/scripts/gate_verdict.py enforce 判定")
     run = _step_runs(staging, "blackbox", step_id="verdict")
     for cmd in ("blackbox", "enforce"):
         if run is None or f"_trusted/scripts/gate_verdict.py {cmd}" not in run:
@@ -395,7 +398,7 @@ def pr_scope_wiring(pr_gates: dict) -> list[str]:
 
 
 BUILD_REPORTS_CALL = "python3 -I _trusted/scripts/build_reports.py"
-VERDICT_STEP = "彙整 gate-status 矩陣"
+_CMD_SEP = re.compile(r"\n|;|&&|\|\|?")
 
 
 def build_reports_wiring(pr_gates: dict) -> list[str]:
@@ -410,7 +413,8 @@ def build_reports_wiring(pr_gates: dict) -> list[str]:
     for name, job in (pr_gates.get("jobs") or {}).items():
         for st in ((job or {}).get("steps") or []):
             code = _code_lines(st)
-            calls = [ln for ln in code.splitlines() if "build_reports.py" in ln]
+            # 以 ;、&&、||、| 串接的每一段各自檢查：同一行先寫受信任的呼叫、再串一個工作區的呼叫也要擋下
+            calls = [seg for seg in _CMD_SEP.split(code) if "build_reports.py" in seg]
             if not calls:
                 continue
             label = f"{name}「{st.get('name', '?')}」"
@@ -667,14 +671,14 @@ def selftest() -> list[str]:
         got = self_sarif_uploads_without_hashfiles({"jobs": {"a": {"steps": steps}}})
         if got != want:
             fails.append(f"self_sarif_uploads_without_hashfiles（{label}）：預期 {want}，得到 {got}")
-    pr_ok = {"jobs": {"summary": {"steps": [{"name": "彙整 gate-status 矩陣",
+    pr_ok = {"jobs": {"summary": {"steps": [{"name": VERDICT_STEP,
                                              "run": "python3 _trusted/scripts/gate_verdict.py enforce --trusted-root _trusted"}]}}}
     st_ok = {"jobs": {"blackbox": {"outputs": {"blackbox_problems": "${{ steps.verdict.outputs.blackbox_problems }}"},
                                    "steps": [{"id": "verdict", "run": "python3 _trusted/scripts/gate_verdict.py blackbox\n"
                                                                      "python3 _trusted/scripts/gate_verdict.py enforce"}]}}}
     if verdict_wiring(pr_ok, st_ok):
         fails.append(f"verdict_wiring：都接上時不應回報（得到 {verdict_wiring(pr_ok, st_ok)}）")
-    inline = {"jobs": {"summary": {"steps": [{"name": "彙整 gate-status 矩陣", "run": "python3 -I - <<'EOF'"}]}}}
+    inline = {"jobs": {"summary": {"steps": [{"name": VERDICT_STEP, "run": "python3 -I - <<'EOF'"}]}}}
     st_bad = {"jobs": {"blackbox": {"steps": [{"id": "verdict", "run": "python3 _trusted/scripts/gate_verdict.py enforce"}]}}}
     if len(verdict_wiring(inline, st_bad)) != 3:
         fails.append(f"verdict_wiring：inline summary、staging 缺 blackbox 與 outputs 應各回報一項（得到 {verdict_wiring(inline, st_bad)}）")
