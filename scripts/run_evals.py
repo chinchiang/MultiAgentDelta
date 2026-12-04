@@ -1455,7 +1455,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-network", action="store_true")
     ap.add_argument("--no-target", action="store_true", help="不啟動本機靶場（G5／G6 案例記 untested）")
     ap.add_argument("--baseline", help="退步比對：列於 executed 的案例必須仍實測且判定正確")
-    ap.add_argument("--write-baseline", help="以本次 TP／TN 案例寫出比對用的清單；不要直接覆蓋 evals/baseline.yaml（本機缺工具時會漏掉案例，等於縮減 baseline；見 evals/README，#469）")
+    ap.add_argument("--write-baseline", help="以本次 TP／TN 案例寫出比對用的清單，不要直接覆蓋 evals/baseline.yaml（原因見 evals/README.md「Nightly 退步偵測」）")
     a = ap.parse_args(argv)
 
     cases = [load_yaml(pathlib.Path(f)) for f in sorted(glob.glob(a.cases, recursive=True))]
@@ -1498,10 +1498,11 @@ def baseline_gaps(case_ids, baseline: dict | None) -> tuple[list[str], list[str]
     """baseline（evals/baseline.yaml）與評測案例的落差（#469），由 validate.py 呼叫，兩個方向都算錯誤：
     (baseline 列出、但沒有這個案例的 ID, 有這個案例、但 baseline 沒有列的 ID)，各自排序。
     每個案例都必須列在 baseline 裡，沒有例外清單：漏列的案例變成未實測時，nightly 不會失敗（規則 2）；
-    要設例外屬於放寬，依 AGENTS.md 規則 1 由人類在獨立 PR 決定。"""
+    要設例外屬於放寬，依 AGENTS.md 規則 1 由人類在獨立 PR 決定。
+    不是 str 的案例 ID（案例檔缺 id）略過，validate 另有「id 與檔名不一致」的錯誤；baseline 裡不是 str 的項目照樣列出。"""
     listed = set((baseline or {}).get("executed") or [])
-    cases = set(case_ids)
-    return sorted(listed - cases), sorted(cases - listed)
+    cases = {c for c in case_ids if isinstance(c, str)}
+    return sorted(listed - cases, key=str), sorted(cases - listed)
 
 
 def regressions_vs_baseline(rows: list[dict], baseline: dict) -> list[str]:
@@ -1593,8 +1594,9 @@ def selftest() -> list[str]:
     if "none：應實測但為 untested" not in joined or "missing-id：baseline 案例不存在" not in joined:
         fails.append(f"regressions：baseline 要求實測卻 untested／消失應列退步：{regs}")
     # baseline_gaps（#469）：兩個方向都要列出——baseline 多出的 ID、漏列的案例
-    if baseline_gaps(["a", "new"], {"executed": ["a", "old"]}) != (["old"], ["new"]):
-        fails.append(f"baseline_gaps：應回報 (['old'], ['new'])，得到 {baseline_gaps(['a', 'new'], {'executed': ['a', 'old']})}")
+    _gaps = baseline_gaps(["a", "new"], {"executed": ["a", "old"]})
+    if _gaps != (["old"], ["new"]):
+        fails.append(f"baseline_gaps：應回報 (['old'], ['new'])，得到 {_gaps}")
     if any("tp：" in r for r in regs):
         fails.append("regressions：TP 不應算退步")
 
