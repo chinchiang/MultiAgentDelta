@@ -6,6 +6,8 @@ workflow 文件「判準」的 CI 一節：check 數量與閘門表格要和最�
   1. check：兩邊各狀態的數量、名稱與結果的差異、不是 workflow（github-actions）產生的 check 及其來源（app）
   2. 閘門表格：pr-gates 的 VibeSec Summary job 裡 `| G… |` 那幾行，逐列比對
   3. G1：已知漏洞（非 KEV）筆數、KEV 命中數、slopcheck 是否略過；PR 的已知漏洞筆數再和當天（UTC）main 的 nightly 比
+  3a. G3 工具剖析失敗（#456）：PR summary log 的 semgrep「工具通知清單」和同一個 nightly 的 semgrep 全量 job log 的清單比對；
+      以（種類, 規則, 檔案）計則數（多重集合），規則先去掉 runner 的暫存路徑前綴
   4. 假設判定：summary 的「**假設為 enforce**：」那一行（shadow 下 enforce 會怎麼判，#334）
   5. validate：repo-validate 三次執行（PR 版、受信任樹版、enforce 副本）各自的錯誤數、警告數與警告內容
   6. 結論：差異分成「預期內」與「需要說明」
@@ -14,13 +16,16 @@ workflow 文件「判準」的 CI 一節：check 數量與閘門表格要和最�
   - G1 已知漏洞筆數和當天 nightly 相同（漏洞資料庫每天更新，不和基準 PR 比）
   - G1 說明欄的「忽略的 allowlist 條目」句只出現在一邊，而且那一邊的 slopcheck 有掃描（改到相依清單或規則檔，含 *.md；#210）
   - 假設判定只在 PR 有（基準的受信任樹在 #334 之前），或只在基準有而 PR 的模式是 enforce（不輸出假設判定）
+  - G3 的工具通知都在 nightly 的清單裡；G3 列的差異只來自 semgrep 的工具剖析失敗（blocking、advisory 相同，說明只有
+    「N 則工具執行通知、其中 N 則是工具剖析失敗」與 semgrep 負責的未實測控制，N 等於清單則數），而且兩邊的清單都在 nightly 裡
 
 用法：
   python3 -I scripts/compare_ci.py <PR> --baseline <PR>
   python3 scripts/compare_ci.py selftest
 前置需求：GitHub CLI `gh >= 2.97.0`（讀取 job log 需要 `gh api --allow-escape-sequences`；#274）。
 退出碼：0 只有預期內差異；1 有需要說明的差異；
-       2 無法比對（gh 版本低於 2.97.0、CI 未完成、找不到 run 或 job、log 缺少需要的行、gh／API 失敗；incomplete ≠ pass）；4 用法錯誤。
+       2 無法比對（gh 版本低於 2.97.0、CI 未完成、找不到 run 或 job、log 缺少需要的行、PR 或 nightly 的工具通知清單讀不到、
+         gh／API 失敗；incomplete ≠ pass）；4 用法錯誤。基準 PR 的清單讀不到不算無法比對：G3 列有差異時照舊列為需要說明。
 CI 未完成：PR 的 check 或 workflow run 還沒結束，或 github-actions 的 check 數少於這些 run 的 job 數。這時不比對。
 不輪詢、不寫入 GitHub（不留言、不合併）。
 """
@@ -142,6 +147,27 @@ def _one(lines: list[str], pattern: str, what: str) -> int:
     return hit[0]
 
 
+_NOTE_HEAD, _NOTE_ROW = "工具通知清單", "工具通知"
+_RULE_PREFIX = re.compile(r"^.*semgrep-rules\.")   # 規則欄帶著 runner 的暫存路徑（__w._temp.semgrep-rules.…），比對前去掉
+
+
+def parse_tool_notifications(text: str, tool: str = "semgrep") -> collections.Counter:
+    """job log 裡的工具通知清單（scripts/sarif_notifications.py 的格式，#456）→ Counter{(種類, 規則, 檔案): 則數}。
+    規則去掉 runner 的暫存路徑前綴。表頭缺席、出現不只一次、寫「無法讀取」、則數和實際行數不符、欄位不足 → InputError。"""
+    lines = [ln.split("\t") for ln in log_lines(text)]
+    heads = [f for f in lines if len(f) == 3 and f[0] == _NOTE_HEAD and f[1] == tool]
+    if len(heads) != 1:
+        raise InputError(f"log 裡 {tool} 的工具通知清單表頭應剛好一行（找到 {len(heads)} 行）")
+    if not heads[0][2].isdigit():
+        raise InputError(f"{tool} 的工具通知清單無法讀取：{heads[0][2]}")
+    rows = [f for f in lines if f[:2] == [_NOTE_ROW, tool]]
+    if any(len(f) != 6 for f in rows):
+        raise InputError(f"{tool} 的工具通知有一行欄位數不對（應為 6）")
+    if len(rows) != int(heads[0][2]):
+        raise InputError(f"{tool} 的工具通知清單表頭寫 {heads[0][2]} 則，實際 {len(rows)} 行")
+    return collections.Counter((kind, _RULE_PREFIX.sub("", rule), path) for _, _, _, kind, rule, path in rows)
+
+
 def parse_known_vulns(text: str, where: str = "nightly 的 G1 job") -> int:
     """G1 job log（PR 或 nightly）→ 已知漏洞（非 KEV）筆數；不是剛好一行 → InputError。"""
     return _one(log_lines(text), r"已知漏洞（非 KEV[^）]*）：(\d+) 筆", f"{where}的已知漏洞（非 KEV）")
@@ -203,15 +229,19 @@ class _Acc(NamedTuple):
 
 
 def compare(pr: dict, base: dict, nightly: dict) -> Report:
-    """pr、base：{"number", "checks", "logs": {"summary", "validate", "g1"}}；nightly：{"date", "same_day", "run_id", "g1_log"}。
-    log 解析失敗 → InputError。"""
+    """pr、base：{"number", "checks", "logs": {"summary", "validate", "g1"}}；
+    nightly：{"date", "same_day", "run_id", "g1_log", "semgrep_log"}。log 解析失敗 → InputError
+    （PR 的 summary 與 nightly 的 semgrep 全量 job 讀不到工具通知清單也是，#456）。"""
     acc = _Acc([], [], [])
     P, B = f"#{pr['number']}", f"#{base['number']}"
     _compare_checks(acc, P, pr["checks"], B, base["checks"])
     pg, bg = parse_g1(pr["logs"]["g1"]), parse_g1(base["logs"]["g1"])
     nightly_known = parse_known_vulns(nightly["g1_log"])
+    notes = _G3Notes(parse_tool_notifications(pr["logs"]["summary"]), _base_notes(base),
+                     parse_tool_notifications(nightly["semgrep_log"]))
     _compare_gate_tables(acc, P, parse_gate_table(pr["logs"]["summary"]), pg,
-                         B, parse_gate_table(base["logs"]["summary"]), bg, nightly, nightly_known)
+                         B, parse_gate_table(base["logs"]["summary"]), bg, nightly, nightly_known, notes)
+    _compare_g3_notes(acc, P, notes, nightly)
     _compare_hypothetical(acc, P, parse_hypothetical(pr["logs"]["summary"]), B, parse_hypothetical(base["logs"]["summary"]))
     _compare_g1(acc, P, pg, B, bg, nightly, nightly_known)
     _compare_validate(acc, P, parse_validate(pr["logs"]["validate"]), B, parse_validate(base["logs"]["validate"]))
@@ -263,8 +293,56 @@ def _compare_checks(acc: _Acc, P: str, pr_checks: list, B: str, base_checks: lis
             acc.unexplained.append(f"{P} 的 check {c['name']}（{c['source']}）是 {c['state']}")
 
 
+class _G3Notes(NamedTuple):
+    """semgrep 的工具通知（#456）：Counter{(種類, 規則, 檔案): 則數}。base 讀不到時是錯誤訊息（字串）。"""
+    pr: collections.Counter
+    base: object
+    nightly: collections.Counter
+
+
+def _base_notes(base: dict):
+    """基準 PR 的清單讀不到（例如 #462 之前的受信任樹沒有印清單）不算無法比對：G3 列有差異時照舊列為需要說明。"""
+    try:
+        return parse_tool_notifications(base["logs"]["summary"])
+    except InputError as e:
+        return str(e)
+
+
+def _not_in(notes: collections.Counter, nightly: collections.Counter) -> list[tuple]:
+    """多重集合：PR 的某一組（種類, 規則, 檔案）比 nightly 多出來的 → [(組, PR 則數, nightly 則數)]。"""
+    return [(k, n, nightly.get(k, 0)) for k, n in sorted(notes.items()) if n > nightly.get(k, 0)]
+
+
+_G3_PARSE_ROW = re.compile(r"semgrep：semgrep\.sarif 回報工具執行未成功：(\d+) 則工具執行通知（(?:(?!）；).)+）；"
+                           r"其中 (\d+) 則是工具剖析失敗(?:；[^；]+ 未實測（負責工具未完成：semgrep）)*")
+
+
+def _g3_row_explained(cells: list, notes) -> bool:
+    """G3 列只由 semgrep 的工具剖析失敗造成（#456）：pass 且沒有通知，或 incomplete 且說明只有「N 則工具執行通知、其中 N 則
+    是工具剖析失敗」加上 semgrep 負責的未實測控制，N 等於清單的則數。清單讀不到（字串）→ 不算。"""
+    if not isinstance(notes, collections.Counter) or len(cells) != 4:
+        return False
+    total = sum(notes.values())
+    if cells[0] == "`pass`" and not cells[3] and total == 0:
+        return True
+    m = _G3_PARSE_ROW.fullmatch(cells[3])
+    return cells[0] == "`incomplete`" and bool(m) and int(m[1]) == int(m[2]) == total > 0
+
+
+def _compare_g3_notes(acc: _Acc, P: str, notes: _G3Notes, nightly: dict) -> None:
+    """PR 的 semgrep 工具通知和 main nightly 的全量清單比對（多重集合）：多出來的逐筆列為需要說明。"""
+    acc.out.append(f"## G3 工具剖析失敗（semgrep 工具通知，和 main nightly run {nightly['run_id']} 比對）")
+    acc.out.append(f"- {P}：{sum(notes.pr.values())} 則；nightly：{sum(notes.nightly.values())} 則")
+    extra = _not_in(notes.pr, notes.nightly)
+    for (kind, rule, path), n, m in extra:
+        acc.unexplained.append(f"{P} 的 G3 工具通知不在 nightly 裡：{kind}／{rule or '（無規則）'}／{path}（{P} {n} 則、nightly {m} 則）")
+    if notes.pr and not extra:
+        acc.expected.append(f"G3 的 {sum(notes.pr.values())} 則工具通知都在 {nightly['date']} 的 nightly（run {nightly['run_id']}）"
+                            "的清單裡（semgrep 1.179 的工具剖析失敗，#456、#461）")
+
+
 def _compare_gate_tables(acc: _Acc, P: str, pt: dict, pg: G1Info, B: str, bt: dict, bg: G1Info,
-                         nightly: dict, nightly_known: int) -> None:
+                         nightly: dict, nightly_known: int, notes: _G3Notes) -> None:
     acc.out.append("## 閘門表格（| 閘門 | 狀態 | blocking | advisory | 說明 |）")
     for who, t in ((P, pt), (B, bt)):
         acc.out.append(f"- {who}：")
@@ -273,6 +351,11 @@ def _compare_gate_tables(acc: _Acc, P: str, pt: dict, pg: G1Info, B: str, bt: di
         a, b = pt.get(g), bt.get(g)
         if a is None or b is None:
             acc.unexplained.append(f"閘門 {g} 只在 {P if a else B} 的表格裡")
+        elif a != b and g == "G3" and a[1:3] == b[1:3] and _g3_row_explained(a, notes.pr) \
+                and _g3_row_explained(b, notes.base) and not _not_in(notes.pr, notes.nightly) \
+                and not _not_in(notes.base, notes.nightly):
+            acc.expected.append(f"閘門 G3 的列不同（{B} {b[0]} → {P} {a[0]}）：只差在 semgrep 的工具剖析失敗，"
+                                "兩邊的工具通知都在 nightly 的清單裡")
         elif a != b and (g != "G1" or len(a) != 4 or len(b) != 4):
             acc.unexplained.append(f"閘門 {g} 的列不同：{B} {b} → {P} {a}")
         elif a != b:
@@ -424,7 +507,7 @@ def _pick_job(jobs: list[dict], prefix: str, where: str) -> dict:
 
 PR_GATES = ".github/workflows/pr-gates.yml"
 JOB_SUMMARY, JOB_VALIDATE, JOB_G1 = "VibeSec Summary", "倉庫驗證", "G1 供應鏈"
-NIGHTLY, JOB_NIGHTLY_G1 = "nightly-full.yml", "G1 全量供應鏈"
+NIGHTLY, JOB_NIGHTLY_G1, JOB_NIGHTLY_SEMGREP = "nightly-full.yml", "G1 全量供應鏈", "Semgrep 全量"
 
 
 def _jobs(gh, run_id) -> list[dict]:
@@ -478,8 +561,10 @@ def fetch_nightly(gh, when: str) -> dict:
     pick = max(same, key=lambda r: r["created_at"]) if same else max(before, key=lambda r: r["created_at"], default=None)
     if pick is None:
         raise InputError(f"找不到 {day} 或之前已結束的 main nightly")
-    job = _pick_job(_jobs(gh, pick["id"]), JOB_NIGHTLY_G1, f"nightly run {pick['id']}")
-    return {"date": pick["created_at"][:10], "same_day": bool(same), "run_id": pick["id"], "g1_log": _job_log(gh, job["id"])}
+    jobs, where = _jobs(gh, pick["id"]), f"nightly run {pick['id']}"
+    g1, semgrep = _pick_job(jobs, JOB_NIGHTLY_G1, where), _pick_job(jobs, JOB_NIGHTLY_SEMGREP, where)
+    return {"date": pick["created_at"][:10], "same_day": bool(same), "run_id": pick["id"],
+            "g1_log": _job_log(gh, g1["id"]), "semgrep_log": _job_log(gh, semgrep["id"])}
 
 
 def main(argv: list[str], *, gh=gh_runner) -> int:
@@ -519,12 +604,20 @@ G4_NOTE = "G4 LLM 審查未在 CI 執行"
 HYPO_OK = "**假設為 enforce**：exit 0（沒有 blocking 發現）"
 
 
-def _fx_summary(g1_adv=92, g1_note=ALLOW, g2="`pass` | 0 | 0 |  ", dup=True, mode="shadow", hypo=None) -> str:
-    """hypo：假設判定那一行（#334；None＝沒有這一行，例如 #334 之前的受信任樹）。dup 時連同表格重複出現（cat 進 step summary）。"""
-    rows = [f"| G1 | `pass` | 0 | {g1_adv} | {g1_note} |", f"| G2 | {g2} |", "| G3 | `pass` | 0 | 0 |  |",
+def _fx_notes(tool="semgrep", rows=()) -> list[str]:
+    """sarif_notifications 的工具通知清單（#456）：rows 是（種類, 規則, 檔案）。"""
+    return ["\t".join(("工具通知清單", tool, str(len(rows))))] + ["\t".join(("工具通知", tool, "warning", *r)) for r in rows]
+
+
+def _fx_summary(g1_adv=92, g1_note=ALLOW, g2="`pass` | 0 | 0 |  ", dup=True, mode="shadow", hypo=None,
+                g3="`pass` | 0 | 0 |  ", notes=()) -> str:
+    """hypo：假設判定那一行（#334；None＝沒有這一行，例如 #334 之前的受信任樹）。dup 時連同表格重複出現（cat 進 step summary）。
+    notes：semgrep 的工具通知（#456）；清單印在表格之前（sarif_gate 在推導 G2／G3 的步驟印出）。"""
+    rows = [f"| G1 | `pass` | 0 | {g1_adv} | {g1_note} |", f"| G2 | {g2} |", f"| G3 | {g3} |",
             f"| G4 | `incomplete` | 0 | 0 | {G4_NOTE} |"]
     tail = ["**判定：不阻擋**（shadow 只報告）"] + ([hypo] if hypo else [])
-    return _fx_log("# VibeSec 閘門狀態", "", f"模式：`{mode}`", "", "| 閘門 | 狀態 | blocking | advisory | 說明 |",
+    return _fx_log(*_fx_notes("gitleaks"), *_fx_notes("semgrep", notes), *_fx_notes("checkov"),
+                   "# VibeSec 閘門狀態", "", f"模式：`{mode}`", "", "| 閘門 | 狀態 | blocking | advisory | 說明 |",
                    "|---|---|---|---|---|", *rows, "", *tail, *((rows + tail) if dup else []))
 
 
@@ -568,9 +661,10 @@ def _fx_side(number=250, checks=None, **logs) -> dict:
                      "g1": logs.get("g1", _fx_g1())}}
 
 
-def _fx_nightly(known=92) -> dict:
+def _fx_nightly(known=92, notes=()) -> dict:
     return {"date": "2026-11-01", "same_day": True, "run_id": 1,
-            "g1_log": _fx_log("##[group]Run grype", f"已知漏洞（非 KEV，advisory）：{known} 筆")}
+            "g1_log": _fx_log("##[group]Run grype", f"已知漏洞（非 KEV，advisory）：{known} 筆"),
+            "semgrep_log": _fx_log("##[group]Run semgrep", *_fx_notes("semgrep", notes))}
 
 
 def selftest() -> list[str]:
@@ -849,12 +943,35 @@ def selftest() -> list[str]:
         return None if u >= 1 else "KEV 命中數不同 → 需要說明"
     check("分類：KEV 命中數不同 → 需要說明", t_kev)
 
+    # ---- G3 工具剖析失敗（#456）：G3 列的差異只來自 nightly 裡的工具剖析失敗 → 預期內；多一則 → 需要說明
+    def t_g3_notes():
+        rule = "__w._temp.semgrep-rules.yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell"
+        rows = [("Internal matching error", rule, ".github/workflows/pr-gates.yml")] * 2
+        row = ("`incomplete` | 0 | 0 | semgrep：semgrep.sarif 回報工具執行未成功：{n} 則工具執行通知"
+               "（Internal matching error {n}：.github/workflows/pr-gates.yml）；其中 {n} 則是工具剖析失敗"
+               "；ASVS5-V1.2 未實測（負責工具未完成：semgrep） ")
+        bad = []
+        ok = compare(_fx_side(250, summary=_fx_summary(g3=row.format(n=2), notes=rows)), _fx_side(249), _fx_nightly(notes=rows))
+        if [x for x in ok.unexplained if "G3" in x] or not [x for x in ok.expected if "G3" in x]:
+            bad.append(f"全部在 nightly 裡應為預期內（得到 需要說明 {ok.unexplained}）")
+        more = compare(_fx_side(250, summary=_fx_summary(g3=row.format(n=3), notes=rows + rows[:1])), _fx_side(249),
+                       _fx_nightly(notes=rows))
+        if not [x for x in more.unexplained if "不在 nightly 裡" in x]:
+            bad.append(f"比 nightly 多一則應逐筆列為需要說明（得到 {more.unexplained}）")
+        try:
+            compare(_fx_side(250), _fx_side(249), dict(_fx_nightly(), semgrep_log=_fx_log("沒有清單")))
+            bad.append("nightly 的清單讀不到應丟出 InputError")
+        except InputError:
+            pass
+        return "；".join(bad) or None
+    check("G3 工具剖析失敗和 nightly 比對（#456）", t_g3_notes)
+
     # ---- main：退出碼；gh 注入，不連網
     def fake_gh(pr_checks=None, base_checks=None, pr_g1=None, runs_status="completed", fail_path=None):
         heads = {"250": "a" * 40, "249": "b" * 40}
         side_checks = {"a" * 40: pr_checks or _fx_checks(), "b" * 40: base_checks or _fx_checks()}
         logs = {"1": _fx_summary(), "2": _fx_validate(), "3": pr_g1 or _fx_g1(), "4": _fx_summary(), "5": _fx_validate(),
-                "6": _fx_g1(), "9": _fx_nightly()["g1_log"]}
+                "6": _fx_g1(), "9": _fx_nightly()["g1_log"], "8": _fx_nightly()["semgrep_log"]}
 
         def gh(args):
             if args == ["--version"]:
@@ -876,7 +993,10 @@ def selftest() -> list[str]:
                 return json.dumps({"id": int(k), "name": "VibeSec PR Gates", "path": PR_GATES, "event": "pull_request",
                                    "status": runs_status, "created_at": "2026-11-01T09:18:08Z"})
             if m := re.search(r"/runs/(\d+)/jobs", path):
-                ids = {"1": (1, 2, 3), "2": (4, 5, 6), "9": (9,)}[m[1]]
+                if m[1] == "9":   # nightly：G1 全量與 semgrep 全量兩個 job（#456）
+                    return "\n".join(json.dumps(j) for j in ({"id": 9, "name": "G1 全量供應鏈 x", "status": "completed"},
+                                                              {"id": 8, "name": "Semgrep 全量（無 baseline）", "status": "completed"}))
+                ids = {"1": (1, 2, 3), "2": (4, 5, 6)}[m[1]]
                 names = {1: JOB_SUMMARY, 2: "倉庫驗證（validate.py）", 3: "G1 供應鏈與 Slopsquatting", 9: "G1 全量供應鏈 x"}
                 return "\n".join(json.dumps({"id": i, "name": names[(i - 1) % 3 + 1 if i != 9 else 9], "status": "completed"})
                                  for i in ids)
