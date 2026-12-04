@@ -118,11 +118,27 @@ class ArtifactDownloadWiringTest(unittest.TestCase):
             j["steps"].append(extra)
         self.assertEqual(len(self.mutate(f)), 1)
 
+    def test_plan_name_without_download_step_is_reported(self):
+        """plan 檢查的每個名稱都要有以它的 ID 下載的步驟（code review：名單寫在 plan、下載、apply 三處）。"""
+        def f(j):
+            j["steps"][1]["run"] = j["steps"][1]["run"].replace("--name vibesec-nightly-g1", "--name vibesec-nightly-g1 --name vibesec-extra")
+        got = self.mutate(f)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("vibesec-extra", got[0])
+
+    def test_repo_pr_gates_workflow_passes(self):
+        """#478 PR B：pr-gates 的 summary 以受信任樹的副本執行 plan（_trusted/），再以 artifact-ids 逐一下載。"""
+        import yaml
+        root = pathlib.Path(__file__).resolve().parents[1]
+        doc = yaml.safe_load((root / ".github/workflows/pr-gates.yml").read_text(encoding="utf-8"))
+        self.assertEqual(ci_invariants.artifact_download_wiring(doc, ci_invariants.ARTIFACT_GUARD_TRUSTED), [])
+
     def test_repo_nightly_workflow_passes(self):
         import yaml
         root = pathlib.Path(__file__).resolve().parents[1]
         doc = yaml.safe_load((root / ".github/workflows/nightly-full.yml").read_text(encoding="utf-8"))
         self.assertEqual(self.problems(doc), [])
+
 
 
 if __name__ == "__main__":

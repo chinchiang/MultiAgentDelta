@@ -764,19 +764,17 @@ jobs:
     needs: [g1-supply-chain, g2-secrets, g3-sast-iac, g3-iac, g4-access-control]
     if: always()
     runs-on: ubuntu-latest
+    # job 層級的 permissions 整組取代 workflow 層級：contents 照舊唯讀，另加 actions: read 列出本 run 的 artifact（#478）
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: 下載所有 reports artifact
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: _artifacts
-
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
-      # 細節見 .github/actions/vibesec-trusted/action.yml。
+      # 細節見 .github/actions/vibesec-trusted/action.yml。放在下載之前：artifact 的同名份數檢查用受信任的腳本（#478）。
       - name: 取出受信任的判定程式與設定（default branch → _trusted/）
         id: trusted
         uses: ./.github/actions/vibesec-trusted
@@ -786,6 +784,67 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.11"
+
+      # 重跑單一 job 會留下同名的舊 artifact；download-artifact 依名稱或全部下載時取 ID 最大的那份，但 ID 不保證隨時間遞增
+      # （#478）。先列出本 run 的 artifact：剛好一份才以 ID 下載；同名多份或列不出 → 不下載，下面的 apply 把依賴它的閘門記
+      # incomplete 並寫明原因。每個 artifact 一個下載步驟、固定 path：只下載到 1 份時 download-artifact 直接解壓到 path；
+      # artifact-ids 為空字串時會退回下載全部，所以 if 必須擋住空值（scripts/ci_invariants.py artifact_download_wiring）。
+      # continue-on-error：plan 本身失敗（退出碼 2）時不下載任何一份，後面的推導、apply、判定仍要執行，閘門記 incomplete
+      - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
+        id: artifacts
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -I _trusted/scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" \
+            --name vibesec-g1-reports \
+            --name vibesec-g2-reports \
+            --name vibesec-g3-semgrep-reports \
+            --name vibesec-g3-iac-reports \
+            --name vibesec-g4-reports \
+            --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
+
+      - name: 下載 vibesec-g1-reports
+        if: steps.artifacts.outputs.id_vibesec_g1_reports != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g1_reports }}
+          path: _artifacts/vibesec-g1-reports
+
+      - name: 下載 vibesec-g2-reports
+        if: steps.artifacts.outputs.id_vibesec_g2_reports != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g2_reports }}
+          path: _artifacts/vibesec-g2-reports
+
+      - name: 下載 vibesec-g3-semgrep-reports
+        if: steps.artifacts.outputs.id_vibesec_g3_semgrep_reports != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g3_semgrep_reports }}
+          path: _artifacts/vibesec-g3-semgrep-reports
+
+      - name: 下載 vibesec-g3-iac-reports
+        if: steps.artifacts.outputs.id_vibesec_g3_iac_reports != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g3_iac_reports }}
+          path: _artifacts/vibesec-g3-iac-reports
+
+      - name: 下載 vibesec-g4-reports
+        if: steps.artifacts.outputs.id_vibesec_g4_reports != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g4_reports }}
+          path: _artifacts/vibesec-g4-reports
 
       # 放在取出 _trusted/ 之後：鎖定檔優先用 default branch 的版本，見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
@@ -805,6 +864,21 @@ jobs:
           python3 _trusted/scripts/sarif_gate.py --gate G3 --tool semgrep=$A/vibesec-g3-semgrep-reports/semgrep.sarif \
             --tool checkov=$A/vibesec-g3-iac-reports/results_sarif.sarif \
             --tool trivy=$A/vibesec-g3-iac-reports/trivy-config.sarif --out reports/g3-gate.json
+
+      # 同名多份或列不出 artifact 的閘門（#478）：把 reports/g<N>-gate.json 改寫成 incomplete 並寫明原因（G4 是全樹掃描）。
+      # 放在推導 G2／G3 之後、判定之前；if: always()：前面的步驟失敗時也要執行（plan 讀不到 → apply 把每個閘門都記 incomplete）。
+      # continue-on-error：apply 本身失敗時判定仍要執行；沒有下載的 artifact 照「缺席 → incomplete」處理，仍是 fail-closed。
+      # 判定步驟只在 artifact 有下載時才複製 G1／G4 的 gate 檔，所以不會蓋掉這裡寫的結果。
+      - name: 同名多份的閘門記 incomplete（scripts/artifact_guard.py apply）
+        if: always()
+        continue-on-error: true
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 -I _trusted/scripts/artifact_guard.py apply --plan "$RUNNER_TEMP/artifact-plan.json" \
+            --gate G1=vibesec-g1-reports --gate G2=vibesec-g2-reports \
+            --gate G3=vibesec-g3-semgrep-reports,vibesec-g3-iac-reports --gate G4=vibesec-g4-reports \
+            --full-scope G4 --reports-dir reports --commit "$COMMIT_SHA"
 
       # 判定一律由受信任的 scripts/gate_verdict.py 執行（GLOSSARY.md「阻擋判定」、docs/10 §9.1）：PR head 只提供 gate JSON，
       # 先以受信任的 schema 驗證，缺席／無法解析／不符 schema → incomplete；mode 與 blocking-policy 取自 _trusted/。

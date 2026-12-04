@@ -898,6 +898,11 @@ def _check_ci_invariants():
         # PR 的判定只能是 diff 範圍：diff 範圍的 G1／G2 不套用路徑型例外，full 會讓 PR 借用例外（#163）
         for _m in _ci.pr_scope_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#163）"); _n_ci += 1
+        # summary 下載 artifact 前先以受信任的 artifact_guard.py plan 檢查同名份數，判定前以 apply 寫明原因（#478）
+        for _m in _ci.artifact_download_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}, _ci.ARTIFACT_GUARD_TRUSTED):
+            err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
+        for _m in _ci.artifact_apply_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1

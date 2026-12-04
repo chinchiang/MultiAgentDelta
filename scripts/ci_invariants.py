@@ -21,7 +21,9 @@
   python3 scripts/ci_invariants.py selftest
 """
 from __future__ import annotations
-import copy, re, sys
+import copy, pathlib, re, sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path（artifact_guard）
 
 _WRITE = re.compile(r"^\s+[a-z-]+:\s*write\b")
 
@@ -444,11 +446,20 @@ ARTIFACT_GUARD_TRUSTED = "python3 -I _trusted/scripts/artifact_guard.py"  # pr-g
 _STEP_OUTPUT = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.(id_[A-Za-z0-9_]+)\s*\}\}$")
 
 
+def _runs_prefix(code: str, prefix: str) -> bool:
+    """code（_code_lines 的結果）是否有一行以 prefix 開頭（例如 `python3 -I _trusted/scripts/artifact_guard.py plan`）。"""
+    return any(ln.strip().startswith(prefix) for ln in code.splitlines())
+
+
+_ALWAYS = re.compile(r"(?<![!\w])always\(\)")   # if 裡的 always()；!always() 不算
+
+
 def artifact_download_wiring(wf: dict, call: str) -> list[str]:
     """artifact 下載要先檢查同名份數（#478）：重跑單一 job 會留下同名的舊 artifact，download-artifact 依名稱或全部下載時
     取 ID 最大的那份，但 ID 不保證隨時間遞增。所以 workflow 裡每個有 download-artifact 步驟的 job：
       - 權限有 actions: read（列出 artifact 用）；
       - 在第一個下載步驟之前，有一個帶 id 的步驟以 `<call> plan` 執行受信任的 artifact_guard.py；
+      - plan 的每個 --name 都有以它的 ID 下載的步驟（名單寫在 plan 與下載兩處，漏掉一個就讀不到那份 artifact）；
       - 每個下載步驟都不用 name／pattern，artifact-ids 是 `${{ steps.<plan 的 id>.outputs.id_… }}`，
         if 含 `steps.<plan 的 id>.outputs.<同一個 key> != ''` 而且沒有 `||`（artifact-ids 為空字串時 download-artifact 會
         退回下載全部；以 || 串接時守衛不一定成立）。
@@ -462,9 +473,9 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
         perms = (job or {}).get("permissions")
         if not (isinstance(perms, dict) and perms.get("actions") in ("read", "write")):
             out.append(f"{name}：下載 artifact 的 job 沒有 actions: read（列出 artifact 檢查同名份數要用）")
-        plans = [i for i, st in enumerate(steps)
-                 if st.get("id") and any(ln.strip().startswith(f"{call} plan") for ln in _code_lines(st).splitlines())]
+        plans = [i for i, st in enumerate(steps) if st.get("id") and _runs_prefix(_code_lines(st), f"{call} plan")]
         plan_ids = {steps[i].get("id") for i in plans if i < dl[0]}
+        downloaded, before = set(), len(out)   # (plan 的 id, 輸出名稱)；before：下載步驟本身有問題時不再重複回報漏掉的名稱
         if not plan_ids:
             out.append(f"{name}：第一個下載步驟之前沒有以 `{call} plan` 檢查同名份數的步驟（需要 id）")
         for i in dl:
@@ -482,6 +493,48 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
             cond = str(st.get("if") or "")
             if not guard.search(cond) or "||" in cond:   # 守衛必須是 && 的一項：以 || 串接時空值仍可能下載全部
                 out.append(f"{label}的 if 沒有擋住空的 artifact-ids（{m.group(2)} != ''）：空字串會退回下載全部")
+            downloaded.add((m.group(1), m.group(2)))
+        import artifact_guard   # 輸出名稱的規則只有一份（artifact_guard.output_key）
+        for i in plans:
+            if i > dl[0] or len(out) > before:
+                continue
+            for n in re.findall(r"--name\s+(\S+)", _code_lines(steps[i])):
+                if (steps[i].get("id"), artifact_guard.output_key(n)) not in downloaded:
+                    out.append(f"{name}：plan 檢查的 artifact {n} 沒有以它的 ID（{artifact_guard.output_key(n)}）下載的步驟")
+    return out
+
+
+def artifact_apply_wiring(pr_gates: dict) -> list[str]:
+    """同名多份的閘門要寫明原因（#478）：pr-gates 的 summary 恰有一個以 `python3 -I _trusted/scripts/artifact_guard.py apply`
+    執行的步驟，在 plan 步驟之後、「彙整 gate-status 矩陣」之前，if 含 always()（前面的步驟失敗時也要執行）；plan 與 apply
+    都有 continue-on-error: true（它們失敗時判定仍要執行）；
+    apply 的 --gate 要涵蓋 plan 的每個 --name。少了 apply 時仍是 fail-closed（缺席 → incomplete），但原因只會是「不存在」。"""
+    out = []
+    steps = ((pr_gates.get("jobs") or {}).get("summary") or {}).get("steps") or []
+    codes = [_code_lines(st) for st in steps]
+    plan_idx = [k for k, c in enumerate(codes) if _runs_prefix(c, f"{ARTIFACT_GUARD_TRUSTED} plan")]
+    apply_idx = [k for k, c in enumerate(codes) if "artifact_guard.py apply" in c]
+    verdict_idx = [k for k, st in enumerate(steps) if st.get("name") == VERDICT_STEP]
+    if len(apply_idx) != 1:
+        return [f"pr-gates.yml summary 應恰有一個 artifact_guard.py apply 步驟（得到 {len(apply_idx)} 個）"]
+    k = apply_idx[0]
+    label = f"summary「{steps[k].get('name', '?')}」"
+    if not _runs_prefix(codes[k], f"{ARTIFACT_GUARD_TRUSTED} apply"):
+        out.append(f"{label}沒有以 `{ARTIFACT_GUARD_TRUSTED} apply` 執行")
+    if not _ALWAYS.search(str(steps[k].get("if") or "")):
+        out.append(f"{label}的 if 沒有 always()：前面的步驟失敗時，同名多份的閘門不會寫明原因")
+    if not plan_idx or not verdict_idx or not (plan_idx[0] < k < verdict_idx[0]):
+        out.append(f"{label}不在 plan 步驟之後、「{VERDICT_STEP}」之前")
+    # plan 或 apply 本身失敗時，判定仍要執行：判定步驟預設 success()，前面有步驟失敗就會被跳過
+    for idx in plan_idx[:1] + [k]:
+        if steps[idx].get("continue-on-error") is not True:
+            out.append(f"summary「{steps[idx].get('name', '?')}」沒有 continue-on-error: true：它失敗時「{VERDICT_STEP}」會被跳過")
+    if plan_idx:
+        names = re.findall(r"--name\s+(\S+)", codes[plan_idx[0]])
+        covered = {n for spec in re.findall(r"--gate\s+G\d=(\S+)", codes[k]) for n in spec.split(",")}
+        missing = [n for n in names if n not in covered]
+        if missing:
+            out.append(f"{label}的 --gate 沒有涵蓋 plan 檢查的 artifact：{'、'.join(missing)}")
     return out
 
 
@@ -759,6 +812,25 @@ def selftest() -> list[str]:
         got = artifact_download_wiring(wf, ARTIFACT_GUARD_LOCAL)
         if len(got) != want:
             fails.append(f"artifact_download_wiring「{label}」應回報 {want} 項（得到 {got}）")
+    # artifact_apply_wiring（#478 PR B）：plan 之後、判定之前、always()，--gate 涵蓋 plan 的每個名稱
+    ap_plan = {"id": "artifacts", "continue-on-error": True, "run": f"{ARTIFACT_GUARD_TRUSTED} plan --name a --name b --out p.json\n"}
+    ap_run = f"{ARTIFACT_GUARD_TRUSTED} apply --plan p.json --gate G1=a --gate G4=b --reports-dir r --commit x\n"
+    ap_verdict = {"name": VERDICT_STEP, "run": "python3 _trusted/scripts/gate_verdict.py enforce\n"}
+    ap = lambda run=ap_run, cond="always()": {"jobs": {"summary": {"steps": [
+        ap_plan, {"name": "apply", "run": run, "continue-on-error": True, **({"if": cond} if cond else {})}, ap_verdict]}}}
+    for label, wf, want in [
+        ("plan 之後、判定之前、always()", ap(), 0),
+        ("沒有 always()", ap(cond=None), 1),
+        ("從工作區呼叫", ap(run=ap_run.replace("_trusted/scripts/", "scripts/")), 1),
+        ("--gate 漏了 b", ap(run=ap_run.replace(" --gate G4=b", "")), 1),
+        ("沒有 apply", {"jobs": {"summary": {"steps": [ap_plan, ap_verdict]}}}, 1),
+        ("apply 在 plan 之前", {"jobs": {"summary": {"steps": [ap()["jobs"]["summary"]["steps"][1], ap_plan, ap_verdict]}}}, 1),
+        ("apply 在判定之後", {"jobs": {"summary": {"steps": [ap_plan, ap_verdict, ap()["jobs"]["summary"]["steps"][1]]}}}, 1),
+        ("!always()", ap(cond="!always()"), 1),
+    ]:
+        got = artifact_apply_wiring(wf)
+        if len(got) != want:
+            fails.append(f"artifact_apply_wiring「{label}」應回報 {want} 項（得到 {got}）")
     # build_reports_wiring（#318 PR B）：summary 在判定之後以 python3 -I 執行受信任樹的 build_reports.py
     br_ok = "python3 -I _trusted/scripts/build_reports.py --verdict reports/verdict.json --scope diff --out-dir reports\n"
     br = lambda run=br_ok, cond="always()": {"jobs": {"summary": {"steps": [
