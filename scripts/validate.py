@@ -921,7 +921,7 @@ def _check_ci_invariants():
                                                 _wf_md.read_text(encoding="utf-8") if _wf_md.is_file() else ""):
             err(f"{_m}（本機第 7 步與 PR CI 的 G2 不一致，#366）"); _n_ci += 1
     if not _n_ci:
-        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集")
+        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定")
 _check_ci_invariants()
 
 # 通過細項靜音；僅印摘要與警告/錯誤

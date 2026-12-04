@@ -1,8 +1,5 @@
-"""ci_invariants.semgrep_baseline_env（#480）：workflow 不得以環境變數設定 semgrep 的 baseline。
-
-semgrep 1.179 的 --baseline-commit 會讀 SEMGREP_BASELINE_COMMIT、SEMGREP_BASELINE_REF（cli/src/semgrep/commands/ci.py:131）。
-在 env 寫 `origin/${{ github.base_ref }}` 時，workflow_dispatch 沒有 base_ref，值變成 `origin/`，semgrep 失敗、G3 incomplete。
-baseline 只能由 run 內有保護的 --baseline-commit 傳入。預期值寫成字面值。"""
+"""ci_invariants.semgrep_baseline_env（#480）：workflow 不得以環境變數設定 semgrep 的 baseline（理由見該函式的 docstring）。
+預期值寫成字面值。"""
 from __future__ import annotations
 
 import pathlib

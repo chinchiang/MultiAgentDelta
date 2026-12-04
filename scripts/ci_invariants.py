@@ -17,6 +17,7 @@
   semgrep_registry_wiring(wf, jobs)       semgrep 不以 --config p/ 自己下載；經 semgrep_registry.py fetch／annotate，帶 -j（#374）
   g6_redteam_wiring(staging)              G6 promptfoo redteam 的評分 provider 由 _trusted/scripts/g6_redteam_provider.py 依資料分級挑選，不 inline、不寫死（#356）
   g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
+  semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -541,26 +542,30 @@ def artifact_apply_wiring(pr_gates: dict) -> list[str]:
 SEMGREP_BASELINE_ENVS = ("SEMGREP_BASELINE_COMMIT", "SEMGREP_BASELINE_REF")
 
 
+def _baseline_env_keys(env) -> list[str]:
+    """env 區塊（workflow／job／step）裡設定 semgrep baseline 的鍵；env 不是 dict（例如以運算式整組給）→ 沒有。"""
+    return sorted(k for k in env if k in SEMGREP_BASELINE_ENVS) if isinstance(env, dict) else []
+
+
 def semgrep_baseline_env(wf: dict) -> list[str]:
     """semgrep 的 baseline 不得以環境變數設定（#480）：semgrep 1.179 的 --baseline-commit 會讀 SEMGREP_BASELINE_COMMIT、
-    SEMGREP_BASELINE_REF（cli/src/semgrep/commands/ci.py:131）。在 env 寫 `origin/${{ github.base_ref }}` 時，
+    SEMGREP_BASELINE_REF（cli/src/semgrep/commands/scan.py:130-131 的 scan_options；semgrep ci 經 ci.py:45、164 套用）。在 env 寫 `origin/${{ github.base_ref }}` 時，
     workflow_dispatch 沒有 base_ref，值變成 `origin/`，semgrep 的 BaselineHandler 失敗、G3 incomplete。
     baseline 只能由 run 內有保護的 --baseline-commit 傳入。檢查 workflow／job／step 的 env，以及 run 的程式碼
     （行內設定、export、寫進 $GITHUB_ENV）；註解行不算。"""
     out = []
     names = re.compile(rf"\b({'|'.join(SEMGREP_BASELINE_ENVS)})\b")
-    hit = lambda env: sorted(k for k in (env or {}) if k in SEMGREP_BASELINE_ENVS) if isinstance(env, dict) else []
-    for k in hit(wf.get("env")):
+    for k in _baseline_env_keys(wf.get("env")):
         out.append(f"workflow 層級的 env 設了 {k}")
     for jname, job in (wf.get("jobs") or {}).items():
-        for k in hit((job or {}).get("env")):
+        for k in _baseline_env_keys((job or {}).get("env")):
             out.append(f"{jname}：job 層級的 env 設了 {k}")
         for st in ((job or {}).get("steps") or []):
             label = f"{jname}「{st.get('name', '?')}」"
-            for k in hit(st.get("env")):
+            for k in _baseline_env_keys(st.get("env")):
                 out.append(f"{label}的 env 設了 {k}")
             for k in sorted(set(names.findall(_code_lines(st)))):
-                out.append(f"{label}的 run 設定了 {k}")
+                out.append(f"{label}的 run 提到了 {k}")
     return [f"{m}：semgrep 會把它當成 --baseline-commit，沒有 base_ref 時會失敗；baseline 只能經 run 內有保護的 --baseline-commit 傳入"
             for m in out]
 
@@ -859,8 +864,8 @@ def selftest() -> list[str]:
         if len(got) != want:
             fails.append(f"artifact_apply_wiring「{label}」應回報 {want} 項（得到 {got}）")
     # semgrep_baseline_env（#480）：baseline 不得以環境變數設定
-    sb = lambda **kw: {"jobs": {"g3": {"steps": [{"name": "Semgrep", "run": kw.get("run", "semgrep ci ${BASELINE}\n"),
-                                                  **({"env": kw["env"]} if "env" in kw else {})}]}}}
+    sb = lambda env=None, run="semgrep ci ${BASELINE}\n": {"jobs": {"g3": {"steps": [
+        {"name": "Semgrep", "run": run, **({"env": env} if env is not None else {})}]}}}
     for label, wf, want in [
         ("只用有保護的 --baseline-commit", sb(env={"BASE_REF": "x"}), 0),
         ("step env 設 SEMGREP_BASELINE_REF", sb(env={"SEMGREP_BASELINE_REF": "origin/x"}), 1),
