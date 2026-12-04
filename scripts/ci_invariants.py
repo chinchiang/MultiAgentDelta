@@ -438,6 +438,53 @@ def build_reports_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+DOWNLOAD_ACTION = "actions/download-artifact@"
+ARTIFACT_GUARD_LOCAL = "python3 -I scripts/artifact_guard.py"            # nightly：main 自己的 checkout
+ARTIFACT_GUARD_TRUSTED = "python3 -I _trusted/scripts/artifact_guard.py"  # pr-gates：受信任樹的副本（#478 PR B）
+_STEP_OUTPUT = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.(id_[A-Za-z0-9_]+)\s*\}\}$")
+
+
+def artifact_download_wiring(wf: dict, call: str) -> list[str]:
+    """artifact 下載要先檢查同名份數（#478）：重跑單一 job 會留下同名的舊 artifact，download-artifact 依名稱或全部下載時
+    取 ID 最大的那份，但 ID 不保證隨時間遞增。所以 workflow 裡每個有 download-artifact 步驟的 job：
+      - 權限有 actions: read（列出 artifact 用）；
+      - 在第一個下載步驟之前，有一個帶 id 的步驟以 `<call> plan` 執行受信任的 artifact_guard.py；
+      - 每個下載步驟都不用 name／pattern，artifact-ids 是 `${{ steps.<plan 的 id>.outputs.id_… }}`，
+        if 含 `steps.<plan 的 id>.outputs.<同一個 key> != ''` 而且沒有 `||`（artifact-ids 為空字串時 download-artifact 會
+        退回下載全部；以 || 串接時守衛不一定成立）。
+    call：nightly 是 `python3 -I scripts/artifact_guard.py`（main 自己的 checkout），pr-gates 是 _trusted/ 的副本。"""
+    out = []
+    for name, job in (wf.get("jobs") or {}).items():
+        steps = (job or {}).get("steps") or []
+        dl = [i for i, st in enumerate(steps) if str(st.get("uses") or "").startswith(DOWNLOAD_ACTION)]
+        if not dl:
+            continue
+        perms = (job or {}).get("permissions")
+        if not (isinstance(perms, dict) and perms.get("actions") in ("read", "write")):
+            out.append(f"{name}：下載 artifact 的 job 沒有 actions: read（列出 artifact 檢查同名份數要用）")
+        plans = [i for i, st in enumerate(steps)
+                 if st.get("id") and any(ln.strip().startswith(f"{call} plan") for ln in _code_lines(st).splitlines())]
+        plan_ids = {steps[i].get("id") for i in plans if i < dl[0]}
+        if not plan_ids:
+            out.append(f"{name}：第一個下載步驟之前沒有以 `{call} plan` 檢查同名份數的步驟（需要 id）")
+        for i in dl:
+            st = steps[i]
+            label = f"{name}「{st.get('name', '?')}」"
+            w = st.get("with") or {}
+            if "name" in w or "pattern" in w:
+                out.append(f"{label}以 name／pattern 下載：同名多份時會挑 ID 最大的那份，改用 artifact_guard plan 的 artifact-ids")
+                continue
+            m = _STEP_OUTPUT.match(str(w.get("artifact-ids") or "").strip())
+            if not m or m.group(1) not in plan_ids:
+                out.append(f"{label}的 artifact-ids 不是 artifact_guard plan 步驟的輸出（沒有 artifact-ids 就是下載全部）")
+                continue
+            guard = re.compile(rf"steps\.{re.escape(m.group(1))}\.outputs\.{re.escape(m.group(2))}\s*!=\s*''")
+            cond = str(st.get("if") or "")
+            if not guard.search(cond) or "||" in cond:   # 守衛必須是 && 的一項：以 || 串接時空值仍可能下載全部
+                out.append(f"{label}的 if 沒有擋住空的 artifact-ids（{m.group(2)} != ''）：空字串會退回下載全部")
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -696,6 +743,22 @@ def selftest() -> list[str]:
     ]:
         if len(g4_static_wiring(wf)) != want:
             fails.append(f"g4_static_wiring「{label}」應回報 {want} 項（得到 {g4_static_wiring(wf)}）")
+    # artifact_download_wiring（#478）：先 plan、以 artifact-ids 下載、if 擋住空值、actions: read
+    dl_plan = {"id": "artifacts", "run": f"{ARTIFACT_GUARD_LOCAL} plan --name a --out p.json\n"}
+    dl_ok = {"uses": DOWNLOAD_ACTION + "abc", "if": "steps.artifacts.outputs.id_a != ''",
+             "with": {"artifact-ids": "${{ steps.artifacts.outputs.id_a }}", "path": "r"}}
+    dj = lambda steps, perms={"actions": "read"}: {"jobs": {"j": {"permissions": perms, "steps": steps}}}
+    for label, wf, want in [
+        ("先 plan 再以 ID 下載", dj([dl_plan, dl_ok]), 0),
+        ("依名稱下載", dj([dl_plan, {**dl_ok, "with": {"name": "a", "path": "r"}}]), 1),
+        ("下載全部", dj([dl_plan, {**dl_ok, "with": {"path": "r"}}]), 1),
+        ("if 沒擋空值", dj([dl_plan, {**dl_ok, "if": "always()"}]), 1),
+        ("沒有 plan", dj([dl_ok]), 2),
+        ("沒有 actions: read", dj([dl_plan, dl_ok], perms={"contents": "read"}), 1),
+    ]:
+        got = artifact_download_wiring(wf, ARTIFACT_GUARD_LOCAL)
+        if len(got) != want:
+            fails.append(f"artifact_download_wiring「{label}」應回報 {want} 項（得到 {got}）")
     # build_reports_wiring（#318 PR B）：summary 在判定之後以 python3 -I 執行受信任樹的 build_reports.py
     br_ok = "python3 -I _trusted/scripts/build_reports.py --verdict reports/verdict.json --scope diff --out-dir reports\n"
     br = lambda run=br_ok, cond="always()": {"jobs": {"summary": {"steps": [

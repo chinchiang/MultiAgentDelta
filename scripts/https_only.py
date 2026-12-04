@@ -38,17 +38,20 @@ def _https_only_opener():
 
 class UrllibHttpsOnly:
     """生產轉接器：以只裝 HTTPS 的 urllib opener 發出一次 GET。user_agent 由呼叫端指定（G1 用 vibesec-g1/0.1）。
+    headers：每次嘗試都另外送出的標頭（例如 #478 列出 artifact 的 Authorization）；不能改掉 User-Agent。
+    呼叫端負責不把含 token 的標頭寫進任何輸出（AGENTS.md 規則 7）；urllib 的錯誤訊息不含請求標頭。
     opener_factory 只給這個轉接器自己的測試用（驗證每次嘗試都新建 Request）。"""
 
-    def __init__(self, *, user_agent: str, opener_factory=_https_only_opener):
+    def __init__(self, *, user_agent: str, headers: dict | None = None, opener_factory=_https_only_opener):
         self.user_agent = user_agent
+        self._headers = dict(headers or {})   # 合併時 User-Agent 最後寫入，呼叫端給的會被蓋掉
         self._opener_factory = opener_factory
 
     def get(self, url: str, timeout: float) -> bytes:
         # 每次嘗試都建新的 Request：ProxyHandler 會改寫傳入的 Request（set_proxy），重用同一個物件時，
         # 經 http:// proxy 的第二、三次嘗試會變成 type=http 並以「unknown url type: http」失敗——暫時性錯誤其實沒被重試
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": self.user_agent})
+            req = urllib.request.Request(url, headers={**self._headers, "User-Agent": self.user_agent})
         except ValueError as e:
             raise InvalidUrl(*e.args) from e
         with self._opener_factory().open(req, timeout=timeout) as r:

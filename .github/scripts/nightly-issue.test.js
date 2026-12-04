@@ -95,3 +95,34 @@ test('long regression lists are truncated with a pointer to the artifact', () =>
   assert.ok(!s.includes('case-40'));
   assert.match(s, /另有 15 項/);
 });
+
+// #478：vibesec-nightly-evals 同名多份或列不出 artifact → 評測無法判定：視同失敗，不自動關閉
+const evalsProblem = '同名 artifact vibesec-nightly-evals 有 2 份（來自不同的嘗試）；請重跑整個 workflow';
+
+test('evals artifact undecidable with all jobs green and open issue → comments with the reason, never closes', async () => {
+  const gh = mockGithub([tracking]);
+  const r = await run({ github: gh, context, core, needs: ok, evals: null, evalsProblem });
+  assert.deepEqual(r, { action: 'commented', issue: 9 });
+  assert.equal(gh.calls.filter((c) => c[0] === 'update').length, 0);
+  const [, args] = gh.calls.find((c) => c[0] === 'comment');
+  assert.ok(args.body.includes(evalsProblem));
+  assert.ok(!args.body.includes('相對 baseline 沒有退步'));
+});
+
+test('evals artifact undecidable with all jobs green and no issue → opens one naming the evals', async () => {
+  const gh = mockGithub([]);
+  const r = await run({ github: gh, context, core, needs: ok, evals: null, evalsProblem });
+  assert.equal(r.action, 'opened');
+  const [, args] = gh.calls.find((c) => c[0] === 'create');
+  assert.match(args.title, /無法判定/);
+  assert.match(args.title, /評測/);
+  assert.ok(args.body.includes(evalsProblem));
+});
+
+test('evals artifact undecidable ignores any evals content that slipped through', async () => {
+  const gh = mockGithub([]);
+  await run({ github: gh, context, core, needs: evalsFailed, evals, evalsProblem });
+  const [, args] = gh.calls.find((c) => c[0] === 'create');
+  assert.ok(args.body.includes(evalsProblem));
+  assert.ok(!args.body.includes('g2-secret-pos-01'), '不採用的 artifact 內容不得出現');
+});

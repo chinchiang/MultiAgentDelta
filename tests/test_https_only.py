@@ -163,6 +163,31 @@ class UrllibAdapter(unittest.TestCase):
         self.assertEqual(opener.reqs[0].full_url, "https://a.invalid/x")
         self.assertEqual(opener.timeouts, [7])
 
+    def adapter(self, **kw):
+        try:
+            return ho.UrllibHttpsOnly(**kw)
+        except TypeError as e:   # 紅燈要是 FAIL
+            self.fail(f"UrllibHttpsOnly 不接受這些參數：{e}")
+
+    def test_extra_headers_are_sent_on_every_attempt(self):
+        """#478：列出 artifact 要帶 token。headers 每次嘗試都送；User-Agent 仍由 user_agent 決定。"""
+        opener = FakeOpener()
+        t = self.adapter(user_agent="ua/1", headers={"Authorization": "Bearer t0k", "Accept": "application/json"},
+                         opener_factory=lambda: opener)
+        for _ in range(2):
+            t.get("https://a.invalid/x", 5)
+        for r in opener.reqs:
+            self.assertEqual(r.get_header("Authorization"), "Bearer t0k")
+            self.assertEqual(r.get_header("Accept"), "application/json")
+            self.assertEqual(r.get_header("User-agent"), "ua/1")
+
+    def test_headers_cannot_override_user_agent(self):  # 小寫的 user-agent 也一樣（Request 會把鍵正規化）
+        opener = FakeOpener()
+        for key in ("User-Agent", "user-agent"):
+            self.adapter(user_agent="ua/1", headers={key: "other"}, opener_factory=lambda: opener).get(
+                "https://a.invalid/x", 5)
+            self.assertEqual(opener.reqs[-1].get_header("User-agent"), "ua/1", key)
+
     def test_only_https_is_accepted(self):
         # 只裝 HTTPS：http://、file://、ftp:// 一律 URLError，不碰網路也不讀本機檔案
         t = ho.UrllibHttpsOnly(user_agent="ua/1")

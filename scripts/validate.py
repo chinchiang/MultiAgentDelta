@@ -880,6 +880,12 @@ def _check_ci_invariants():
         for _name, _text in sorted(_wf.items()):   # 所有 workflow：之後新增的 semgrep 呼叫也要經 semgrep_registry.py
             for _m in _ci.semgrep_registry_wiring(yaml.safe_load(_text) or {}, int(_sg_jobs.group(1))):
                 err(f".github/workflows/{_name}：{_m}（#374）"); _n_ci += 1
+    # artifact 下載要先檢查同名份數（#478）：nightly 從 main 自己的 checkout 執行 artifact_guard.py
+    if "nightly-full.yml" not in _wf:
+        err(".github/workflows/nightly-full.yml 不存在：無法檢查 artifact 下載的 CI 不變式（#478）"); _n_ci += 1
+    else:
+        for _m in _ci.artifact_download_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}, _ci.ARTIFACT_GUARD_LOCAL):
+            err(f".github/workflows/nightly-full.yml：{_m}（#478）"); _n_ci += 1
     # pr-gates.yml 缺席時，下面以它為對象的不變式（判定、G4 靜態檢查、本機 gitleaks 旗標）全部無從檢查：不得靜默略過（#366）
     if "pr-gates.yml" not in _wf:
         err(".github/workflows/pr-gates.yml 不存在：無法檢查判定、G4 靜態檢查與本機 gitleaks 旗標的 CI 不變式"); _n_ci += 1
