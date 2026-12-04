@@ -1,4 +1,4 @@
-"""CI 比對工具契約測試（scripts/compare_ci.py）：gh CLI 最低版本檢查（#274）。"""
+"""CI 比對工具契約測試（scripts/compare_ci.py）：gh CLI 最低版本檢查（#274）；G3 工具剖析失敗的清單解析與和 nightly 比對（#456）。"""
 import contextlib
 import io
 import json
@@ -170,19 +170,15 @@ SHORT = "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell"
 
 
 def note_lines(tool="semgrep", rows=(), count=None):
-    """sarif_notifications 的清單格式（工具通知清單／工具通知，tab 分隔）。"""
-    head = [TAB.join(("工具通知清單", tool, str(len(rows) if count is None else count)))]
-    return head + [TAB.join(("工具通知", tool, "warning", k, r, f)) for k, r, f in rows]
+    """sarif_notifications 的清單格式（工具通知清單／工具通知，tab 分隔）；和 selftest 共用 cc._fx_notes。"""
+    return cc._fx_notes(tool, rows, count)
 
 
 class ParseToolNotificationsTests(unittest.TestCase):
     """#456 PR 2：從 job log 讀出工具通知清單（PR 的 summary job、nightly 的 semgrep 全量 job）。"""
 
     def parse(self, text, tool="semgrep"):
-        fn = getattr(cc, "parse_tool_notifications", None)
-        if fn is None:
-            self.fail("compare_ci 沒有 parse_tool_notifications")
-        return fn(text, tool)
+        return cc.parse_tool_notifications(text, tool)
 
     def test_rows_are_counted_by_kind_rule_file_and_rule_prefix_is_removed(self):
         rows = [("Internal matching error", RULE, ".github/workflows/pr-gates.yml")] * 2 + \
@@ -191,6 +187,13 @@ class ParseToolNotificationsTests(unittest.TestCase):
         got = self.parse(log)
         self.assertEqual(dict(got), {("Internal matching error", SHORT, ".github/workflows/pr-gates.yml"): 2,
                                      ("Other syntax error", "", "docs/threat-model.yaml"): 1})
+
+    def test_custom_rule_config_path_prefix_is_removed(self):
+        """PR 以 _trusted/config/semgrep/…、nightly 以 config/semgrep/… 傳自訂規則：兩邊的規則 ID 要對得上（code review）。"""
+        pr = self.parse(cc._fx_log(*note_lines(rows=[("Syntax error", "_trusted.config.semgrep.vibesec.g3.x", "a.yml")])))
+        nightly = self.parse(cc._fx_log(*note_lines(rows=[("Syntax error", "config.semgrep.vibesec.g3.x", "a.yml")])))
+        self.assertEqual(pr, nightly)
+        self.assertEqual(list(pr), [("Syntax error", "vibesec.g3.x", "a.yml")])
 
     def test_zero_notifications_is_an_empty_list(self):
         self.assertEqual(dict(self.parse(cc._fx_log(*note_lines()))), {})
@@ -230,8 +233,6 @@ class CompareG3ParseFailuresTests(unittest.TestCase):
     """#456 PR 2：G3 的工具剖析失敗和 main nightly 的全量清單比對（多重集合）。"""
 
     def run_compare(self, pr_g3=None, pr_rows=(), base_g3=None, base_rows=(), nightly_rows=PR_GATES_ROWS * 1, nightly=None):
-        if "g3" not in cc._fx_summary.__code__.co_varnames:
-            self.fail("_fx_summary 不能指定 G3 列與工具通知清單")
         pr = cc._fx_side(250, summary=cc._fx_summary(g3=pr_g3, notes=pr_rows) if pr_g3 else cc._fx_summary(notes=pr_rows))
         base = cc._fx_side(249, summary=cc._fx_summary(g3=base_g3, notes=base_rows) if base_g3 else cc._fx_summary(notes=base_rows))
         n = nightly if nightly is not None else cc._fx_nightly(notes=nightly_rows)
@@ -281,6 +282,21 @@ class CompareG3ParseFailuresTests(unittest.TestCase):
         pr = cc._fx_side(250, summary=cc._fx_log("| G3 | `pass` | 0 | 0 |  |"))
         with self.assertRaises(cc.InputError):
             cc.compare(pr, cc._fx_side(249), cc._fx_nightly())
+
+    def test_notification_without_a_file_is_never_expected(self):
+        """沒有檔案的通知（其他通知、沒有 location）不能靠 nightly 裡另一則沒有檔案的通知配對成預期內（code review）。"""
+        rows = [("其他通知", "", "")]
+        row = g3_incomplete(n=1, parse=0)
+        rep = self.run_compare(pr_g3=row, pr_rows=rows, nightly_rows=PR_GATES_ROWS + rows)
+        self.assertTrue(any("不在 nightly 裡" in x or "沒有檔案" in x for x in rep.unexplained), rep.unexplained)
+        self.assertFalse([x for x in rep.expected if "G3" in x], rep.expected)
+
+    def test_unreadable_base_list_reason_is_printed(self):
+        base = cc._fx_side(249, summary=cc._fx_log("| G3 | `pass` | 0 | 0 |  |"))
+        pr = cc._fx_side(250, summary=cc._fx_summary(g3=g3_incomplete(), notes=PR_GATES_ROWS))
+        rep = cc.compare(pr, base, cc._fx_nightly(notes=PR_GATES_ROWS))
+        self.assertTrue(any("#249" in ln and "讀不到" in ln for ln in rep.lines), rep.lines)
+        self.assertTrue(any(x.startswith("閘門 G3 的列不同") for x in rep.unexplained), rep.unexplained)
 
     def test_identical_rows_without_notifications_add_nothing(self):
         rep = self.run_compare()

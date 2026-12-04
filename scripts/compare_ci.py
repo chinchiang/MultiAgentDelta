@@ -147,8 +147,12 @@ def _one(lines: list[str], pattern: str, what: str) -> int:
     return hit[0]
 
 
+# 清單格式的產生端是 scripts/sarif_notifications.py（LIST_HEADER、LIST_ITEM 與 list_lines）。compare_ci 只用標準函式庫、
+# 以 python3 -I 單獨執行，所以照抄而不 import；產生端改格式時，這裡讀不到清單 → InputError（exit 2），不會默默放行。
 _NOTE_HEAD, _NOTE_ROW = "工具通知清單", "工具通知"
-_RULE_PREFIX = re.compile(r"^.*semgrep-rules\.")   # 規則欄帶著 runner 的暫存路徑（__w._temp.semgrep-rules.…），比對前去掉
+# 規則 ID 帶著 semgrep 設定檔的目錄前綴，兩邊不同：registry 規則集是 runner 的暫存路徑（__w._temp.semgrep-rules.…），
+# 自訂規則 PR 是 _trusted/config/semgrep/…、nightly 是 config/semgrep/…。比對前都去掉
+_RULE_PREFIX = re.compile(r"^(?:.*semgrep-rules\.|(?:.*\.)?config\.semgrep\.)")
 
 
 def parse_tool_notifications(text: str, tool: str = "semgrep") -> collections.Counter:
@@ -237,11 +241,10 @@ def compare(pr: dict, base: dict, nightly: dict) -> Report:
     _compare_checks(acc, P, pr["checks"], B, base["checks"])
     pg, bg = parse_g1(pr["logs"]["g1"]), parse_g1(base["logs"]["g1"])
     nightly_known = parse_known_vulns(nightly["g1_log"])
-    notes = _G3Notes(parse_tool_notifications(pr["logs"]["summary"]), _base_notes(base),
-                     parse_tool_notifications(nightly["semgrep_log"]))
+    notes = _g3_notes(pr, base, nightly)
     _compare_gate_tables(acc, P, parse_gate_table(pr["logs"]["summary"]), pg,
                          B, parse_gate_table(base["logs"]["summary"]), bg, nightly, nightly_known, notes)
-    _compare_g3_notes(acc, P, notes, nightly)
+    _compare_g3_notes(acc, P, B, notes, nightly)
     _compare_hypothetical(acc, P, parse_hypothetical(pr["logs"]["summary"]), B, parse_hypothetical(base["logs"]["summary"]))
     _compare_g1(acc, P, pg, B, bg, nightly, nightly_known)
     _compare_validate(acc, P, parse_validate(pr["logs"]["validate"]), B, parse_validate(base["logs"]["validate"]))
@@ -293,34 +296,48 @@ def _compare_checks(acc: _Acc, P: str, pr_checks: list, B: str, base_checks: lis
             acc.unexplained.append(f"{P} 的 check {c['name']}（{c['source']}）是 {c['state']}")
 
 
+def _excess_over(notes: collections.Counter, nightly: collections.Counter) -> list[tuple]:
+    """多重集合：notes 的某一組（種類, 規則, 檔案）比 nightly 多出來的 → [(組, 則數, nightly 則數)]。
+    沒有檔案的那一組（其他通知、沒有 location）一律算多出來：nightly 也有一則沒有檔案的通知時，配對不出是不是同一件事。"""
+    return [(k, n, nightly.get(k, 0)) for k, n in sorted(notes.items()) if n > nightly.get(k, 0) or not k[2]]
+
+
 class _G3Notes(NamedTuple):
-    """semgrep 的工具通知（#456）：Counter{(種類, 規則, 檔案): 則數}。base 讀不到時是錯誤訊息（字串）。"""
+    """semgrep 的工具通知（#456）：Counter{(種類, 規則, 檔案): 則數}。基準 PR 的清單讀不到時 base 是空的、base_error 寫原因。"""
     pr: collections.Counter
-    base: object
+    base: collections.Counter
+    base_error: str | None
     nightly: collections.Counter
 
+    def explain_g3_rows(self, pr_row: list, base_row: list) -> bool:
+        """G3 列的差異只來自 nightly 裡的工具剖析失敗：blocking、advisory 相同，兩邊的列都由各自的清單解釋，
+        兩邊的清單都沒有超出 nightly。基準的清單讀不到 → 不算。"""
+        return (self.base_error is None and pr_row[1:3] == base_row[1:3]
+                and _g3_row_explained(pr_row, self.pr) and _g3_row_explained(base_row, self.base)
+                and not _excess_over(self.pr, self.nightly) and not _excess_over(self.base, self.nightly))
 
-def _base_notes(base: dict):
-    """基準 PR 的清單讀不到（例如 #462 之前的受信任樹沒有印清單）不算無法比對：G3 列有差異時照舊列為需要說明。"""
+
+def _g3_notes(pr: dict, base: dict, nightly: dict) -> _G3Notes:
+    """PR 與 nightly 的清單讀不到 → InputError；基準 PR 的清單讀不到（例如 #462 之前的受信任樹沒有印清單）不算無法比對，
+    G3 列有差異時照舊列為需要說明，原因印在 G3 那一節。"""
     try:
-        return parse_tool_notifications(base["logs"]["summary"])
+        base_notes, base_error = parse_tool_notifications(base["logs"]["summary"]), None
     except InputError as e:
-        return str(e)
+        base_notes, base_error = collections.Counter(), str(e)
+    return _G3Notes(parse_tool_notifications(pr["logs"]["summary"]), base_notes, base_error,
+                    parse_tool_notifications(nightly["semgrep_log"]))
 
 
-def _not_in(notes: collections.Counter, nightly: collections.Counter) -> list[tuple]:
-    """多重集合：PR 的某一組（種類, 規則, 檔案）比 nightly 多出來的 → [(組, PR 則數, nightly 則數)]。"""
-    return [(k, n, nightly.get(k, 0)) for k, n in sorted(notes.items()) if n > nightly.get(k, 0)]
-
-
+# G3 列的說明：前半是 scripts/sarif_notifications.py 的 summarize（「N 則工具執行通知（…）；其中 M 則是工具剖析失敗」），
+# 後半是 scripts/sarif_gate.py 的未實測控制（「<控制> 未實測（負責工具未完成：semgrep）」）。措辭改了就不會符合 → 需要說明
 _G3_PARSE_ROW = re.compile(r"semgrep：semgrep\.sarif 回報工具執行未成功：(\d+) 則工具執行通知（(?:(?!）；).)+）；"
                            r"其中 (\d+) 則是工具剖析失敗(?:；[^；]+ 未實測（負責工具未完成：semgrep）)*")
 
 
 def _g3_row_explained(cells: list, notes) -> bool:
     """G3 列只由 semgrep 的工具剖析失敗造成（#456）：pass 且沒有通知，或 incomplete 且說明只有「N 則工具執行通知、其中 N 則
-    是工具剖析失敗」加上 semgrep 負責的未實測控制，N 等於清單的則數。清單讀不到（字串）→ 不算。"""
-    if not isinstance(notes, collections.Counter) or len(cells) != 4:
+    是工具剖析失敗」加上 semgrep 負責的未實測控制，N 等於清單的則數。"""
+    if len(cells) != 4:
         return False
     total = sum(notes.values())
     if cells[0] == "`pass`" and not cells[3] and total == 0:
@@ -329,13 +346,16 @@ def _g3_row_explained(cells: list, notes) -> bool:
     return cells[0] == "`incomplete`" and bool(m) and int(m[1]) == int(m[2]) == total > 0
 
 
-def _compare_g3_notes(acc: _Acc, P: str, notes: _G3Notes, nightly: dict) -> None:
+def _compare_g3_notes(acc: _Acc, P: str, B: str, notes: _G3Notes, nightly: dict) -> None:
     """PR 的 semgrep 工具通知和 main nightly 的全量清單比對（多重集合）：多出來的逐筆列為需要說明。"""
     acc.out.append(f"## G3 工具剖析失敗（semgrep 工具通知，和 main nightly run {nightly['run_id']} 比對）")
     acc.out.append(f"- {P}：{sum(notes.pr.values())} 則；nightly：{sum(notes.nightly.values())} 則")
-    extra = _not_in(notes.pr, notes.nightly)
+    if notes.base_error:
+        acc.out.append(f"- {B}（基準）的清單讀不到：{notes.base_error}；G3 列有差異時列為需要說明")
+    extra = _excess_over(notes.pr, notes.nightly)
     for (kind, rule, path), n, m in extra:
-        acc.unexplained.append(f"{P} 的 G3 工具通知不在 nightly 裡：{kind}／{rule or '（無規則）'}／{path}（{P} {n} 則、nightly {m} 則）")
+        where = path or "（沒有檔案，無法和 nightly 配對）"
+        acc.unexplained.append(f"{P} 的 G3 工具通知不在 nightly 裡：{kind}／{rule or '（無規則）'}／{where}（{P} {n} 則、nightly {m} 則）")
     if notes.pr and not extra:
         acc.expected.append(f"G3 的 {sum(notes.pr.values())} 則工具通知都在 {nightly['date']} 的 nightly（run {nightly['run_id']}）"
                             "的清單裡（semgrep 1.179 的工具剖析失敗，#456、#461）")
@@ -351,9 +371,7 @@ def _compare_gate_tables(acc: _Acc, P: str, pt: dict, pg: G1Info, B: str, bt: di
         a, b = pt.get(g), bt.get(g)
         if a is None or b is None:
             acc.unexplained.append(f"閘門 {g} 只在 {P if a else B} 的表格裡")
-        elif a != b and g == "G3" and a[1:3] == b[1:3] and _g3_row_explained(a, notes.pr) \
-                and _g3_row_explained(b, notes.base) and not _not_in(notes.pr, notes.nightly) \
-                and not _not_in(notes.base, notes.nightly):
+        elif a != b and g == "G3" and notes.explain_g3_rows(a, b):
             acc.expected.append(f"閘門 G3 的列不同（{B} {b[0]} → {P} {a[0]}）：只差在 semgrep 的工具剖析失敗，"
                                 "兩邊的工具通知都在 nightly 的清單裡")
         elif a != b and (g != "G1" or len(a) != 4 or len(b) != 4):
@@ -604,9 +622,10 @@ G4_NOTE = "G4 LLM 審查未在 CI 執行"
 HYPO_OK = "**假設為 enforce**：exit 0（沒有 blocking 發現）"
 
 
-def _fx_notes(tool="semgrep", rows=()) -> list[str]:
-    """sarif_notifications 的工具通知清單（#456）：rows 是（種類, 規則, 檔案）。"""
-    return ["\t".join(("工具通知清單", tool, str(len(rows))))] + ["\t".join(("工具通知", tool, "warning", *r)) for r in rows]
+def _fx_notes(tool="semgrep", rows=(), count=None) -> list[str]:
+    """sarif_notifications 的工具通知清單（#456）：rows 是（種類, 規則, 檔案）；count 覆寫表頭的則數（測試則數不符用）。"""
+    head = str(len(rows) if count is None else count)
+    return ["\t".join(("工具通知清單", tool, head))] + ["\t".join(("工具通知", tool, "warning", *r)) for r in rows]
 
 
 def _fx_summary(g1_adv=92, g1_note=ALLOW, g2="`pass` | 0 | 0 |  ", dup=True, mode="shadow", hypo=None,
@@ -997,9 +1016,8 @@ def selftest() -> list[str]:
                     return "\n".join(json.dumps(j) for j in ({"id": 9, "name": "G1 全量供應鏈 x", "status": "completed"},
                                                               {"id": 8, "name": "Semgrep 全量（無 baseline）", "status": "completed"}))
                 ids = {"1": (1, 2, 3), "2": (4, 5, 6)}[m[1]]
-                names = {1: JOB_SUMMARY, 2: "倉庫驗證（validate.py）", 3: "G1 供應鏈與 Slopsquatting", 9: "G1 全量供應鏈 x"}
-                return "\n".join(json.dumps({"id": i, "name": names[(i - 1) % 3 + 1 if i != 9 else 9], "status": "completed"})
-                                 for i in ids)
+                names = {1: JOB_SUMMARY, 2: "倉庫驗證（validate.py）", 3: "G1 供應鏈與 Slopsquatting"}
+                return "\n".join(json.dumps({"id": i, "name": names[(i - 1) % 3 + 1], "status": "completed"}) for i in ids)
             if NIGHTLY in path:
                 return json.dumps({"id": 9, "created_at": "2026-11-01T18:01:10Z", "status": "completed"})
             if m := re.search(r"/jobs/(\d+)/logs", path):
