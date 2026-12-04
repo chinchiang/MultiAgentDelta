@@ -485,6 +485,35 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
     return out
 
 
+def artifact_apply_wiring(pr_gates: dict) -> list[str]:
+    """同名多份的閘門要寫明原因（#478）：pr-gates 的 summary 恰有一個以 `python3 -I _trusted/scripts/artifact_guard.py apply`
+    執行的步驟，在 plan 步驟之後、「彙整 gate-status 矩陣」之前，if 含 always()（前面的步驟失敗時也要執行）；
+    apply 的 --gate 要涵蓋 plan 的每個 --name。少了 apply 時仍是 fail-closed（缺席 → incomplete），但原因只會是「不存在」。"""
+    out = []
+    steps = ((pr_gates.get("jobs") or {}).get("summary") or {}).get("steps") or []
+    codes = [_code_lines(st) for st in steps]
+    plan = [i for i, c in enumerate(codes) if any(ln.strip().startswith(f"{ARTIFACT_GUARD_TRUSTED} plan") for ln in c.splitlines())]
+    applies = [i for i, c in enumerate(codes) if "artifact_guard.py apply" in c]
+    if len(applies) != 1:
+        return [f"pr-gates.yml summary 應恰有一個 artifact_guard.py apply 步驟（得到 {len(applies)} 個）"]
+    i, st = applies[0], steps[applies[0]]
+    label = f"summary「{st.get('name', '?')}」"
+    if not any(ln.strip().startswith(f"{ARTIFACT_GUARD_TRUSTED} apply") for ln in codes[i].splitlines()):
+        out.append(f"{label}沒有以 `{ARTIFACT_GUARD_TRUSTED} apply` 執行")
+    if "always()" not in str(st.get("if") or ""):
+        out.append(f"{label}的 if 沒有 always()：前面的步驟失敗時，同名多份的閘門不會寫明原因")
+    verdict = [k for k, s2 in enumerate(steps) if s2.get("name") == VERDICT_STEP]
+    if not plan or not verdict or not (plan[0] < i < verdict[0]):
+        out.append(f"{label}不在 plan 步驟之後、「{VERDICT_STEP}」之前")
+    if plan:
+        names = re.findall(r"--name\s+(\S+)", codes[plan[0]])
+        covered = {n for spec in re.findall(r"--gate\s+G\d=(\S+)", codes[i]) for n in spec.split(",")}
+        missing = [n for n in names if n not in covered]
+        if missing:
+            out.append(f"{label}的 --gate 沒有涵蓋 plan 檢查的 artifact：{'、'.join(missing)}")
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -759,6 +788,22 @@ def selftest() -> list[str]:
         got = artifact_download_wiring(wf, ARTIFACT_GUARD_LOCAL)
         if len(got) != want:
             fails.append(f"artifact_download_wiring「{label}」應回報 {want} 項（得到 {got}）")
+    # artifact_apply_wiring（#478 PR B）：plan 之後、判定之前、always()，--gate 涵蓋 plan 的每個名稱
+    ap_plan = {"id": "artifacts", "run": f"{ARTIFACT_GUARD_TRUSTED} plan --name a --name b --out p.json\n"}
+    ap_run = f"{ARTIFACT_GUARD_TRUSTED} apply --plan p.json --gate G1=a --gate G4=b --reports-dir r --commit x\n"
+    ap_verdict = {"name": VERDICT_STEP, "run": "python3 _trusted/scripts/gate_verdict.py enforce\n"}
+    ap = lambda run=ap_run, cond="always()": {"jobs": {"summary": {"steps": [
+        ap_plan, {"name": "apply", "run": run, **({"if": cond} if cond else {})}, ap_verdict]}}}
+    for label, wf, want in [
+        ("plan 之後、判定之前、always()", ap(), 0),
+        ("沒有 always()", ap(cond=None), 1),
+        ("從工作區呼叫", ap(run=ap_run.replace("_trusted/scripts/", "scripts/")), 1),
+        ("--gate 漏了 b", ap(run=ap_run.replace(" --gate G4=b", "")), 1),
+        ("沒有 apply", {"jobs": {"summary": {"steps": [ap_plan, ap_verdict]}}}, 1),
+    ]:
+        got = artifact_apply_wiring(wf)
+        if len(got) != want:
+            fails.append(f"artifact_apply_wiring「{label}」應回報 {want} 項（得到 {got}）")
     # build_reports_wiring（#318 PR B）：summary 在判定之後以 python3 -I 執行受信任樹的 build_reports.py
     br_ok = "python3 -I _trusted/scripts/build_reports.py --verdict reports/verdict.json --scope diff --out-dir reports\n"
     br = lambda run=br_ok, cond="always()": {"jobs": {"summary": {"steps": [

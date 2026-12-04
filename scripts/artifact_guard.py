@@ -239,7 +239,7 @@ def gate_problems(gates: dict, arts: dict | None, problem: str | None) -> dict[s
         for n in names:
             if n not in arts:
                 why.append(f"artifact 檢查沒有涵蓋 {n}，無法判定是否同名多份")
-            elif arts[n].get("reason"):
+            elif arts[n].get("reason") and arts[n]["reason"] not in why:   # 同一個原因（例如列不出）只寫一次
                 why.append(arts[n]["reason"])
         if why:
             out[g] = why

@@ -330,6 +330,15 @@ class ApplyTest(ApplyCase):
             self.assertEqual(self.gate(g)["status"], "incomplete", g)
             self.assertIn("HTTP 403", self.gate(g)["status_reason"], g)
 
+    def test_same_reason_from_two_artifacts_is_written_once(self):
+        """列不出 artifact 時，G3 的兩個 artifact 原因相同：只寫一次（#478 PR B 模擬時發現）。"""
+        reason = artifact_guard.list_reason("HTTP 401")
+        self.write_plan({n: {"id": None, "count": None, "reason": reason} for n in (
+            "vibesec-g1-reports", "vibesec-g2-reports", "vibesec-g3-semgrep-reports", "vibesec-g3-iac-reports",
+            "vibesec-g4-reports")}, list_problem="HTTP 401")
+        self.assertEqual(self.apply(), 0)
+        self.assertEqual(self.gate("g3")["status_reason"].count("HTTP 401"), 1, self.gate("g3")["status_reason"])
+
     def test_unreadable_or_malformed_plan_makes_every_gate_incomplete(self):
         for label, body in (("缺席", None), ("無法解析", "{x"), ("形狀不對", json.dumps({"artifacts": []})),
                             ("缺名稱", json.dumps({"artifacts": {"vibesec-g1-reports": self.OK}}))):

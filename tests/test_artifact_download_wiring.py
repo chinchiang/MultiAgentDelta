@@ -125,5 +125,16 @@ class ArtifactDownloadWiringTest(unittest.TestCase):
         self.assertEqual(self.problems(doc), [])
 
 
+
+class RepoPrGatesTest(unittest.TestCase):
+    """#478 PR B：pr-gates 的 summary 以受信任樹的副本執行 plan（_trusted/），再以 artifact-ids 逐一下載。"""
+
+    def test_repo_pr_gates_workflow_passes(self):
+        import yaml
+        root = pathlib.Path(__file__).resolve().parents[1]
+        doc = yaml.safe_load((root / ".github/workflows/pr-gates.yml").read_text(encoding="utf-8"))
+        self.assertEqual(ci_invariants.artifact_download_wiring(doc, ci_invariants.ARTIFACT_GUARD_TRUSTED), [])
+
+
 if __name__ == "__main__":
     unittest.main()
