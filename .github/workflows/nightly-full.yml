@@ -24,8 +24,8 @@ jobs:
       security-events: write   # upload-sarif
       actions: read            # upload-sarif 查詢 workflow run
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.186.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
+      image: semgrep/semgrep:1.186.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
