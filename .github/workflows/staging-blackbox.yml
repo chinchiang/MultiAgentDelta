@@ -45,7 +45,7 @@ jobs:
     # （沒有 package-lock）；要鎖須另建 package.json＋lockfile 改用 npm ci，留待後續處理。
     env:
       PROMPTFOO_VERSION: "0.123.1"   # npm，2026-09-18 發布；npm 依 registry 的 integrity（sha512）驗證套件
-      GARAK_VERSION: "0.17.0"        # PyPI，2026-09-09 發布
+      GARAK_VERSION: "0.17.1"        # PyPI，2026-10-16 發布
       TORCH_VERSION: "2.14.0"        # PyPI／PyTorch CPU index，2026-09-02 發布（滿 14 天）；garak 需要 torch>=2.13.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
