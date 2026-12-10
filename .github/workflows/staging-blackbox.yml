@@ -46,7 +46,7 @@ jobs:
     # 下面三個版本須與鎖定檔一致（validate.py 比對）。
     env:
       PROMPTFOO_VERSION: "0.128.0"   # npm，2026-12-13 發布（滿 14 天）；鎖定於 config/promptfoo/package-lock.json（sha512）
-      GARAK_VERSION: "0.17.0"        # PyPI，2026-09-09 發布
+      GARAK_VERSION: "0.17.1"        # PyPI，2026-10-16 發布
       TORCH_VERSION: "2.14.0"        # PyPI／PyTorch CPU index，2026-09-02 發布（滿 14 天）；garak 需要 torch>=2.13.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
