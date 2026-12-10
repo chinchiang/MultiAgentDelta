@@ -32,6 +32,7 @@ import https_only  # noqa: E402  只走 HTTPS、驗證憑證、不跟隨轉址
 REGISTRY_URL = "https://semgrep.dev/c/{name}"
 REGISTRY_NAME = re.compile(r"^[pr]/[A-Za-z0-9][A-Za-z0-9._-]*$")
 MAX_BYTES = 50 * 1024 * 1024
+SAMPLE_BYTES = 200   # 內容不對時，原因附上的前幾個 bytes
 TIMEOUT_SECONDS = 60
 USER_AGENT = "vibesec-semgrep-registry/1"
 SARIF_KEY = "vibesec_semgrep_rulesets"
@@ -61,6 +62,12 @@ def _https_get(url: str) -> tuple[int, bytes]:
         return e.code, b""
 
 
+def _sample(body: bytes) -> str:
+    """內容不對時附在原因裡：大小與前 SAMPLE_BYTES bytes。用 bytes 的 repr，換行與控制字元都轉義成一行 ASCII，
+    內容裡的 ::error:: 之類不會落在行首被 Actions 當成 workflow 指令。"""
+    return f"收到 {len(body)} bytes，前 {SAMPLE_BYTES} bytes：{body[:SAMPLE_BYTES]!r}"
+
+
 def fetch(name: str, dest: pathlib.Path, *, get: Getter | None = None, now: str | None = None) -> Fetched | str:
     """下載一份 registry 規則集到 dest → Fetched；失敗 → 未完成原因（字串）。"""
     if not REGISTRY_NAME.match(name):
@@ -77,9 +84,9 @@ def fetch(name: str, dest: pathlib.Path, *, get: Getter | None = None, now: str 
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
-        return f"registry 規則集 {name} 的內容不是 UTF-8"
+        return f"registry 規則集 {name} 的內容不是 UTF-8（{_sample(body)}）"
     if not re.search(r"^rules:", text, re.M):
-        return f"registry 規則集 {name} 的內容不是 semgrep 規則檔（沒有 rules:）"
+        return f"registry 規則集 {name} 的內容不是 semgrep 規則檔（沒有 rules:；{_sample(body)}）"
     path = dest / (name.replace("/", "_") + ".yaml")
     try:
         dest.mkdir(parents=True, exist_ok=True)
@@ -220,6 +227,21 @@ def selftest() -> list[str]:
                 got = f"例外 {type(e).__name__}"
             if not isinstance(got, str) or needle not in got:
                 fails.append(f"fetch「{label}」→ 未完成原因含 {needle!r}（得到 {got!r}）")
+        # 內容不對時，原因附上收到的大小與前 200 bytes（以 repr 轉義），才能從 log 分辨收到了什麼；
+        # 轉義後不含換行，內容裡的 ::error:: 之類不會在行首被 Actions 當成 workflow 指令
+        long_html = b"<html>" + b"x" * 300 + b"</html>"
+        for label, body, needles in [
+            ("HTML 錯誤頁", b"<html>rate limited</html>", ["收到 25 bytes", repr(b"<html>rate limited</html>")]),
+            ("不是 UTF-8", b"rules:\n\xff\xfe", ["收到 9 bytes", repr(b"rules:\n\xff\xfe")]),
+            ("超過 200 bytes 只取前 200", long_html, [f"收到 {len(long_html)} bytes", repr(long_html[:200]) + "）"]),
+            ("內容含換行與 workflow 指令", b"x\n::error::boom\n", [repr(b"x\n::error::boom\n")]),
+        ]:
+            try:
+                got = fetch("p/a", D / "b", get=fake({"p/a": (200, body)}))
+            except Exception as e:
+                got = f"例外 {type(e).__name__}"
+            if not isinstance(got, str) or any(n not in got for n in needles) or "\n" in got or "\r" in got:
+                fails.append(f"fetch「{label}」→ 原因含大小與前 200 bytes、不含換行（得到 {got!r}）")
         # 寫檔失敗（下載目錄其實是檔案）→ problem，不拋例外
         (D / "not-a-dir").write_text("x")
         try:
