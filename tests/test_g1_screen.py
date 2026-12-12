@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -693,14 +694,13 @@ class ConfigReadIndependentOfLocale(unittest.TestCase):
         "    'blacklist': len(gs.load_list(env, 'blacklist.yaml')),\n"
         "    'popular_npm': len(gs.load_popular(env, 'popular-npm.txt')),\n"
         "    'popular_pypi': len(gs.load_popular(env, 'popular-pypi.txt')),\n"
-        "    'install_hooks': sorted(gs._install_hooks_cfg(env)),\n"
+        "    'install_hooks': sorted((gs.load_yaml(env.config_dir / 'cooldown.yaml') or {}).get('install_hooks') or {}),\n"
         "    'risk_tier': gs.read_vibesec(env).get('risk_tier'),\n"
         "    'cooldown_days': gs.cfg(env)['cooldown_days'],\n"
         "}))\n"
     )
 
     def probe(self, *flags):
-        import subprocess
         r = subprocess.run([sys.executable, *flags, "-c", self.PROBE, str(ROOT)], capture_output=True,
                            encoding="utf-8", errors="replace", env={**os.environ, "PYTHONUTF8": "0"})
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
