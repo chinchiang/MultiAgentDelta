@@ -594,11 +594,11 @@ def selftest() -> list[str]:
         fails.append("is_clean：pending 不算乾淨")
     # #491：最終判定不採信自報的 status。閘門自報 pass，但控制未實測 → 至少 incomplete，理由寫出是哪個控制（fail-closed 不靠產生端沒有 bug）
     selfpass = {"gate": "G2", "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 0},
-                "coverage": [ok("VS-G2-ENV"), unt("ASVS5-V13.3", "gitleaks 沒有結果")], "tools": [{"name": "gitleaks", "state": "ran"}]}
+                "coverage": [ok("ASVS5-V13.1"), unt("ASVS5-V13.3", "gitleaks 沒有結果")], "tools": [{"name": "gitleaks", "state": "ran"}]}
     f = finalize(selfpass)
     if f["status"] != "incomplete" or "ASVS5-V13.3 未實測（gitleaks 沒有結果）" not in (f["status_reason"] or ""):
         fails.append(f"finalize：自報 pass 但 coverage 有 untested → incomplete，理由含控制與原因（得到 {f['status']}、{f['status_reason']!r}）")
-    allok = {**selfpass, "coverage": [ok("VS-G2-ENV"), ok("ASVS5-V13.3")]}
+    allok = {**selfpass, "coverage": [ok("ASVS5-V13.1"), ok("ASVS5-V13.3")]}
     if finalize(allok)["status"] != "pass":
         fails.append(f"finalize：工具都 ran、控制都 pass → 維持 pass（得到 {finalize(allok)['status']}）")
     for st in ("missing", "error", "timeout"):
