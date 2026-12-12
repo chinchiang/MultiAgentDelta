@@ -82,7 +82,7 @@ _避免_：用 untested 當閘門狀態；用「通過」描述 incomplete
 _避免_：子閘門、sub-gate
 
 **最終判定（finalization）**：
-消費閘門結果前，把仍待併入的控制視同未實測、重新確認閘門狀態的步驟。
+消費閘門結果前，把仍待併入的控制視同未實測、重新確認閘門狀態的步驟。不採信閘門自報的狀態：有未實測的控制、或有工具沒有跑完（missing／error／timeout），閘門至少為 incomplete。
 _避免_：重算、recompute
 
 **乾淨（clean）**：
@@ -277,7 +277,7 @@ A partial result produced in stages by the same gate, that is, a check run merge
 _Avoid_: sub-gate
 
 **Finalization**:
-The step before a gate result is consumed that treats still-pending controls as untested and reconfirms the gate status.
+The step before a gate result is consumed that treats still-pending controls as untested and reconfirms the gate status. It does not trust the status the gate reports about itself: if any control is untested, or any tool did not finish (missing/error/timeout), the gate is at least incomplete.
 _Avoid_: recompute
 
 **Clean**:

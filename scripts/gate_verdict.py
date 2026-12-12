@@ -13,6 +13,7 @@
       fail > incomplete > pending > pass > not_applicable 取較嚴者；coverage 依 control_id 取代。
   finalize(gate) -> gate
       最終判定：仍待併入（coverage pending）或必須併入卻缺席（REQUIRED_CONTROLS）的控制視同未實測；
+      不採信閘門自報的 status：coverage 有 untested、或 tools 有 missing／error／timeout → 至少 incomplete（#491）；
       schema 的舊狀態 untested 視為 incomplete。
   is_clean(gate) -> bool
       finalize 後為 pass 或 not_applicable（夜間監測用）。
@@ -164,7 +165,8 @@ def merge(gate, *, blocking, advisory, coverage, problems=(), tools=(), notes=()
 
 
 def finalize(gate):
-    """最終判定，回傳新的 dict：仍待併入的控制視同未實測（GLOSSARY.md「最終判定」）。"""
+    """最終判定，回傳新的 dict：仍待併入的控制視同未實測；不採信自報的 status，未實測的控制或沒有跑完的工具
+    → 至少 incomplete（GLOSSARY.md「最終判定」、#491）。"""
     g = copy.deepcopy(gate)
     base = _status_of(g)
     cov = _coverage(g.get("coverage") or [])
@@ -174,6 +176,12 @@ def finalize(gate):
             for c in cov if c["state"] == "pending"]
     have = {c["control_id"] for c in cov}
     pend += [f"{cid} 缺席（應由後續步驟併入）、視同未實測" for cid in REQUIRED_CONTROLS.get(g.get("gate"), ()) if cid not in have]
+    # 不採信自報的 status（#491）：自報 pass／pending，卻有未實測的控制、或有工具沒有跑完（missing／error／timeout；
+    # G4 的審查 provider 也一樣）→ 至少 incomplete。已是 incomplete／fail 的閘門狀態不變，理由維持閘門自己寫的
+    if RANK[base] < RANK["incomplete"]:
+        pend += [u for u in _untested(cov) if u not in had]
+        pend += [f"{t.get('name')} {t.get('state')}（工具沒有跑完，視同未實測）" for t in g.get("tools") or []
+                 if isinstance(t, dict) and t.get("state") != "ran"]
     final = max(base, "incomplete", key=RANK.__getitem__) if pend and base != "not_applicable" else base
     g["status"] = final
     if pend and base != "not_applicable":
@@ -584,6 +592,26 @@ def selftest() -> list[str]:
         fails.append("is_clean：not_applicable 算乾淨")
     if is_clean({**done, "status": "pending"}):
         fails.append("is_clean：pending 不算乾淨")
+    # #491：最終判定不採信自報的 status。閘門自報 pass，但控制未實測 → 至少 incomplete，理由寫出是哪個控制（fail-closed 不靠產生端沒有 bug）
+    selfpass = {"gate": "G2", "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 0},
+                "coverage": [ok("VS-G2-ENV"), unt("ASVS5-V13.3", "gitleaks 沒有結果")], "tools": [{"name": "gitleaks", "state": "ran"}]}
+    f = finalize(selfpass)
+    if f["status"] != "incomplete" or "ASVS5-V13.3 未實測（gitleaks 沒有結果）" not in (f["status_reason"] or ""):
+        fails.append(f"finalize：自報 pass 但 coverage 有 untested → incomplete，理由含控制與原因（得到 {f['status']}、{f['status_reason']!r}）")
+    allok = {**selfpass, "coverage": [ok("VS-G2-ENV"), ok("ASVS5-V13.3")]}
+    if finalize(allok)["status"] != "pass":
+        fails.append(f"finalize：工具都 ran、控制都 pass → 維持 pass（得到 {finalize(allok)['status']}）")
+    for st in ("missing", "error", "timeout"):
+        f = finalize({**allok, "tools": [{"name": "envcheck", "state": "ran"}, {"name": "gitleaks", "state": st}]})
+        if f["status"] != "incomplete" or f"gitleaks {st}" not in (f["status_reason"] or ""):
+            fails.append(f"finalize：自報 pass 但工具 {st} → incomplete，理由含工具名稱與狀態（得到 {f['status']}、{f['status_reason']!r}）")
+    # 已經是 incomplete／fail 的閘門，狀態不會因此改變：理由維持閘門自己寫的，不重複附上（staging G6 的 redteam 層實例）
+    for st in ("incomplete", "fail"):
+        own = {**allok, "status": st, "status_reason": "redteam 生成層未執行：未設定金鑰",
+               "tools": [{"name": "promptfoo-redteam", "state": "missing"}], "coverage": [unt("LLM01:2025", "未設定金鑰")]}
+        f = finalize(own)
+        if (f["status"], f["status_reason"]) != (st, own["status_reason"]):
+            fails.append(f"finalize：已是 {st} 的閘門，理由不重複附上工具與未實測（得到 {f['status']}、{f['status_reason']!r}）")
 
     # enforce：退出碼與 Markdown 跳脫
     g = lambda gid, st, b=0, reason=None, cov=(): {"gate": gid, "status": st, "status_reason": reason,
@@ -767,6 +795,17 @@ def selftest() -> list[str]:
             rc = main(["enforce", "--trusted-root", str(ROOT), "--gate", "G3=" + str(D / "g3.json"), "--github-output", str(out)])
         if rc != 0 or "g3_status=pass" not in out.read_text():
             fails.append(f"CLI enforce：exit 0 並寫出 outputs（得到 {rc}）")
+        # #491 的重現：G2 自報 pass，但 gitleaks missing、ASVS5-V13.3 untested → enforce 下 exit 2（以前 exit 0、「沒有 blocking 發現」）
+        (D / "g2-self-pass.json").write_text(json.dumps({
+            **good, "gate": "G2", "tools": [{"name": "gitleaks", "state": "missing"}],
+            "coverage": [{"control_id": "ASVS5-V13.3", "state": "untested", "reason": None}]}))
+        md = D / "g2.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = main(["enforce", "--trusted-root", str(ROOT), "--mode", "enforce", "--gate", "G2=" + str(D / "g2-self-pass.json"),
+                       "--markdown-out", str(md)])
+        text = md.read_text(encoding="utf-8")
+        if rc != 2 or "`incomplete`" not in text or "gitleaks missing" not in text:
+            fails.append(f"CLI enforce：G2 自報 pass 但 gitleaks missing、控制 untested → exit 2、表格為 incomplete 並寫明工具（得到 {rc}）")
         # 受信任樹的政策檔讀不到 → enforce 下阻擋（退出碼 2），即使閘門自己報 pass：閘門腳本在政策讀不到時記 incomplete，
         # 不在 incomplete_gate_is_blocking_in_enforce 的閘門（G0、G3–G6）就靠這一道擋下（#170、#171）
         from vibesec_policy import broken_policy_root
