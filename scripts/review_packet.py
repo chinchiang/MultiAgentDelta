@@ -246,8 +246,12 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
         raise PacketError("遮罩後有檔名相同：無法分辨檔案，不產生審查包")
     skipped = [mask(name, hits, pepper) for name in skipped]
     pkt = mask_obj(dict(base), hits, pepper)
+    raised = ""
     if hits and DATA_CLASSES.index(pkt["data_class"]) < DATA_CLASSES.index(SECRET_DATA_CLASS):
-        pkt["data_class"] = SECRET_DATA_CLASS   # 含祕密（即使已遮罩）→ 至少 confidential（docs/08 §12、#489）；pii 不降
+        # 含祕密（即使已遮罩）→ 至少 confidential（docs/08 §12、#489）；pii 不降
+        raised = (f"資料分級由 --base 宣告的 {pkt['data_class']} 提升為 {SECRET_DATA_CLASS}：含祕密的片段即使已遮罩，"
+                  "也只能送給允許該分級的 provider（docs/08 §12）。")
+        pkt["data_class"] = SECRET_DATA_CLASS
     pkt["target"] = {**(base.get("target") or {}), "commit": sha, "scope": scope,
                      "note": "唯讀審查被測專案；只能依本審查包判斷。source_files 是 commit 的原文，每行前綴為行號，引用時用 path:line。"}
     if diff_base:
@@ -257,6 +261,7 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
     pkt["source_files_note"] = (f"{note}（docs/09 §6）。只附上列檔案，不送整個 repo。"
                                 f"gitleaks 命中 {len(hits)} 個字串（含出現在檔名者），已遮罩並附 HMAC-SHA256 指紋："
                                 "金鑰不在審查包內，無法由指紋反推原文；同一份審查包裡，同一個祕密的指紋相同。"
+                                + raised
                                 + (f"略過 {len(skipped)} 個非文字檔（未附上，模型沒看到）：{'、'.join(skipped)}。" if skipped else ""))
     if residual_hits(pkt, hits):   # 遮罩後、序列化前：不得殘留原文（不印殘留的字串）
         raise PacketError("遮罩後仍殘留命中字串：不產生審查包")
@@ -311,8 +316,9 @@ def selftest() -> list[str]:
                                          {"K": "k", PEPPER_ENV: K.decode(), "HOME": d})
         finally:
             srv.shutdown()
-        if r["state"] != "refused" or sent:
-            return f"得到 state={r['state']!r}、送出 {len(sent)} 次"
+        # 確認是分級擋下的（不是來源標記、角色檔或設定出錯而 refused）
+        if r["state"] != "refused" or sent or r["data_class"] != "confidential" or "confidential" not in (r["note"] or ""):
+            return f"得到 state={r['state']!r}、data_class={r['data_class']!r}、note={r['note']!r}、送出 {len(sent)} 次"
         return None
 
     # ---- 指紋：HMAC-SHA256（#230 Q4、Q8）。以前是未加鹽的 sha256，短祕密可以暴力反推
@@ -422,10 +428,16 @@ def selftest() -> list[str]:
         # 以前沿用 --base 的 internal，含遮罩祕密的片段照樣送雲端 provider
         if pkt["data_class"] != "confidential":
             fails.append(f"命中祕密時，--base 的 internal 要提升為 confidential（得到 {pkt['data_class']!r}）")
-        if build({**base, "data_class": "pii"}, repo, scan=fake, pepper=K)["data_class"] != "pii":
-            fails.append("命中祕密時，--base 的 pii 不得降為 confidential")
-        if build(base, repo, scan=lambda texts: [], pepper=K)["data_class"] != "internal":
-            fails.append("沒有命中時，分級沿用 --base 的 internal")
+        if "提升為 confidential" not in pkt["source_files_note"]:
+            fails.append("命中祕密而提升分級時，source_files_note 要寫明（--base 宣告的分級與提升原因）")
+        check("命中祕密時，--base 的 pii 不得降為 confidential",
+              lambda: None if build({**base, "data_class": "pii"}, repo, scan=fake, pepper=K)["data_class"] == "pii" else "分級被改了")
+        def t_no_hit():
+            p = build(base, repo, scan=lambda texts: [], pepper=K)
+            if p["data_class"] != "internal":
+                return f"得到 {p['data_class']!r}"
+            return "沒有提升卻寫了提升" if "提升為" in p["source_files_note"] else None
+        check("沒有命中時，分級沿用 --base 的 internal、note 不提提升", t_no_hit)
         check("命中祕密的審查包，只收 public／internal 的 provider 必須 refused、不送出", lambda: t_refused_after_hit(pkt))
         # 來源標記（#329）：review_packet 產生的審查包帶 kind=review-packet 的有效標記，review_provider 才肯送出
         from vibesec_provenance import FIELD as PROV, verify as prov_verify
