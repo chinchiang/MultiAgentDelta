@@ -24,7 +24,9 @@ Claude Code 的 reviewer sub-agent 能自己讀 repo，scripts/review_provider.p
     含 " 或 \\ 的祕密被跳脫就比對不到）。
     被測程式碼的 `gitleaks:allow` 註解不採信
     （--ignore-gitleaks-allow）：那是被測專案自己寫的，不能決定祕密要不要送出去。
-    gitleaks 缺席或失敗 → 無法確認祕密已遮罩，不產生審查包（exit 2）。審查包的資料分級沿用 --base（必須宣告，否則不產生），不在這裡判定；--base 內容一併掃描遮罩。
+    gitleaks 缺席或失敗 → 無法確認祕密已遮罩，不產生審查包（exit 2）。審查包的資料分級取自 --base（必須宣告，否則不產生）；
+    gitleaks 有命中時至少提升為 confidential（docs/08 §12：含祕密，即使已遮罩；pii 不降），--base 宣告的 internal／public 不沿用（#489）。
+    --base 內容一併掃描遮罩。
   - 超過 --max-bytes → 不產生（exit 2），不默默截斷：截斷後的審查包會讓模型以為看到了全部。
 離開碼：0 產生；2 無法產生（缺指紋金鑰、缺 gitleaks、掃描失敗、遮罩後仍有殘留、超過上限、找不到 commit 或威脅模型）；
        4 參數錯誤。
@@ -39,6 +41,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTEXT = 40
 REF = re.compile(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):\d+")
 DATA_CLASSES = ("public", "internal", "confidential", "pii")
+SECRET_DATA_CLASS = "confidential"   # gitleaks 有命中時的最低分級（config/providers.yaml：confidential 含遮罩祕密的片段）
 BASE_SCAN_NAME = ".vibesec-packet-base.json"   # 掃描用的暫存檔名（不會出現在 git 追蹤的路徑）
 # 遮罩專用設定：G2 的 config/gitleaks.toml 有全域 allowlist（lock 檔路徑、sample／canary 等 stopwords、${VAR} 樣式）
 # 與規則層 allowlist（example、synthetic…），套在遮罩上，外部專案這類位置或字樣的真祕密就不遮、明文送雲端（規則 7）
@@ -243,6 +246,8 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
         raise PacketError("遮罩後有檔名相同：無法分辨檔案，不產生審查包")
     skipped = [mask(name, hits, pepper) for name in skipped]
     pkt = mask_obj(dict(base), hits, pepper)
+    if hits and DATA_CLASSES.index(pkt["data_class"]) < DATA_CLASSES.index(SECRET_DATA_CLASS):
+        pkt["data_class"] = SECRET_DATA_CLASS   # 含祕密（即使已遮罩）→ 至少 confidential（docs/08 §12、#489）；pii 不降
     pkt["target"] = {**(base.get("target") or {}), "commit": sha, "scope": scope,
                      "note": "唯讀審查被測專案；只能依本審查包判斷。source_files 是 commit 的原文，每行前綴為行號，引用時用 path:line。"}
     if diff_base:
@@ -280,6 +285,35 @@ def selftest() -> list[str]:
             msg = f"拋出例外 {type(e).__name__}"   # 不印例外訊息：可能含祕密（規則 7）
         if msg:
             fails.append(f"{label}：{msg}")
+
+    # ---- 端到端（#489）：命中祕密的審查包交給 review_provider，--data-class internal 也不能送到只收 public／internal 的 provider
+    def t_refused_after_hit(packet):
+        import http.server, threading, yaml
+        import review_provider
+        sent: list[int] = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                sent.append(1); self.send_response(500); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d); (root / "config/harness/roles").mkdir(parents=True)
+                (root / "config/harness/roles/architecture.md").write_text("---\nprompt_version: architecture@2026-01-01.1\n---\n角色\n")
+                (root / "config/providers.yaml").write_text(yaml.safe_dump({"providers": {"cloud": {
+                    "family": "openai", "kind": "openai_compatible", "base_url": f"http://127.0.0.1:{srv.server_address[1]}",
+                    "api_key_env": "K", "model": "m", "timeout_seconds": 1, "allowed_data_classes": ["public", "internal"],
+                    "enabled": True}}}))
+                r = review_provider.call("cloud", "architecture", "internal", packet, root,
+                                         {"K": "k", PEPPER_ENV: K.decode(), "HOME": d})
+        finally:
+            srv.shutdown()
+        if r["state"] != "refused" or sent:
+            return f"得到 state={r['state']!r}、送出 {len(sent)} 次"
+        return None
 
     # ---- 指紋：HMAC-SHA256（#230 Q4、Q8）。以前是未加鹽的 sha256，短祕密可以暴力反推
     def t_fingerprint():
@@ -382,8 +416,17 @@ def selftest() -> list[str]:
             fails.append("命中的祕密必須遮罩")
         if "    2| line2" not in pkt["source_files"]["app/api.py"] or pkt["target"]["scope"] != "full":
             fails.append("full：附行號全文")
-        if pkt["data_class"] != "internal" or pkt["output"] != "…":
+        if pkt["output"] != "…":
             fails.append("其餘欄位沿用 --base")
+        # 命中祕密 → 分級至少 confidential（#489，docs/08 §12「含祕密（即使已遮罩）→ confidential」）：
+        # 以前沿用 --base 的 internal，含遮罩祕密的片段照樣送雲端 provider
+        if pkt["data_class"] != "confidential":
+            fails.append(f"命中祕密時，--base 的 internal 要提升為 confidential（得到 {pkt['data_class']!r}）")
+        if build({**base, "data_class": "pii"}, repo, scan=fake, pepper=K)["data_class"] != "pii":
+            fails.append("命中祕密時，--base 的 pii 不得降為 confidential")
+        if build(base, repo, scan=lambda texts: [], pepper=K)["data_class"] != "internal":
+            fails.append("沒有命中時，分級沿用 --base 的 internal")
+        check("命中祕密的審查包，只收 public／internal 的 provider 必須 refused、不送出", lambda: t_refused_after_hit(pkt))
         # 來源標記（#329）：review_packet 產生的審查包帶 kind=review-packet 的有效標記，review_provider 才肯送出
         from vibesec_provenance import FIELD as PROV, verify as prov_verify
         if (pkt.get(PROV) or {}).get("kind") != "review-packet" or prov_verify(pkt, K) is not None:
