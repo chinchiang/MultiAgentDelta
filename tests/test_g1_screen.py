@@ -373,6 +373,12 @@ class ScreenFailClosedAndWaivers(_ScreenCase):
             ("popular-pypi.txt 缺席", "popular-pypi.txt", None),
             ("vibesec.yaml 缺席", "vibesec.yaml", None),
             ("vibesec.yaml 語法錯誤", "vibesec.yaml", "gates: [\n"),
+            # #490：非 UTF-8 位元組（例如以 cp950／Big5 存檔的中文註解）→ 解碼失敗，記 incomplete、原因含路徑，不退回預設值
+            ("vibesec.yaml 非 UTF-8", "vibesec.yaml", "# 說明\nrisk_tier: L3\n".encode("cp950")),
+            ("cooldown.yaml 非 UTF-8", "cooldown.yaml", "# 說明\nthresholds: {}\n".encode("cp950")),
+            ("blacklist.yaml 非 UTF-8", "blacklist.yaml", "# 說明\npackages: []\n".encode("cp950")),
+            ("popular-npm.txt 非 UTF-8", "popular-npm.txt", "# 說明\nexpress\n".encode("cp950")),
+            ("popular-pypi.txt 非 UTF-8", "popular-pypi.txt", "# 說明\nrequests\n".encode("cp950")),
         ]
         for label, broken, content in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as cfg_tmp:
@@ -383,7 +389,9 @@ class ScreenFailClosedAndWaivers(_ScreenCase):
                 if broken:
                     bp = C / "vibesec.yaml" if broken == "vibesec.yaml" else C / "config/slopsquat" / broken
                     bp.unlink()
-                    if content is not None:
+                    if isinstance(content, bytes):
+                        bp.write_bytes(content)
+                    elif content is not None:
                         bp.write_text(content, encoding="utf-8")
                 out = gs.screen(gs.Request(target=self.D, manifests=("package.json",)),
                                 self.env(registry=reg, config_root=C, this_repo=True))
@@ -665,6 +673,49 @@ class MovedSelftestUnits(unittest.TestCase):
         st2, why2 = gs.gate_status([], [], gs.gate_coverage([], [], 2), ())
         self.assertEqual(st2, "incomplete")
         self.assertIn("VS-G1-INSTALL-HOOK", why2 or "")
+
+
+class ConfigReadIndependentOfLocale(unittest.TestCase):
+    """#490：G1 設定檔一律以 UTF-8 讀取。以前 load_yaml／load_popular 用系統預設編碼，Windows（cp950）讀含中文的
+    vibesec.yaml、cooldown.yaml、blacklist.yaml 失敗後回 None，黑名單與安裝腳本樣式靜默變空，config_problems 卻以
+    UTF-8 讀成功、不記 incomplete（fail-open）。這裡在子行程以 -X warn_default_encoding 讓「沒指定 encoding 的讀檔」
+    在 g1_screen 內拋出 EncodingWarning，任何作業系統都能重現同一個失效；讀取結果必須與一般執行相同。"""
+
+    PROBE = (
+        "import json, pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[1])\n"
+        "sys.path[:0] = [str(root / 'scripts'), str(root / 'tests')]\n"
+        "import g1_screen as gs, g1_registry as gr\n"
+        "from fakes import FakeGit\n"
+        "from vibesec_policy import Policy\n"
+        "env = gs.build_env(Policy(root, project_root=None), git=FakeGit(), registry=gr.FakeRegistry())\n"
+        "print(json.dumps({\n"
+        "    'blacklist': len(gs.load_list(env, 'blacklist.yaml')),\n"
+        "    'popular_npm': len(gs.load_popular(env, 'popular-npm.txt')),\n"
+        "    'popular_pypi': len(gs.load_popular(env, 'popular-pypi.txt')),\n"
+        "    'install_hooks': sorted(gs._install_hooks_cfg(env)),\n"
+        "    'risk_tier': gs.read_vibesec(env).get('risk_tier'),\n"
+        "    'cooldown_days': gs.cfg(env)['cooldown_days'],\n"
+        "}))\n"
+    )
+
+    def probe(self, *flags):
+        import subprocess
+        r = subprocess.run([sys.executable, *flags, "-c", self.PROBE, str(ROOT)], capture_output=True,
+                           encoding="utf-8", errors="replace", env={**os.environ, "PYTHONUTF8": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout)
+
+    def test_config_reads_do_not_depend_on_the_default_encoding(self):
+        normal = self.probe()
+        # 獨立的來源：設定檔本身以 UTF-8 解析出的值
+        vb = yaml.safe_load((ROOT / "vibesec.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(normal["risk_tier"], vb["risk_tier"])
+        self.assertGreater(normal["blacklist"], 0)
+        self.assertGreater(normal["popular_npm"], 0)
+        self.assertTrue(normal["install_hooks"])
+        strict = self.probe("-X", "warn_default_encoding", "-W", "error::EncodingWarning:g1_screen")
+        self.assertEqual(strict, normal, "G1 設定讀取依賴系統預設編碼：在非 UTF-8 的 locale（例如 Windows cp950）會靜默變空")
 
 
 class OutputViewsContract(_ScreenCase):

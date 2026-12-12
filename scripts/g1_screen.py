@@ -71,11 +71,13 @@ __all__ = [
 
 # ---------------------------------------------------------------- 設定讀取（以設定根目錄為準，沒有全域路徑）
 def load_yaml(p: Path):
-    """讀 YAML；缺席、無法解析或缺 PyYAML 都回 None（呼叫端退回預設值）。
-    會讓檢查變寬鬆的設定是否讀得到，由 config_problems() 另外檢查並記 incomplete。"""
+    """讀 YAML（一律 UTF-8，不依賴系統預設編碼：#490）；缺席、無法解析或缺 PyYAML 都回 None（呼叫端退回預設值）。
+    會讓檢查變寬鬆的設定是否讀得到，由 config_problems() 以同樣的 UTF-8 解析另外檢查並記 incomplete：
+    兩邊讀法一致，這裡回 None 時那裡必定記下未完成原因（以前這裡用系統預設編碼，Windows cp950 讀含中文的設定失敗，
+    那裡卻以 UTF-8 讀成功，黑名單與安裝腳本樣式靜默變空）。"""
     try:
         import yaml
-        return yaml.safe_load(p.read_text()) if p.exists() else None
+        return yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else None
     except Exception:
         return None
 
@@ -344,10 +346,14 @@ def cfg(env):
 
 
 def load_popular(env, name):
+    """熱門清單（UTF-8）。缺席或讀不到（含非 UTF-8 位元組）回空集合，未完成原因由 config_problems() 以同樣的讀法記下（#490）；
+    以前讀不到就拋例外，整個快篩崩潰。"""
     p = env.config_dir / name
-    if not p.exists():
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return set()
-    return {l.strip().lower() for l in p.read_text().splitlines() if l.strip() and not l.startswith("#")}
+    return {l.strip().lower() for l in text.splitlines() if l.strip() and not l.startswith("#")}
 
 
 _CONFUSABLE = str.maketrans({"0": "o", "1": "i", "l": "i", "3": "e", "5": "s", "7": "t"})
