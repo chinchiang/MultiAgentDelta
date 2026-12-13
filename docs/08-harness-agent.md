@@ -85,7 +85,7 @@ PR 事件固定順序 **G1 → G2 → G3 → G4**；staging 事件 **G5 → G6**
 - **G5 → G6**：兩者都打靶場；G5 先確認目標可達、取得雙帳號 session，G6 的 Stored XSS via AI Output 也會用到 G5 建立的帳號。
 - **G0** 由 `trigger: [design, major_change, agent_introduction]` 觸發，不在 PR 管線的關鍵路徑上，但其產物（威脅模型）是 ResolveTier 的輸入。
 
-harness **不得**因 `tools[]` 中第一個工具缺席就跳到下一個閘門：要依序嘗試清單中的所有工具（例如 G1 的 `syft, grype, trivy`），全數缺席才記 `incomplete`。
+harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席就跳到下一個閘門：每個必要工具（`vibesec.yaml` 的 `tools`，與 GLOSSARY.md「靶場驗收」同義）都要跑，並在 gate JSON 的 `tools[]` 逐一記錄；**任一**必要工具缺席、逾時或失敗，閘門就是 `incomplete`（AGENTS.md 規則 2），不能用其他工具的結果補過去。各閘門：G1 是 `syft`、`grype`（`trivy` 例外：PR 的 trivy fs 只上傳 Code Scanning，不併入 G1 判定，也不記入 G1 gate 的 `tools[]`，docs/02）；G2 是 `gitleaks`；G3 是 `semgrep`、`checkov`、`trivy-config`；G4 沒有 `tools`，必要的是靜態檢查腳本與兩個不同 family 的審查 provider；G5 是 `zap-baseline`、`zap-api-scan`、`api-probes`；G6 是 `promptfoo`、`garak`（G5／G6 任一缺席、逾時或失敗，該掃描或該層記 `untested`，閘門 `incomplete`）。最終判定也不採信自報的 `pass`／`pending`：`tools[]` 有工具 `missing`／`error`／`timeout`，閘門至少是 `incomplete`（§8、#491）。
 
 ## 5. 模式：shadow 與 enforce
 
@@ -162,13 +162,13 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 ## 7. Timeout 與 `incomplete ≠ pass`
 
-每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`；若閘門內還有工具可補足同一控制則繼續，否則閘門 `incomplete`。
+每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
 **規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested` 或 `pending`，不得標 `pass`。
 
 | 情境 | 工具 `state` | 閘門 `status` | `status_reason` 範例 | 備註 |
 |---|---|---|---|---|
-| 工具二進位缺席（`which gitleaks` 失敗） | `missing` | `incomplete` | `gitleaks binary not found in PATH` | 清單中所有工具都缺席才算；部分缺席要在 `tools[]` 逐一記錄 |
+| 工具二進位缺席（`which gitleaks` 失敗） | `missing` | `incomplete` | `gitleaks binary not found in PATH` | 任一必要工具缺席即算（§4、AGENTS.md 規則 2）；每個缺席的工具都要在 `tools[]` 記錄 |
 | 工具逾時 | `timeout` | `incomplete` | `semgrep exceeded 900s on 1,240 files` | 記錄已完成的部分輸出，但不據此宣稱 pass |
 | 外部 API 失敗（npm registry、OSV、EPSS、KEV） | `error` | G1 `incomplete` | `registry.npmjs.org returned 503 for 3/12 packages` | EPSS / KEV 失敗只影響欄位（填 `null`），不影響閘門狀態；Registry 健康度查不到則影響 G1 狀態 |
 | 缺 Token（`VIBESEC_TOKEN_B` 未設） | `api-probes: error` | G5 `incomplete` | `two_account_test required but VIBESEC_TOKEN_B unset` | `bola_idor` 控制 `untested`；其他 G5 檢查可照跑但閘門整體仍 `incomplete` |
