@@ -30,7 +30,7 @@ ls config/catalogs/
 git -C "$TARGET" rev-parse HEAD; git -C "$TARGET" rev-parse --abbrev-ref HEAD
 mkdir -p reports/raw reports/gates
 for b in syft grype trivy gitleaks semgrep checkov zap-baseline.py promptfoo garak; do printf '%s: ' "$b"; command -v "$b" || echo MISSING; done
-for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GLM_API_KEY DEEPSEEK_API_KEY; do printf '%s: ' "$v"; [ -n "${!v}" ] && echo set || echo UNSET; done
+for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GLM_API_KEY DEEPSEEK_API_KEY GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY LMSTUDIO_API_TOKEN; do printf '%s: ' "$v"; [ -n "${!v}" ] && echo set || echo UNSET; done
 ```
 
 任一主設定（`vibesec.yaml`、blocking policy）缺席 → 寫 `reports/summary.md` 說明後停止，exit 2。`vibesec.yaml` 的 `mode` 缺席或不是 `shadow`／`enforce` → 不得自行補成 shadow；G0、G1 的腳本會寫出 `incomplete`（`mode` 記 `enforce`、不讀威脅模型、不查 registry、exit 2），照實記錄。缺的工具與環境變數先記下來，稍後對應閘門記 `incomplete`。**不要安裝任何工具或套件。**
@@ -95,8 +95,8 @@ python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/
 python3 scripts/g4_access.py --target "$TARGET" --out-dir reports/raw/G4 --gate reports/gates/G4.json
 ```
 
-六項靜態檢查（`static_checks`）中，上面的腳本涵蓋五項；`owner_binding` 與腳本之外的細節以 Grep / Read 在 `$TARGET` 內執行：
-- `owner_binding`：ORM / SQL 查詢含 `id = ` 但同函式無 `owner_id|user_id|tenant_id` 綁定 → `vibesec.g4.missing-owner-filter`。
+六項靜態檢查（`static_checks`）中，上面的腳本涵蓋五項；`owner_binding` 由 G3 的 semgrep 規則 `vibesec.g4.missing-owner-filter`（`config/semgrep/vibesec-rules.yaml`，經 `g3_sast.py` 執行）涵蓋。下列各項在腳本與規則之外的細節，以 Grep / Read 在 `$TARGET` 內補充檢查：
+- `owner_binding`：ORM / SQL 查詢含 `id = ` 但同函式無 `owner_id|user_id|tenant_id` 綁定 → `vibesec.g4.missing-owner-filter`（G3 semgrep 已涵蓋；Grep / Read 只補規則沒對到的寫法）。
 - `supabase_rls`：`supabase/migrations/**` 有 `create table` 但無 `enable row level security` → `vibesec.g4.supabase-rls-disabled`。
 - `single_middleware_authz`：Next.js 有 `middleware.ts`，或 FastAPI 的 app middleware 做授權而沒有任何路由／router 授權依賴（`Depends`／`Security`）→ `vibesec.g4.single-middleware-authz`（腳本已涵蓋這兩種；其他框架以 Grep／Read 檢查）。
 - `agent_tool_allowlist`：Agent 工具定義含 `delete|drop|execute_sql|send_email|transfer` 且無 HITL 標記 → `vibesec.g4.agent-tool-overexposure`。
@@ -187,7 +187,7 @@ python3 scripts/g0_threat_model.py --target "$TARGET" [--threat-model <file>] --
 3. **Round 1（獨立）**：用 Agent tool 分別呼叫 `vibesec-architecture`、`vibesec-appsec`、`vibesec-identity`、`vibesec-supplychain`（依發現類型挑角色；G4 用 architecture + identity）。每個呼叫是**獨立的 sub-agent**，提示內不得含其他角色的輸出。要求回傳 role prompt 定義的 JSON。
 4. 解析：丟棄信心欄位；catalog 外的 ID 改 `null` + `notes`；`confirm` 無 `cited_evidence` 視為 `uncertain`；記 `prompt_version`、`family: anthropic`、`provider: claude-code-subagent`、`model`（inherit 時填實際模型名）。
 5. verdict 分歧或有 `uncertain` → **Round 2**：再呼叫同角色，提示附上其他角色的 rationale 與 cited_evidence（標 `reviewer-anthropic-<role>`），要求逐點回應。仍分歧 → **Round 3**。仍分歧 → `requires_human: true`，少數方 `minority: true`。不多數決。裁決交人，格式與規則見 docs/09 §12（`scripts/ruling.py request <id>` 產生請求留言；你不得自行裁決或代填 `rulings/`）。
-6. **family 門檻**：Claude Code 內的 sub-agent 只算一個 family。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需第二個 family：若環境有 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `GLM_API_KEY` 且資料分級允許（`ANTHROPIC_API_KEY` 與 sub-agent 同屬 anthropic family，不算第二個），先以 `python3 scripts/review_packet.py build --base <審查包.json> --target "$TARGET" [--diff-base <sha>] --out <含程式碼的審查包.json>` 把威脅模型與受測程式碼（含行號、gitleaks 命中已遮罩；`--base` 必須宣告 `data_class`，其內容也一併掃描遮罩；gitleaks 有命中時分級至少提升為 `confidential`，雲端 provider 會回 `refused`）附進審查包——外部 provider 不能自己讀 repo，沒有程式碼就無法引用 file:line；指紋金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時自動建立，權限 0600，不放進 repo）；gitleaks 缺席、金鑰拿不到或超過大小上限時不產生審查包，照實記錄、不改送不含程式碼的審查包。再以 `python3 scripts/review_provider.py call --provider <name> --role <role> --data-class <分級> --packet <審查包.json> --out reports/raw/G4/review/round<N>-<role>-<provider>.json` 呼叫（system = 同一份 role prompt，`temperature: 0`，JSON 輸出；分級不允許時回 `refused` 且不送出任何內容；`--data-class` 與審查包的 `data_class` 取較嚴格者，不能用參數降級；只送出 `review_packet.py` 產生、之後沒被改過的審查包，手組或改過的審查包一律 `refused`，要改內容就重新 build，見 ADR 0004），把輸出的 `provider` / `family` / `model` / `prompt_version` 記進 opinion。`state` 為 `missing` / `timeout` / `error` / `refused` 時照實記入 g4-review.yaml 的 providers，不補假意見。否則 finding `validation_status: pending`、`requires_human: true`、`notes: "only 1 family (anthropic) available"`，該控制 coverage `pending`，閘門 `incomplete`。
+6. **family 門檻**：Claude Code 內的 sub-agent 只算一個 family。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需第二個 family：若環境有 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `GLM_API_KEY`（雲端，只收 `public`／`internal` 或只收 `public`），或地端的 `GLM_LOCAL_KEY`（iec-glm）/ `DEEPSEEK_LOCAL_KEY`（iec-deepseek）/ `LMSTUDIO_API_TOKEN`（lmstudio-local），且資料分級允許（`ANTHROPIC_API_KEY` 與 AWS 憑證（anthropic-bedrock）都和 sub-agent 同屬 anthropic family，不算第二個）；哪個 provider 收哪些分級以 `config/providers.yaml` 的 `allowed_data_classes` 為準。審查包含 gitleaks 命中時分級至少是 `confidential`，只有 `sensitive_data_providers` 中啟用的地端 provider 能收，先試它們，先以 `python3 scripts/review_packet.py build --base <審查包.json> --target "$TARGET" [--diff-base <sha>] --out <含程式碼的審查包.json>` 把威脅模型與受測程式碼（含行號、gitleaks 命中已遮罩；`--base` 必須宣告 `data_class`，其內容也一併掃描遮罩；gitleaks 有命中時分級至少提升為 `confidential`，雲端 provider 會回 `refused`）附進審查包——外部 provider 不能自己讀 repo，沒有程式碼就無法引用 file:line；指紋金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時自動建立，權限 0600，不放進 repo）；gitleaks 缺席、金鑰拿不到或超過大小上限時不產生審查包，照實記錄、不改送不含程式碼的審查包。再以 `python3 scripts/review_provider.py call --provider <name> --role <role> --data-class <分級> --packet <審查包.json> --out reports/raw/G4/review/round<N>-<role>-<provider>.json` 呼叫（system = 同一份 role prompt，`temperature: 0`，JSON 輸出；分級不允許時回 `refused` 且不送出任何內容；`--data-class` 與審查包的 `data_class` 取較嚴格者，不能用參數降級；只送出 `review_packet.py` 產生、之後沒被改過的審查包，手組或改過的審查包一律 `refused`，要改內容就重新 build，見 ADR 0004），把輸出的 `provider` / `family` / `model` / `prompt_version` 記進 opinion。`state` 為 `missing` / `timeout` / `error` / `refused` 時照實記入 g4-review.yaml 的 providers，不補假意見。否則 finding `validation_status: pending`、`requires_human: true`、`notes: "only 1 family (anthropic) available"`，該控制 coverage `pending`，閘門 `incomplete`。
 7. 全員 `confirm` 最多升 E2；E3 需實測（G5 HTTP 交換）或人工核對。
 
 ## 步驟 3：評分與 finding 組裝
@@ -216,7 +216,7 @@ print('schema ok')
 PY
 ```
 
-優先序走 docs/10 §5 查表；`due_date = created_at + scoring.priority_sla_days[priority]`。`combine_scores: false`：不得出現任何合成分數。
+`priority` 與 `due_date`：docs/10 §5 的查表尚未實作（#347），`build_reports.py` 產生的 Finding 兩者都是 `null`；**不得手填**（步驟 4 規定產生之後只補「待 harness 補」的欄位）。`combine_scores: false`：不得出現任何合成分數。
 
 ## 步驟 4：寫報告
 
@@ -230,6 +230,7 @@ python3 scripts/build_reports.py --gate G0=reports/gates/G0.json ... --sarif G3:
   --threat-model docs/threat-model.yaml --verdict reports/raw/verdict.json --out-dir reports/
 ```
 
+- `--scope`：預設 `diff`。**只有所有閘門都是 full 掃描**（沒給 `--diff`、目標也沒有 `origin/main`）時才傳 `--scope full`，讓 G1／G2 的政策例外和閘門 JSON 一樣套用。有 diff-aware 的閘門時維持預設：G2 永遠全歷史（scope full），它的例外在 `findings.json` 不套用，tier 可能比閘門 JSON 嚴（advisory → blocking），閘門狀態與判定以閘門 JSON 和 `gate_verdict` 為準；不得為了讓 G2 一致而改傳 `full`，那會讓 G1 的 diff 範圍套用不該套用的例外。
 - 每個跑過的閘門都要給 `--gate`，每份工具 SARIF 都要給 `--sarif`；沒給的啟用閘門會記成 incomplete（「本次執行未納入」），不要為了讓摘要好看而省略。
 - 退出碼 `2`（參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema、寫檔失敗）→ 照實回報，不要改用手寫報告。
 - 產生之後只補 `notes` 標記「待 harness 補」的欄位（架構類發現的 `description`：攻擊情境、影響、缺失控制），補完把那段標記刪掉；**其他欄位不改**（ID、tier、證據等級、驗證狀態、計數、判定都來自程式）。補完再跑一次上面的 schema 驗證。
