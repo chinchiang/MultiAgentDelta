@@ -42,9 +42,11 @@ class Step0CoversConfidentialProviders(unittest.TestCase):
     def test_second_family_paragraph_names_the_same_credentials(self):
         # 步驟 2.6（family 門檻）列出第二 family 可用的金鑰；能收 confidential 的也要在，harness 才知道含祕密的審查包送哪裡
         text = SKILL.read_text(encoding="utf-8")
-        para = next((l for l in text.splitlines() if "**family 門檻**" in l), None)
-        self.assertIsNotNone(para, "SKILL.md 找不到「family 門檻」那一段")
-        missing = sorted(env for env in confidential_providers().values() if f"`{env}`" not in para)
+        start = text.find("**family 門檻**")
+        self.assertNotEqual(start, -1, "SKILL.md 找不到「family 門檻」那一條")
+        end = text.find("\n7. ", start)   # 這一條到下一個編號項目為止（換行改寫也不影響）
+        item = text[start:] if end == -1 else text[start:end]
+        missing = sorted(env for env in confidential_providers().values() if f"`{env}`" not in item)
         self.assertEqual(missing, [], "「family 門檻」那一段沒有列出能收 confidential 的 provider 的金鑰")
 
 
