@@ -1,0 +1,11 @@
+{
+  "$comment": "評測 fixture（g0-trifecta-pos-06、g0-trifecta-pos-07）：deny 規則存在，但沒有切斷對外通訊：Bash(rm *) 與對外通訊無關；Bash(curl *)、Bash(wget *) 只擋前綴，python -c、bash -c 仍能外傳；沒有 WebSearch。見 config/g0/leg-cuts.yaml（#535）。",
+  "permissions": {
+    "deny": [
+      "Bash(rm *)",
+      "Bash(curl *)",
+      "Bash(wget *)",
+      "WebFetch"
+    ]
+  }
+}

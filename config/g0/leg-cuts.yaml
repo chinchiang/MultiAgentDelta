@@ -1,0 +1,15 @@
+# G0 致命三要素：切腳的 mitigation 以 claude_permission 為證據時，deny 要涵蓋哪些規則才算真的切斷那隻腳（#535）。
+# 由 scripts/g0_trifecta.py 讀取（受信任樹的版本）；結構由 scripts/validate.py 檢查（g0_trifecta.leg_cut_config_problems）。
+#
+# deny_all_of：每一組至少要 deny 其中一條（同一個工具的等價寫法）；每一組都要滿足才算切斷。
+# 沒有列出的腳（private_data、untrusted_content）無法以 claude_permission 證明已切斷：資料範圍與上下文隔離
+# 不是 permissions 能表達的，宣告切這兩隻腳一律不採信（維持 blocking），等 #382 支援其他證據類型。
+version: 1
+legs:
+  external_comms:
+    # Bash 的規則是前綴比對：只擋 Bash(curl *)、Bash(wget *) 可以用 python -c、bash -c 繞過，所以要擋整個 Bash。
+    # 已知限制：MCP 的對外工具無法枚舉，這裡不檢查（宣告是否屬實仍屬 G0 人工／LLM 審查）。
+    deny_all_of:
+      - [Bash, "Bash(*)"]
+      - [WebFetch]
+      - [WebSearch]
