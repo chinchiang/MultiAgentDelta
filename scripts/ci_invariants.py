@@ -19,6 +19,7 @@
   semgrep_registry_wiring(wf, jobs)       semgrep 不以 --config p/ 自己下載；經 semgrep_registry.py fetch／annotate，帶 -j（#374）
   g6_redteam_wiring(staging)              G6 promptfoo redteam 的評分 provider 由 _trusted/scripts/g6_redteam_provider.py 依資料分級挑選，不 inline、不寫死（#356）
   g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
+  artifact_dirs_not_cleaned(wf)           下載 artifact 的目錄要先以 rm -rf 清除（受驗樹提交的檔案不得留下來，#534）
   semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
 
   python3 scripts/ci_invariants.py selftest
@@ -575,6 +576,51 @@ def artifact_download_wiring(wf: dict, call: str) -> list[str]:
     return out
 
 
+_RUNNER_TEMP_PATH = re.compile(r"^(?:\$\{\{\s*runner\.temp\s*\}\}|\$RUNNER_TEMP|\$\{RUNNER_TEMP\})(?:/|$)")
+
+
+def _norm_dir(path: str) -> str:
+    path = path.strip().strip("'\"").rstrip("/")
+    return path[2:] if path.startswith("./") else path
+
+
+def _removed_dirs(code: str) -> set[str]:
+    """code（_code_lines 的結果）裡以 rm -r／-rf／--recursive 刪除的路徑。"""
+    out = set()
+    for ln in code.splitlines():
+        for cmd in re.split(r"&&|\|\||;", ln):
+            toks = cmd.split()
+            if not toks or toks[0] != "rm":
+                continue
+            flags = [x for x in toks[1:] if x.startswith("-")]
+            if any(f == "--recursive" or (not f.startswith("--") and re.search(r"[rR]", f)) for f in flags):
+                out |= {_norm_dir(x) for x in toks[1:] if not x.startswith("-")}
+    return out
+
+
+def artifact_dirs_not_cleaned(wf: dict) -> list[str]:
+    """工作區是受驗樹（PR head）時，PR 可以預先提交下載目錄裡的檔案；download-artifact 解壓到既有目錄，artifact 沒帶的檔案
+    會留下來，判定就讀到 PR 偽造的內容（#534）。所以每個下載步驟的 path，在該步驟之前要有步驟以 rm -r 清除它（或它的上層
+    目錄）；path 位於 $RUNNER_TEMP 時不必（受驗樹寫不到）。清除步驟有 if（always() 除外）可能被略過、設了
+    working-directory 刪的是別處，都不算。回傳「job「步驟」…」的問題清單。"""
+    out = []
+    for name, job in (wf.get("jobs") or {}).items():
+        steps = (job or {}).get("steps") or []
+        removed: set[str] = set()
+        for st in steps:
+            if str(st.get("uses") or "").startswith(DOWNLOAD_ACTION):
+                path = str((st.get("with") or {}).get("path") or "")
+                if _RUNNER_TEMP_PATH.match(path.strip()):
+                    continue
+                target = _norm_dir(path) or "."
+                if not any(target == d or target.startswith(d + "/") for d in removed):
+                    out.append(f"{name}「{st.get('name', '?')}」下載到 {path or '工作區'}，但之前沒有步驟以 rm -r 清除它"
+                               f"（受驗樹提交的檔案會留下來，判定可能讀到偽造的內容）")
+            if str(st.get("if") or "always()").strip() in ("always()", "${{ always() }}") and "working-directory" not in st:
+                removed |= _removed_dirs(_code_lines(st))
+    return out
+
+
 def artifact_apply_wiring(pr_gates: dict) -> list[str]:
     """同名多份的閘門要寫明原因（#478）：pr-gates 的 summary 恰有一個以 `python3 -I _trusted/scripts/artifact_guard.py apply`
     執行的步驟，在 plan 步驟之後、「彙整 gate-status 矩陣」之前，if 含 always()（前面的步驟失敗時也要執行）；plan 與 apply
@@ -937,6 +983,20 @@ def selftest() -> list[str]:
         got = artifact_download_wiring(wf, ARTIFACT_GUARD_LOCAL)
         if len(got) != want:
             fails.append(f"artifact_download_wiring「{label}」應回報 {want} 項（得到 {got}）")
+    # artifact_dirs_not_cleaned（#534）：下載目錄要先以 rm -r 清除；有 if、設 working-directory 的清除不算；$RUNNER_TEMP 免清
+    rm_r = {"run": "rm -rf r\n"}
+    for label, steps, want in [
+        ("下載前清除", [rm_r, dl_plan, dl_ok], 0),
+        ("沒有清除", [dl_plan, dl_ok], 1),
+        ("下載後才清除", [dl_plan, dl_ok, rm_r], 1),
+        ("rm 沒有 -r", [{"run": "rm -f r\n"}, dl_plan, dl_ok], 1),
+        ("清除有 if", [{**rm_r, "if": "false"}, dl_plan, dl_ok], 1),
+        ("清除在別的目錄", [{**rm_r, "working-directory": "sub"}, dl_plan, dl_ok], 1),
+        ("下載到 RUNNER_TEMP", [dl_plan, {**dl_ok, "with": {**dl_ok["with"], "path": "${{ runner.temp }}/r"}}], 0),
+    ]:
+        got = artifact_dirs_not_cleaned(dj(steps))
+        if len(got) != want:
+            fails.append(f"artifact_dirs_not_cleaned「{label}」應回報 {want} 項（得到 {got}）")
     # artifact_apply_wiring（#478 PR B）：plan 之後、判定之前、always()，--gate 涵蓋 plan 的每個名稱
     ap_plan = {"id": "artifacts", "continue-on-error": True, "run": f"{ARTIFACT_GUARD_TRUSTED} plan --name a --name b --out p.json\n"}
     ap_run = f"{ARTIFACT_GUARD_TRUSTED} apply --plan p.json --gate G1=a --gate G4=b --reports-dir r --commit x\n"
