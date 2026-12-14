@@ -43,4 +43,5 @@ runs:
         # 鎖定檔缺席 → 安裝失敗（不退回未鎖定的 pip install：缺工具時由各閘門記 incomplete，不是用未驗證的套件湊數）
         test -f "$FILE" || { echo "::error::找不到鎖定檔 $FILE"; exit 2; }
         echo "使用鎖定檔：$FILE"
-        python3 -m pip install --disable-pip-version-check --require-hashes -r "$FILE"
+        # -I：工作目錄是受驗樹（PR head），-m 會把目前目錄放在 sys.path 最前面；PR 放的 pip/ 會取代真正的 pip（#533）
+        python3 -I -m pip install --disable-pip-version-check --require-hashes -r "$FILE"

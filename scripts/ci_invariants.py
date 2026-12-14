@@ -5,6 +5,7 @@
   unpaginated_list_comments(text)         issues.listComments 必須經 github.paginate（否則只拿到第一頁 30 則）
   precommit_semgrep_drift(pc, rules)      pre-commit 的 semgrep --config 與 vibesec.yaml g3 semgrep_rules 一致
   untrusted_script_runs(text)             workflow 不得執行本分支的 scripts/（判定程式只採用 _trusted/）
+  module_runs_without_isolation(text)     python -m 必須帶 -I（-m 會把工作目錄放進 sys.path，受驗樹的同名模組會先載入，#533）
   sed_target_substitution(text)           不得以 sed 把受測目標 URL 代入設定（URL 含 # 或 & 會壞）
   sarif_jobs_without_permission(wf)       有 upload-sarif 的 job，有效權限須含 security-events: write
   self_sarif_uploads_without_hashfiles(wf)  上傳自產 SARIF 的步驟須以 hashFiles(<該檔>) 為條件（閘門沒有判定任何發現時不寫 SARIF）
@@ -63,6 +64,46 @@ def untrusted_script_runs(text: str) -> list[int]:
     pat = re.compile(r"(?:\b(?:python3?|bash|sh|node)(?:\s+-\S+)*\s+|=\s*[\"']?)(?:\./)?scripts/")
     return [i for i, ln in enumerate(text.splitlines(), 1)
             if not ln.lstrip().startswith("#") and pat.search(ln.split(" #", 1)[0])]
+
+
+_PYTHON_CMD = re.compile(r"(?:^|[\s;&|(/'\"`])python(?:3(?:\.\d+t?)?)?(?=\s)")
+
+
+def _isolated_module_run(args: list[str]) -> bool | None:
+    """直譯器後面的參數：以 -m 執行模組時回傳旗標是否含 -I；不是執行模組（腳本、-c、--version…）回傳 None。
+    -X／-W 帶一個參數；-IS、-Im 這類合併旗標只要含 I 就算隔離，以 m 結尾的合併旗標（-um）也是 -m。"""
+    rest = iter(args)
+    isolated = False
+    for arg in rest:
+        if not arg.startswith("-") or arg.startswith(("--", "-c")):
+            return None
+        if arg in ("-X", "-W"):
+            next(rest, None)
+        elif not arg.startswith(("-X", "-W")):
+            isolated = isolated or "I" in arg
+            if arg.endswith("m"):
+                return isolated
+    return None
+
+
+def module_runs_without_isolation(text: str) -> list[int]:
+    """以 python -m 執行模組、但直譯器旗標沒有 -I 的行號（1 起算；shell 續行回報第一行）。註解行略過。
+    -m 會把目前目錄放在 sys.path 最前面；CI 的工作目錄是受驗樹（PR head），PR 在根目錄放 pip/ 這類同名套件，
+    執行的就是 PR 的程式（#533）。-I 讓 sys.path 不含目前目錄，也忽略 PYTHON* 環境變數與使用者 site-packages。
+    限制：YAML 折行（run: >）把 -m 摺到下一行時看不到。"""
+    out, lines, idx = [], text.splitlines(), 0
+    while idx < len(lines):
+        first, code = idx + 1, lines[idx]
+        while code.rstrip().endswith("\\") and idx + 1 < len(lines):   # shell 續行
+            idx += 1
+            code = code.rstrip()[:-1] + " " + lines[idx]
+        idx += 1
+        if code.lstrip().startswith("#"):
+            continue
+        code = code.split(" #", 1)[0]
+        if any(_isolated_module_run(code[m.end():].split()) is False for m in _PYTHON_CMD.finditer(code)):
+            out.append(first)
+    return out
 
 
 def sed_target_substitution(text: str) -> list[int]:
@@ -778,6 +819,15 @@ def selftest() -> list[str]:
             "  sparse-checkout: .github/scripts\n"), []),
         ("sed 代入目標 URL", sed_target_substitution('  sed "s#a#${VIBESEC_TARGET_URL}/chat#" f > g\n'), [1]),
         ("沒有 sed 代入", sed_target_substitution("  python3 x.py --target \"$VIBESEC_TARGET_URL\"\n  sed -n 1p f\n"), []),
+        ("python -m 沒有 -I", module_runs_without_isolation(
+            "  python3 -m pip install -r r.txt\n  python -m venv .v\n  cd x && python3 -X utf8 -m json.tool f\n"
+            "  python3 -u -m pip --version\n  python3.12 -m pip list\n  PIP=1 python3 -m pip check\n  python3 -um pip list\n"), [1, 2, 3, 4, 5, 6, 7]),
+        ("python -m 沒有 -I（路徑、引號、續行）", module_runs_without_isolation(
+            "  /usr/bin/python3 -m pip list\n  bash -c 'python3 -m pip list'\n  X=`python3 -m site`\n  python3.13t -m pip list\n"
+            "  python3 \\\n    -m pip install -r r.txt\n  python3 -I \\\n    -m pip list\n"), [1, 2, 3, 4, 5]),
+        ("python -m 帶 -I 或不是 -m", module_runs_without_isolation(
+            "  python3 -I -m pip install -r r.txt\n  python3 -IS -m x\n  python3 -X utf8 -I -m y\n"
+            "  # python3 -m pip install 註解\n  python3 -I _trusted/scripts/x.py --mode m\n  echo \"-m pip\"\n  python3 -Im pip list\n# python3 -m pip install 行首註解\n"), []),
     ]:
         if got != want:
             fails.append(f"{label}：預期 {want}，得到 {got}")
