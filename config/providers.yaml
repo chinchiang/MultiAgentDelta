@@ -127,7 +127,7 @@ providers:
 
   # ------------------------------------------------------------ 內網 LLM 範例
   # 組織內網的 OpenAI 相容端點。人工決定（2026-10-10，repo 擁有者）：視同地端，允許四種分級（AGENTS.md 規則 7）。
-  # 本檔只放範例占位、預設停用：實際端點依組織而異，不寫進公開的範本（#537）。
+  # 本檔只放範例佔位、預設停用：實際端點依組織而異，不寫進公開的範本（#537）。
   # 要使用時，在不入版控的 config/providers.local.yaml 覆寫（見本檔最後的說明），例如：
   #   providers:
   #     intranet-glm:      {enabled: true, base_url: https://<內網主機>/v1}
@@ -137,7 +137,7 @@ providers:
   intranet-glm:
     family: glm
     kind: openai_compatible
-    base_url: https://llm.example.internal/v1   # 範例占位；程式自動補 /chat/completions
+    base_url: https://llm.example.internal/v1   # 範例佔位；程式自動補 /chat/completions
     api_key_env: GLM_LOCAL_KEY
     model: GLM-5.3-Flash-FP8          # 佔位；以實際部署的模型為準
     timeout_seconds: 300
@@ -150,7 +150,7 @@ providers:
   intranet-deepseek:
     family: deepseek
     kind: openai_compatible
-    base_url: https://llm.example.internal/v1   # 範例占位
+    base_url: https://llm.example.internal/v1   # 範例佔位
     api_key_env: DEEPSEEK_LOCAL_KEY
     model: DeepSeek-V4-Flash          # 佔位；以實際部署的模型為準
     timeout_seconds: 300
@@ -201,7 +201,9 @@ rotation:
 #   providers:
 #     intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}
 # - 只能改本檔已有的 provider；可以改 allowed_data_classes 以外的任何設定（base_url、model、enabled、family…）。
+#   注意：改 kind、base_url 就是改「資料送到哪裡」，改 family 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
+#   例如把能收 pii 的內網 provider 的 base_url 改成雲端端點，pii 就會送到雲端：覆寫檔只放本機確實是地端／內網的端點。
 # - allowed_data_classes 與 rotation 只由本檔決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
 # - 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider → 載入失敗，審查不送出任何內容（fail-closed）。
 # - CI 從受信任樹（_trusted/）讀設定，那裡沒有覆寫檔；validate 發現覆寫檔被 git 追蹤就報錯。
-# - 啟用中的 provider 不得使用範例占位網域（example、.invalid、.test）：validate 報錯。
+# - 啟用中的 provider 不得使用範例佔位網域（example、.invalid、.test）：validate 報錯。

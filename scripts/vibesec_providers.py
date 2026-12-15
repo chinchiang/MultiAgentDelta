@@ -21,38 +21,48 @@ scripts/g4_review.py 與 scripts/prepare_comparison.py（只讀設定，#537）�
   python3 scripts/vibesec_providers.py selftest
 """
 from __future__ import annotations
-import pathlib, sys, urllib.parse
+import ipaddress, pathlib, sys, urllib.parse
 
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SENSITIVE_CLASSES = ("confidential", "pii")
 
+# 本機覆寫檔（.gitignore，#537）：只能改 providers.yaml 已有的 provider，頂層只能有 providers（rotation 因此改不到）。
+# 哪個 provider 收哪些分級只由 providers.yaml 決定（規則 7）：provider 之後若新增其他決定分級的鍵，要一併加進這裡。
+LOCAL_OVERRIDE = "config/providers.local.yaml"
+OVERRIDE_FORBIDDEN_KEYS = ("allowed_data_classes",)
+
+# 範例佔位網域：RFC 2606／6761 保留給文件與測試的網域（任一標籤是 example，或頂級網域是 invalid、test），
+# 以及 RFC 5737 的文件用 IP 區段。都不會連到真的主機
+PLACEHOLDER_LABEL = "example"
+PLACEHOLDER_TLDS = ("invalid", "test")
+PLACEHOLDER_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
+
 
 def load_config(root: pathlib.Path = ROOT) -> dict:
     """config/providers.yaml 的內容，合併 root 下不入版控的 config/providers.local.yaml（有的話，#537）。
-    檔案讀不到、不是 YAML 物件，或覆寫檔有問題（override_problems）→ 拋例外（呼叫端決定 fail-closed 的方式）。"""
+    檔案讀不到、不是 YAML 物件、覆寫檔有問題（override_problems），或覆寫檔改到的 provider 合併後啟用中、
+    卻仍是範例佔位網域（例如只寫了 enabled: true）→ 拋例外（呼叫端決定 fail-closed 的方式）。
+    版控中 providers.yaml 本身的佔位網域由 validate 檢查（config_problems）；測試以佔位網域搭配假的傳輸層是正當用法。"""
     data = yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
         raise ValueError("config/providers.yaml 必須是含 providers 物件的 YAML")
     path = root / LOCAL_OVERRIDE
-    if not path.exists():
-        return data
-    try:
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as e:
-        raise ValueError(f"{LOCAL_OVERRIDE} 不是有效的 YAML（{type(e).__name__}）：不採用任何覆寫") from None
-    problems = override_problems(doc, data)
-    if problems:
-        raise ValueError(f"{LOCAL_OVERRIDE}：{'；'.join(problems)}（不採用任何覆寫，AGENTS.md 規則 7）")
-    providers = {name: (dict(p, **doc["providers"][name]) if name in doc["providers"] else p)
-                 for name, p in data["providers"].items()}
-    return {**data, "providers": providers}
-
-
-# 本機覆寫檔（.gitignore）：只能改 providers.yaml 已有的 provider；哪個 provider 收哪些分級只由 providers.yaml 決定（規則 7）
-LOCAL_OVERRIDE = "config/providers.local.yaml"
-OVERRIDE_FORBIDDEN_KEYS = ("allowed_data_classes",)
+    if path.exists():
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as e:
+            raise ValueError(f"{LOCAL_OVERRIDE} 不是有效的 YAML（{type(e).__name__}）：不採用任何覆寫") from None
+        problems = override_problems(doc, data)
+        if problems:
+            raise ValueError(f"{LOCAL_OVERRIDE}：{'；'.join(problems)}（不採用任何覆寫，AGENTS.md 規則 7）")
+        data = {**data, "providers": {name: (dict(p, **doc["providers"][name]) if name in doc["providers"] else p)
+                                      for name, p in data["providers"].items()}}
+        problems = config_problems({"providers": {n: data["providers"][n] for n in doc["providers"]}})
+        if problems:
+            raise ValueError(f"{LOCAL_OVERRIDE}：{'；'.join(problems)}（不採用任何覆寫）")
+    return data
 
 
 def override_tracked(root: pathlib.Path) -> bool:
@@ -85,22 +95,22 @@ def override_problems(doc, base: dict) -> list[str]:
     return out
 
 
-# 範例占位網域（RFC 2606／6761 保留給文件與測試，不會解析到真的主機）：任一標籤是 example，或頂級網域是 invalid、test
-PLACEHOLDER_LABEL = "example"
-PLACEHOLDER_TLDS = ("invalid", "test")
-
-
 def is_placeholder_url(url) -> bool:
-    """url 的主機是範例占位網域（例如 llm.example.internal、example.com、a.invalid）。"""
+    """url 的主機是範例佔位網域（例如 llm.example.internal、example.com、a.invalid、192.0.2.10）。"""
     if not isinstance(url, str) or not url:
         return False
-    labels = (urllib.parse.urlsplit(url).hostname or "").split(".")
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")   # 尾端的點（FQDN 寫法）不影響判斷
+    try:
+        return any(ipaddress.ip_address(host) in net for net in PLACEHOLDER_NETS)
+    except ValueError:
+        pass
+    labels = host.split(".")
     return PLACEHOLDER_LABEL in labels or labels[-1] in PLACEHOLDER_TLDS
 
 
 def config_problems(config: dict) -> list[str]:
-    """providers.yaml 的問題：enabled: true 的 provider 用範例占位網域（validate 報錯，#537）。"""
-    return [f"provider {name!r} 是 enabled: true，但 base_url 是範例占位網域（{p.get('base_url')}）："
+    """providers 設定的問題：enabled: true 的 provider 用範例佔位網域（validate 檢查版控中的檔案；load_config 檢查覆寫檔改到的 provider，#537）。"""
+    return [f"provider {name!r} 是 enabled: true，但 base_url 是範例佔位網域（{p.get('base_url')}）："
             f"改由 {LOCAL_OVERRIDE} 提供實際端點（#537）"
             for name, p in (config.get("providers") or {}).items()
             if isinstance(p, dict) and p.get("enabled") is True and is_placeholder_url(p.get("base_url"))]

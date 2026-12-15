@@ -1,9 +1,9 @@
 """providers.yaml 不帶組織專屬端點，本機以不入版控的覆寫檔提供（#537）。
 
-- config/providers.yaml 的內網 provider 是範例占位、enabled: false。
+- config/providers.yaml 的內網 provider 是範例佔位、enabled: false。
 - config/providers.local.yaml（.gitignore）由 vibesec_providers.load_config 合併：
   只能改既有 provider 的設定；allowed_data_classes 與 rotation 只能由 providers.yaml 決定（AGENTS.md 規則 7）。
-- 啟用中的 provider 不得用範例占位網域（validate 用 vibesec_providers.config_problems 檢查）。
+- 啟用中的 provider 不得用範例佔位網域（validate 用 vibesec_providers.config_problems 檢查）。
 預期值寫成字面值，不從程式推導。不連網、不讀任何金鑰值。
 """
 import os
@@ -77,12 +77,14 @@ class PlaceholderUrlTest(unittest.TestCase):
     def test_placeholder_hosts(self):
         for url in ("https://llm.example.internal/v1", "https://example.com/v1", "http://api.example.org",
                     "https://x.example.net:8443/v1", "https://llm.example/v1", "https://a.invalid/v1", "https://a.test/v1",
-                    "HTTPS://LLM.EXAMPLE.INTERNAL/v1"):
+                    "HTTPS://LLM.EXAMPLE.INTERNAL/v1", "https://a.test./v1", "https://llm.example.internal./v1",
+                    "http://192.0.2.10:8000/v1", "http://198.51.100.7/v1", "https://203.0.113.200/v1"):
             self.assertTrue(vibesec_providers.is_placeholder_url(url), url)
 
     def test_real_hosts(self):
         for url in ("https://api.anthropic.com", "https://api.openai.com/v1", "http://127.0.0.1:5422/v1",
-                    "http://vllm.internal:8000/v1", "https://examples.com/v1", "https://myexample.org/v1", None, ""):
+                    "http://vllm.internal:8000/v1", "https://examples.com/v1", "https://myexample.org/v1", None, "",
+                    "http://192.0.3.10/v1", "http://10.0.0.5:8000/v1"):
             self.assertFalse(vibesec_providers.is_placeholder_url(url), url)
 
     def test_enabled_provider_with_placeholder_is_a_problem(self):
@@ -90,7 +92,7 @@ class PlaceholderUrlTest(unittest.TestCase):
         self.assertIn("intranet-glm", cfg["providers"])
         cfg["providers"]["intranet-glm"]["enabled"] = True
         self.assertEqual(vibesec_providers.config_problems(cfg),
-                         ["provider 'intranet-glm' 是 enabled: true，但 base_url 是範例占位網域（https://llm.example.internal/v1）："
+                         ["provider 'intranet-glm' 是 enabled: true，但 base_url 是範例佔位網域（https://llm.example.internal/v1）："
                           "改由 config/providers.local.yaml 提供實際端點（#537）"])
 
     def test_disabled_placeholder_is_fine(self):
@@ -112,6 +114,12 @@ class OverrideTest(TreeTestCase):
         self.assertEqual(cfg["providers"]["intranet-glm"]["base_url"], "https://llm.corp.test-override.net/v1")
         self.assertEqual(cfg["providers"]["intranet-glm"]["model"], committed()["providers"]["intranet-glm"]["model"])
         self.assertEqual(cfg["providers"]["intranet-glm"]["allowed_data_classes"], ["public", "internal", "confidential", "pii"])
+
+    def test_override_that_enables_a_placeholder_fails_closed(self):
+        """覆寫檔只寫 enabled: true、沒給 base_url：合併後仍是範例佔位網域 → 載入失敗，不會送往佔位主機。"""
+        self.write_override({"providers": {"intranet-glm": {"enabled": True}}})
+        with self.assertRaisesRegex(ValueError, "intranet-glm"):
+            vibesec_providers.load_config(self.root)
 
     def test_override_may_change_other_keys(self):
         self.write_override({"providers": {"lmstudio-local": {"model": "qwen/qwen3", "family": "qwen", "timeout_seconds": 900}}})

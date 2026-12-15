@@ -35,7 +35,7 @@ def confidential_providers() -> dict[str, str]:
 
 
 class Step0CoversConfidentialProviders(unittest.TestCase):
-    def test_every_enabled_confidential_provider_has_its_credential_checked(self):
+    def test_every_sensitive_provider_has_its_credential_checked(self):
         providers = confidential_providers()
         self.assertEqual(sorted(providers), ["intranet-deepseek", "intranet-glm", "lmstudio-local", "onprem_vllm"])   # 前提：清單沒有變少
         checked = step0_env_vars()

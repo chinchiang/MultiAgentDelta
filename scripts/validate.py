@@ -657,7 +657,7 @@ def _check_leg_cuts():
         ok(f"G0 切腳規則表 ok: {rel}")
 _check_leg_cuts()
 
-# --- provider 設定（#537）：providers.yaml 是公開範本，啟用中的 provider 不得用範例占位網域；
+# --- provider 設定（#537）：providers.yaml 是公開範本，啟用中的 provider 不得用範例佔位網域；
 #     組織自己的端點只能放在不入版控的 config/providers.local.yaml，被 git 追蹤就報錯
 def _check_providers():
     import vibesec_providers as _vp
