@@ -59,7 +59,7 @@ def load_config(root: pathlib.Path = ROOT) -> dict:
             raise ValueError(f"{LOCAL_OVERRIDE}：{'；'.join(problems)}（不採用任何覆寫，AGENTS.md 規則 7）")
         data = {**data, "providers": {name: (dict(p, **doc["providers"][name]) if name in doc["providers"] else p)
                                       for name, p in data["providers"].items()}}
-        problems = config_problems({"providers": {n: data["providers"][n] for n in doc["providers"]}})
+        problems = config_problems({"providers": {n: data["providers"][n] for n in doc["providers"] if n in data["providers"]}})
         if problems:
             raise ValueError(f"{LOCAL_OVERRIDE}：{'；'.join(problems)}（不採用任何覆寫）")
     return data
