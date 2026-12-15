@@ -158,7 +158,7 @@
 
 ## 7. SARIF 2.1.0 對映
 
-`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；G2 的 run 移除所有 `snippet` 與 `contextRegion`，`results` 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
+`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；所有 run 都移除 `snippet` 與 `contextRegion`（`artifactLocation` 與行列保留），因為非祕密規則框到的片段也可能碰巧含金鑰；祕密類 result 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。祕密類以結果為單位判斷（#536）：G2 的 run 的每一筆，以及其他 run 中、經 `scripts/sarif_gate.py` 的 `map_rule`（與 `findings.json` 同一套對應）對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的那一筆，例如 G3 的 semgrep 發出的 `vibesec.g2.hardcoded-llm-key`（`semgrep ci` 1.179 未登入時，`region.snippet` 帶比對到的原文）。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
 
 下表是「從 Finding 產生 SARIF」的對映規格（只匯出 `location.kind ∈ {code, dependency, config}` 的發現、每個工具一個 `run`）。報告彙整目前不用它，也沒有程式產生這些欄位。
 

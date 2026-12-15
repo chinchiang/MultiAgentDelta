@@ -260,8 +260,9 @@ class MergedSarifTest(ReportsTestCase):
         self.assertIn('"startLine": 2', g2)   # 只拿掉 snippet，relatedLocations 的位置保留
         self.assertNotIn(SECRET_TEXT, g2)    # message 也可能帶原文：改成固定文字（#318 code review，維護者確認）
         self.assertIn("原文已移除", g2)
-        g3 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"])
-        self.assertIn("curl x | sh", g3)   # G2 以外照原樣
+        g3 = [r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"]
+        self.assertNotIn("curl x | sh", json.dumps(g3))   # 所有 run 都不帶 snippet（#536：非祕密規則也可能碰巧框到金鑰）
+        self.assertEqual(g3[0]["results"][0]["message"], {"text": "m"})   # 非祕密規則的 message 照原樣
 
     def test_inputs_are_not_modified(self):
         inputs = self.inputs()
@@ -275,6 +276,96 @@ class MergedSarifTest(ReportsTestCase):
         self.assertEqual(len(g2), 1)
         self.assertNotIn(SECRET_TEXT, json.dumps(g2, ensure_ascii=False))
 
+
+def located_result(rule_id: str, text: str) -> dict:
+    """semgrep ci 實際輸出的形狀（1.179，未登入時 region.snippet 帶比對到的原文，#536 實測）。"""
+    region = {"startLine": 3, "startColumn": 18, "endLine": 3, "endColumn": 70, "snippet": {"text": text}}
+    return {"ruleId": rule_id, "message": {"text": "found " + text},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app/key.py", "uriBaseId": "%SRCROOT%"},
+                                                "region": region,
+                                                "contextRegion": {"startLine": 2, "endLine": 4, "snippet": {"text": text}}}}],
+            "codeFlows": [{"message": {"text": "flow " + text}, "threadFlows": [{"locations": [{"location": {
+                "message": {"text": "step " + text},
+                "physicalLocation": {"artifactLocation": {"uri": "app/key.py"}, "region": {"startLine": 3, "snippet": {"text": text}}}}}]}]}]}
+
+
+class SecretResultsInOtherRunsTest(ReportsTestCase):
+    """#536（AGENTS.md 規則 7）：遮罩以結果為單位。G3 的 semgrep 也會發出 vibesec.g2.* 的結果，它的 snippet 與 message
+    不得原樣進入 vibesec.sarif；所有 run 的 snippet／contextRegion 一律移除，位置資訊（路徑、行列）保留。"""
+
+    def build(self, *results, gate="G3", tool="semgrep", driver_rules=None, declared=None, ctx=None):
+        """driver_rules：run 的 tool.driver.rules；declared：read_sarif 附在每筆 result 的 _vibesec_rule_id。"""
+        run = raw_run(tool, list(results))
+        if driver_rules is not None:
+            run["tool"]["driver"]["rules"] = driver_rules
+        read = [dict(r, _vibesec_rule_id=declared) for r in results]
+        inputs = {"gates": {gate: gate_json(gate)},
+                  "sarif": [{"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": "1",
+                             "results": read, "error": None, "doc": {"version": "2.1.0", "runs": [run]}}]}
+        return build_reports.build(inputs, ctx or self.ctx)
+
+    def results_of(self, out):
+        return [r for run in (out.get("sarif") or {}).get("runs") or [] for r in run.get("results") or []]
+
+    def test_g2_rule_from_g3_semgrep_run_is_redacted_everywhere(self):
+        out = self.build(located_result("config.semgrep.vibesec.g2.hardcoded-llm-key", SECRET_TEXT))
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        self.assertNotIn(SECRET_TEXT, json.dumps(out["findings"], ensure_ascii=False))
+        self.assertNotIn(SECRET_TEXT, out["summary_md"])
+        [r] = self.results_of(out)
+        self.assertEqual(r["message"], {"text": "config.semgrep.vibesec.g2.hardcoded-llm-key（原文已移除，AGENTS.md 規則 7）"})
+        self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
+
+    def test_gitleaks_builtin_rule_outside_g2_is_redacted(self):
+        """gitleaks 內建規則（useDefault）經 cwe-map 的 gitleaks:* 對到 vibesec.g2.hardcoded-secret；閘門不是 G2 也遮。"""
+        out = self.build(located_result("aws-access-token", SECRET_TEXT), gate="G5", tool="gitleaks")
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_rule_implementing_a_g2_rule_in_cwe_map_is_redacted(self):
+        """cwe-map 裡 gate: G2 的規則（以 implemented_by 對到的外部規則也算）：map_rule 對到哪一條，就照那一條判斷。"""
+        self.assertEqual(build_reports.sarif_gate.map_rule("gitleaks", "vibesec-openai-api-key", self.ctx.pol),
+                         ["vibesec.g2.hardcoded-llm-key", "vibesec.g2.hardcoded-secret"])
+        out = self.build(located_result("vibesec-openai-api-key", SECRET_TEXT), gate="G3", tool="gitleaks")
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_rule_declared_in_driver_rules_properties_is_redacted(self):
+        """ruleId 看不出規則、但 tool.driver.rules 的 properties.vibesec_rule_id 宣告了 G2 規則（read_sarif 同一套判斷）。"""
+        out = self.build(located_result("opaque-1", SECRET_TEXT), tool="acme", declared="vibesec.g2.hardcoded-llm-key",
+                         driver_rules=[{"id": "opaque-1", "properties": {"vibesec_rule_id": "vibesec.g2.hardcoded-llm-key"}}])
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
+
+    def test_each_secret_rule_criterion_alone_is_enough(self):
+        """三個判準各自足夠：vibesec.g2. 前綴（cwe-map 沒有這條時）；cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
+        no_entry = dataclasses.replace(self.ctx, rules={k: v for k, v in self.ctx.rules.items() if k != "vibesec.g2.hardcoded-llm-key"})
+        self.assertTrue(build_reports.needs_redaction(["vibesec.g2.hardcoded-llm-key"], no_entry))
+        custom = dataclasses.replace(self.ctx, rules={**self.ctx.rules, "acme:leak": {"gate": "G2"}})
+        self.assertEqual(build_reports.sarif_gate.map_rule("acme", "leak", custom.pol), ["acme:leak"])
+        self.assertTrue(build_reports.needs_redaction(["acme:leak"], custom))
+        self.assertFalse(build_reports.needs_redaction(["acme:leak"], self.ctx))
+        self.assertTrue(build_reports.needs_redaction(["gitleaks:aws-access-token"], self.ctx))
+        self.assertFalse(build_reports.needs_redaction(["vibesec.g3.sql-string-concat", "trivy:AVD-1"], self.ctx))
+        # 端到端：只靠 gate: G2 對到的 result 也遮
+        out = self.build(located_result("leak", SECRET_TEXT), tool="acme", ctx=custom)
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_ordinary_g3_result_keeps_location_and_message_but_not_snippet(self):
+        out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"))
+        [r] = self.results_of(out)
+        self.assertEqual(r["message"], {"text": "found db.execute(q)"})
+        loc = r["locations"][0]["physicalLocation"]
+        self.assertEqual(loc, {"artifactLocation": {"uri": "app/key.py", "uriBaseId": "%SRCROOT%"},
+                               "region": {"startLine": 3, "startColumn": 18, "endLine": 3, "endColumn": 70}})
+        self.assertNotIn('"snippet"', json.dumps(out.get("sarif")))
+        step = r["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]
+        self.assertEqual(step["physicalLocation"]["region"], {"startLine": 3})
+        self.assertEqual(step["message"], {"text": "step db.execute(q)"})
+
+    def test_only_the_secret_result_is_redacted_in_a_mixed_run(self):
+        out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"),
+                         located_result("config.semgrep.vibesec.g2.hardcoded-llm-key", SECRET_TEXT))
+        self.assertEqual([r["message"]["text"] for r in self.results_of(out)],
+                         ["found db.execute(q)", "config.semgrep.vibesec.g2.hardcoded-llm-key（原文已移除，AGENTS.md 規則 7）"])
 
 
 class OrderAndDuplicatesTest(ReportsTestCase):
