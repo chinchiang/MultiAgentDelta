@@ -548,6 +548,15 @@ jobs:
       # LLM 審查不在 CI 跑：/vibesec-harness 產出 reports/g4-review.yaml，由人複製為 reviews/g4/<commit>.yaml 提交。
       # 這一步只讀該紀錄（schema、provider／family 一致性、對 PR head 是否過期），把 VS-G4-LLM-REVIEW 從 pending 推進到
       # pass／pending／fail；無有效紀錄維持 incomplete（incomplete ≠ pass）。規則見 docs/05「阻擋政策」與 scripts/g4_review.py。
+      # vibesec-pip-install 以 python3 -I -m pip 安裝：-I 停用使用者 site-packages，runner 系統的 python3 又不能寫入
+      # 系統 site-packages，所以要先 setup-python（#533；ci_invariants pip_install_without_setup_python）。
+      # if: always()：G4 靜態檢查在 enforce 失敗時，下面的安裝與審查紀錄驗證照樣執行，setup-python 也不能被略過。
+      - name: 設定 Python（審查紀錄驗證）
+        if: always()
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
       - name: 安裝 PyYAML / jsonschema（審查紀錄驗證；雜湊鎖定）
         if: always()
         uses: ./.github/actions/vibesec-pip-install

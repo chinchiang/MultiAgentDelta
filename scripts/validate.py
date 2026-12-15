@@ -843,6 +843,9 @@ def _check_ci_invariants():
     for _name, _t in _wf.items():
         for _p in _ci.workflow_write_permissions(_t):
             err(f".github/workflows/{_name}: workflow 層級 permissions 有 {_p}（寫入權限須在 job 層級宣告）"); _n_ci += 1
+        for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
+                f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
         for _j in _ci.sarif_jobs_without_permission(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: job {_j} 上傳 SARIF 但有效權限沒有 security-events: write（上傳會失敗）"); _n_ci += 1
         for _s in _ci.self_sarif_uploads_without_hashfiles(yaml.safe_load(_t) or {}):
@@ -861,6 +864,10 @@ def _check_ci_invariants():
     for _f in sorted(set(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.js"), recursive=True))):
         for _i in _ci.unpaginated_list_comments(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: issues.listComments 未經 github.paginate（只會拿到第一頁 30 則）"); _n_ci += 1
+    # CI 的工作目錄是受驗樹（PR head）：python -m 不帶 -I 時，PR 放的同名模組（例如根目錄的 pip/）會先被載入（#533）
+    for _f in sorted(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.yaml"), recursive=True)):
+        for _i in _ci.module_runs_without_isolation(pathlib.Path(_f).read_text(encoding="utf-8")):
+            err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"
     _semgrep_rules = (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules") or []
     if _pc.is_file() and _semgrep_rules:
