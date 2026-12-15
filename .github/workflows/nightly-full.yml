@@ -341,6 +341,11 @@ jobs:
             schemas
             config
 
+      # 下載目錄先清空：download-artifact 解壓到既有目錄，工作區已有的檔案會留下來（#534；ci_invariants artifact_dirs_not_cleaned）
+      - name: 清空 reports/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf reports
+
       # 重跑單一 job 會留下同名的舊 artifact，download-artifact 依名稱下載時取 ID 最大的那份，但 ID 不保證隨時間遞增（#478）。
       # 先列出本 run 的 artifact：剛好一份才以 ID 下載；同名多份或列不出 → 不下載，SBOM 缺席，下面的驗證記為 incomplete。
       # artifact-ids 為空字串時 download-artifact 會退回下載全部，所以下載步驟的 if 必須擋住空值（ci_invariants 檢查）。
@@ -573,6 +578,11 @@ jobs:
           sparse-checkout: |
             .github/scripts
             scripts
+      # 下載目錄先清空：download-artifact 解壓到既有目錄，工作區已有的檔案會留下來（#534；ci_invariants artifact_dirs_not_cleaned）
+      - name: 清空 _evals/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf _evals
+
       # 同名多份或列不出 artifact（#478）→ 不下載；evals 無法判定，追蹤 issue 視同失敗、不自動關閉（nightly-issue.js 的 evalsProblem）
       - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
         id: artifacts

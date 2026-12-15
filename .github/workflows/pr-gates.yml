@@ -797,6 +797,12 @@ jobs:
         with:
           python-version: "3.11"
 
+      # 工作區是受驗樹（PR head），PR 可以提交 _artifacts/ 底下的檔案；download-artifact 解壓到既有目錄，artifact 沒帶的
+      # 檔案會保留下來。下載之前清空，判定只看本 run 下載到的內容（#534；scripts/ci_invariants.py artifact_dirs_not_cleaned）
+      - name: 清空 _artifacts/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf _artifacts
+
       # 重跑單一 job 會留下同名的舊 artifact；download-artifact 依名稱或全部下載時取 ID 最大的那份，但 ID 不保證隨時間遞增
       # （#478）。先列出本 run 的 artifact：剛好一份才以 ID 下載；同名多份或列不出 → 不下載，下面的 apply 把依賴它的閘門記
       # incomplete 並寫明原因。每個 artifact 一個下載步驟、固定 path：只下載到 1 份時 download-artifact 直接解壓到 path；
@@ -819,6 +825,7 @@ jobs:
             --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
 
       - name: 下載 vibesec-g1-reports
+        id: download-g1
         if: steps.artifacts.outputs.id_vibesec_g1_reports != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -827,6 +834,7 @@ jobs:
           path: _artifacts/vibesec-g1-reports
 
       - name: 下載 vibesec-g2-reports
+        id: download-g2
         if: steps.artifacts.outputs.id_vibesec_g2_reports != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -835,6 +843,7 @@ jobs:
           path: _artifacts/vibesec-g2-reports
 
       - name: 下載 vibesec-g3-semgrep-reports
+        id: download-g3-semgrep
         if: steps.artifacts.outputs.id_vibesec_g3_semgrep_reports != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -843,6 +852,7 @@ jobs:
           path: _artifacts/vibesec-g3-semgrep-reports
 
       - name: 下載 vibesec-g3-iac-reports
+        id: download-g3-iac
         if: steps.artifacts.outputs.id_vibesec_g3_iac_reports != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -851,12 +861,37 @@ jobs:
           path: _artifacts/vibesec-g3-iac-reports
 
       - name: 下載 vibesec-g4-reports
+        id: download-g4
         if: steps.artifacts.outputs.id_vibesec_g4_reports != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_g4_reports }}
           path: _artifacts/vibesec-g4-reports
+
+      # 下載中途失敗（outcome failure）時，已解壓的檔案可能不完整：整個目錄刪掉，判定（sarif_gate、gate_verdict）與報告
+      # （build_reports）一致地當成缺席 → incomplete（#534）。skipped（缺席、同名多份）本來就沒有檔案
+      - name: 下載失敗的 artifact 不採用
+        if: always()
+        shell: bash
+        env:
+          G1_DOWNLOAD: ${{ steps.download-g1.outcome }}
+          G2_DOWNLOAD: ${{ steps.download-g2.outcome }}
+          G3_SEMGREP_DOWNLOAD: ${{ steps.download-g3-semgrep.outcome }}
+          G3_IAC_DOWNLOAD: ${{ steps.download-g3-iac.outcome }}
+          G4_DOWNLOAD: ${{ steps.download-g4.outcome }}
+        run: |
+          drop() {
+            if [ "$1" = failure ]; then
+              rm -rf "_artifacts/$2"
+              echo "::warning::$2 下載失敗，不採用已解壓的檔案；依賴它的閘門記 incomplete"
+            fi
+          }
+          drop "$G1_DOWNLOAD" vibesec-g1-reports
+          drop "$G2_DOWNLOAD" vibesec-g2-reports
+          drop "$G3_SEMGREP_DOWNLOAD" vibesec-g3-semgrep-reports
+          drop "$G3_IAC_DOWNLOAD" vibesec-g3-iac-reports
+          drop "$G4_DOWNLOAD" vibesec-g4-reports
 
       # 放在取出 _trusted/ 之後：鎖定檔優先用 default branch 的版本，見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
@@ -899,7 +934,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p reports
-          # 只取各 job 自己上傳的 gate 檔：以前用 find 混抓所有 artifact 裡的同名檔，PR head 的 G1 程式可寫一份假的 g4-gate.json 蓋掉受信任的那份
+          # 只取各 job 自己上傳的 gate 檔：以前用 find 混抓所有 artifact 裡的同名檔，PR head 的 G1 程式可寫一份假的 g4-gate.json 蓋掉受信任的那份。
+          # 這裡的檔案只會來自本 run 成功的下載（#534）：下載前清空 _artifacts/，下載失敗的目錄已由「下載失敗的 artifact 不採用」刪掉
           [ -f _artifacts/vibesec-g1-reports/g1-gate.json ] && cp _artifacts/vibesec-g1-reports/g1-gate.json reports/g1-gate.json
           [ -f _artifacts/vibesec-g4-reports/g4-gate.json ] && cp _artifacts/vibesec-g4-reports/g4-gate.json reports/g4-gate.json
           rc=0

@@ -140,6 +140,85 @@ class ArtifactDownloadWiringTest(unittest.TestCase):
         self.assertEqual(self.problems(doc), [])
 
 
+CLEAN = {"name": "清空下載目錄", "shell": "bash", "run": "rm -rf reports\n"}
+
+
+class ArtifactDirsCleanedBeforeDownloadTest(unittest.TestCase):
+    """ci_invariants.artifact_dirs_not_cleaned（#534）：工作區是受驗樹時，PR 可以預先提交下載目錄裡的檔案；download-artifact
+    解壓到既有目錄，artifact 沒帶的檔案會留下來。所以下載目錄要在第一個下載步驟之前以 rm -rf 清除（或位於 $RUNNER_TEMP）。"""
+
+    def problems(self, j):
+        return ci_invariants.artifact_dirs_not_cleaned(wf(j))
+
+    def with_steps(self, steps, path=None):
+        j = job()
+        j["steps"] = steps(j["steps"])
+        if path is not None:
+            j["steps"][-1]["with"]["path"] = path
+        return j
+
+    def test_download_dir_not_cleaned_is_reported(self):
+        got = self.problems(job())
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("reports", got[0])
+
+    def test_cleaned_before_the_first_download_passes(self):
+        self.assertEqual(self.problems(self.with_steps(lambda s: [s[0], CLEAN, *s[1:]])), [])
+
+    def test_cleaned_after_the_download_is_reported(self):
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: [*s, CLEAN]))), 1)
+
+    def test_cleaning_another_dir_is_reported(self):
+        other = {**CLEAN, "run": "rm -rf _artifacts\n"}
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: [s[0], other, *s[1:]]))), 1)
+
+    def test_cleanup_only_in_a_comment_is_reported(self):
+        comment = {**CLEAN, "run": "# rm -rf reports\necho hi\n"}
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: [s[0], comment, *s[1:]]))), 1)
+
+    def test_cleanup_split_over_continued_lines_passes(self):
+        continued = {**CLEAN, "run": "rm -rf \\\n  reports\n"}
+        self.assertEqual(self.problems(self.with_steps(lambda s: [s[0], continued, *s[1:]])), [])
+
+    def test_conditional_cleanup_is_reported(self):
+        for cond in ("false", "github.event_name == 'push'"):
+            guarded = {**CLEAN, "if": cond}
+            self.assertEqual(len(self.problems(self.with_steps(lambda s: [s[0], guarded, *s[1:]]))), 1, cond)
+
+    def test_cleanup_that_always_runs_passes(self):
+        always = {**CLEAN, "if": "always()"}
+        self.assertEqual(self.problems(self.with_steps(lambda s: [s[0], always, *s[1:]])), [])
+
+    def test_cleanup_in_another_working_directory_is_reported(self):
+        elsewhere = {**CLEAN, "working-directory": "sub"}
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: [s[0], elsewhere, *s[1:]]))), 1)
+
+    def test_rm_without_recursive_is_reported(self):
+        flat = {**CLEAN, "run": "rm -f reports\n"}
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: [s[0], flat, *s[1:]]))), 1)
+
+    def test_parent_dir_cleanup_covers_a_subdir_download(self):
+        parent = {**CLEAN, "run": "rm -fr _artifacts\n"}
+        j = self.with_steps(lambda s: [s[0], parent, *s[1:]], path="_artifacts/vibesec-g1-reports")
+        self.assertEqual(self.problems(j), [])
+
+    def test_trailing_slash_is_the_same_dir(self):
+        self.assertEqual(self.problems(self.with_steps(lambda s: [s[0], CLEAN, *s[1:]], path="reports/")), [])
+
+    def test_download_under_runner_temp_needs_no_cleanup(self):
+        for path in ("${{ runner.temp }}/arts", "$RUNNER_TEMP/arts"):
+            self.assertEqual(self.problems(self.with_steps(lambda s: s, path=path)), [], path)
+
+    def test_a_name_that_only_starts_like_runner_temp_needs_cleanup(self):
+        self.assertEqual(len(self.problems(self.with_steps(lambda s: s, path="$RUNNER_TEMPX/arts"))), 1)
+
+    def test_repo_workflows_pass(self):
+        import yaml
+        root = pathlib.Path(__file__).resolve().parents[1]
+        for name in ("pr-gates.yml", "nightly-full.yml"):
+            doc = yaml.safe_load((root / ".github/workflows" / name).read_text(encoding="utf-8"))
+            self.assertEqual(ci_invariants.artifact_dirs_not_cleaned(doc), [], name)
+
 
 if __name__ == "__main__":
     unittest.main()
