@@ -95,6 +95,12 @@ def declared_rule_id(result: dict, rules: list[dict]) -> str | None:
     return vid if isinstance(vid, str) else None
 
 
+def result_rule_ids(tool: str, result: dict, pol: dict, declared: str | None) -> list[str]:
+    """這筆 result 對到的規則 ID（map_rule）。declared 是 declared_rule_id 的結果（read_sarif 附在 _vibesec_rule_id）。
+    to_findings 與報告彙整的遮罩共用這一份，兩邊對同一筆 result 一定對到同一組規則。"""
+    return map_rule(tool, result.get("ruleId") or "", pol, declared)
+
+
 def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
     """回傳 (results, 錯誤)。檔案缺席或無法解析 → (None, 原因)。
     工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 warning 以上的通知）
@@ -183,7 +189,7 @@ def to_findings(tool: str, results: list[dict], pol: dict, project: ProjectPolic
     out = []
     for r in results:
         loc = _location(r)
-        for rid in map_rule(tool, r.get("ruleId") or "", pol, r.get("_vibesec_rule_id")):
+        for rid in result_rule_ids(tool, r, pol, r.get("_vibesec_rule_id")):
             c = project.classify(rid, loc)   # tier 唯一來源；命中例外 → advisory、發現保留
             f = {"rule_id": rid, "tool": tool, "location": loc, "policy_tier": c["policy_tier"]}
             if c["exception"]:

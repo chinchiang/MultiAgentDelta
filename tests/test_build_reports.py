@@ -293,12 +293,16 @@ class SecretResultsInOtherRunsTest(ReportsTestCase):
     """#536（AGENTS.md 規則 7）：遮罩以結果為單位。G3 的 semgrep 也會發出 vibesec.g2.* 的結果，它的 snippet 與 message
     不得原樣進入 vibesec.sarif；所有 run 的 snippet／contextRegion 一律移除，位置資訊（路徑、行列）保留。"""
 
-    def build(self, *results, gate="G3", tool="semgrep"):
-        doc = {"version": "2.1.0", "runs": [raw_run(tool, list(results))]}
+    def build(self, *results, gate="G3", tool="semgrep", driver_rules=None, declared=None, ctx=None):
+        """driver_rules：run 的 tool.driver.rules；declared：read_sarif 附在每筆 result 的 _vibesec_rule_id。"""
+        run = raw_run(tool, list(results))
+        if driver_rules is not None:
+            run["tool"]["driver"]["rules"] = driver_rules
+        read = [dict(r, _vibesec_rule_id=declared) for r in results]
         inputs = {"gates": {gate: gate_json(gate)},
                   "sarif": [{"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": "1",
-                             "results": list(results), "error": None, "doc": doc}]}
-        return build_reports.build(inputs, self.ctx)
+                             "results": read, "error": None, "doc": {"version": "2.1.0", "runs": [run]}}]}
+        return build_reports.build(inputs, ctx or self.ctx)
 
     def results_of(self, out):
         return [r for run in (out.get("sarif") or {}).get("runs") or [] for r in run.get("results") or []]
@@ -326,30 +330,24 @@ class SecretResultsInOtherRunsTest(ReportsTestCase):
 
     def test_rule_declared_in_driver_rules_properties_is_redacted(self):
         """ruleId 看不出規則、但 tool.driver.rules 的 properties.vibesec_rule_id 宣告了 G2 規則（read_sarif 同一套判斷）。"""
-        result = located_result("opaque-1", SECRET_TEXT)
-        run = raw_run("acme", [result])
-        run["tool"]["driver"]["rules"] = [{"id": "opaque-1", "properties": {"vibesec_rule_id": "vibesec.g2.hardcoded-llm-key"}}]
-        doc = {"version": "2.1.0", "runs": [run]}
-        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{"gate": "G3", "tool": "acme", "path": "a.sarif",
-                                   "version": "1", "results": [dict(result, _vibesec_rule_id="vibesec.g2.hardcoded-llm-key")],
-                                   "error": None, "doc": doc}]}, self.ctx)
+        out = self.build(located_result("opaque-1", SECRET_TEXT), tool="acme", declared="vibesec.g2.hardcoded-llm-key",
+                         driver_rules=[{"id": "opaque-1", "properties": {"vibesec_rule_id": "vibesec.g2.hardcoded-llm-key"}}])
         self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
         self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
 
     def test_each_secret_rule_criterion_alone_is_enough(self):
-        """三個判準各自足夠（不靠 vibesec.g2. 前綴）：cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
-        self.assertTrue(build_reports.secret_rule(["vibesec.g2.anything"], self.ctx))
+        """三個判準各自足夠：vibesec.g2. 前綴（cwe-map 沒有這條時）；cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
+        no_entry = dataclasses.replace(self.ctx, rules={k: v for k, v in self.ctx.rules.items() if k != "vibesec.g2.hardcoded-llm-key"})
+        self.assertTrue(build_reports.needs_redaction(["vibesec.g2.hardcoded-llm-key"], no_entry))
         custom = dataclasses.replace(self.ctx, rules={**self.ctx.rules, "acme:leak": {"gate": "G2"}})
         self.assertEqual(build_reports.sarif_gate.map_rule("acme", "leak", custom.pol), ["acme:leak"])
-        self.assertTrue(build_reports.secret_rule(["acme:leak"], custom))
-        self.assertFalse(build_reports.secret_rule(["acme:leak"], self.ctx))
-        self.assertTrue(build_reports.secret_rule(["gitleaks:aws-access-token"], self.ctx))
-        self.assertFalse(build_reports.secret_rule(["vibesec.g3.sql-string-concat", "trivy:AVD-1"], self.ctx))
+        self.assertTrue(build_reports.needs_redaction(["acme:leak"], custom))
+        self.assertFalse(build_reports.needs_redaction(["acme:leak"], self.ctx))
+        self.assertTrue(build_reports.needs_redaction(["gitleaks:aws-access-token"], self.ctx))
+        self.assertFalse(build_reports.needs_redaction(["vibesec.g3.sql-string-concat", "trivy:AVD-1"], self.ctx))
         # 端到端：只靠 gate: G2 對到的 result 也遮
-        doc = {"version": "2.1.0", "runs": [raw_run("acme", [located_result("leak", SECRET_TEXT)])]}
-        res = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{"gate": "G3", "tool": "acme", "path": "a.sarif",
-                                   "version": "1", "results": doc["runs"][0]["results"], "error": None, "doc": doc}]}, custom)
-        self.assertNotIn(SECRET_TEXT, json.dumps(res.get("sarif"), ensure_ascii=False))
+        out = self.build(located_result("leak", SECRET_TEXT), tool="acme", ctx=custom)
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
 
     def test_ordinary_g3_result_keeps_location_and_message_but_not_snippet(self):
         out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"))

@@ -371,15 +371,15 @@ def _redact_messages(value, label: str):
     return value
 
 
-def secret_rule(rule_ids, ctx: Context) -> bool:
-    """祕密類規則：vibesec.g2.*、gitleaks:*，或 cwe-map 中 gate: G2 的規則（#536）。rule_ids 是 map_rule 的結果。"""
+def needs_redaction(rule_ids, ctx: Context) -> bool:
+    """是否有祕密類規則：vibesec.g2.*、gitleaks:*，或 cwe-map 中 gate: G2 的規則（#536）。
+    rule_ids 是 sarif_gate.result_rule_ids 的結果。（名稱不含 secret：CodeQL 會把這類函式的回傳值當成敏感資料，#208）"""
     return any(rid.startswith(SECRET_RULE_PREFIXES) or (ctx.rules.get(rid) or {}).get("gate") == "G2" for rid in rule_ids)
 
 
-def _secret_result(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
-    """這筆 result 對到的規則（與 findings 同一套 sarif_gate.map_rule）是不是祕密類。"""
-    rule_id = result.get("ruleId") if isinstance(result.get("ruleId"), str) else ""
-    return secret_rule(sarif_gate.map_rule(tool, rule_id, ctx.pol, sarif_gate.declared_rule_id(result, rules)), ctx)
+def _result_needs_redaction(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
+    """這筆 result 對到的規則（與 findings 同一份 result_rule_ids）有沒有祕密類。"""
+    return needs_redaction(sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules)), ctx)
 
 
 def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) -> dict:
@@ -389,7 +389,7 @@ def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) ->
     run = _strip(run)
     if isinstance(run.get("results"), list):
         run["results"] = [_redact_messages(r, str(r.get("ruleId") or ""))
-                          if isinstance(r, dict) and (whole_run_secret or _secret_result(r, tool, rules, ctx)) else r
+                          if isinstance(r, dict) and (whole_run_secret or _result_needs_redaction(r, tool, rules, ctx)) else r
                           for r in run["results"]]
     return run
 
