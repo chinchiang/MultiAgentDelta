@@ -324,6 +324,18 @@ class SecretResultsInOtherRunsTest(ReportsTestCase):
         out = self.build(located_result("vibesec-openai-api-key", SECRET_TEXT), gate="G3", tool="gitleaks")
         self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
 
+    def test_rule_declared_in_driver_rules_properties_is_redacted(self):
+        """ruleId 看不出規則、但 tool.driver.rules 的 properties.vibesec_rule_id 宣告了 G2 規則（read_sarif 同一套判斷）。"""
+        result = located_result("opaque-1", SECRET_TEXT)
+        run = raw_run("acme", [result])
+        run["tool"]["driver"]["rules"] = [{"id": "opaque-1", "properties": {"vibesec_rule_id": "vibesec.g2.hardcoded-llm-key"}}]
+        doc = {"version": "2.1.0", "runs": [run]}
+        out = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{"gate": "G3", "tool": "acme", "path": "a.sarif",
+                                   "version": "1", "results": [dict(result, _vibesec_rule_id="vibesec.g2.hardcoded-llm-key")],
+                                   "error": None, "doc": doc}]}, self.ctx)
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
+
     def test_each_secret_rule_criterion_alone_is_enough(self):
         """三個判準各自足夠（不靠 vibesec.g2. 前綴）：cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
         self.assertTrue(build_reports.secret_rule(["vibesec.g2.anything"], self.ctx))
