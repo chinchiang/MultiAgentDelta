@@ -611,12 +611,15 @@ def _check_threat_model():
                     err(f"{_tm_rel} 仍是範本內容（system.name: example-project）")
                 else:
                     ok(f"威脅模型 ok: {_tm_rel}")
-                    from g0_trifecta import blocking_reason, trifecta_findings
+                    from g0_trifecta import blocking_reason, leg_cut_config_problem, trifecta_findings
                     from vibesec_policy import load_policy as _load_policy
                     # 政策取自本腳本所在的樹（CI 為 default branch），綁定受驗樹 ROOT（CI 以 VIBESEC_PROJECT_ROOT 認出是本 repo）
                     _g0_policy, _g0_policy_problem = _load_policy(CODE.parent)
                     if _g0_policy_problem:
                         err(f"{_tm_rel}：G0 致命三要素無法判定（incomplete ≠ pass）：{_g0_policy_problem}")
+                    _lc_problem = leg_cut_config_problem()   # 規則表取自本腳本所在的樹（CI 為 default branch，#535）
+                    if _lc_problem:
+                        err(f"{_tm_rel}：G0 致命三要素的切腳無法判定（incomplete ≠ pass）：{_lc_problem}")
                     _g0_project = _g0_policy.for_project(ROOT, scope="full") if _g0_policy else None
                     for f in trifecta_findings(_d, ROOT, str(_tm_rel), project=_g0_project) if _g0_project else []:
                         if f["policy_tier"] == "blocking":   # 例外沒套用的原因由 blocking_reason 附上（#163）
@@ -636,6 +639,23 @@ def _check_threat_model():
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
+
+
+# --- G0 切腳規則表（#535）：config/g0/leg-cuts.yaml 的結構。檢查受驗樹的版本（PR 改壞了合併前就擋下）；
+#     g0_trifecta 判定時讀的是受信任樹的版本，讀不到或結構不對 → 切腳不採信
+def _check_leg_cuts():
+    from g0_trifecta import leg_cut_config_problems
+    rel = "config/g0/leg-cuts.yaml"
+    try:
+        doc = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))   # 檔內有中文註解：一律以 UTF-8 讀取
+    except Exception as e:
+        err(f"{rel} 讀不到：{type(e).__name__}"); return
+    problems = leg_cut_config_problems(doc)
+    for p in problems:
+        err(f"{rel}：{p}（#535）")
+    if not problems:
+        ok(f"G0 切腳規則表 ok: {rel}")
+_check_leg_cuts()
 
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
