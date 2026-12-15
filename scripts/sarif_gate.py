@@ -74,6 +74,27 @@ def load_context(policy: Policy) -> dict:
             "semgrep_aliases": load_semgrep_aliases()}   # 政策例外不在這裡：呼叫端以 Policy.for_project(受驗樹) 傳入
 
 
+def run_rules(run) -> list[dict]:
+    """run 的 tool.driver.rules（只留 dict；形狀不對時為空清單）。"""
+    tool = run.get("tool") if isinstance(run, dict) else None
+    rules = ((tool.get("driver") or {}).get("rules") if isinstance(tool, dict) and isinstance(tool.get("driver"), dict) else None)
+    return [x for x in rules if isinstance(x, dict)] if isinstance(rules, list) else []
+
+
+def declared_rule_id(result: dict, rules: list[dict]) -> str | None:
+    """result 自帶的 vibesec 規則 ID：result 或它的 rule（ruleId，否則 ruleIndex）的 properties.vibesec_rule_id
+    （或 properties.metadata.vibesec_rule_id）。rules 是 run_rules(run)。read_sarif 與報告彙整的遮罩共用這一份。"""
+    by_id = {x.get("id"): x for x in rules if x.get("id")}
+    idx = result.get("ruleIndex")
+    rule = by_id.get(result.get("ruleId")) or (rules[idx] if isinstance(idx, int) and 0 <= idx < len(rules) else {})
+    vid = None
+    for props in (result.get("properties"), rule.get("properties")):
+        if isinstance(props, dict):
+            md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
+            vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
+    return vid if isinstance(vid, str) else None
+
+
 def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
     """回傳 (results, 錯誤)。檔案缺席或無法解析 → (None, 原因)。
     工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 warning 以上的通知）
@@ -90,9 +111,7 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
                 continue
             if inv.get("executionSuccessful") is False:
                 failed.append("executionSuccessful=false")
-        rules = ((run.get("tool") or {}).get("driver") or {}).get("rules") if isinstance(run.get("tool"), dict) else None
-        rules = [x for x in rules or [] if isinstance(x, dict)] if isinstance(rules, list) else []
-        by_id = {x.get("id"): x for x in rules if x.get("id")}
+        rules = run_rules(run)
         # SARIF 2.1.0 §3.14.23：results 缺席或為 null 代表分析沒有完成；空陣列才代表「沒有發現」。
         # 實測 semgrep／checkov／gitleaks／trivy 乾淨掃描都輸出 "results": []。
         if run.get("results") is None:
@@ -104,14 +123,7 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
         for r in results:
             if not isinstance(r, dict):
                 continue
-            idx = r.get("ruleIndex")
-            rule = by_id.get(r.get("ruleId")) or (rules[idx] if isinstance(idx, int) and 0 <= idx < len(rules) else {})
-            vid = None
-            for props in (r.get("properties"), rule.get("properties")):
-                if isinstance(props, dict):
-                    md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
-                    vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
-            out.append(dict(r, _vibesec_rule_id=vid if isinstance(vid, str) else None))
+            out.append(dict(r, _vibesec_rule_id=declared_rule_id(r, rules)))
     # warning 以上的執行通知一律算未完成（#456，fail-closed）：工具剖析失敗、規則逾時、不認得的通知，都代表有規則
     # 在某個檔案上沒有實際跑完。以前只認 error 等級與「文字含 timeout」，被引用的 shell 內容會誤判成逾時
     notes = sarif_notifications.incomplete_notifications(data)

@@ -27,14 +27,15 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         threat_model         解析過的威脅模型（risk_register 的 threat_model_open_threats；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
-      加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion，results 內的 message 改成固定文字
-      （AGENTS.md 規則 7：祕密只留遮罩與指紋）。
+      加上 vibesec_gate；所有 run 都移除 snippet 與 contextRegion（位置的路徑與行列保留），祕密類 result 的 message
+      改成固定文字（AGENTS.md 規則 7：祕密只留遮罩與指紋）。祕密類：G2 的 run 的每筆 result，以及其他 run 中對到
+      vibesec.g2.*、gitleaks:* 或 cwe-map 中 gate: G2 規則的 result（例如 G3 semgrep 發出的 vibesec.g2.hardcoded-llm-key，#536）。
       回傳的 incomplete 是 {閘門: [原因…]}（依閘門排序）：報告層級的未完成原因，寫進 summary.md 的 INCOMPLETE 節。
       vibesec.yaml 中 enabled: true 的閘門每一個都要列出：參數指定的檔案缺席或無法解析、SARIF 缺席或無法解析、
       缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
 """
 from __future__ import annotations
-import argparse, copy, dataclasses, json, pathlib, re, sys
+import argparse, dataclasses, json, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
@@ -44,8 +45,9 @@ from gate_verdict import _cell, _load_gates  # noqa: E402  Markdown 跳脫與 ga
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
-SECRET_GATES = ("G2",)                       # 這些閘門的 SARIF run 不得帶原文片段進 vibesec.sarif
-STRIP_KEYS = frozenset({"snippet", "contextRegion"})
+SECRET_GATES = ("G2",)                       # 這些閘門的 run：每筆 result 都當成祕密類（message 改固定文字）
+SECRET_RULE_PREFIXES = ("vibesec.g2.", "gitleaks:")   # 其他閘門的 run 裡，對到這些規則的 result 也是祕密類（#536）
+STRIP_KEYS = frozenset({"snippet", "contextRegion"})  # 所有 run 都移除（#536：非祕密規則的片段也可能碰巧框到金鑰）
 SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
 
 
@@ -369,15 +371,30 @@ def _redact_messages(value, label: str):
     return value
 
 
-def _secret_run(run: dict) -> dict:
-    """G2 的 run：移除 snippet／contextRegion，results 內的 message 改成「<ruleId>（原文已移除…）」（#318 code review）。"""
+def secret_rule(rule_ids, ctx: Context) -> bool:
+    """祕密類規則：vibesec.g2.*、gitleaks:*，或 cwe-map 中 gate: G2 的規則（#536）。rule_ids 是 map_rule 的結果。"""
+    return any(rid.startswith(SECRET_RULE_PREFIXES) or (ctx.rules.get(rid) or {}).get("gate") == "G2" for rid in rule_ids)
+
+
+def _secret_result(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
+    """這筆 result 對到的規則（與 findings 同一套 sarif_gate.map_rule）是不是祕密類。"""
+    rule_id = result.get("ruleId") if isinstance(result.get("ruleId"), str) else ""
+    return secret_rule(sarif_gate.map_rule(tool, rule_id, ctx.pol, sarif_gate.declared_rule_id(result, rules)), ctx)
+
+
+def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) -> dict:
+    """移除所有 snippet／contextRegion（不論規則）；祕密類 result 的 message 改成「<ruleId>（原文已移除…）」。
+    whole_run_secret（G2 的 run）：每筆 result 都當成祕密類（#318 code review）。回傳新物件，不改輸入。"""
+    rules = sarif_gate.run_rules(run)
     run = _strip(run)
     if isinstance(run.get("results"), list):
-        run["results"] = [_redact_messages(r, str(r.get("ruleId") or "")) if isinstance(r, dict) else r for r in run["results"]]
+        run["results"] = [_redact_messages(r, str(r.get("ruleId") or ""))
+                          if isinstance(r, dict) and (whole_run_secret or _secret_result(r, tool, rules, ctx)) else r
+                          for r in run["results"]]
     return run
 
 
-def merged_sarif(entries: list[dict]) -> dict:
+def merged_sarif(entries: list[dict], ctx: Context) -> dict:
     """vibesec.sarif：見模組說明。read_sarif 拒絕的（results 為 None）或沒有原始 SARIF 的輸入不串接。"""
     runs = []
     for entry in sorted(entries, key=lambda e: (e["gate"], e["tool"])):
@@ -387,7 +404,7 @@ def merged_sarif(entries: list[dict]) -> dict:
         for run in doc.get("runs") or []:
             if not isinstance(run, dict):
                 continue
-            run = _secret_run(run) if entry["gate"] in SECRET_GATES else copy.deepcopy(run)
+            run = _redacted_run(run, entry["tool"], entry["gate"] in SECRET_GATES, ctx)
             props = run.get("properties") if isinstance(run.get("properties"), dict) else {}
             run["properties"] = {**props, "vibesec_gate": entry["gate"]}
             runs.append(run)
@@ -711,7 +728,7 @@ def build(inputs: dict, ctx: Context) -> dict:
            "commit": commits[0] if commits else None, "mode": ctx.mode, "risk_tier": ctx.risk_tier,
            "findings": _ordered_unique(findings)}
     incomplete = {g: incomplete[g] for g in sorted(incomplete)}
-    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []),
+    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or [], ctx),
             "summary_md": summary_md(doc, incomplete, inputs, ctx, violations), "incomplete": incomplete}
 
 
