@@ -44,7 +44,7 @@ import vibesec_providers   # noqa: E402  「能不能送給這個 provider」只
 
 
 def load_provider(name: str, root: pathlib.Path = ROOT) -> dict:
-    pv = (yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8")) or {}).get("providers") or {}
+    pv = vibesec_providers.load_config(root)["providers"]   # 含本機覆寫檔（#537）；與 may_send 讀同一份
     if name not in pv:
         raise KeyError(f"providers.yaml 沒有 provider {name!r}")
     return {"name": name, **(pv[name] or {})}

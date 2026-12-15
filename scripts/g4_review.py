@@ -56,16 +56,17 @@ import gate_result  # noqa: E402  G4 組裝經 GateRun（#213）：外層欄位�
 from g4_static import LLM_CONTROL  # noqa: E402  LLM 審查控制 ID 的唯一來源（g4_static 不依賴 PyYAML）
 # 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）：G4 與 #318 的彙整程式共用一份（#423）
 from review_risk import high_risk_reason, rule_controls  # noqa: E402
+import vibesec_providers  # noqa: E402  providers.yaml 與本機覆寫檔的讀取只有一份（#537）
 
 
 def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
-def load_cfg() -> dict:
-    vb = _yaml(ROOT / "vibesec.yaml")
+def load_cfg(root: pathlib.Path = ROOT) -> dict:
+    vb = _yaml(root / "vibesec.yaml")
     g4 = ((vb.get("gates") or {}).get("g4_access_control_review") or {})
-    pv = (_yaml(ROOT / "config/providers.yaml").get("providers") or {})
+    pv = vibesec_providers.load_config(root)["providers"]   # 含本機覆寫檔（#537）：family 與 review_provider 記下的一致
     families = {name: (meta or {}).get("family") for name, meta in pv.items()}
     families.update(PROVIDER_ALIASES)
     classes = {name: list((meta or {}).get("allowed_data_classes") or []) for name, meta in pv.items()}

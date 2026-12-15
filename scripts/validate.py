@@ -657,6 +657,28 @@ def _check_leg_cuts():
         ok(f"G0 切腳規則表 ok: {rel}")
 _check_leg_cuts()
 
+# --- provider 設定（#537）：providers.yaml 是公開範本，啟用中的 provider 不得用範例占位網域；
+#     組織自己的端點只能放在不入版控的 config/providers.local.yaml，被 git 追蹤就報錯
+def _check_providers():
+    import vibesec_providers as _vp
+    rel = "config/providers.yaml"
+    try:
+        doc = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
+    except Exception as e:
+        err(f"{rel} 讀不到：{type(e).__name__}"); return
+    problems = _vp.config_problems(doc if isinstance(doc, dict) else {})
+    for p in problems:
+        err(f"{rel}：{p}")
+    try:
+        tracked = _vp.override_tracked(ROOT)
+    except OSError as e:
+        err(f"{_vp.LOCAL_OVERRIDE} 存在，但無法確認是否被 git 追蹤：{e}（incomplete ≠ pass）"); return
+    if tracked:
+        err(f"{_vp.LOCAL_OVERRIDE} 被 git 追蹤：本機覆寫不得進版控（#537）")
+    if not problems and not tracked:
+        ok(f"provider 設定 ok: {rel}")
+_check_providers()
+
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
 def _check_target_profiles():

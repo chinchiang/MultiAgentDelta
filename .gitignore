@@ -38,3 +38,6 @@ node_modules/
 
 # 本機暫存產出（架構報告、交接檔）
 scratch/
+
+# 本機的 provider 覆寫（組織自己的內網端點；#537，見 config/providers.yaml 最後的說明）
+config/providers.local.yaml

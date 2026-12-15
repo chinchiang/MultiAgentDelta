@@ -25,16 +25,19 @@ def step0_env_vars() -> set[str]:
 
 
 def confidential_providers() -> dict[str, str]:
-    """啟用、且 allowed_data_classes 含 confidential 的 provider → 它的 api_key_env。"""
+    """能收 confidential 的 provider → 它的 api_key_env：allowed_data_classes 含 confidential、且列在
+    rotation.sensitive_data_providers。不看 enabled：內網 provider 在 providers.yaml 預設停用，由不入版控的
+    config/providers.local.yaml 啟用（#537），harness 仍要檢查它們的憑證。"""
     cfg = yaml.safe_load(PROVIDERS.read_text(encoding="utf-8"))
+    sensitive = set((cfg.get("rotation") or {}).get("sensitive_data_providers") or [])
     return {name: p.get("api_key_env") for name, p in (cfg.get("providers") or {}).items()
-            if p.get("enabled") and "confidential" in (p.get("allowed_data_classes") or [])}
+            if name in sensitive and "confidential" in (p.get("allowed_data_classes") or [])}
 
 
 class Step0CoversConfidentialProviders(unittest.TestCase):
     def test_every_enabled_confidential_provider_has_its_credential_checked(self):
         providers = confidential_providers()
-        self.assertTrue(providers, "providers.yaml 沒有任何啟用、能收 confidential 的 provider：測試前提不成立")
+        self.assertEqual(sorted(providers), ["intranet-deepseek", "intranet-glm", "lmstudio-local", "onprem_vllm"])   # 前提：清單沒有變少
         checked = step0_env_vars()
         missing = {name: env for name, env in providers.items() if not env or env not in checked}
         self.assertEqual(missing, {}, "SKILL.md 步驟 0 沒有檢查這些能收 confidential 的 provider 的憑證")

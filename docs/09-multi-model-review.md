@@ -23,7 +23,7 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 |---|---|
 | `family` | 計算「至少兩個 family」時的鍵 |
 | `kind` | `anthropic`（Messages API）、`openai_compatible`（Chat Completions 相容端點）或 `bedrock`（AWS Bedrock Converse API，需 boto3；以明確的 IAM 憑證或明確指名的 profile 呼叫，不使用隱含的預設憑證鏈） |
-| `base_url` | 端點；地端 provider 指向內網 |
+| `base_url` | 端點；地端 provider 指向內網。`providers.yaml` 是範本，內網 provider 只放範例占位網域（`llm.example.internal`）且 `enabled: false`；啟用中的 provider 用範例占位網域時 validate 報錯（#537） |
 | `api_key_env` | 金鑰環境變數名；harness 只讀環境變數，不接受明文 |
 | `aws_profile_env` | 只用於 `bedrock`：沒有明確金鑰時，從這個環境變數讀 profile 名稱（例如 AWS SSO） |
 | `model` | 預設模型；標 `確認可用版本` 者啟動前要盤點 |
@@ -32,6 +32,13 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 | `enabled` | 停用但保留設定 |
 
 `rotation:` 區塊定義角色 → 偏好 family 順序、`high_risk_min_families: 2`、fallback 順序。
+
+**本機覆寫（#537）**：組織自己的端點寫在不入版控的 `config/providers.local.yaml`（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
+- 格式只有 `providers` 一個鍵，例如 `providers: {intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}}`。
+- 只能改 `providers.yaml` 已有的 provider，可以改 `allowed_data_classes` 以外的任何設定。
+- `allowed_data_classes` 與 `rotation` 只由 `providers.yaml` 決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
+- 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider → 載入失敗，不送出任何內容。
+- CI 從受信任樹讀設定，那裡沒有覆寫檔；覆寫檔被 git 追蹤時 validate 報錯。
 
 ## 2. 四個審查角色
 
