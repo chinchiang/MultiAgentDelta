@@ -324,6 +324,21 @@ class SecretResultsInOtherRunsTest(ReportsTestCase):
         out = self.build(located_result("vibesec-openai-api-key", SECRET_TEXT), gate="G3", tool="gitleaks")
         self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
 
+    def test_each_secret_rule_criterion_alone_is_enough(self):
+        """三個判準各自足夠（不靠 vibesec.g2. 前綴）：cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
+        self.assertTrue(build_reports.secret_rule(["vibesec.g2.anything"], self.ctx))
+        custom = dataclasses.replace(self.ctx, rules={**self.ctx.rules, "acme:leak": {"gate": "G2"}})
+        self.assertEqual(build_reports.sarif_gate.map_rule("acme", "leak", custom.pol), ["acme:leak"])
+        self.assertTrue(build_reports.secret_rule(["acme:leak"], custom))
+        self.assertFalse(build_reports.secret_rule(["acme:leak"], self.ctx))
+        self.assertTrue(build_reports.secret_rule(["gitleaks:aws-access-token"], self.ctx))
+        self.assertFalse(build_reports.secret_rule(["vibesec.g3.sql-string-concat", "trivy:AVD-1"], self.ctx))
+        # 端到端：只靠 gate: G2 對到的 result 也遮
+        doc = {"version": "2.1.0", "runs": [raw_run("acme", [located_result("leak", SECRET_TEXT)])]}
+        res = build_reports.build({"gates": {"G3": gate_json("G3")}, "sarif": [{"gate": "G3", "tool": "acme", "path": "a.sarif",
+                                   "version": "1", "results": doc["runs"][0]["results"], "error": None, "doc": doc}]}, custom)
+        self.assertNotIn(SECRET_TEXT, json.dumps(res.get("sarif"), ensure_ascii=False))
+
     def test_ordinary_g3_result_keeps_location_and_message_but_not_snippet(self):
         out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"))
         [r] = self.results_of(out)
