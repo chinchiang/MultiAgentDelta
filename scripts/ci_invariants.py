@@ -8,6 +8,7 @@
   module_runs_without_isolation(text)     python -m 必須帶 -I（-m 會把工作目錄放進 sys.path，受驗樹的同名模組會先載入，#533）
   sed_target_substitution(text)           不得以 sed 把受測目標 URL 代入設定（URL 含 # 或 & 會壞）
   sarif_jobs_without_permission(wf)       有 upload-sarif 的 job，有效權限須含 security-events: write
+  pip_install_without_setup_python(wf)    用 vibesec-pip-install 的 job，之前要有一定會執行的 actions/setup-python（#533）
   self_sarif_uploads_without_hashfiles(wf)  上傳自產 SARIF 的步驟須以 hashFiles(<該檔>) 為條件（閘門沒有判定任何發現時不寫 SARIF）
   action_mode_reader_problems(action)      受信任設定 action 以受信任樹的 vibesec_mode 讀 mode，不內嵌自己的 regex（ADR 0002）；不輸出 mode（#220）
   gate_mode_channels(wf)                  workflow 不得以 --mode／VIBESEC_MODE 把 mode 傳給閘門腳本（mode 只取自受信任政策，ADR 0002）
@@ -125,6 +126,34 @@ def sarif_jobs_without_permission(wf: dict) -> list[str]:
         eff = job.get("permissions", top)
         if eff != "write-all" and not (isinstance(eff, dict) and eff.get("security-events") == "write"):
             out.append(name)
+    return out
+
+
+PIP_INSTALL_ACTION = "./.github/actions/vibesec-pip-install"
+SETUP_PYTHON_ACTION = "actions/setup-python@"
+
+
+def pip_install_without_setup_python(wf: dict) -> list[str]:
+    """用 vibesec-pip-install 的步驟，同一個 job 之前要有一定已經執行的 actions/setup-python（#533）。
+    vibesec-pip-install 以 python3 -I -m pip 安裝：-I 停用使用者 site-packages，runner 系統的 python3 又不能寫入
+    系統 site-packages，沒有 setup-python 就裝不起來（PR #560 的 g4-access-control）。setup-python 帶 if 可能被略過：
+    只有 always() 一律算；沒有 if 的只在 pip-install 也沒有 if 時算（pip-install 是 always() 時，前面的步驟失敗，
+    沒有 if 的 setup-python 會被略過、pip-install 照跑）。回傳「job「步驟」」清單。"""
+    always = lambda st: str(st.get("if") or "").strip() in ("always()", "${{ always() }}")
+    out = []
+    for name, job in (wf.get("jobs") or {}).items():
+        ready = {"none": False, "always": False}   # 之前有沒有 if 的／always() 的 setup-python
+        for st in (job or {}).get("steps") or []:
+            uses = str(st.get("uses") or "")
+            if uses.startswith(SETUP_PYTHON_ACTION):
+                if always(st):
+                    ready["always"] = True
+                elif "if" not in st:
+                    ready["none"] = True
+            elif uses == PIP_INSTALL_ACTION:
+                ok = ready["always"] or (ready["none"] and "if" not in st)
+                if not ok:
+                    out.append(f"{name}「{st.get('name', '?')}」")
     return out
 
 
@@ -802,6 +831,9 @@ def step_mode_decisions(wf: dict) -> list[str]:
 
 def selftest() -> list[str]:
     fails: list[str] = []
+    SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
+    PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
+    sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -819,6 +851,17 @@ def selftest() -> list[str]:
             "  sparse-checkout: .github/scripts\n"), []),
         ("sed 代入目標 URL", sed_target_substitution('  sed "s#a#${VIBESEC_TARGET_URL}/chat#" f > g\n'), [1]),
         ("沒有 sed 代入", sed_target_substitution("  python3 x.py --target \"$VIBESEC_TARGET_URL\"\n  sed -n 1p f\n"), []),
+        ("pip-install 沒有 setup-python", pip_install_without_setup_python(sp_job(PIP())), ["j「安裝」"]),
+        ("setup-python 在 pip-install 之後", pip_install_without_setup_python(sp_job(PIP(), SP())), ["j「安裝」"]),
+        ("setup-python 在另一個 job", pip_install_without_setup_python(
+            {"jobs": {"a": {"steps": [SP()]}, "j": {"steps": [PIP()]}}}), ["j「安裝」"]),
+        ("pip-install 是 always()、setup-python 沒有 if（前面失敗就略過）", pip_install_without_setup_python(
+            sp_job(SP(), {"run": "false"}, PIP("always()"))), ["j「安裝」"]),
+        ("setup-python 有其他條件", pip_install_without_setup_python(sp_job(SP("github.event_name == 'push'"), PIP())), ["j「安裝」"]),
+        ("setup-python 在前、都沒有 if", pip_install_without_setup_python(sp_job(SP(), {"run": "x"}, PIP())), []),
+        ("setup-python 與 pip-install 都是 always()", pip_install_without_setup_python(
+            sp_job({"run": "false"}, SP("${{ always() }}"), PIP("always()"))), []),
+        ("setup-python 是 always()、pip-install 沒有 if", pip_install_without_setup_python(sp_job(SP("always()"), PIP())), []),
         ("python -m 沒有 -I", module_runs_without_isolation(
             "  python3 -m pip install -r r.txt\n  python -m venv .v\n  cd x && python3 -X utf8 -m json.tool f\n"
             "  python3 -u -m pip --version\n  python3.12 -m pip list\n  PIP=1 python3 -m pip check\n  python3 -um pip list\n"), [1, 2, 3, 4, 5, 6, 7]),

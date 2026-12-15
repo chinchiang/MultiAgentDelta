@@ -843,6 +843,9 @@ def _check_ci_invariants():
     for _name, _t in _wf.items():
         for _p in _ci.workflow_write_permissions(_t):
             err(f".github/workflows/{_name}: workflow 層級 permissions 有 {_p}（寫入權限須在 job 層級宣告）"); _n_ci += 1
+        for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
+                f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
         for _j in _ci.sarif_jobs_without_permission(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: job {_j} 上傳 SARIF 但有效權限沒有 security-events: write（上傳會失敗）"); _n_ci += 1
         for _s in _ci.self_sarif_uploads_without_hashfiles(yaml.safe_load(_t) or {}):
