@@ -125,35 +125,40 @@ providers:
     allowed_data_classes: [public, internal, confidential, pii]   # 未分類與敏感資料只能留地端
     enabled: false                    # 有地端環境時改 true
 
-  # ------------------------------------------------- 公司內網 LLM（llm.iec.inventec）
-  # 人工決定（2026-10-10，repo 擁有者）：視同地端，允許四種分級（AGENTS.md 規則 7）。
-  # 只在公司內網／VPN 解析得到；連不到 → state: error，審查記 incomplete，不改送雲端。
+  # ------------------------------------------------------------ 內網 LLM 範例
+  # 組織內網的 OpenAI 相容端點。人工決定（2026-10-10，repo 擁有者）：視同地端，允許四種分級（AGENTS.md 規則 7）。
+  # 本檔只放範例佔位、預設停用：實際端點依組織而異，不寫進公開的範本（#537）。
+  # 要使用時，在不入版控的 config/providers.local.yaml 覆寫（見本檔最後的說明），例如：
+  #   providers:
+  #     intranet-glm:      {enabled: true, base_url: https://<內網主機>/v1}
+  #     intranet-deepseek: {enabled: true, base_url: https://<內網主機>/v1}
+  # 連不到 → state: error，審查記 incomplete，不改送雲端。
   # GLM 與 DeepSeek 是兩個不同 family：兩者都可用時，高風險審查的 2 family 可完全在內網達成。
-  iec-glm:
+  intranet-glm:
     family: glm
     kind: openai_compatible
-    base_url: https://llm.iec.inventec/v1   # 程式自動補 /chat/completions
+    base_url: https://llm.example.internal/v1   # 範例佔位；程式自動補 /chat/completions
     api_key_env: GLM_LOCAL_KEY
-    model: GLM-5.3-Flash-FP8
+    model: GLM-5.3-Flash-FP8          # 佔位；以實際部署的模型為準
     timeout_seconds: 300
     max_tokens: 8192
     temperature: 0
     json_mode: true                   # 端點不支援 response_format 時改 false，靠事後契約驗證
     allowed_data_classes: [public, internal, confidential, pii]
-    enabled: true
+    enabled: false                    # 在 config/providers.local.yaml 提供實際 base_url 後改 true
 
-  iec-deepseek:
+  intranet-deepseek:
     family: deepseek
     kind: openai_compatible
-    base_url: https://llm.iec.inventec/v1
+    base_url: https://llm.example.internal/v1   # 範例佔位
     api_key_env: DEEPSEEK_LOCAL_KEY
-    model: DeepSeek-V4-Flash
+    model: DeepSeek-V4-Flash          # 佔位；以實際部署的模型為準
     timeout_seconds: 300
     max_tokens: 8192
     temperature: 0
     json_mode: true
     allowed_data_classes: [public, internal, confidential, pii]
-    enabled: true
+    enabled: false                    # 在 config/providers.local.yaml 提供實際 base_url 後改 true
 
   # --------------------------------------------------------- 本機 LM Studio
   # 只聽 127.0.0.1，資料不離開本機 → 四種分級皆可。family 依載入的權重填（nemotron = nvidia）；
@@ -182,10 +187,23 @@ rotation:
     identity-authz:    [openai, anthropic, google, deepseek, glm, nvidia]
     supplychain-cicd:  [openai, google, deepseek, anthropic, glm, nvidia]
   # 當偏好 family 全部不可用時的遞補順序（provider 名稱，非 family）
-  fallback_order: [anthropic-cloud, anthropic-bedrock, openai-cloud, gemini-cloud, iec-deepseek, iec-glm, lmstudio-local, onprem_vllm, deepseek-cloud, glm-cloud]
+  fallback_order: [anthropic-cloud, anthropic-bedrock, openai-cloud, gemini-cloud, intranet-deepseek, intranet-glm, lmstudio-local, onprem_vllm, deepseek-cloud, glm-cloud]
   # 資料分級為 confidential / pii 時，只允許這些 provider（覆寫上面的偏好）
-  sensitive_data_providers: [iec-deepseek, iec-glm, lmstudio-local, onprem_vllm]
+  sensitive_data_providers: [intranet-deepseek, intranet-glm, lmstudio-local, onprem_vllm]
   # 審查預算（每次 harness 執行）；超過 → 剩餘高風險發現 pending、閘門 incomplete（docs/09 §6）
   budget:
     max_calls_per_run: 400
     max_calls_per_finding: 24         # 4 角色 × 2 family × 3 輪
+
+# ------------------------------------------------------------- 本機覆寫（#537）
+# config/providers.local.yaml（.gitignore，不入版控）：本機或組織自己的端點寫在這裡，由
+# scripts/vibesec_providers.py 的 load_config 合併到本檔。格式只有 providers 一個鍵，例如
+#   providers:
+#     intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}
+# - 只能改本檔已有的 provider；可以改 allowed_data_classes 以外的任何設定（base_url、model、enabled、family…）。
+#   注意：改 kind、base_url 就是改「資料送到哪裡」，改 family 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
+#   例如把能收 pii 的內網 provider 的 base_url 改成雲端端點，pii 就會送到雲端：覆寫檔只放本機確實是地端／內網的端點。
+# - allowed_data_classes 與 rotation 只由本檔決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
+# - 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider → 載入失敗，審查不送出任何內容（fail-closed）。
+# - CI 從受信任樹（_trusted/）讀設定，那裡沒有覆寫檔；validate 發現覆寫檔被 git 追蹤就報錯。
+# - 啟用中的 provider 不得使用範例佔位網域（example、.invalid、.test）：validate 報錯。

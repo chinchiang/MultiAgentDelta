@@ -44,7 +44,7 @@ import vibesec_providers   # noqa: E402  「能不能送給這個 provider」只
 
 
 def load_provider(name: str, root: pathlib.Path = ROOT) -> dict:
-    pv = (yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8")) or {}).get("providers") or {}
+    pv = vibesec_providers.load_config(root)["providers"]   # 含本機覆寫檔（#537）；與 may_send 讀同一份
     if name not in pv:
         raise KeyError(f"providers.yaml 沒有 provider {name!r}")
     return {"name": name, **(pv[name] or {})}
@@ -518,6 +518,30 @@ def selftest() -> list[str]:
         if r["state"] != "error" or calls.get("http500") != 1: fails.append(f"HTTP 錯誤不重試：{r}／{calls.get('http500')}")
         if output_contract({"output_contract": "finding-opinion", **g4}) != "finding-opinion": fails.append("明列 output_contract 優先")
     srv.shutdown()
+    # 本 repo 的 providers.yaml（#537）：內網 provider 預設停用 → confidential 審查包 refused、不連線；
+    # 提供本機覆寫檔後通過分級判斷（沒有金鑰 → missing，同樣不連線）。能收 confidential 的集合與修改前相同
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d); (root / "config/harness/roles").mkdir(parents=True)
+        (root / "config/harness/roles/architecture.md").write_text("---\nprompt_version: architecture@2026-01-01.1\n---\n角色\n")
+        (root / "config/providers.yaml").write_text((ROOT / "config/providers.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+        from vibesec_provenance import PEPPER_ENV, seal
+        PK = "p" * 40
+        env = {PEPPER_ENV: PK, "HOME": str(root)}   # 不給任何 provider 金鑰：通過分級判斷的也停在 missing、不連線
+        pk = seal({"finding": {"id": "VS-20260101-00000000"}, "data_class": "confidential"}, "review-packet", PK.encode())
+        receivers = lambda: sorted(n for n in vibesec_providers.load_config(root)["providers"]
+                                   if call(n, "architecture", "confidential", pk, root, env)["state"] != "refused")
+        before = receivers()
+        if before != ["lmstudio-local"]:
+            fails.append(f"沒有覆寫檔：只有 lmstudio-local 能收 confidential（得到 {before}）")
+        r = call("intranet-glm", "architecture", "confidential", pk, root, env)
+        if r["state"] != "refused" or "enabled: false" not in (r["note"] or ""):
+            fails.append(f"沒有覆寫檔：intranet-glm → refused（enabled: false）（得到 {r['state']}、{r['note']!r}）")
+        (root / "config/providers.local.yaml").write_text(yaml.safe_dump({"providers": {
+            "intranet-glm": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"},
+            "intranet-deepseek": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"}}}), encoding="utf-8")
+        after = receivers()
+        if after != ["intranet-deepseek", "intranet-glm", "lmstudio-local"]:
+            fails.append(f"有覆寫檔：能收 confidential 的應與修改前相同（intranet-deepseek、intranet-glm、lmstudio-local），得到 {after}")
     return fails
 
 

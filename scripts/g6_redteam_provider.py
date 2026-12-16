@@ -102,6 +102,7 @@ def selftest() -> list[str]:
             if providers_text is not None:
                 (r / "config/providers.yaml").write_text(providers_text, encoding="utf-8")
             else:
+                # 刻意只讀版控中的 providers.yaml、不經 load_config：G6 在 CI 讀受信任樹，那裡沒有本機覆寫檔（#537）
                 data = yaml.safe_load((ROOT / "config/providers.yaml").read_text(encoding="utf-8"))
                 if mutate:
                     mutate(data["providers"])
