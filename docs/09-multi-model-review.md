@@ -33,7 +33,7 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 `rotation:` 區塊定義角色 → 偏好 family 順序、`high_risk_min_families: 2`、fallback 順序。
 
-**本機覆寫（#537）**：組織自己的端點寫在不入版控的 `config/providers.local.yaml`（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
+**本機覆寫（#537）**：組織自己的端點寫在不入版控的 config/providers.local.yaml（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
 - 格式只有 `providers` 一個鍵，例如 `providers: {intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}}`。
 - 只能改 `providers.yaml` 已有的 provider，可以改 `allowed_data_classes` 以外的任何設定。
   - 注意：改 `kind`、`base_url` 就是改「資料送到哪裡」，改 `family` 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
