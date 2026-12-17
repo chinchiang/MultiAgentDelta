@@ -8,8 +8,8 @@
     },
     "network": {
       "allowedDomains": [
-        "github.com", "api.github.com", "release-assets.githubusercontent.com",
-        "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "download.pytorch.org",
+        "github.com", "api.github.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com",
+        "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "api.npmjs.org", "download.pytorch.org",
         "download-r2.pytorch.org", "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"
       ]
     }
