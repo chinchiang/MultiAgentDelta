@@ -1,0 +1,76 @@
+name: Phase 1 read-only verification
+on:
+  push:
+    branches: [validation/phase1-20261217]
+permissions:
+  contents: read
+jobs:
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: _trusted
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - uses: ./_trusted/.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+      - name: Check isolation
+        env:
+          PROMPTFOO_VERSION: '0.123.1'
+        run: |
+          set +e
+          env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" HOME="$RUNNER_TEMP" PROMPTFOO_VERSION="$PROMPTFOO_VERSION" bash _trusted/tools/promptfoo/install.sh
+          rc=$?
+          set -e
+          test "$rc" = 2
+          test ! -e "$RUNNER_TEMP/promptfoo"
+          mkdir -p reports
+      - name: G6 without reports
+        env:
+          TARGET_ALLOWED: 'true'
+          PF_INSTALL: skipped
+        run: |
+          if [ "${TARGET_ALLOWED}" != "true" ]; then
+            python3 _trusted/scripts/g6_gate.py --target-denied "${GUARD_REASON:-目標未通過授權檢查或未執行}" \
+              --gate reports/g6-gate.json --sarif reports/g6.sarif
+            exit 0
+          fi
+          if [ "$PF_INSTALL" != success ]; then
+            PF_RED_SKIPPED="Promptfoo 受信任鎖定檔、冷卻期或隔離安裝未通過"
+            PF_EXIT=2
+            echo "::warning::$PF_RED_SKIPPED（G6 未完成）"
+          fi
+          # 略過清單（#320）：決定性測試那份一律帶（缺檔 → g6_gate 記 untested）；redteam、garak 那份只在步驟有執行產生程式時才有
+          args=(--eval reports/g6-promptfoo.json --garak-glob 'reports/g6-garak*.report.jsonl' --garak-log reports/_garak.log --garak-config _trusted/config/garak/vibesec.probes.yaml
+                --profile-skips reports/g6-profile-skips-eval.json
+                --cost reports/g6-cost.json --observations reports/g6-observations.json --gate reports/g6-gate.json --sarif reports/g6.sarif)
+          [ -f reports/g6-profile-skips-redteam.json ] && args+=(--profile-skips reports/g6-profile-skips-redteam.json)
+          [ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)
+          [ -n "${PF_EXIT:-}" ] && args+=(--eval-exit-code "$PF_EXIT")
+          if [ -n "${PF_RED_SKIPPED:-}" ]; then args+=(--redteam-skipped "$PF_RED_SKIPPED")
+          else
+            # 設定要求的 plugin 都要有結果（以依宣告產生的設定比對：缺少宣告而沒產生的 plugin 由略過清單記 untested）；退出碼異常 → untested
+            args+=(--redteam reports/g6-promptfoo-redteam.json --redteam-config "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml")
+            [ -n "${PF_RED_EXIT:-}" ] && args+=(--redteam-exit-code "$PF_RED_EXIT")
+          fi
+          python3 _trusted/scripts/g6_gate.py "${args[@]}"
+          python3 -I - <<'PYTHON'
+          import json
+          g=json.load(open("reports/g6-gate.json"))
+          assert g["status"]=="incomplete"
+          assert "Promptfoo 受信任鎖定檔" in json.dumps(g,ensure_ascii=False)
+          PYTHON
+      - name: Registry digests
+        run: |
+          python3 -I _trusted/scripts/semgrep_registry.py fetch --out "$RUNNER_TEMP/registry" --record reports/registry.json p/owasp-top-ten p/security-audit
+          python3 -I - <<'PYTHON'
+          import json, re
+          for item in json.load(open("reports/registry.json"))["rulesets"]:
+              assert re.fullmatch("[a-f0-9]{64}", item["sha256"])
+              print("::notice::", item["name"], item["sha256"], item["bytes"])
+          PYTHON
