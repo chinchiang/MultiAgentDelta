@@ -51,12 +51,17 @@ def tracked_matches(sbom, review, fetch=lookup):
             continue
         paths = sorted({p["value"] for c in found for p in c.get("properties", [])
                         if p["name"].startswith("syft:location:") and p["name"].endswith(":path")})
-        data = fetch(name, version)
+        try:
+            data = fetch(name, version)
+        except Exception as exc:
+            raise ValueError(f"PyPI 複查失敗：{name}（{type(exc).__name__}）") from exc
         if data["info"]["version"] != version or data["info"]["name"].lower() != name or not isinstance(data["vulnerabilities"], list):
             raise ValueError("PyPI 回應與複查目標不符")
         for entry in data["vulnerabilities"]:
             if entry.get("withdrawn"):
                 continue
+            if not isinstance(entry["aliases"], list) or not isinstance(entry["fixed_in"], list):
+                raise ValueError("PyPI 公告格式錯誤")
             m = match("PyPI", name, version, "python", paths, entry["id"], entry["aliases"], entry["fixed_in"])
             m["review"] = {k: review[k] for k in ("owner", "checked_at", "review_by")}
             m["review"].update(reason=reason, overdue=datetime.now(timezone.utc).date() > date.fromisoformat(review["review_by"]))
@@ -69,6 +74,9 @@ def combine(matches):
     for m in matches:
         art, vuln = m["artifact"], m["vulnerability"]
         key = (art.get("type"), art["name"], art["version"])
+        fixes = (vuln.get("fix") or {}).get("versions", [])
+        if not isinstance(fixes, list) or not all(isinstance(v, str) for v in fixes):
+            raise ValueError("修補版本格式錯誤")
         ids = {vuln["id"], *(v["id"] for v in m.get("relatedVulnerabilities") or [])}
         if not all(isinstance(x, str) and x.strip() for x in (*key[1:], *ids)):
             raise ValueError("缺少套件或公告識別碼")
