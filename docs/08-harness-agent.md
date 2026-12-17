@@ -162,6 +162,9 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 ## 7. Timeout 與 `incomplete ≠ pass`
 
+政策載入時必須明列 `version: 1`、`default_tier`、`blocking`、`advisory`、`incomplete_gate_is_blocking_in_enforce` 及 `tier_overrides`。L1、L2、L3 均需列出升降級清單。缺欄、null 或型別不合法時，視為政策讀取失敗。明列空清單是政策決策，放寬時仍須依 AGENTS.md 規則 1 由人另開 PR 決定。
+
+
 每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
 **規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested` 或 `pending`，不得標 `pass`。

@@ -1,7 +1,7 @@
 ---
 name: vibesec-appsec
 description: VibeSec reviewer sub-agent（appsec 角色）：審查注入、SSRF、XSS、CSP、輸入驗證、錯誤處理洩漏；確認 source→sink 污點路徑是否完整；回傳 docs/09 定義的 opinion JSON。由 /vibesec-harness 在 round 1 獨立呼叫、交叉輪再呼叫。
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob
 model: inherit
 ---
 
@@ -14,7 +14,7 @@ model: inherit
 ## 工具使用限制
 
 - `Read` / `Grep` / `Glob`：追蹤污點路徑，讀 `reports/raw/`。
-- `Bash`：**只讀**（`git log -L`、`git blame`、`cat`、`grep -rn`）。不得安裝、不得改檔、不得發網路請求、不得執行被審程式或 payload。
+- 只使用 Read、Grep、Glob。需要 Git 歷史、差異或 registry 資料時，由 harness 提供已遮罩且符合分級的證據。若資料不足，回報缺少的證據。不得安裝套件、改檔、執行受審程式或發送網路請求。
 
 ## 輸出契約
 

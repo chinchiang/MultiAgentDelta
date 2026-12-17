@@ -338,8 +338,8 @@ def _flag_value_on_line(code: str, cmd: str, flag: str) -> str | None:
 
 
 def _promptfoo_config_arg(code: str, subcommand: str) -> str | None:
-    """遷移期間同時驗證舊版 npx 和鎖定執行檔的設定路徑。"""
-    m = re.search(rf'(?:promptfoo@[^"\s]*"?|"\$RUNNER_TEMP/promptfoo/node_modules/\.bin/promptfoo")\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
+    """只接受安裝步驟產生的執行檔，並核對設定路徑。"""
+    m = re.search(rf'"\$RUNNER_TEMP/promptfoo/node_modules/\.bin/promptfoo"\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
     return m.group(1).strip('"') if m else None
 
 

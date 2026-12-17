@@ -1,7 +1,7 @@
 # nightly-full.yml evals job 的掃描工具（run_evals.py 實際執行 semgrep／checkov）。
 # semgrep 版本與 pr-gates.yml、nightly-full.yml 的 semgrep 容器（semgrep/semgrep:1.179.0）一致；升版須同時改。
 # 鎖定檔 requirements-evals.txt（含遞移相依與 SHA-256），CI 以 pip install --require-hashes 安裝。重新產生：
-#   uv pip compile requirements-evals.in --python-version 3.11 --python-platform x86_64-manylinux_2_28 --generate-hashes \
+#   uv pip compile requirements-evals.in --python-version 3.11.5 --python-platform x86_64-manylinux_2_28 --generate-hashes \
 #     --exclude-newer <UTC 時間，今天減 14 天以上，例如 2026-09-27T00:00:00Z> \
 #     --exclude-newer-package semgrep=<發布時間之後的 UTC 時間> --exclude-newer-package checkov=<發布時間之後的 UTC 時間> \
 #     --exclude-newer-package bc-detect-secrets=<發布時間之後的 UTC 時間> -o requirements-evals.txt

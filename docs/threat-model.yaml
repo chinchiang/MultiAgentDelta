@@ -71,7 +71,7 @@ agents:
     can_communicate_externally: true     # GitHub API、web、push
     tools: [read_repo, edit_repo, bash, git_push, github_api, dispatch_workflow, spawn_subagents, publish_artifact]
     high_impact_tools: [merge_pull_request, force_push_own_branch, dispatch_workflow, create_or_delete_trigger, review_pull_request, edit_pull_request]
-    # tool_allowlist 已移除：repo 內沒有任何限制 c-claude 工具清單的落實（第二次 harness 審查發現 A）。
+    # Bash 沙箱限制網路與本機憑證讀取。MCP、環境變數與平台支援仍需額外控管，保留 G0 例外與警告。
     mitigations: [human_in_the_loop]
     # 三要素全成立且未切腳 → 每項 mitigation 必須有可驗證證據，否則 G0 報 lethal-trifecta-open（scripts/g0_trifecta.py）
     mitigation_evidence:
@@ -174,7 +174,7 @@ agents:
     accesses_private_data: false         # 只讀公開 repo；送審內容限 public／internal（providers.yaml）
     exposed_to_untrusted_content: true   # 讀 PR 內的程式與文件
     can_communicate_externally: false    # 只回傳 opinion JSON 給 harness
-    tools: [read, grep, glob, bash_readonly]
+    tools: [read, grep, glob]
     high_impact_tools: []
     mitigations: [read_only_data, tool_allowlist]
     trifecta_leg_cut: external_comms
@@ -198,7 +198,7 @@ threats:
     category: MAESTRO-L4
     target: c-ci-staging
     description: 執行期下載的 promptfoo／garak 若遭上游入侵，可讀取同 job 的 LLM 金鑰與 staging token 並外傳（harness 發現：供應鏈層致命三要素）。
-    mitigation: 釘版且滿 14 天（PR #42）；token 於 G5 結束即刪。殘留：job 出向不受限、LLM 金鑰仍與 promptfoo 同步驟，未加 egress allow-list。
+    mitigation: 受信任鎖定檔與 14 天冷卻期。Promptfoo 在無金鑰步驟以 npm ci 安裝，停用安裝腳本與選用相依。token 於 G5 結束即刪。殘留：job 出向不受限、LLM 金鑰仍與 promptfoo 同步驟，未加 egress allow-list。
     status: open
     gate: G1
   - id: t-ruling-forgery

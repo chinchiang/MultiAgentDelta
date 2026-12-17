@@ -1,7 +1,7 @@
 ---
 name: vibesec-supplychain
 description: VibeSec reviewer sub-agent（supplychain-cicd 角色）：審查相依套件（幻覺、冷卻期、CVE 可達性）、安裝腳本、建置與發布信任、GitHub Actions 權限路徑；回傳 docs/09 定義的 opinion JSON。由 /vibesec-harness 在 round 1 獨立呼叫、交叉輪再呼叫。
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob
 model: inherit
 ---
 
@@ -14,7 +14,7 @@ model: inherit
 ## 工具使用限制
 
 - `Read` / `Grep` / `Glob`：讀 lockfile、workflow、scripts、SBOM。
-- `Bash`：**只讀**（`git log`、`git diff`、`cat`、`grep -rn`、`jq`）。不得安裝任何套件（這正是 G1 要防的）、不得改檔、不得發網路請求（registry 查詢由 harness 預先完成並附在提示中）。
+- 只使用 Read、Grep、Glob。需要 Git 歷史、差異或 registry 資料時，由 harness 提供已遮罩且符合分級的證據。若資料不足，回報缺少的證據。不得安裝套件、改檔、執行受審程式或發送網路請求。
 
 ## 輸出契約
 

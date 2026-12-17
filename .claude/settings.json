@@ -1,6 +1,25 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh/hosts.yml", "~/.npmrc", "~/.pypirc", "~/.git-credentials"]
+    },
+    "network": {
+      "allowedDomains": [
+        "github.com", "api.github.com", "release-assets.githubusercontent.com",
+        "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "download.pytorch.org",
+        "download-r2.pytorch.org", "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"
+      ]
+    }
+  },
   "permissions": {
+    "deny": [
+      "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.config/gh/hosts.yml)",
+      "Read(~/.npmrc)", "Read(~/.pypirc)", "Read(~/.git-credentials)",
+      "Read(./.env)", "Read(./.env.*)", "Read(./**/.env)", "Read(./**/.env.*)"
+    ],
     "ask": [
       "mcp__github__merge_pull_request",
       "mcp__github__actions_run_trigger",

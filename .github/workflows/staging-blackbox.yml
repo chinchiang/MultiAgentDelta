@@ -39,13 +39,11 @@ jobs:
       blackbox_problems: ${{ steps.verdict.outputs.blackbox_problems }}
     # 執行期才從 registry 抓的工具一律釘版（與 actions 釘 SHA 同理）：浮動的 @latest／未釘版 pip 會讓上游被入侵的版本
     # 直接在持有 LLM 金鑰的步驟裡執行（vibesec-harness G0 發現：供應鏈層致命三要素）。版本須已發布滿
-    # vibesec.yaml cooldown_days（14）天；Dependabot 不管這兩個，升版請手動確認發布日。
+    # vibesec.yaml cooldown_days（14）天；升版時仍須核對工具與遞移相依的發布日。
     # garak／torch（含遞移相依）另鎖在 requirements-garak.txt（SHA-256）；下面兩個版本須與鎖定檔一致（validate.py 比對）。
-    # promptfoo 以 npx 執行，不在 pip 鎖定範圍：只釘頂層版本，npm 依 registry 的 integrity 驗證，但遞移相依未鎖定
-    # （沒有 package-lock）；要鎖須另建 package.json＋lockfile 改用 npm ci，留待後續處理。
+    # promptfoo 的完整相依與 integrity 鎖在 config/promptfoo/tool/package-lock.json。
     env:
-      PROMPTFOO_VERSION: "0.123.1"   # npm，2026-09-18 發布；npm 依 registry 的 integrity（sha512）驗證套件
-      GARAK_VERSION: "0.17.0"        # PyPI，2026-09-09 發布
+      GARAK_VERSION: "0.17.1"        # PyPI，2026-10-16 發布
       TORCH_VERSION: "2.14.0"        # PyPI／PyTorch CPU index，2026-09-02 發布（滿 14 天）；garak 需要 torch>=2.13.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,7 +100,7 @@ jobs:
           if [ "$LAB" = "true" ]; then
             echo "未設定 vars.VIBESEC_TARGET_URL → 啟動 examples/vulnapp 靶場（僅打靶場）"
             export PATH="$HOME/.local/bin:$PATH"
-            nohup uv run --project examples/vulnapp uvicorn app.main:app --host 0.0.0.0 --port 8000 > reports/_vulnapp.log 2>&1 &
+            nohup uv run --locked --project examples/vulnapp uvicorn app.main:app --host 0.0.0.0 --port 8000 > reports/_vulnapp.log 2>&1 &
             # wait-for-ready
             for i in $(seq 1 30); do
               if curl -sf http://127.0.0.1:8000/openapi.json >/dev/null 2>&1 || curl -sf http://127.0.0.1:8000/ >/dev/null 2>&1; then
@@ -235,9 +233,28 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/vibesec-tokens"
 
       # ---------- G6：LLM / Agent 紅隊 ----------
+      - name: 準備 Node.js
+        if: steps.target.outputs.allowed == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: 安裝鎖定的 Promptfoo（無金鑰，停用安裝腳本）
+        id: pf_install
+        if: steps.target.outputs.allowed == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/promptfoo"
+          cp _trusted/config/promptfoo/tool/{package.json,package-lock.json} "$RUNNER_TEMP/promptfoo/"
+          cd "$RUNNER_TEMP/promptfoo"
+          npm ci --ignore-scripts --omit=optional --no-audit --no-fund
+          test -x node_modules/.bin/promptfoo
+
       - name: G6 promptfoo eval（決定性測試，不需模型金鑰）
         id: pfeval
-        if: steps.target.outputs.allowed == 'true'
+        if: steps.target.outputs.allowed == 'true' && steps.pf_install.outcome == 'success'
         continue-on-error: true
         shell: bash
         env:
@@ -259,7 +276,7 @@ jobs:
           esac
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
           set +e
-          npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
+          "$RUNNER_TEMP/promptfoo/node_modules/.bin/promptfoo" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
             --output reports/g6-promptfoo.json </dev/null >reports/_promptfoo.log 2>&1
           code=$?
           set -e
@@ -272,7 +289,7 @@ jobs:
       # 腳本出錯或受信任樹沒有這支腳本（只會發生在引入它的 PR 合併前）→ 一律當 skipped，不送出。金鑰只經 env 傳入，不寫入 log。
       - name: G6 promptfoo redteam（選用；需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY secret）
         id: pfred
-        if: steps.target.outputs.allowed == 'true'
+        if: steps.target.outputs.allowed == 'true' && steps.pf_install.outcome == 'success'
         continue-on-error: true
         shell: bash
         env:
@@ -314,7 +331,7 @@ jobs:
                echo "::warning::無法依宣告產生 redteam 設定（exit ${prc}）：不送出，記為 untested"; exit 0 ;;
           esac
           set +e
-          timeout 1800 npx --yes "promptfoo@${PROMPTFOO_VERSION}" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
+          timeout 1800 "$RUNNER_TEMP/promptfoo/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
             --output reports/g6-promptfoo-redteam.json </dev/null >reports/_promptfoo-redteam.log 2>&1
           code=$?
           set -e
@@ -337,12 +354,9 @@ jobs:
           # 安裝約 3 分鐘），runner 磁碟吃緊時會在安裝中途失敗；CPU 版約 2 GB、約 70 秒。這個 job 沒有 GPU，用不到 CUDA。
           # torch、garak 與全部遞移相依鎖在 requirements-garak.txt（含 SHA-256；版本須等於上方 env 的
           # GARAK_VERSION／TORCH_VERSION，validate.py 比對）。兩個 index 並列不會造成相依混淆：每個檔案都須符合鎖定的雜湊。
-          # 這一步持有 LLM 金鑰，鎖定檔優先取 default branch 的版本（_trusted/），理由同 .github/actions/vibesec-pip-install。
+          # 只接受 default branch 的鎖定檔，不退回工作區。
           REQ=_trusted/requirements-garak.txt
-          if [ ! -f "$REQ" ]; then
-            echo "::warning::default branch（_trusted/）沒有 requirements-garak.txt，改用工作區的版本（仍強制 SHA-256）"
-            REQ=requirements-garak.txt
-          fi
+          test -f "$REQ" || { echo "::error::缺受信任的 garak 鎖定檔"; exit 2; }
           install_ok=1
           pip install --disable-pip-version-check --require-hashes -r "$REQ" \
             --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \

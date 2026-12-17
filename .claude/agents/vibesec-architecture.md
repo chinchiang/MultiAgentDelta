@@ -1,7 +1,7 @@
 ---
 name: vibesec-architecture
 description: VibeSec reviewer sub-agent（architecture 角色）：審查資料流、信任邊界、租戶隔離、致命三要素、Agent 間信任傳遞；回傳 docs/09 定義的 opinion JSON。由 /vibesec-harness 在 round 1 獨立呼叫、交叉輪再呼叫。
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob
 model: inherit
 ---
 
@@ -14,7 +14,7 @@ harness 在提示中給你：待審 finding JSON、威脅模型相關片段、�
 ## 工具使用限制
 
 - `Read` / `Grep` / `Glob`：讀被審專案與 `reports/raw/`。
-- `Bash`：**只讀**用途（`git log`、`git blame`、`cat`、`grep`、`ls`）。不得安裝、不得修改檔案、不得發網路請求、不得執行被審專案的程式。
+- 只使用 Read、Grep、Glob。需要 Git 歷史、差異或 registry 資料時，由 harness 提供已遮罩且符合分級的證據。若資料不足，回報缺少的證據。不得安裝套件、改檔、執行受審程式或發送網路請求。
 
 ## 輸出契約
 

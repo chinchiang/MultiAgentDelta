@@ -41,3 +41,14 @@ updates:
     commit-message:
       prefix: "deps(pip)"
     open-pull-requests-limit: 5
+
+  # G6 的 Linux runner 工具。更新時一併檢查 overrides 是否仍有必要。
+  - package-ecosystem: npm
+    directory: /config/promptfoo/tool
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Taipei
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 5

@@ -518,7 +518,7 @@ class Vulnapp:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         env = {**os.environ, "VIBESEC_VULNAPP_MODE": self.mode}
-        self.proc = subprocess.Popen([uv, "run", "-q", "--project", "examples/vulnapp", "uvicorn", "app.main:app",
+        self.proc = subprocess.Popen([uv, "run", "-q", "--locked", "--project", "examples/vulnapp", "uvicorn", "app.main:app",
                                       "--app-dir", "examples/vulnapp", "--host", "127.0.0.1", "--port", str(port)],
                                      cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.port = port

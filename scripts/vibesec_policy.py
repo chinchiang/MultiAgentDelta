@@ -78,6 +78,27 @@ class ModeError(ValueError):
     """vibesec.yaml 的 mode 缺席或不合法，或 mode_override 不合法；訊息即未完成原因（load_policy 原樣放進 problem）。"""
 
 
+def _validate_policy_shape(pol: dict) -> None:
+    """強制驗證裁決所需欄位。明寫空清單與遺漏設定有不同意義。"""
+    if not isinstance(pol, dict) or type(pol.get("version")) is not int or pol["version"] != 1:
+        raise ValueError("blocking-policy 必須是 version 1 的物件")
+    for key, kind in (("default_tier", str), ("blocking", list), ("advisory", list),
+                      ("incomplete_gate_is_blocking_in_enforce", list), ("tier_overrides", dict)):
+        if not isinstance(pol.get(key), kind):
+            raise ValueError(f"blocking-policy 缺少 {key} 或型別錯誤")
+    for key in ("blocking", "advisory"):
+        for rule in pol[key]:
+            if not isinstance(rule, dict) or not isinstance(rule.get("rule_id"), str) or not rule["rule_id"].strip():
+                raise ValueError(f"blocking-policy {key} 缺少有效的 rule_id")
+    for tier in RISK_TIERS:
+        spec = pol["tier_overrides"].get(tier)
+        if not isinstance(spec, dict):
+            raise ValueError(f"blocking-policy 缺少有效的 tier_overrides.{tier}")
+        for key in ("promote_to_blocking", "demote_to_advisory"):
+            if not isinstance(spec.get(key), list) or not all(isinstance(x, str) and x.strip() for x in spec[key]):
+                raise ValueError(f"blocking-policy tier_overrides.{tier}.{key} 必須是字串清單")
+
+
 class Policy:
     def __init__(self, root: pathlib.Path | str | None = None, risk_tier: str | None = None,
                  project_root: pathlib.Path | str | None | object = FROM_ENV, mode_override: str | None = None):
@@ -90,7 +111,8 @@ class Policy:
         if risk_tier is None:
             vb = yaml.safe_load(vb_text) or {}
             risk_tier = vb.get("risk_tier", "L2")
-        overrides = pol.get("tier_overrides") or {}
+        _validate_policy_shape(pol)
+        overrides = pol["tier_overrides"]
         # risk_tier 必須是 vibesec.yaml 定義的層級（L1／L2／L3）：以前 l3、L4 這類打錯的值靜默取不到任何 override，
         # L3 的升級規則就消失了（例如 missing-owner-filter 變回 advisory）。打錯 → 例外（fail closed）
         if risk_tier not in RISK_TIERS:
@@ -106,11 +128,11 @@ class Policy:
             self.mode, self.mode_note = apply_override(mode, mode_override)
         except ValueError as e:
             raise ModeError(str(e)) from None
-        self.default_tier = pol.get("default_tier", "advisory")
+        self.default_tier = pol["default_tier"]
         if self.default_tier not in TIERS:
             raise ValueError(f"blocking-policy default_tier 不合法：{self.default_tier!r}")
-        self.blocking_base = {r["rule_id"] for r in pol.get("blocking") or [] if isinstance(r, dict) and r.get("rule_id")}
-        self.advisory_listed = {r["rule_id"] for r in pol.get("advisory") or [] if isinstance(r, dict) and r.get("rule_id")}
+        self.blocking_base = {r["rule_id"] for r in pol["blocking"]}
+        self.advisory_listed = {r["rule_id"] for r in pol["advisory"]}
         ov = overrides.get(risk_tier) or {}
         self.promoted = set(ov.get("promote_to_blocking") or [])
         self.demoted = set(ov.get("demote_to_advisory") or [])
@@ -124,7 +146,7 @@ class Policy:
         self.applies_only_to_gates = set(only) if only is not None else None
         # incomplete_gate_is_blocking_in_enforce：打錯的閘門名稱以前靜默忽略（字串 "G1" 還會被拆成 G、1），
         # 該閘門 incomplete 就不阻擋了。打錯 → 例外（fail closed）
-        gates = pol.get("incomplete_gate_is_blocking_in_enforce") or []
+        gates = pol["incomplete_gate_is_blocking_in_enforce"]
         bad = [g for g in gates if g not in GATES] if isinstance(gates, list) else [gates]
         if bad:
             raise ValueError(f"blocking-policy incomplete_gate_is_blocking_in_enforce 不合法：{bad!r}（須為 {'／'.join(GATES)}）")
@@ -409,11 +431,22 @@ def selftest() -> list[str]:
     fails: list[str] = []
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d); (root / "config/policy").mkdir(parents=True)
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({
+
+        def fixture(fields):
+            # 測試個別政策欄位時，其餘欄位使用完整結構。
+            data = {"version": 1, "default_tier": "advisory", "blocking": [], "advisory": [],
+                    "incomplete_gate_is_blocking_in_enforce": ["G1", "G2"], "tier_overrides": {}, **fields}
+            for tier in RISK_TIERS:
+                spec = data["tier_overrides"].setdefault(tier, {})
+                spec.setdefault("promote_to_blocking", [])
+                spec.setdefault("demote_to_advisory", [])
+            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(data))
+
+        fixture({
             "default_tier": "advisory",
             "blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}],
             "advisory": [{"rule_id": "vibesec.g9.b", "why": "x"}],
-            "tier_overrides": {"L3": {"promote_to_blocking": ["vibesec.g9.b"], "demote_to_advisory": ["vibesec.g9.a"]}}}))
+            "tier_overrides": {"L3": {"promote_to_blocking": ["vibesec.g9.b"], "demote_to_advisory": ["vibesec.g9.a"]}}})
         (root / "vibesec.yaml").write_text("mode: shadow\nrisk_tier: L3\n")
         p = Policy(root)
         checks = [
@@ -449,7 +482,7 @@ def selftest() -> list[str]:
                                                                  "trivy:AVD-1", "zap:40018", "custom-rule")],
                "tier_overrides": {"L1": {"applies_only_to_gates": ["G1", "G2"], "promote_to_blocking": [g4p]},
                                   "L3": {"promote_to_blocking": [g3b]}}}
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(pol))
+        fixture(pol)
         l1, l3 = Policy(root, risk_tier="L1"), Policy(root, risk_tier="L3")
         for rid, want in [(g1a, "blocking"), ("gitleaks:aws", "blocking"), (g3a, "advisory"),
                           ("semgrep:x", "advisory"), ("zap:40018", "advisory"),
@@ -463,13 +496,12 @@ def selftest() -> list[str]:
         if l3.tier(g3a) != "blocking" or l3.applies_only_to_gates is not None:
             fails.append("沒有 applies_only_to_gates 的層級：所有閘門都套用")
         for bad_only in (["G7"], ["g1"], "G1"):
-            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(
-                {"tier_overrides": {"L1": {"applies_only_to_gates": bad_only}}}))
+            fixture({"tier_overrides": {"L1": {"applies_only_to_gates": bad_only}}})
             try:
                 Policy(root, risk_tier="L1"); fails.append(f"applies_only_to_gates={bad_only!r} 應拋出例外")
             except ValueError:
                 pass
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"tier_overrides": {"L9": {}}}))
+        fixture({"tier_overrides": {"L9": {}}})
         try:
             Policy(root, risk_tier="L2"); fails.append("tier_overrides 有未知層級 L9 應拋出例外")
         except ValueError:
@@ -477,12 +509,12 @@ def selftest() -> list[str]:
         # for_project → ProjectPolicy.classify：rule_id 相等且 fnmatchcase(path, path_glob) → 命中，tier 降為 advisory、發現保留
         ok_ex = {"rule_id": "vibesec.g9.a", "path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01"}
         want = {"path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01", "agent_id": None}
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}]}))
+        fixture({"blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}]})
         base_policy = Policy(root, risk_tier="L2", project_root=None)
 
         def pps(entries, project=root, today=date(2026, 10, 13), project_root=None, scope="full", blocking=("vibesec.g9.a",)):
-            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(
-                {"blocking": [{"rule_id": r, "why": "x"} for r in blocking], "exceptions": entries}))
+            fixture(
+                {"blocking": [{"rule_id": r, "why": "x"} for r in blocking], "exceptions": entries})
             return Policy(root, risk_tier="L2", project_root=project_root).for_project(project, scope=scope, today=today)
 
         pp = pps([ok_ex])
@@ -681,12 +713,12 @@ def selftest() -> list[str]:
                 os.environ["VIBESEC_PROJECT_ROOT"] = saved
         # incomplete_gate_is_blocking_in_enforce 打錯（G7、小寫、非清單）→ 例外：以前靜默忽略，該閘門 incomplete 就不阻擋了
         for bad_gates in (["G1", "G7"], ["g1"], "G1"):
-            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"incomplete_gate_is_blocking_in_enforce": bad_gates}))
+            fixture({"incomplete_gate_is_blocking_in_enforce": bad_gates})
             try:
                 Policy(root, risk_tier="L2"); fails.append(f"incomplete_gate_is_blocking_in_enforce={bad_gates!r} 應拋出例外")
             except ValueError:
                 pass
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"incomplete_gate_is_blocking_in_enforce": ["G1", "G2"]}))
+        fixture({"incomplete_gate_is_blocking_in_enforce": ["G1", "G2"]})
         if Policy(root, risk_tier="L2").incomplete_blocking_gates != ["G1", "G2"]:
             fails.append("合法的 incomplete_gate_is_blocking_in_enforce 照常讀入")
     # load_policy：閘門開始時建立一次 Policy；政策檔缺席、壞 YAML、不合法 → (None, 未完成原因)，不拋出例外

@@ -1,7 +1,7 @@
 ---
 name: vibesec-identity
 description: VibeSec reviewer sub-agent（identity-authz 角色）：審查 Authentication、Authorization（BOLA/IDOR、owner 綁定、RLS、單層 middleware）、祕密影響、Agent 工具越權與 HITL；回傳 docs/09 定義的 opinion JSON。由 /vibesec-harness 在 round 1 獨立呼叫、交叉輪再呼叫。
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob
 model: inherit
 ---
 
@@ -14,7 +14,7 @@ model: inherit
 ## 工具使用限制
 
 - `Read` / `Grep` / `Glob`：追每個資料存取點是否綁定已驗證主體。
-- `Bash`：**只讀**（`git log`、`cat`、`grep -rn`）。不得安裝、不得改檔、不得對任何 URL 發請求、不得用任何 token。
+- 只使用 Read、Grep、Glob。需要 Git 歷史、差異或 registry 資料時，由 harness 提供已遮罩且符合分級的證據。若資料不足，回報缺少的證據。不得安裝套件、改檔、執行受審程式或發送網路請求。
 
 ## 輸出契約
 
