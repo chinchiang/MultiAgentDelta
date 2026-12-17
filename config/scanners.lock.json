@@ -14,19 +14,19 @@
     ]
   },
   "images": {
-    "semgrep": "semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b",
+    "semgrep": "semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8",
     "checkov": "bridgecrew/checkov@sha256:b4b7e9d419ddb9ae7a257678ee39cb5d9e5569f604723297dd9cec7fd4571bff",
     "zap": "ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
   },
   "versions": {
-    "semgrep": "1.179.0",
+    "semgrep": "1.188.0",
     "checkov": "3.4.6",
     "hatchling": "1.33.0",
     "gitleaks": "8.28.0"
   },
   "hooks": {
     "gitleaks/gitleaks": "4fb43823ef3d152d239e92d7d5cb04783b548062",
-    "semgrep/semgrep": "fed96460fd67f504ea59342eba8f921f4d74fe17",
+    "semgrep/semgrep": "009c04115dde67c5ebc25d35e19a00507067b7f2",
     "pre-commit/pre-commit-hooks": "cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b"
   },
   "gitleaks_sha256": "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb"

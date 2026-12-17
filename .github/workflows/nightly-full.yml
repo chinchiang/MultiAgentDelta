@@ -24,8 +24,8 @@ jobs:
       security-events: write   # upload-sarif
       actions: read            # upload-sarif 查詢 workflow run
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致），以映像摘要固定內容。
-      image: semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b # 1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.188.0 一致），以映像摘要固定內容。
+      image: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 # 1.188.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

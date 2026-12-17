@@ -109,13 +109,27 @@ class HttpRegistry:
         self._weekly = {}
         self._weekly_lock = threading.Lock()
         self._next_request = 0.0
+        self._cooldowns = 2
 
     def _download_request(self, query):
         # npm 對下載統計另設速率限制。多個 worker 共用節奏，不影響 registry metadata。
         if self.backoff > 0:
             time.sleep(max(0, self._next_request - time.monotonic()))
             self._next_request = time.monotonic() + self.backoff
-        return self._get(f"https://api.npmjs.org/downloads/point/last-week/{query}")
+        url = f"https://api.npmjs.org/downloads/point/last-week/{query}"
+        try:
+            return self._get(url)
+        except urllib.error.HTTPError as exc:
+            # 一般重試用完才進入共同冷卻；全批限定次數，持續失敗仍為 Unknown。
+            if exc.code != 429 or not self._cooldowns or self.backoff <= 0:
+                raise
+            wait = (exc.headers or {}).get("Retry-After", "")
+            if wait and (not wait.isdecimal() or int(wait) > 90):
+                raise
+            self._cooldowns -= 1
+            time.sleep(max(30, int(wait or 0)))
+            self._next_request = time.monotonic() + self.backoff
+            return self._get(url)
 
     @staticmethod
     def _count(row, name):

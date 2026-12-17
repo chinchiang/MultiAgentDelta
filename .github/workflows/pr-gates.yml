@@ -133,8 +133,11 @@ jobs:
         run: |
           mkdir -p reports
           if command -v grype >/dev/null 2>&1 && [ -f reports/sbom.cdx.json ]; then
-            grype sbom:reports/sbom.cdx.json -o sarif --file reports/grype.sarif || true
-            grype sbom:reports/sbom.cdx.json -o json --file reports/grype.json || true
+            # 顯式指定設定，避免 PR 內的 .grype.yaml 隱藏比對結果。
+            printf '{}\n' > "$RUNNER_TEMP/grype.yaml"
+            grype --config "$RUNNER_TEMP/grype.yaml" sbom:reports/sbom.cdx.json -o sarif --file reports/grype.sarif || true
+            grype --config "$RUNNER_TEMP/grype.yaml" sbom:reports/sbom.cdx.json -o json --file "$RUNNER_TEMP/grype.json"
+            mv "$RUNNER_TEMP/grype.json" reports/grype.json
           else
             echo "grype 缺席或無 SBOM → incomplete"; echo "grype_missing=true" >> "$GITHUB_OUTPUT"
           fi
@@ -326,8 +329,8 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致），以映像摘要固定內容。
-      image: semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b # 1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.188.0 一致），以映像摘要固定內容。
+      image: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 # 1.188.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -828,11 +828,20 @@ def _check_pip_locks():
             if not _m or _have != _m.group(1) + _suffix:
                 err(f"staging-blackbox.yml 的 {_env}（{_m.group(1) if _m else '缺席'}）與 requirements-garak.txt 的 {_pkg}=={_have} 不一致")
     if "requirements-evals.txt" in _locks:
-        for _f in _ci_files:
-            for _m in re.finditer(r"image:\s*semgrep/semgrep:(\S+)", pathlib.Path(_f).read_text(encoding="utf-8")):
-                if _locks["requirements-evals.txt"].get("semgrep") != _m.group(1):
-                    err(f"{pathlib.Path(_f).name}: semgrep 容器 {_m.group(1)} 與 requirements-evals.txt 的 semgrep=="
-                        f"{_locks['requirements-evals.txt'].get('semgrep')} 不一致（評測與閘門會用不同版本）")
+        try:
+            _tools = json.loads((ROOT / "config/scanners.lock.json").read_text(encoding="utf-8"))
+            for _pkg in ("semgrep", "checkov"):
+                if _tools["versions"][_pkg] != _locks["requirements-evals.txt"].get(_pkg):
+                    err(f"{_pkg} 的容器版本與 requirements-evals.txt 不一致")
+            _image = _tools["images"]["semgrep"]
+            if not re.fullmatch(r"semgrep/semgrep@sha256:[0-9a-f]{64}", _image):
+                err("Semgrep 映像未鎖定 SHA-256")
+            for _file, _job in (("pr-gates.yml", "g3-sast-iac"), ("nightly-full.yml", "semgrep-full")):
+                _jobs = load_yaml(ROOT / ".github/workflows" / _file)["jobs"]
+                if _jobs[_job]["container"]["image"] != _image:
+                    err(f"{_file} 的 Semgrep 映像與 config/scanners.lock.json 不一致")
+        except (KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
+            err(f"無法核對掃描器鎖定檔：{exc}")
     ok(f"CI 的 pip install 一律走雜湊鎖定檔（{_pip_sites} 處；鎖定檔 {len(_locks)} 份）")
 _check_pip_locks()
 

@@ -9,6 +9,7 @@ import http.client
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 import urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
@@ -218,6 +219,17 @@ class Fake(unittest.TestCase):
 
 
 class WeeklyBatch(unittest.TestCase):
+    def test_shared_rate_limit_budget(self):
+        reg = gr.HttpRegistry(retries=0)
+        limited = http_error(429)
+        limited.headers["Retry-After"] = "45"
+        with patch.object(reg, "_get", side_effect=[limited, {}, limited, {}, limited]), patch.object(gr.time, "sleep") as sleep:
+            for name in ("one", "two"):
+                self.assertEqual(reg._download_request(name), {})
+            with self.assertRaises(urllib.error.HTTPError):
+                reg._download_request("three")
+            self.assertEqual([c.args for c in sleep.call_args_list if c.args[0] >= 30], [(45,), (45,)])
+
     def test_cache_and_fallback(self):
         reg, t = registry({NPM: NPM_META, NPM_DL: {"downloads": 7},
                            NPM_DL + ",other": {"left-pad": {"package": "other", "downloads": 13}}})
