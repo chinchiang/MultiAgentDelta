@@ -338,8 +338,8 @@ def _flag_value_on_line(code: str, cmd: str, flag: str) -> str | None:
 
 
 def _promptfoo_config_arg(code: str, subcommand: str) -> str | None:
-    """`npx … promptfoo@<版本> <subcommand> -c <設定>` 的設定路徑。"""
-    m = re.search(rf'promptfoo@[^"\s]*"?\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
+    """遷移期間同時驗證舊版 npx 和鎖定執行檔的設定路徑。"""
+    m = re.search(rf'(?:promptfoo@[^"\s]*"?|"\$RUNNER_TEMP/promptfoo/node_modules/\.bin/promptfoo")\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
     return m.group(1).strip('"') if m else None
 
 
@@ -1371,9 +1371,9 @@ def selftest() -> list[str]:
               '  --target "$VIBESEC_TARGET_URL" --out {out} --skips reports/g6-profile-skips-{kind}.json; prc=$?\nset -e\n'
               'case "$prc" in\n  0) ;;\n  3) echo "未宣告"; exit 0 ;;\n  *) echo "無效"; exit 0 ;;\nesac\n')
     eval_ok = render.format(tpl="_trusted/config/promptfoo/tests.yaml", out="t.yaml", kind="eval") + \
-        'npx --yes "promptfoo@${V}" eval -c t.yaml --no-cache\n'
+        '"$RUNNER_TEMP/promptfoo/node_modules/.bin/promptfoo" eval -c t.yaml --no-cache\n'
     red_ok = ('DECISION=$(python3 -I _trusted/scripts/g6_redteam_provider.py --target-kind lab --out p.yaml); rc=$?\n' +
-              render.format(tpl="p.yaml", out="r.yaml", kind="redteam") + 'npx --yes "promptfoo@${V}" redteam run -c r.yaml\n')
+              render.format(tpl="p.yaml", out="r.yaml", kind="redteam") + '"$RUNNER_TEMP/promptfoo/node_modules/.bin/promptfoo" redteam run -c r.yaml\n')
     gate_ok = ("args=(--eval e.json --profile-skips reports/g6-profile-skips-eval.json --redteam-config r.yaml)\n"
                "[ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)\n")
     garak_ok = ("if python3 -I _trusted/scripts/garak_config.py --root _trusted --template t --target \"$U\" --out g.yaml \\\n"
@@ -1389,7 +1389,7 @@ def selftest() -> list[str]:
     for label, wf, want_bad in [
         ("依宣告產生設定", pf_wf(), False),
         ("直接讀受信任樹的範本", pf_wf(eval_run=eval_ok.replace("eval -c t.yaml", "eval -c _trusted/config/promptfoo/tests.yaml")), "-c"),
-        ("沒有產生程式", pf_wf(eval_run='npx --yes "promptfoo@${V}" eval -c t.yaml\n'), "依受測服務宣告產生"),
+        ("沒有產生程式", pf_wf(eval_run='"$RUNNER_TEMP/promptfoo/node_modules/.bin/promptfoo" eval -c t.yaml\n'), "依受測服務宣告產生"),
         ("退出碼 3 也往下執行", pf_wf(eval_run=eval_ok.replace('3) echo "未宣告"; exit 0 ;;', "3) ;;")), "退出碼"),
         ("沒有 *) 分支", pf_wf(eval_run=eval_ok.replace('  *) echo "無效"; exit 0 ;;\n', "")), "退出碼"),
         ("inline 程式碼", pf_wf(eval_run=eval_ok + "python3 - <<'PY'\nprint(1)\nPY\n"), "inline"),
