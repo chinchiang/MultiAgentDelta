@@ -8,7 +8,7 @@ default_stages: [pre-commit]
 repos:
   # G2 機密與金鑰：只掃本次 staged 變更，命中即阻擋 commit
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.28.0   # 與 CI（pr-gates、nightly g2-history／evals）同版
+    rev: 4fb43823ef3d152d239e92d7d5cb04783b548062  # v8.28.0   # 與 CI（pr-gates、nightly g2-history／evals）同版
     hooks:
       - id: gitleaks
         name: "G2 gitleaks protect --staged（祕密掃描）"
@@ -18,7 +18,7 @@ repos:
 
   # G3 SAST：Semgrep 以 vibesec 自訂規則 + OWASP Top Ten 快掃變更檔
   - repo: https://github.com/semgrep/semgrep
-    rev: v1.179.0   # 與 CI（pr-gates、nightly 的 semgrep/semgrep:1.179.0、evals 的 semgrep==1.179.0）同版
+    rev: fed96460fd67f504ea59342eba8f921f4d74fe17  # v1.179.0   # 與 CI（pr-gates、nightly 的 semgrep/semgrep:1.179.0、evals 的 semgrep==1.179.0）同版
     hooks:
       - id: semgrep
         name: "G3 semgrep（vibesec 規則，SAST 快篩）"
@@ -34,7 +34,7 @@ repos:
 
   # 本機小工具
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # v5.0.0
     hooks:
       - id: detect-private-key
         name: "偵測私鑰"

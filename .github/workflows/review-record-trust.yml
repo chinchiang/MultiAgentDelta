@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read   # 讀取 review 清單
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout PR head（只當資料）

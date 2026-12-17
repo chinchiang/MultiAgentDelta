@@ -145,7 +145,7 @@ PR 與本機的 SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SB
 python3 scripts/g1_sbom.py --target . --sbom reports/sbom.cdx.json \
   --sarif reports/g1-sbom.sarif --json reports/g1-sbom.json --merge-gate reports/g1-gate.json
 grype sbom:reports/sbom.cdx.json -o sarif --file reports/grype.sarif
-# 示意；CI 實際使用 trivy-action（scan-type: fs）
+# 示意；CI 實際使用已驗證的 trivy fs，先產生 JSON 再轉 SARIF
 trivy sbom reports/sbom.cdx.json --format sarif --output reports/trivy.sarif --scanners vuln
 trivy fs . --scanners vuln,secret,misconfig --format sarif --output reports/trivy-fs.sarif
 # 加值（記錄查詢日；不做乘法）
@@ -153,7 +153,13 @@ curl -s "https://api.first.org/data/v1/epss?cve=CVE-2025-XXXXX"      # → epss,
 curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json | jq '.vulnerabilities[] | select(.cveID=="CVE-2025-XXXXX")'
 ```
 
-每個 CVE 的 finding 分欄記 `cvss_vector / cvss_score / epss / epss_date / kev / kev_date`（AGENTS.md 規則 4）。KEV 命中 → 升 blocking 且 priority P1；EPSS 只用來排序修補順序，不改嚴重度。實作：PR（pr-gates G1，結果併入 `g1-gate.json`，依 mode 決定是否阻擋）與 nightly 都以 `scripts/g1_kev.py` 比對 grype 結果與 CISA KEV feed，命中即發出 `vibesec.g1.kev-hit`（SARIF；Code Scanning 分類 PR 是 `vibesec-g1-kev`、nightly 是 `vibesec-nightly-kev`）並以退出碼 1 讓 nightly 轉紅、notify 開 issue；缺 grype 結果或 KEV feed 無法取得時退出碼 2、nightly 轉紅並由 notify 開 issue（incomplete ≠ pass）。摘要記錄所用 KEV feed 的發布時間，看得出是否用了舊快取。KEV feed 由 `scripts/fetch_kev.py` 取得：CISA 官網 → `cisagov/kev-data` 官方 GitHub 鏡像 → 既有快取，逐一檢查 feed 結構，來源與 `dateReleased` 記在 `reports/kev-source.json`；三者皆不可用 → KEV 未知：nightly 富化的 `kev`／`kev_date`／`kev_checked_at` 記 `null` 並附 `kev_status_reason`（未知不是 `false`），G1 的 KEV 控制記 `untested`。`scripts/g1_kev.py` 另外自行檢查 feed 年齡：`dateReleased` 缺席、無法解析或超過 `fetch_kev.MAX_CACHE_AGE_DAYS`（7 天）→ `incomplete`（退出碼 2）。過期的清單比對不到之後才收錄的 CVE；不能只靠 `fetch_kev.py`，因為鏡像下載成功時它不檢查年齡，步驟失敗時 Actions cache 還原的舊檔也會留著。CISA 若超過 7 天沒有更新，官網剛下載的 feed 也會記 `incomplete`（偏嚴格的一側）。SBOM 保存於 artifact（EU CRA 要求可提供 SBOM 與無已知漏洞證明）。
+每個 CVE 的 finding 分欄記 `cvss_vector / cvss_score / epss / epss_date / kev / kev_date`（AGENTS.md 規則 4）。KEV 命中 → 升 blocking 且 priority P1；EPSS 只用來排序修補順序，不改嚴重度。實作：PR（pr-gates G1，結果併入 `g1-gate.json`，依 mode 決定是否阻擋）與 nightly 都以 `scripts/g1_kev.py` 比對合併後的漏洞與 CISA KEV feed，命中即發出 `vibesec.g1.kev-hit`（SARIF；Code Scanning 分類 PR 是 `vibesec-g1-kev`、nightly 是 `vibesec-nightly-kev`）並以退出碼 1 讓 nightly 轉紅、notify 開 issue；缺 grype 結果或 KEV feed 無法取得時退出碼 2、nightly 轉紅並由 notify 開 issue（incomplete ≠ pass）。摘要記錄所用 KEV feed 的發布時間，看得出是否用了舊快取。KEV feed 由 `scripts/fetch_kev.py` 取得：CISA 官網 → `cisagov/kev-data` 官方 GitHub 鏡像 → 既有快取，逐一檢查 feed 結構，來源與 `dateReleased` 記在 `reports/kev-source.json`；三者皆不可用 → KEV 未知：nightly 富化的 `kev`／`kev_date`／`kev_checked_at` 記 `null` 並附 `kev_status_reason`（未知不是 `false`），G1 的 KEV 控制記 `untested`。`scripts/g1_kev.py` 另外自行檢查 feed 年齡：`dateReleased` 缺席、無法解析或超過 `fetch_kev.MAX_CACHE_AGE_DAYS`（7 天）→ `incomplete`（退出碼 2）。過期的清單比對不到之後才收錄的 CVE；不能只靠 `fetch_kev.py`，因為鏡像下載成功時它不檢查年齡，步驟失敗時 Actions cache 還原的舊檔也會留著。CISA 若超過 7 天沒有更新，官網剛下載的 feed 也會記 `incomplete`（偏嚴格的一側）。SBOM 保存於 artifact（EU CRA 要求可提供 SBOM 與無已知漏洞證明）。
+
+### 工具與公告複查
+
+`config/scanners.lock.json` 記錄發行檔 SHA-256、容器摘要及 hook 提交。PR 的安裝腳本與鎖定檔取自受信任分支，驗證成功才加入 PATH。升版須同步更新 workflow、評測和鎖定檔，核對官方來源後執行 `tests/test_scanner_locks.py`。首次部署先合併安裝程式、公告介面和設定，再合併呼叫它們的 workflow。
+
+G1 以生態系、套件、版本和公告別名整合 Grype、Trivy 及 PyPI。PyPI 線上補查只涵蓋 `config/dependency-review.json` 所列且出現在 SBOM 的確切版本。清單記錄負責人、核實日與下次複查日，沒有豁免效力。核對 `reports/g1-kev.json` 的來源、路徑、修補版和逾期狀態，追蹤上游解除版本限制。可達性未知時維持待人工確認，未採用任何自動排除。缺少必要資料時回報未完成。npm 週下載量分批查詢，具 scope 或批次未回傳的套件逐一查，僅在本次掃描內共用結果。
 
 ## 自動化作法
 
@@ -163,7 +169,7 @@ curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabi
 2. 計算 diff：`git diff --name-only "$BASE...HEAD"`（不加 pathspec，再由 `g1_slopcheck.py` 挑出 manifest 與規則檔）。
 3. 解析新增 / 變更套件 → 四層檢查（同一行程內同（名稱,版本）只查一次，沒有跨次快取；失敗 → `incomplete`）。
 4. （規劃，尚未實作：目前 G1 job 不做任何安裝）全通過 → `npm ci --ignore-scripts` / `uv sync`，再對白名單內需要 build 的套件單獨允許 scripts。
-5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴（上傳 Code Scanning 的 SARIF，各工具都是原樣；AGENTS.md 前綴規定的適用範圍見 #432）；trivy 不併入 G1 gate。
+5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴（上傳 Code Scanning 的 SARIF，各工具都是原樣；AGENTS.md 前綴規定的適用範圍見 #432）；Trivy JSON 的套件漏洞透過 KEV 檢查併入 G1。
 6. 寫 `reports/g1-gate.json`（`coverage`：`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`；`ASVS5-V15.2` 由 `g1_kev.py` 併入）。整體狀態：coverage 有任何 `untested` 就不得記 `pass`——目前 PyPI 的安裝腳本（setup.py／build hooks）尚無檢查，只要查到 PyPI 套件，`VS-G1-INSTALL-HOOK` 就記 `untested`，G1 為 `incomplete`（exit 2，`status_reason` 列出未實測的控制）；有 blocking 發現時仍記 `fail`（exit 1），未實測項目寫進 `status_reason`。
 
 本機開發者：`.pre-commit-config.yaml` 掛同一支檢查腳本（跑 `g1_slopcheck.py --staged` 已實作的各層，秒級）。暫存區含 PyPI manifest 時，因 `VS-G1-INSTALL-HOOK` 未實測會回 exit 2（incomplete），commit 會被擋下（與 registry 失敗時相同，incomplete ≠ pass）。

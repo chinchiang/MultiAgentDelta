@@ -27,7 +27,7 @@ jobs:
     permissions:
       contents: read
       security-events: write   # upload-sarif
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout（full history for diff）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,25 +104,9 @@ jobs:
           sarif_file: reports/g1-slopcheck.sarif
           category: vibesec-g1-slopcheck
 
-      - name: 安裝 Syft（官方 action，釘選 SHA）
-        id: syft
-        continue-on-error: true
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-
-      - name: 安裝 Grype（官方 action，釘選 SHA）
-        id: grype
-        continue-on-error: true
-        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
-
-      - name: 將 Syft / Grype 加入 PATH
-        continue-on-error: true
-        env:
-          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
-          GRYPE_CMD: ${{ steps.grype.outputs.cmd }}
-        run: |
-          [ -n "$SYFT_CMD" ] && dirname "$SYFT_CMD" >> "$GITHUB_PATH"
-          [ -n "$GRYPE_CMD" ] && dirname "$GRYPE_CMD" >> "$GITHUB_PATH"
-          true
+      - name: 安裝 Syft、Grype 與 Trivy（逐一驗證 SHA-256）
+        id: scanners
+        run: python3 -I _trusted/scripts/install_scanners.py
 
       # SBOM（VS-G1-SBOM）：g1_sbom.py 從 HEAD 匯出乾淨的樹，以 syft 產生兩次並比對（可重現），再核對每個鎖定檔
       # 釘選的套件都在 SBOM（含 npm devDependencies）；缺漏 → vibesec.g1.sbom-incomplete，結果併入 g1-gate.json。
@@ -144,7 +128,7 @@ jobs:
 
       - name: 漏洞掃描（Grype：SBOM → SARIF）
         id: grype-scan
-        if: always()
+        if: always() && steps.scanners.outcome == 'success'
         continue-on-error: true
         run: |
           mkdir -p reports
@@ -162,6 +146,14 @@ jobs:
         with:
           sarif_file: reports/grype.sarif
           category: vibesec-g1-grype
+
+      - name: Trivy 全庫掃描（原始 JSON 留在暫存目錄，僅上傳 SARIF）
+        if: always() && steps.scanners.outcome == 'success'
+        continue-on-error: true
+        run: |
+          trivy fs --config "" --scanners vuln,secret --skip-dirs _trusted --format json --output "$RUNNER_TEMP/scan.json" .
+          mv "$RUNNER_TEMP/scan.json" "$RUNNER_TEMP/trivy.json"
+          trivy convert --format sarif --severity CRITICAL,HIGH,MEDIUM --output reports/trivy-fs.sarif "$RUNNER_TEMP/trivy.json"
 
       # KEV feed：先取 nightly 在 main 留下的快取，再以 fetch_kev.py 下載最新版（官網 → cisagov/kev-data 鏡像）；
       # 下載失敗就沿用快取（reports/kev-source.json 與 g1_kev.py 摘要記錄來源與 feed 發布時間，看得出是否用了舊資料）。
@@ -187,7 +179,7 @@ jobs:
         id: kev
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         run: |
-          python3 _trusted/scripts/g1_kev.py --grype reports/grype.json --kev-feed .cache/kev.json \
+          python3 _trusted/scripts/g1_kev.py --trivy "$RUNNER_TEMP/trivy.json" --sbom reports/sbom.cdx.json --grype reports/grype.json --kev-feed .cache/kev.json \
             --sarif reports/g1-kev.sarif --json reports/g1-kev.json --merge-gate reports/g1-gate.json \
             --kev-source reports/kev-source.json
 
@@ -198,17 +190,6 @@ jobs:
         with:
           sarif_file: reports/g1-kev.sarif
           category: vibesec-g1-kev
-
-      - name: Trivy 檔案系統掃描（vuln → SARIF）
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（v0.0.1–v0.34.2 受 CVE-2026-33634 影響）
-        with:
-          scan-type: fs
-          scan-ref: .
-          skip-dirs: _trusted
-          format: sarif
-          output: reports/trivy-fs.sarif
-          severity: CRITICAL,HIGH,MEDIUM
 
       - name: Upload Trivy SARIF
         if: always()
@@ -235,7 +216,7 @@ jobs:
       security-events: write   # upload-sarif
     needs: g1-supply-chain
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -343,10 +324,10 @@ jobs:
       security-events: write   # upload-sarif
     needs: g2-secrets
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.179.0 一致），以映像摘要固定內容。
+      image: semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b # 1.179.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -428,7 +409,7 @@ jobs:
       security-events: write   # upload-sarif
     needs: g2-secrets
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -440,8 +421,6 @@ jobs:
         id: trusted
         uses: ./.github/actions/vibesec-trusted
 
-      # Checkov action 在 Docker 容器內以 root 執行；若由它建立 reports/，目錄屬 root，之後以 runner 身分跑的
-      # Trivy 會 permission denied、寫不出 SARIF（G3 因此 incomplete）。先以 runner 身分建立目錄。
       - name: 建立 reports/（runner 擁有）
         run: mkdir -p reports
 
@@ -471,12 +450,11 @@ jobs:
 
       - name: Checkov（IaC → SARIF）
         continue-on-error: true
-        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
-        with:
-          config_file: config/checkov/.checkov.yaml
-          skip_path: _trusted
-          output_format: sarif
-          output_file_path: reports/
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            -v "$PWD:/src:ro" -v "$PWD/reports:/src/reports:rw" -w /src \
+            --entrypoint checkov bridgecrew/checkov@sha256:b4b7e9d419ddb9ae7a257678ee39cb5d9e5569f604723297dd9cec7fd4571bff \
+            -d . --skip-download --config-file config/checkov/.checkov.yaml --skip-path _trusted -o sarif --output-file-path reports/
 
       - name: Upload Checkov SARIF
         if: always()
@@ -486,15 +464,12 @@ jobs:
           sarif_file: reports/results_sarif.sarif
           category: vibesec-g3-checkov
 
+      - name: 安裝已驗證的 Trivy
+        run: python3 -I _trusted/scripts/install_scanners.py trivy
+
       - name: Trivy config 掃描（IaC misconfig → SARIF）
         continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（v0.0.1–v0.34.2 受 CVE-2026-33634 影響）
-        with:
-          scan-type: config
-          scan-ref: .
-          skip-dirs: _trusted
-          format: sarif
-          output: reports/trivy-config.sarif
+        run: trivy config --config "" --skip-dirs _trusted --format sarif --output reports/trivy-config.sarif .
 
       - name: Upload Trivy config SARIF
         if: always()
@@ -521,7 +496,7 @@ jobs:
       pull-requests: write     # 唯一在 PR 留言的步驟（G4 LLM 審查提醒）
     needs: g3-sast-iac
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -653,7 +628,7 @@ jobs:
   # 不是 G1–G4 閘門；任何錯誤都讓這個檢查失敗，不使用 continue-on-error，也不納入 shadow 模式的豁免。
   repo-validate:
     name: 倉庫驗證（validate.py）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -775,7 +750,7 @@ jobs:
     name: VibeSec Summary
     needs: [g1-supply-chain, g2-secrets, g3-sast-iac, g3-iac, g4-access-control]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # job 層級的 permissions 整組取代 workflow 層級：contents 照舊唯讀，另加 actions: read 列出本 run 的 artifact（#478）
     permissions:
       contents: read

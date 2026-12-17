@@ -18,14 +18,14 @@ permissions:
 jobs:
   semgrep-full:
     name: Semgrep 全量（無 baseline）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       security-events: write   # upload-sarif
       actions: read            # upload-sarif 查詢 workflow run
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.179.0 一致），以映像摘要固定內容。
+      image: semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b # 1.179.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,14 +108,14 @@ jobs:
 
   g1-full:
     name: G1 全量供應鏈（Syft/Grype/Trivy + EPSS/KEV 富化）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # job 層級權限會整組取代 workflow 層級。簽發 SBOM 來源證明的 id-token／attestations 不放在這裡：
     # 這個 job 跑第三方 action（syft／grype／trivy），不能讓它們拿到簽章身分；簽發與驗證在 g1-attest job。
     permissions:
       contents: read
       security-events: write
       actions: read
-    # SBOM 產生後、還沒跑任何其他第三方工具（grype、trivy-action）前記下的雜湊；g1-attest 簽章前核對，
+    # SBOM 產生後、還沒跑任何其他第三方工具（grype、Trivy）前記下的雜湊；g1-attest 簽章前核對，
     # 避免簽到被後續步驟改寫過的 SBOM（第二輪審查 M6）
     outputs:
       sbom_sha256: ${{ steps.sbom.outputs.sbom_sha256 }}
@@ -132,25 +132,9 @@ jobs:
           restore-keys: |
             vibesec-enrich-
 
-      - name: 安裝 Syft（官方 action，釘選 SHA）
-        id: syft
-        continue-on-error: true
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-
-      - name: 安裝 Grype（官方 action，釘選 SHA）
-        id: grype
-        continue-on-error: true
-        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
-
-      - name: 將 Syft / Grype 加入 PATH
-        continue-on-error: true
-        env:
-          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
-          GRYPE_CMD: ${{ steps.grype.outputs.cmd }}
-        run: |
-          [ -n "$SYFT_CMD" ] && dirname "$SYFT_CMD" >> "$GITHUB_PATH"
-          [ -n "$GRYPE_CMD" ] && dirname "$GRYPE_CMD" >> "$GITHUB_PATH"
-          true
+      - name: 安裝 Syft、Grype 與 Trivy（逐一驗證 SHA-256）
+        id: scanners
+        run: python3 -I scripts/install_scanners.py
 
       - name: Syft SBOM（全庫）+ Grype（SARIF + JSON）
         id: sbom
@@ -172,15 +156,13 @@ jobs:
             grype sbom:reports/sbom.cdx.json -o json --file reports/grype-full.json || true
           fi
 
-      - name: Trivy 全庫掃描（SARIF）
+      - name: Trivy 全庫掃描（原始 JSON 留在暫存目錄，僅上傳 SARIF）
+        if: always() && steps.scanners.outcome == 'success'
         continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（v0.0.1–v0.34.2 受 CVE-2026-33634 影響）
-        with:
-          scan-type: fs
-          scan-ref: .
-          format: sarif
-          output: reports/trivy-full.sarif
-          severity: CRITICAL,HIGH,MEDIUM,LOW
+        run: |
+          trivy fs --config "" --scanners vuln,secret --format json --output "$RUNNER_TEMP/scan.json" .
+          mv "$RUNNER_TEMP/scan.json" "$RUNNER_TEMP/trivy.json"
+          trivy convert --format sarif --severity CRITICAL,HIGH,MEDIUM,LOW --output reports/trivy-full.sarif "$RUNNER_TEMP/trivy.json"
 
       # KEV feed：官網 → cisagov/kev-data 鏡像 → 快取（.cache/kev.json），來源與 dateReleased 記在 reports/kev-source.json。
       # 三者皆不可用 → 不寫出 feed，下方富化的 kev 記 null、g1_kev.py 記 incomplete（incomplete ≠ pass）。
@@ -264,7 +246,7 @@ jobs:
       # SARIF 照常上傳（下一步 if: always()）。
       - name: G1 KEV 命中（vibesec.g1.kev-hit）
         run: |
-          python3 scripts/g1_kev.py --grype reports/grype-full.json --kev-feed .cache/kev.json \
+          python3 scripts/g1_kev.py --trivy "$RUNNER_TEMP/trivy.json" --sbom reports/sbom.cdx.json --grype reports/grype-full.json --kev-feed .cache/kev.json \
             --sarif reports/g1-kev.sarif --json reports/g1-kev.json --kev-source reports/kev-source.json
 
       - name: Upload KEV SARIF
@@ -324,7 +306,7 @@ jobs:
     name: G1 SBOM 來源證明（簽發 + 驗證）
     needs: g1-full
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -426,7 +408,7 @@ jobs:
   # 不是 pass（fail 或 incomplete）→ job 標紅並開追蹤 issue。命中的金鑰即使已撤銷也必須清歷史（docs/03）。
   g2-history:
     name: G2 全歷史祕密掃描（gitleaks git）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -513,7 +495,7 @@ jobs:
 
   evals:
     name: 評測（run_evals.py，對照 evals/baseline.yaml）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -565,7 +547,7 @@ jobs:
     name: 失敗通知（追蹤 issue）
     needs: [semgrep-full, g1-full, g1-attest, g2-history, evals]
     if: always() && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read

@@ -1140,6 +1140,8 @@ def screen(request: Request, env: Env) -> Outcome:
             indirect[m] = requirements_indirect(env, m)
 
     jobs = list(dict.fromkeys((e, n, v) for _, pk, _ in targets for e, n, v in pk))
+    if isinstance(env.registry, HttpRegistry):
+        env.registry.prefetch_weekly(n for e, n, _ in jobs if e == "npm")
     with ThreadPoolExecutor(max_workers=env.workers) as ex:
         checked = dict(zip(jobs, ex.map(lambda j: _check_job(env, j[0], j[1], j[2], c), jobs)))
 

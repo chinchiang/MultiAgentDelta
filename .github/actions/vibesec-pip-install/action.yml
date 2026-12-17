@@ -39,4 +39,4 @@ runs:
         [[ -f "$FILE" && ! -L "$FILE" ]] || { echo "::error::找不到鎖定檔 $FILE"; exit 2; }
         echo "使用鎖定檔：$FILE"
         # -I：工作目錄是受驗樹（PR head），-m 會把目前目錄放在 sys.path 最前面；PR 放的 pip/ 會取代真正的 pip（#533）
-        python3 -I -m pip install --disable-pip-version-check --require-hashes -r "$FILE"
+        python3 -I -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$FILE"

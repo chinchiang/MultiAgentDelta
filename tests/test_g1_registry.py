@@ -217,5 +217,25 @@ class Fake(unittest.TestCase):
         self.assertIsInstance(r, gr.Unavailable)
 
 
+class WeeklyBatch(unittest.TestCase):
+    def test_cache_and_fallback(self):
+        reg, t = registry({NPM: NPM_META, NPM_DL: {"downloads": 7},
+                           NPM_DL + ",other": {"left-pad": {"package": "other", "downloads": 13}}})
+        reg.prefetch_weekly(["left-pad", "other", "@scope/pkg"])
+        for version in ("1.3.0", "1.0.0"):
+            self.assertEqual(reg.facts("npm", "left-pad", version).facts.weekly_downloads, 7)
+        self.assertEqual(t.calls.count(NPM_DL), 1)
+        self.assertEqual(t.calls[0], NPM_DL + ",other")
+
+    def test_valid_bulk_response_and_invalid_counts(self):
+        reg, t = registry({NPM: NPM_META, NPM_DL + ",other": {"left-pad": {"package": "left-pad", "downloads": 0}}})
+        reg.prefetch_weekly(["other", "left-pad"])
+        self.assertEqual(reg.facts("npm", "left-pad", None).facts.weekly_downloads, 0)
+        self.assertNotIn(NPM_DL, t.calls)
+        for count in (True, -1):
+            reg, _ = registry({NPM: NPM_META, NPM_DL: {"downloads": count}})
+            self.assertIsInstance(reg.facts("npm", "left-pad", None).facts.weekly_downloads, gr.Unknown)
+
+
 if __name__ == "__main__":
     unittest.main()

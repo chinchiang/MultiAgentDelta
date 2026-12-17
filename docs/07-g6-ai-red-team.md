@@ -35,7 +35,7 @@ garak / PyRIT / promptfoo 是測試工具（G6）；NeMo Guardrails / Llama Guar
 ### CI 工具更新與驗證
 
 - Promptfoo 使用 Linux x64（glibc）與 Node.js 24.22.3。請在獨立暫存目錄複製 `config/promptfoo/tool/` 的兩份 JSON，執行 `npm ci --ignore-scripts --omit=optional --no-audit --no-fund`、`npm audit` 和 `./node_modules/.bin/promptfoo --version`。安裝階段不提供模型金鑰。安裝失敗時不得改用 npx。
-- 略過選用套件後，SQLite 仍需與 libsql 同版的 `@libsql/linux-x64-gnu`。升版時核對兩者版本。更新鎖定檔用 `npm install --package-lock-only --ignore-scripts --before=<冷卻期截止 UTC 時間>`。重新評估 overrides，確認 engine.io-client 的 ws、選用 SDK 的 cross-spawn 與 standardwebhooks 相依均無未處置公告。檢查 G1 結果及決定性測試後再合併。
+- 略過選用套件後，SQLite 仍需與 libsql 同版的 `@libsql/linux-x64-gnu`。升版時核對兩者版本。將冷卻期截止時間（UTC）存入 CUTOFF 後，用 `npm install --package-lock-only --ignore-scripts --before="$CUTOFF"` 更新鎖定檔。重新評估 overrides，確認 engine.io-client 的 ws、選用 SDK 的 cross-spawn 與 standardwebhooks 相依均無未處置公告。檢查 G1 結果及決定性測試後再合併。
 - Garak 與 CPU 版 torch 的完整版本和雜湊在 `requirements-garak.txt`。重建方式見 `requirements-garak.in`。安裝一律取受信任分支的鎖定檔。
 
 
