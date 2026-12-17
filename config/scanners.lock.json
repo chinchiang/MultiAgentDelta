@@ -1,0 +1,18 @@
+{
+  "archives": {
+    "syft": ["1.57.2", "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"],
+    "grype": ["0.122.1", "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"],
+    "trivy": ["0.77.0", "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"]
+  },
+  "images": {
+    "semgrep": "semgrep/semgrep@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b",
+    "checkov": "bridgecrew/checkov@sha256:b4b7e9d419ddb9ae7a257678ee39cb5d9e5569f604723297dd9cec7fd4571bff",
+    "zap": "ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+  },
+  "versions": {"semgrep":"1.179.0","checkov":"3.4.6","hatchling":"1.33.0","gitleaks":"8.28.0"},
+  "hooks": {
+    "gitleaks/gitleaks": "4fb43823ef3d152d239e92d7d5cb04783b548062",
+    "semgrep/semgrep": "fed96460fd67f504ea59342eba8f921f4d74fe17",
+    "pre-commit/pre-commit-hooks": "cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b"
+  }
+}
