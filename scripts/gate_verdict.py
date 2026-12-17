@@ -7,7 +7,8 @@
 公開入口（interface）：
   verdict(*, blocking, coverage, problems=(), awaiting_human=(), not_applicable=None, notes=()) -> (status, status_reason)
       單一閘門的狀態。優先順序：not_applicable（呼叫端宣告）→ blocking > 0 即 fail → 未完成原因或未實測的控制
-      → incomplete → 待人工裁決 → pending → pass。coverage 的 pending（待併入）不在此計入，交給 finalize。
+      → incomplete → 待人工裁決 → pending → pass。不適用與未實測控制並存時為 incomplete；
+      coverage 的 pending（待併入）不在此計入（含不適用），交給 finalize。
   merge(gate, *, blocking, advisory, coverage, problems=(), tools=(), notes=()) -> gate
       把子結果（例如 G1 的 SBOM、KEV）併入閘門結果：子結果狀態由 verdict 計算，與原狀態依
       fail > incomplete > pending > pass > not_applicable 取較嚴者；coverage 依 control_id 取代。
@@ -113,7 +114,10 @@ def verdict(*, blocking, coverage, problems=(), awaiting_human=(), not_applicabl
             raise ValueError("not_applicable 必須附理由（schema：not_applicable 時 status_reason 必填）")
         if blocking or problems or awaiting:
             raise ValueError("not_applicable 不得同時有 blocking 發現、未完成原因或待人工裁決（矛盾的輸入）")
-        return "not_applicable", "；".join(_dedupe([not_applicable.strip(), *notes]))
+        # 待併入（pending）與非不適用路徑一樣交給 finalize：在這裡判 incomplete，merge 取較嚴者就再也回不來
+        unfinished = _untested(coverage)
+        status = "incomplete" if unfinished else "not_applicable"
+        return status, "；".join(_dedupe([not_applicable.strip(), *unfinished, *notes]))
     unfinished = _dedupe(problems + _untested(coverage))
     waiting = [f"待人工裁決：{a}" for a in _dedupe(awaiting)]
     if blocking:
@@ -179,13 +183,14 @@ def finalize(gate):
     # 不採信自報的 status（#491）：自報 pass／pending，卻有未實測的控制、或有工具沒有跑完（missing／error／timeout；
     # G4 的審查 provider 也一樣）→ 至少 incomplete。已是 incomplete／fail 的閘門狀態不變，理由維持閘門自己寫的
     if RANK[base] < RANK["incomplete"]:
-        pend += [u for u in _untested(cov) if u not in had]
+        pend += _untested(cov)
         pend += [f"{t.get('name')} {t.get('state')}（工具沒有跑完，視同未實測）" for t in g.get("tools") or []
                  if isinstance(t, dict) and t.get("state") != "ran"]
-    final = max(base, "incomplete", key=RANK.__getitem__) if pend and base != "not_applicable" else base
+    final = max(base, "incomplete", key=RANK.__getitem__) if pend else base
     g["status"] = final
-    if pend and base != "not_applicable":
-        g["status_reason"] = _combine([(base, g.get("status_reason")), ("incomplete", "；".join(pend))], final)
+    if pend:
+        additional = [reason for reason in pend if reason not in had]
+        g["status_reason"] = _combine([(base, g.get("status_reason")), ("incomplete", "；".join(additional))], final)
     return g
 
 
@@ -509,6 +514,8 @@ def selftest() -> list[str]:
         ("coverage pending 不在 verdict 計入（交給 finalize）", 0, [pend("SBOM")], [], [], None, "pass"),
         ("advisory 的 coverage fail 不是閘門 fail", 0, [{"control_id": "A", "state": "fail", "reason": None}], [], [], None, "pass"),
         ("呼叫端宣告不適用", 0, [], [], [], "contains_llm: false", "not_applicable"),
+        ("宣告不適用但控制未實測", 0, [unt("A")], [], [], "不適用", "incomplete"),
+        ("宣告不適用但控制待併入（交給 finalize）", 0, [pend("A")], [], [], "不適用", "not_applicable"),
     ]
     for label, b, cov, probs, wait, na, want in table:
         try:
@@ -590,6 +597,17 @@ def selftest() -> list[str]:
     na = {**base, "status": "not_applicable", "status_reason": "不適用", "coverage": []}
     if not is_clean(na) or finalize(na)["status"] != "not_applicable":
         fails.append("is_clean：not_applicable 算乾淨")
+    for status in ("pass", "pending", "not_applicable"):
+        gate = {**na, "status": status, "coverage": [unt("A")], "status_reason": "A 未實測"}
+        result = finalize(gate)
+        if result["status"] != "incomplete" or result["status_reason"] != "A 未實測" or is_clean(gate):
+            fails.append(f"finalize：{status} 的理由已提及未實測控制，仍須判為 incomplete 且理由只列一次")
+    na_status, na_reason = verdict(blocking=0, coverage=[pend("A")], not_applicable="不適用")
+    na_pend = finalize({**na, "status": na_status, "status_reason": na_reason, "coverage": [pend("A")]})
+    if na_pend["status"] != "incomplete" or "A 待併入" not in (na_pend["status_reason"] or "") or is_clean(na_pend):
+        fails.append(f"finalize：宣告不適用但控制仍待併入，最終判定應為 incomplete（得到 {na_pend}）")
+    if is_clean({**na, "tools": [{"name": "scanner", "state": "timeout"}]}):
+        fails.append("is_clean：不適用與工具逾時同時出現應視為未完成")
     if is_clean({**done, "status": "pending"}):
         fails.append("is_clean：pending 不算乾淨")
     # #491：最終判定不採信自報的 status。閘門自報 pass，但控制未實測 → 至少 incomplete，理由寫出是哪個控制（fail-closed 不靠產生端沒有 bug）
