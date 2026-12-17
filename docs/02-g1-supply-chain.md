@@ -45,7 +45,7 @@
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 第 3 層  安裝階段 Hook 靜態與動態檢查                                            │
 │   npm: scripts.preinstall / install / postinstall / prepare（名單取自 cooldown.yaml）│
-│   python: setup.py / pyproject build hooks（尚未實作）                           │
+│   python: 建置描述與 wheel 啟動檔（靜態分析）                           │
 │   啟發式：網路外連 + 環境變數讀取 + 憑證路徑（~/.aws ~/.npmrc ~/.claude …）         │
 │          + 呼叫本機 AI CLI（claude -p / gemini -y）+ base64 解碼後 eval            │
 │   動態（規劃，尚未實作）：無網路沙箱安裝並以 strace / 代理觀察外連                  │
@@ -98,7 +98,7 @@ G1 不下載 tarball，資料來源如下：
 
 - **npm 套件**：讀 registry metadata 中該版本的 `scripts`，取自 `scripts/g1_registry.py`。只檢查 hook 指令字串本身，不展開它呼叫的檔案。版本不在 npm 發布紀錄時拿不到 `scripts` → `incomplete`。
 - **專案自己的 `package.json`**：`scripts` 照同一張表檢查（`scripts/g1_screen.py` 的 `self_install_hooks`）。
-- **PyPI 套件**：metadata 沒有對應資料，安裝腳本（setup.py／build hooks）沒有檢查，`VS-G1-INSTALL-HOOK` 記 `untested`（見「自動化作法」第 6 點）。
+- **PyPI 套件**：`scripts/g1_python_hooks.py` 以 requirements 的精確版本與 SHA-256 或 uv.lock 的 PyPI 來源及雜湊，核對官方發行檔。靜態讀取已鎖定的原始碼 tar.gz 根目錄建置描述（setup.py、setup.cfg、pyproject.toml）與目前 Python／平台相容 wheel 的 .pth、sitecustomize、usercustomize，沿用安裝指令的風險規則。不安裝、不執行受驗套件。輸出 `python_hooks` 列出版本、清單、檔名和雜湊。只做文字樣式檢查，不展開間接匯入、不涵蓋其他平台，也無法保證自訂建置後端行為安全。缺鎖、來源未支援、只發布原始碼、下載失敗或無法核實皆保留未實測。
 
 | 訊號 | 正則（摘自 `cooldown.yaml.install_hooks.suspicious_patterns`） | 判定 |
 |---|---|---|
@@ -159,7 +159,7 @@ curl -s https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabi
 
 `config/scanners.lock.json` 記錄發行檔 SHA-256、容器摘要及 hook 提交。PR 的安裝腳本與鎖定檔取自受信任分支，驗證成功才加入 PATH。升版須同步更新 workflow、評測和鎖定檔，核對官方來源後執行 `tests/test_scanner_locks.py`。首次部署先合併安裝程式、公告介面和設定，再合併呼叫它們的 workflow。
 
-G1 以生態系、套件、版本和公告別名整合 Grype、Trivy 及 PyPI。PyPI 線上補查只涵蓋 `config/dependency-review.json` 所列且出現在 SBOM 的確切版本。清單記錄負責人、核實日與下次複查日，沒有豁免效力。核對 `reports/g1-kev.json` 的來源、路徑、修補版和逾期狀態，追蹤上游解除版本限制。可達性未知時維持待人工確認，未採用任何自動排除。缺少必要資料時回報未完成。npm 週下載量分批查詢，具 scope 或批次未回傳的套件逐一查，僅在本次掃描內共用結果。
+G1 以生態系、套件、版本和公告別名整合 Grype、Trivy 及 PyPI。PyPI 線上補查只涵蓋 `config/dependency-review.json` 所列且出現在 SBOM 的確切版本。清單記錄負責人、核實日與下次複查日，沒有豁免效力。核對 `reports/g1-kev.json` 的來源、路徑、修補版和逾期狀態，追蹤上游解除版本限制。可達性未知時維持待人工確認，未採用任何自動排除。缺少必要資料時回報未完成。npm 週下載量分批查詢，具 scope 或批次未回傳的套件逐一查，僅在本次掃描內共用結果。 複查清單的 assessments 對應個別公告。核對版本、公告別名、輸入檔雜湊及複查日後才會標記 conditional（有條件）、not_observed（未觀察到路徑）或 precondition_absent（指定入口缺少必要條件）。任何輸入變動即回到 unknown。這些結論僅供人工裁決，絕不降級或抑制發現。
 
 ## 自動化作法
 
@@ -170,9 +170,9 @@ G1 以生態系、套件、版本和公告別名整合 Grype、Trivy 及 PyPI。
 3. 解析新增 / 變更套件 → 四層檢查（同一行程內同（名稱,版本）只查一次，沒有跨次快取；失敗 → `incomplete`）。
 4. （規劃，尚未實作：目前 G1 job 不做任何安裝）全通過 → `npm ci --ignore-scripts` / `uv sync`，再對白名單內需要 build 的套件單獨允許 scripts。
 5. `scripts/g1_sbom.py`（syft，驗證後併入 `g1-gate.json`）→ grype / trivy → KEV（PR 階段；EPSS 富化只在 nightly）→ SARIF 分別上傳（Code Scanning 分類 `vibesec-g1-grype`／`vibesec-g1-trivy`）。grype 與 trivy 的 SARIF 原樣上傳，規則 ID 保留工具原本的值，沒有加上 `grype:`／`trivy:` 前綴（上傳 Code Scanning 的 SARIF，各工具都是原樣；AGENTS.md 前綴規定的適用範圍見 #432）；Trivy JSON 的套件漏洞透過 KEV 檢查併入 G1。
-6. 寫 `reports/g1-gate.json`（`coverage`：`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`；`ASVS5-V15.2` 由 `g1_kev.py` 併入）。整體狀態：coverage 有任何 `untested` 就不得記 `pass`——目前 PyPI 的安裝腳本（setup.py／build hooks）尚無檢查，只要查到 PyPI 套件，`VS-G1-INSTALL-HOOK` 就記 `untested`，G1 為 `incomplete`（exit 2，`status_reason` 列出未實測的控制）；有 blocking 發現時仍記 `fail`（exit 1），未實測項目寫進 `status_reason`。
+6. 寫 `reports/g1-gate.json`（`coverage`：`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`、`VS-G1-SBOM`；`ASVS5-V15.2` 由 `g1_kev.py` 併入）。整體狀態：coverage 有任何 `untested` 就不得記 `pass`——Python 安裝檢查缺少證據時，`VS-G1-INSTALL-HOOK` 就記 `untested`，G1 為 `incomplete`（exit 2，`status_reason` 列出未實測的控制）；有 blocking 發現時仍記 `fail`（exit 1），未實測項目寫進 `status_reason`。
 
-本機開發者：`.pre-commit-config.yaml` 掛同一支檢查腳本（跑 `g1_slopcheck.py --staged` 已實作的各層，秒級）。暫存區含 PyPI manifest 時，因 `VS-G1-INSTALL-HOOK` 未實測會回 exit 2（incomplete），commit 會被擋下（與 registry 失敗時相同，incomplete ≠ pass）。
+本機開發者可用 `g1_slopcheck.py --staged` 掃描暫存的變更。Python 發行檔檢查需要 Python 3.11、requirements-ci.txt 中的相依和網路，不能完成時回傳 2。
 
 掃其他專案（被測專案在本機另一個目錄）：
 

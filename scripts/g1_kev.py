@@ -116,8 +116,9 @@ def find_vulns(grype: dict, kev: dict[str, str | None]) -> list[dict]:
             continue
         seen.add(key)
         fix = v.get("fix") or {}
+        assessment = (m.get("review") or {}).get("assessment", {})
         out.append({"sources": m.get("sources", ["Grype"]), "review": m.get("review"),
-                    "validation_status": "pending", "reachability": "unknown", "requires_human": True,
+                    "validation_status": "pending", "reachability": assessment.get("reachability", "unknown"), "requires_human": True,
                     "aliases": [r["id"] for r in m.get("relatedVulnerabilities") or []],
                     "paths": sorted({repo_uri({"locations": [loc]}) for loc in art.get("locations") or []}),
                     "epss": v.get("epss") or [], "id": vid, "cves": cves, "severity": v.get("severity"), "cvss": best_cvss(v),

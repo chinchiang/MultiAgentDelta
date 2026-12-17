@@ -501,7 +501,7 @@ def _install_hook_finding(env, pkg, eco, ver, scripts):
     """依 cooldown.yaml install_hooks 分類安裝階段 hook（docs/02 第 3 層）。"""
     ih = _install_hooks_cfg(env)
     pats = ih.get("suspicious_patterns") or {}
-    hook_names = ih.get("npm_scripts") or _NPM_HOOK_DEFAULT
+    hook_names = scripts.keys() if eco == "pypi" else (ih.get("npm_scripts") or _NPM_HOOK_DEFAULT)
     dec = ih.get("decision") or {}
     hooks = {h: str(scripts[h]) for h in hook_names if h in scripts}
     if not hooks:
@@ -509,6 +509,11 @@ def _install_hook_finding(env, pkg, eco, ver, scripts):
     body = "\n".join(hooks.values())
     hit = {k: any(re.search(rx, body) for rx in pats.get(k) or []) for k in
            ("network", "env_read", "credential_paths", "ai_cli_abuse", "exec")}
+    if eco == "pypi":
+        # Python 啟動檔可自動執行匯入；即使沒有外連字樣，也交給 exec_only 裁決。
+        hit["exec"] |= any(".whl/" in path and any(
+            line.strip() and not line.lstrip().startswith("#") for line in body.splitlines())
+            for path, body in hooks.items())
     names = ", ".join(hooks)
     tiers = {_DECISION_TIER.get(str(dec.get(k, _HOOK_DECISION_DEFAULT[k])).lower())
              for k, cond in _HOOK_CONDS.items() if cond(hit)}
@@ -846,7 +851,40 @@ NO_MANIFEST_REASON = "受驗樹沒有任何已知的相依清單"
 UNSUPPORTED_PREFIX = "生態系尚未支援，其中的套件未檢查："
 
 
-def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None):
+def _python_hooks(env, root, targets, checked):
+    """只將實際核對完成的版本算入覆蓋率。同版本的每個來源都要有雜湊。"""
+    from g1_python_hooks import audit, pins
+    groups = {}
+    for source, packages, _ in targets:
+        for eco, name, ver in packages:
+            if eco == "pypi":
+                groups.setdefault((name, ver), set()).add(Path(source))
+
+    def review(pair):
+        name, ver = pair
+        sources = sorted(groups[pair])
+        try:
+            if checked[("pypi", name, ver)][1]:
+                raise ValueError("登錄庫資料不完整")
+            locks = [pins(path, name, ver) for path in sources]
+            if not locks[0] or any(h != locks[0] for h in locks):
+                raise ValueError("雜湊缺漏或多份鎖定不一致")
+            records, hooks = audit(name, ver, locks[0])
+            evidence = {"package": name, "version": ver, "artifacts": records,
+                        "manifests": [rel_path(root, p) for p in sources]}
+            finding = _install_hook_finding(env, name, "pypi", ver, hooks)
+            if finding:
+                finding["manifest"] = evidence["manifests"][0]
+            return evidence, finding, None
+        except Exception as exc:
+            reason = str(exc)[:120] if type(exc) is ValueError else type(exc).__name__
+            return None, None, f"{name}@{ver}（{reason}）"
+
+    with ThreadPoolExecutor(max_workers=min(4, env.workers)) as pool:
+        return list(pool.map(review, groups))
+
+
+def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None, hook_errors=()):
     """G1 快篩三個控制的 coverage（VS-G1-SBOM 與 ASVS5-V15.2 由後續步驟併入）。
     not_applicable：理由字串時三個控制都記 not_applicable（full 掃描時受驗樹沒有任何已知清單，#316）。"""
     coverage = []
@@ -858,6 +896,8 @@ def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None):
             state, why = "untested", None
         elif hit:
             state, why = "fail", None
+        elif ctl == "VS-G1-INSTALL-HOOK" and hook_errors:
+            state, why = "untested", f"Python 安裝檢查未完成 {len(hook_errors)} 筆：" + "、".join(hook_errors[:5])
         elif ctl == "VS-G1-INSTALL-HOOK" and pypi_checked:
             state, why = "untested", f"{pypi_checked} 個 PyPI 套件的安裝腳本尚無檢查（只檢查 npm scripts）"
         else:
@@ -988,12 +1028,15 @@ class _ScannedView:
     ignored_exceptions: tuple = ()
     ignored_allowlist: tuple = ()
     stdout_reason: str | None = None
+    python_hooks: tuple = ()
 
     def to_stdout(self, outcome: "Outcome") -> dict | None:
         out = {"gate": "G1", "findings": list(outcome.findings)}
         if self.external_project_path is not None:
             out["target"] = self.external_project_path
             out["notes"] = list(outcome.notes)
+        if self.python_hooks:
+            out["python_hooks"] = list(self.python_hooks)
         if self.ignored_exceptions:
             out["ignored_exceptions"] = list(self.ignored_exceptions)
         if self.ignored_allowlist:
@@ -1173,12 +1216,22 @@ def screen(request: Request, env: Env) -> Outcome:
             f["manifest"] = rel_path(root, m)
             findings.append(apply_exceptions(f, project))
     pypi_checked = sum(1 for e, _, _ in jobs if e == "pypi")
+    records, hook_errors = [], []
+    if pypi_checked and isinstance(env.registry, HttpRegistry):
+        for evidence, finding, error in _python_hooks(env, root, targets, checked):
+            if error:
+                hook_errors.append(error)
+            else:
+                records.append(evidence)
+                pypi_checked -= 1
+            if finding:
+                findings.append(apply_exceptions(finding, project))
     notes += project.report(findings, "G1")
 
     problems = tuple(dict.fromkeys(incomplete))
     # full 掃描、三種清單都沒有命中、規則檔也沒提到任何套件（實際檢查 0 個套件）→ not_applicable（#316；規則檔樣式含 **/*.md）
     na = NO_MANIFEST_REASON if scope == "full" and not manifests and not unsupported and not jobs else None
-    cov = tuple(gate_coverage(findings, problems, pypi_checked, not_applicable=na))
+    cov = tuple(gate_coverage(findings, problems, pypi_checked, not_applicable=na, hook_errors=hook_errors))
     status, stdout_reason = gate_status(findings, problems, cov)
     _, gate_reason = gate_status(findings, problems, cov, notes)
     return Outcome(
@@ -1187,6 +1240,6 @@ def screen(request: Request, env: Env) -> Outcome:
         _view=_ScannedView(
             mode=env.policy.mode, risk_tier=risk_tier, base=base, external_project_path=ext_path,
             ignored_exceptions=tuple(project.ignored), ignored_allowlist=tuple(ignored_allowlist),
-            stdout_reason=stdout_reason,
+            stdout_reason=stdout_reason, python_hooks=tuple(records),
         ),
     )

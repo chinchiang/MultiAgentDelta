@@ -1,5 +1,6 @@
 """將 Trivy 與待複查套件的 PyPI 公告轉成 Grype 比對資料。只向 PyPI 查詢受信任清單。"""
 from datetime import date, datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -102,8 +103,35 @@ def combine(matches):
                    "vulnerability": {**primary, "fix": {"versions": fixes}}}
 
 
+def attach_assessments(matches, review, root):
+    """只對版本、公告與受測設定均相符的套件標註靜態判讀。永不從比對清單移除項目。"""
+    inputs = review.get("inputs", {})
+    if not inputs:
+        return
+    try:
+        for name, digest in inputs.items():
+            path = root / name
+            if (not path.is_file() or not path.resolve().is_relative_to(root.resolve())
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+                return
+    except OSError:
+        return
+    for match_row in matches:
+        record = match_row.get("review")
+        if not record or record["overdue"]:
+            continue
+        art = match_row["artifact"]
+        ids = {match_row["vulnerability"]["id"], *(a["id"] for a in match_row["relatedVulnerabilities"])}
+        rows = [r for i, r in review.get("assessments", {}).items()
+                if i in ids and (r["package"], r["version"]) == (art["name"], art["version"])]
+        if len(rows) == 1:
+            record.update(scope=review["scope"], assessment=rows[0])
+
+
 def supplement(grype, trivy, sbom):
     review = json.loads((Path(__file__).resolve().parents[1] / "config/dependency-review.json").read_text())
     more = [*trivy_matches(json.loads(Path(trivy).read_text())),
             *tracked_matches(json.loads(Path(sbom).read_text()), review)]
-    return {"matches": list(combine(grype["matches"] + more))}
+    matches = list(combine(grype["matches"] + more))
+    attach_assessments(matches, review, Path.cwd())
+    return {"matches": matches}

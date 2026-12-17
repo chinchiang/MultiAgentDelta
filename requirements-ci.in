@@ -8,3 +8,4 @@
 # UTC 時間（只寫日期時 uv 依本機時區解讀，可能多放進半天內發布的版本）。
 PyYAML==6.0.3
 jsonschema==4.25.1
+packaging>=23.2

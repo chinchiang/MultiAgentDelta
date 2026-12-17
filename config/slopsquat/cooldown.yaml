@@ -52,7 +52,7 @@ install_command_regex: '(?i)\b(?:(?:pip3?|pipx|uv\s+pip|python3?\s+-m\s+pip)\s+i
 # 安裝鉤子靜態啟發式（postinstall / preinstall / setup.py / pyproject build hooks）
 install_hooks:
   npm_scripts: [preinstall, install, postinstall, prepare]   # g1_slopcheck.py 依此名單掃描（含 prepare）
-  python_files: [setup.py, setup.cfg, pyproject.toml]        # 尚未實作：PyPI 安裝腳本靜態分析（這類套件目前記 incomplete）
+  python_files: [setup.py, setup.cfg, pyproject.toml]        # PyPI 原始碼根目錄建置描述，另查 wheel 啟動檔
   suspicious_patterns:
     network: ['(?i)\b(curl|wget|Invoke-WebRequest|fetch\(|http\.request|https\.request|axios|urllib\.request|requests\.(get|post)|socket\.connect)\b']
     env_read: ['(?i)\bprocess\.env\b', '(?i)\bos\.environ\b', '(?i)\bos\.getenv\b', '(?i)\$\{?[A-Z_]*(TOKEN|SECRET|KEY|PASSWORD)[A-Z_]*\}?']
