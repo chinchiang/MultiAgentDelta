@@ -124,7 +124,9 @@ def syft_binary() -> str:
 def run_syft(tree: pathlib.Path, out: pathlib.Path, binary: str) -> dict:
     env = {**os.environ, **SYFT_ENV}
     try:
-        r = subprocess.run([binary, f"dir:{tree}", "-q", "-o", f"cyclonedx-json={out}"],
+        # 以暫存輸出目錄為工作目錄，避免載入受測專案的 .syft.yaml。
+        r = subprocess.run([binary, f"dir:{tree.absolute()}", "-q", "-o", f"cyclonedx-json={out.absolute()}"],
+                           cwd=out.absolute().parent,
                            capture_output=True, text=True, env=env, timeout=600)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SbomError(f"syft 無法執行：{e}") from e

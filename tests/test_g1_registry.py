@@ -9,6 +9,7 @@ import http.client
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 import urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
@@ -215,6 +216,37 @@ class Fake(unittest.TestCase):
         # 沒有腳本的查詢必須是「無法查詢」：不能悄悄變成「查得到、沒有問題」而讓測試或評測誤判為通過
         r = gr.FakeRegistry().facts("npm", "nobody", "1.0.0")
         self.assertIsInstance(r, gr.Unavailable)
+
+
+class WeeklyBatch(unittest.TestCase):
+    def test_shared_rate_limit_budget(self):
+        reg = gr.HttpRegistry(retries=0)
+        limited = http_error(429)
+        limited.headers["Retry-After"] = "45"
+        with patch.object(reg, "_get", side_effect=[limited, {}, limited, {}, limited]), patch.object(gr.time, "sleep") as sleep:
+            for name in ("one", "two"):
+                self.assertEqual(reg._download_request(name), {})
+            with self.assertRaises(urllib.error.HTTPError):
+                reg._download_request("three")
+            self.assertEqual([c.args for c in sleep.call_args_list if c.args[0] >= 30], [(45,), (45,)])
+
+    def test_cache_and_fallback(self):
+        reg, t = registry({NPM: NPM_META, NPM_DL: {"downloads": 7},
+                           NPM_DL + ",other": {"left-pad": {"package": "other", "downloads": 13}}})
+        reg.prefetch_weekly(["left-pad", "other", "@scope/pkg"])
+        for version in ("1.3.0", "1.0.0"):
+            self.assertEqual(reg.facts("npm", "left-pad", version).facts.weekly_downloads, 7)
+        self.assertEqual(t.calls.count(NPM_DL), 1)
+        self.assertEqual(t.calls[0], NPM_DL + ",other")
+
+    def test_valid_bulk_response_and_invalid_counts(self):
+        reg, t = registry({NPM: NPM_META, NPM_DL + ",other": {"left-pad": {"package": "left-pad", "downloads": 0}}})
+        reg.prefetch_weekly(["other", "left-pad"])
+        self.assertEqual(reg.facts("npm", "left-pad", None).facts.weekly_downloads, 0)
+        self.assertNotIn(NPM_DL, t.calls)
+        for count in (True, -1):
+            reg, _ = registry({NPM: NPM_META, NPM_DL: {"downloads": count}})
+            self.assertIsInstance(reg.facts("npm", "left-pad", None).facts.weekly_downloads, gr.Unknown)
 
 
 if __name__ == "__main__":

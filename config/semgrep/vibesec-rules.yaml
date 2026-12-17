@@ -777,10 +777,11 @@ rules:
       technology: [github-actions]
     paths:
       include:
-        - ".github/workflows/*.yml"
-        - ".github/workflows/*.yaml"
-        - ".github/actions/**/action.yml"
-        - ".github/actions/**/action.yaml"
+        # Semgrep 1.188.0 以 **/ 前綴才能涵蓋從掃描根目錄開始的 .github 路徑。
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+        - "**/.github/actions/**/action.yml"
+        - "**/.github/actions/**/action.yaml"
       exclude:
         - "docs/**"
         - "**/*.md"

@@ -133,7 +133,7 @@ SLOP_SCANNED = ("✅ G1 快篩通過。", "⛔ G1 阻擋：", "⚠️ G1 無法�
 def parse_g1(text: str) -> G1Info:
     """PR 的 G1 job log → G1Info。已知漏洞、KEV、slopcheck 結果行都要剛好一行，否則 InputError。"""
     lines = log_lines(text)
-    kev = _one(lines, r"KEV：檢查 \d+ 筆 grype 結果，命中 (\d+) 筆", "G1 job 的 KEV 命中")
+    kev = _one(lines, r"KEV：檢查 \d+ 筆(?: grype 結果|公告比對結果)，命中 (\d+) 筆", "G1 job 的 KEV 命中")
     skipped = [ln for ln in lines if SLOP_SKIPPED in ln]
     scanned = [ln for ln in lines if any(ln.lstrip().startswith(x) for x in SLOP_SCANNED)]
     if len(skipped) + len(scanned) != 1:
@@ -670,7 +670,7 @@ def _fx_g1(known=92, kev=0, skipped=False) -> str:
     return _fx_log("##[group]Run # 與 pre-commit 共用同一支腳本", "##[endgroup]",
                    "G1 slopcheck：無相依清單或規則檔變更，略過。" if skipped else "✅ G1 快篩通過。",
                    "KEV feed：cisa（dateReleased 2026-10-30T17:02:45Z，1766 筆）",
-                   f"\x1b[0m已知漏洞（非 KEV，advisory）：{known} 筆", f"KEV：檢查 102 筆 grype 結果，命中 {kev} 筆")
+                   f"\x1b[0m已知漏洞（非 KEV，advisory）：{known} 筆", f"KEV：檢查 102 筆公告比對結果，命中 {kev} 筆")
 
 
 def _fx_checks(extra=(), drop=(), change=None) -> list[dict]:

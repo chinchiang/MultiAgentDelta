@@ -15,6 +15,8 @@ Unknown 與 None 不能混為一談：前者要讓呼叫端記未完成，後者
 名稱規則（valid_name、canon、same_pep440）是各 registry 自己的規則，放在這裡。只用標準函式庫、沒有全域狀態。
 """
 from __future__ import annotations
+import threading
+import time
 import re, urllib.error, urllib.parse
 from dataclasses import dataclass
 from typing import Mapping
@@ -104,6 +106,59 @@ class HttpRegistry:
         self.timeout, self.retries, self.backoff = timeout, retries, backoff
         self._transport = transport or https_only.UrllibHttpsOnly(user_agent=user_agent)
 
+        self._weekly = {}
+        self._weekly_lock = threading.Lock()
+        self._next_request = 0.0
+        self._cooldowns = 2
+
+    def _download_request(self, query):
+        # npm 對下載統計另設速率限制。多個 worker 共用節奏，不影響 registry metadata。
+        if self.backoff > 0:
+            time.sleep(max(0, self._next_request - time.monotonic()))
+            self._next_request = time.monotonic() + self.backoff
+        url = f"https://api.npmjs.org/downloads/point/last-week/{query}"
+        try:
+            return self._get(url)
+        except urllib.error.HTTPError as exc:
+            # 一般重試用完才進入共同冷卻；全批限定次數，持續失敗仍為 Unknown。
+            if exc.code != 429 or not self._cooldowns or self.backoff <= 0:
+                raise
+            wait = (exc.headers or {}).get("Retry-After", "")
+            if wait and (not wait.isdecimal() or int(wait) > 90):
+                raise
+            self._cooldowns -= 1
+            time.sleep(max(30, int(wait or 0)))
+            self._next_request = time.monotonic() + self.backoff
+            return self._get(url)
+
+    @staticmethod
+    def _count(row, name):
+        count = row.get("downloads")
+        if row.get("package", name) != name or type(count) is not int or count < 0:
+            raise ValueError("npm 下載統計格式或套件名稱不符")
+        return count
+
+    def prefetch_weekly(self, names):
+        # 批次 API 不支援 scoped 套件。限制 URL 長度，缺漏或錯誤時仍由單筆查詢核實。
+        plain = sorted({n for n in names if valid_name("npm", n) and not n.startswith("@") and len(n) <= 80})
+        with self._weekly_lock:
+            self._weekly.clear()
+            for i in range(0, len(plain), 24):
+                group = plain[i:i+24]
+                if len(group) < 2:
+                    break
+                try:
+                    data = self._download_request(",".join(urllib.parse.quote(n, safe="") for n in group))
+                except Exception:
+                    continue
+                for name in group:
+                    try:
+                        row = data[name]
+                        if row.get("package") == name:
+                            self._weekly[name] = self._count(row, name)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+
     def _get(self, url):
         return https_only.get_json(url, timeout=self.timeout, retries=self.retries, backoff=self.backoff, transport=self._transport)
 
@@ -140,9 +195,12 @@ class HttpRegistry:
             return Unavailable(f"回應格式不符（{type(e).__name__}）")
         # 週下載：查不到就不知道信譽（存在性已確認，其他資料照給）
         try:
-            dl = self._get(f"https://api.npmjs.org/downloads/point/last-week/{q}").get("downloads")
-            if not isinstance(dl, int):
-                raise ValueError(f"downloads 欄位缺漏或格式不符（{dl!r}）")
+            with self._weekly_lock:
+                if name not in self._weekly:
+                    self._weekly[name] = self._count(self._download_request(q), name)
+                dl = self._weekly[name]
+        except urllib.error.HTTPError as e:
+            dl = Unknown("HTTP 429" if e.code == 429 else type(e).__name__)
         except Exception as e:
             dl = Unknown(type(e).__name__)
         return Found(Facts("npm", name, target, published if isinstance(published, str) and published else Unknown("發布時間不明"), scripts, dl))

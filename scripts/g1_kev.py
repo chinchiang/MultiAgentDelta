@@ -43,12 +43,16 @@ def load_kev(path: pathlib.Path) -> tuple[dict[str, str | None], str | None]:
     sys.path.insert(0, str(ROOT / "scripts"))
     from fetch_kev import MAX_CACHE_AGE_DAYS, _age_days
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("KEV 格式錯誤")
     vulns = data.get("vulnerabilities")
     if not isinstance(vulns, list) or not vulns:
         raise ValueError("KEV feed 沒有 vulnerabilities 清單")
+    if any(not isinstance(v, dict) or not CVE.fullmatch(str(v.get("cveID"))) for v in vulns):
+        raise ValueError("KEV 項目缺少有效識別碼")
     age = _age_days(data.get("dateReleased")) if data.get("dateReleased") else None
-    if age is None or age > MAX_CACHE_AGE_DAYS:
-        raise ValueError(f"KEV feed 過舊或發布時間無法判定（dateReleased {data.get('dateReleased')!r}，"
+    if age is None or age < 0 or age > MAX_CACHE_AGE_DAYS:
+        raise ValueError(f"KEV feed 過舊或發布時間不合法（dateReleased {data.get('dateReleased')!r}，"
                          f"上限 {MAX_CACHE_AGE_DAYS:g} 天）")
     return ({v["cveID"]: v.get("dateAdded") for v in vulns if isinstance(v, dict) and v.get("cveID")},
             data.get("dateReleased"))
@@ -75,12 +79,12 @@ def find_hits(grype: dict, kev: dict[str, str | None]) -> list[dict]:
         for cve in match_cves(m):
             if cve not in kev:
                 continue
-            key = (cve, art.get("name"), art.get("version"))
+            key = (cve, art.get("type") if m.get("sources") else None, art.get("name"), art.get("version"))
             if key in seen:
                 continue
             seen.add(key)
             fix = (m.get("vulnerability") or {}).get("fix") or {}
-            hits.append({"cve": cve, "kev": True, "kev_date": kev[cve], "package": art.get("name"),
+            hits.append({"sources": m.get("sources", ["Grype"]), "cve": cve, "kev": True, "kev_date": kev[cve], "package": art.get("name"),
                          "version": art.get("version"), "ecosystem": art.get("type"),
                          "fixed_versions": fix.get("versions") or [], "uri": repo_uri(art)})
     return sorted(hits, key=lambda h: (h["cve"], h["package"] or "", h["version"] or ""))
@@ -107,12 +111,17 @@ def find_vulns(grype: dict, kev: dict[str, str | None]) -> list[dict]:
         vid, cves = v.get("id"), match_cves(m)
         if not vid or any(c in kev for c in cves):
             continue
-        key = (vid, art.get("name"), art.get("version"))
+        key = (vid, art.get("type"), art.get("name"), art.get("version"))
         if key in seen:
             continue
         seen.add(key)
         fix = v.get("fix") or {}
-        out.append({"id": vid, "cves": cves, "severity": v.get("severity"), "cvss": best_cvss(v),
+        assessment = (m.get("review") or {}).get("assessment", {})
+        out.append({"sources": m.get("sources", ["Grype"]), "review": m.get("review"),
+                    "validation_status": "pending", "reachability": assessment.get("reachability", "unknown"), "requires_human": True,
+                    "aliases": [r["id"] for r in m.get("relatedVulnerabilities") or []],
+                    "paths": sorted({repo_uri({"locations": [loc]}) for loc in art.get("locations") or []}),
+                    "epss": v.get("epss") or [], "id": vid, "cves": cves, "severity": v.get("severity"), "cvss": best_cvss(v),
                     "package": art.get("name"), "version": art.get("version"), "ecosystem": art.get("type"),
                     "fixed_versions": fix.get("versions") or [], "uri": repo_uri(art)})
     return sorted(out, key=lambda h: (h["id"], h["package"] or "", h["version"] or ""))
@@ -148,7 +157,7 @@ def to_sarif(hits: list[dict], vulns: list[dict] | None, policy: "Policy") -> di
     return gate_result.sarif({"name": TOOL_NAME, "version": TOOL_VERSION}, [rule, vrule], results)
 
 
-def run(grype_path: pathlib.Path, kev_path: pathlib.Path) -> tuple[dict, list[dict]]:
+def run(grype_path: pathlib.Path, kev_path: pathlib.Path, trivy=None, sbom=None) -> tuple[dict, list[dict]]:
     """回傳 (摘要, 命中)。輸入有問題時摘要 status=incomplete、命中為空——呼叫端不得把它當成「沒有命中」。"""
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     base = {"rule_id": RULE, "checked_at": now}
@@ -159,12 +168,25 @@ def run(grype_path: pathlib.Path, kev_path: pathlib.Path) -> tuple[dict, list[di
     try:
         kev, released = load_kev(kev_path)
         grype = json.loads(grype_path.read_text(encoding="utf-8"))
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         return {**base, "status": "incomplete", "status_reason": f"輸入無法解析：{type(e).__name__}: {e}"}, []
     if not isinstance(grype, dict) or not isinstance(grype.get("matches"), list):
         # {} 或 [] 不是「沒有命中」：grype 沒掃完或輸出格式不符（第四次審視 S-9）
         return {**base, "status": "incomplete", "status_reason": "grype 輸出沒有 matches 陣列（掃描未完成或格式不符）"}, []
-    hits, vulns = find_hits(grype, kev), find_vulns(grype, kev)
+    hits, vulns = [], []
+    try:
+        for row in grype["matches"]:
+            if not all(isinstance(x, str) and x.strip() for x in
+                       (row["vulnerability"]["id"], row["artifact"]["name"], row["artifact"]["version"])):
+                raise ValueError("Grype 缺少公告或套件資訊")
+        hits, vulns = find_hits(grype, kev), find_vulns(grype, kev)
+        if trivy is not None or sbom is not None:
+            from g1_advisories import supplement
+            grype = supplement(grype, trivy, sbom)
+            hits, vulns = find_hits(grype, kev), find_vulns(grype, kev)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+        return {**base, "status": "incomplete", "hits": hits, "vulnerable": vulns,
+                "status_reason": f"公告資料不完整：{type(exc).__name__}: {exc}"}, hits
     return {**base, "status": "fail" if hits else "pass", "status_reason": None, "kev_catalog_size": len(kev),
             "kev_catalog_released": released,
             "matches_checked": len(grype.get("matches") or []), "hits": hits, "vulnerable": vulns}, hits
@@ -184,9 +206,12 @@ def report(summary, found, policy):
     hits, vulns = summary.get("hits") or [], summary.get("vulnerable") or []
     kev_tier, vuln_tier = policy.tier(RULE), policy.tier(VULN_RULE)
     print(f"已知漏洞（非 KEV，{vuln_tier}）：{len(vulns)} 筆")
-    print(f"KEV：檢查 {summary['matches_checked']} 筆 grype 結果，命中 {len(hits)} 筆"
+    print(f"KEV：檢查 {summary['matches_checked']} 筆公告比對結果，命中 {len(hits)} 筆"
           + "".join(f"\n  {h['cve']} {h['package']}@{h['version']}（KEV {h['kev_date']}）" for h in hits))
     # 每一類 blocking 發現都有 ::error:: 說明為何退出 1；kev-hit 的有效 tier 為 advisory 時只警告
+    overdue = sum(bool((v.get("review") or {}).get("overdue")) for v in vulns)
+    if overdue:
+        print(f"::warning::{overdue} 筆公告已過複查日，請由負責人核實")
     if hits:
         print(f"::{'error' if kev_tier == 'blocking' else 'warning'}::KEV 命中 {len(hits)} 筆（{RULE}，{kev_tier}）：需升級或移除受影響套件")
     if vulns and vuln_tier == "blocking":
@@ -326,6 +351,8 @@ def selftest() -> list[str]:
 def parse_args(argv) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--grype", required=True)
+    ap.add_argument("--trivy", help="Trivy fs JSON，與 --sbom 一起提供")
+    ap.add_argument("--sbom", help="Syft CycloneDX JSON，用於核對待複查版本")
     ap.add_argument("--kev-feed", required=True)
     ap.add_argument("--sarif", required=True)
     ap.add_argument("--json", required=True)
@@ -347,7 +374,7 @@ def check_run(a: argparse.Namespace) -> gate_result.CheckRun:
     # 生命週期（政策讀不到、摘要、SARIF 寫出或刪掉舊檔、併入 G1、依政策 tier 的退出碼）由檢查執行負責（#245）
     return gate_result.CheckRun(
         label="KEV", tool_name=TOOL_NAME, version=TOOL_VERSION, merge_into=("G1", KEV_CONTROL),
-        check=lambda policy: with_source(run(pathlib.Path(a.grype), pathlib.Path(a.kev_feed))[0]),
+        check=lambda policy: with_source(run(pathlib.Path(a.grype), pathlib.Path(a.kev_feed), a.trivy, a.sbom)[0]),
         findings=findings,
         to_sarif=lambda summary, found, policy: to_sarif(summary.get("hits") or [], summary.get("vulnerable") or [], policy),
         unreadable=lambda problem: with_source({"rule_id": RULE, "status": "incomplete", "status_reason": problem}),

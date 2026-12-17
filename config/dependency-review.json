@@ -1,0 +1,129 @@
+{
+  "owner": "@chinchiang",
+  "checked_at": "2026-12-17",
+  "review_by": "2026-12-24",
+  "packages": {
+    "asteval": [
+      "1.0.6",
+      "Checkov 3.4.6 固定版本，需升至 1.0.9 以上。隔離不受信任的 IaC 輸入。"
+    ],
+    "ecdsa": [
+      "0.19.2",
+      "公告未列修補版。確認掃描程序是否使用私鑰簽章，禁止提供正式金鑰。"
+    ],
+    "mcp": [
+      "1.29.0",
+      "Semgrep 限制版本。待相容 1.30.0 以上，核查伺服器及用戶端路徑。"
+    ],
+    "orjson": [
+      "3.13.0",
+      "公告未列修補版。評測與 Garak 都需追蹤，核查不受信任的 JSON 處理路徑。"
+    ],
+    "wcmatch": [
+      "8.5.2",
+      "Semgrep 限制版本。待相容 11.2 以上，核查外部 glob 輸入。"
+    ]
+  },
+  "scope": "僅限 MultiAgentDelta 的 CI、評測及 staging 設定。靜態比對程式路徑與公告成立條件，沒有測試可利用性或核准豁免。",
+  "inputs": {
+    "requirements-evals.txt": "cc672b1a7cc5a0be5a4c2a3dc927fab3ab61686f50e46f8ef8cfb2c07b846324",
+    "requirements-garak.txt": "d46037b8bf322ed31ec756d5f2b4b6dd7493447e40b4023776c9b45c0f6c1327",
+    "scripts/run_evals.py": "859dbabe64110e0685b6a18583d9d25b3e2c83d5793b51895b46b751f7cc3e85",
+    ".github/workflows/pr-gates.yml": "b4c046e967c074bdcc3ce36238a933eccdc4616e288bde424d5f945a59c85574",
+    ".github/workflows/nightly-full.yml": "dc7bbdd1555157cc823886da9b832d7de011176bcdf6f7f0204c4828ab84945a",
+    ".github/workflows/staging-blackbox.yml": "5bf4e0b375344831bf3cdaccbd3249f7c8877d0640103f8ed1e0f034444dd971"
+  },
+  "assessments": {
+    "GHSA-84m7-p3x7-pcfv": {
+      "package": "mcp",
+      "version": "1.29.0",
+      "reachability": "not_observed",
+      "evidence": "semgrep/commands/mcp.py:197-199",
+      "rationale": "需有狀態的 HTTP 伺服器。現行工作流程執行掃描，未啟用 MCP 伺服器。"
+    },
+    "GHSA-5h93-6whr-6q8j": {
+      "package": "mcp",
+      "version": "1.29.0",
+      "reachability": "not_observed",
+      "evidence": "semgrep/commands/mcp.py:17-20,69",
+      "rationale": "未見掃描命令建立 MCP HTTP 或 SSE 用戶端，無法確認重新導向路徑。"
+    },
+    "GHSA-w4fh-qvv9-3v23": {
+      "package": "mcp",
+      "version": "1.29.0",
+      "reachability": "not_observed",
+      "evidence": "semgrep/commands/mcp.py:52-69",
+      "rationale": "驗證設定屬 MCP 伺服器入口，現行掃描未啟用 bearer 伺服器。"
+    },
+    "GHSA-rwrf-2pqf-9j8j": {
+      "package": "mcp",
+      "version": "1.29.0",
+      "reachability": "not_observed",
+      "evidence": "semgrep/commands/mcp.py:52-69",
+      "rationale": "未見 CI 作為 MCP 用戶端呼叫遠端工具及驗證輸出結構。"
+    },
+    "GHSA-qx49-fqc8-xw99": {
+      "package": "mcp",
+      "version": "1.29.0",
+      "reachability": "not_observed",
+      "evidence": "semgrep/commands/mcp.py:17-20,69",
+      "rationale": "此入口建立 FastMCP 伺服器，現行掃描未見啟動 OAuth 用戶端。若啟用 MCP 需重審。"
+    },
+    "GHSA-wj6h-64fc-37mp": {
+      "package": "ecdsa",
+      "version": "0.19.2",
+      "reachability": "not_observed",
+      "evidence": "checkov/common/external_checks/verification/verifier.py:67",
+      "rationale": "追到公鑰驗章。公告涉及私鑰簽章的計時，未見此入口使用 SigningKey.sign_digest。"
+    },
+    "GHSA-9w56-46f6-3qhx": {
+      "package": "asteval",
+      "version": "1.0.6",
+      "reachability": "precondition_absent",
+      "evidence": "checkov/terraform/graph_builder/variable_rendering/safe_eval_functions.py:359-365",
+      "rationale": "有直譯器入口，但此處明確設定 use_numpy=False、minimal=True，缺少公告所述的 NumPy 條件。"
+    },
+    "GHSA-89v8-rhwq-hf77": {
+      "package": "asteval",
+      "version": "1.0.6",
+      "reachability": "conditional",
+      "evidence": "checkov/terraform/graph_builder/variable_rendering/safe_eval_functions.py:384-391",
+      "rationale": "Terraform 表達式可進入直譯器。尚未確認現有語法限制是否完全阻止異常終止，須隔離不受信任的 IaC。"
+    },
+    "GHSA-53pm-wgxf-c6qf": {
+      "package": "wcmatch",
+      "version": "8.5.2",
+      "reachability": "conditional",
+      "evidence": "semgrep/target_manager.py:990",
+      "rationale": "掃描時會呼叫 globmatch。樣式及檔名決定風險，使用 GLOBSTAR 與 DOTGLOB，未證實公告所需的樣式組合。"
+    },
+    "PYSEC-2026-4403": {
+      "package": "orjson",
+      "version": "3.13.0",
+      "reachability": "conditional",
+      "evidence": "policy_sentry/util/policy_files.py:75, langgraph_sdk/stream/transport/ws.py:69",
+      "rationale": "政策檔案與 SDK 回應會經 loads。外部鍵名是否能影響實際安全決策仍待確認。"
+    },
+    "PYSEC-2026-4404": {
+      "package": "orjson",
+      "version": "3.13.0",
+      "reachability": "conditional",
+      "evidence": "langgraph_sdk/stream/transport/ws.py:63,115",
+      "rationale": "SDK 以 dumps 序列化命令，未證明 Garak 實際送出所需的混合型別陣列。"
+    },
+    "PYSEC-2026-4405": {
+      "package": "orjson",
+      "version": "3.13.0",
+      "reachability": "not_observed",
+      "evidence": "policy_sentry/shared/iam_data.py:29, langgraph_sdk/stream/transport/ws.py:195",
+      "rationale": "已檢視的呼叫使用 bytes，未見已釋放的 memoryview 傳入。"
+    },
+    "PYSEC-2026-4406": {
+      "package": "orjson",
+      "version": "3.13.0",
+      "reachability": "conditional",
+      "evidence": "langgraph_sdk/stream/transport/ws.py:63,115",
+      "rationale": "有 dumps 入口，須再核對傳入命令的巢狀陣列來源與界限。"
+    }
+  }
+}
