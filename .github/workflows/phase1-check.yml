@@ -74,3 +74,17 @@ jobs:
               assert re.fullmatch("[a-f0-9]{64}", item["sha256"])
               print("::notice::", item["name"], item["sha256"], item["bytes"])
           PYTHON
+      - name: Offline Semgrep compatibility
+        run: |
+          mkdir "$RUNNER_TEMP/fixture"
+          echo 'print(42)' > "$RUNNER_TEMP/fixture/example.py"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/registry:/rules:ro" -v "$RUNNER_TEMP/fixture:/src:ro" -w /src \
+            semgrep/semgrep:1.179.0@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b \
+            semgrep scan --metrics=off --disable-version-check --strict --json \
+            --config /rules/p_owasp-top-ten.yaml --config /rules/p_security-audit.yaml example.py > reports/smoke.json
+          python3 -I - <<'PYTHON'
+          import json
+          data=json.load(open("reports/smoke.json"))
+          assert data["paths"]["scanned"] and not data["errors"]
+          PYTHON

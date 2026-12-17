@@ -29,6 +29,7 @@ from typing import Callable, NamedTuple
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import https_only  # noqa: E402  只走 HTTPS、驗證憑證、不跟隨轉址
 
+RULE_LOCK = pathlib.Path(__file__).resolve().parents[1] / "config/semgrep/registry-lock.json"
 REGISTRY_URL = "https://semgrep.dev/c/{name}"
 REGISTRY_NAME = re.compile(r"^[pr]/[A-Za-z0-9][A-Za-z0-9._-]*$")
 MAX_BYTES = 50 * 1024 * 1024
@@ -101,16 +102,37 @@ def resolve(configs: list[str], dest: pathlib.Path, *, get: Getter | None = None
             now: str | None = None) -> tuple[list[str], list[Fetched], list[str]]:
     """semgrep 的 config 清單 → (交給 --config 的值, 下載紀錄, 未完成原因)。有任何未完成原因時，呼叫端不得執行 semgrep。"""
     values, fetched, problems = [], [], []
+    if not any(map(is_registry, configs)):
+        return list(configs), [], []
+    try:
+        if RULE_LOCK.is_symlink():
+            raise ValueError()
+        if not RULE_LOCK.is_file():
+            raise ValueError()
+        else:
+            pins = json.loads(RULE_LOCK.read_text(encoding="utf-8"))
+            if not isinstance(pins, dict) or not pins or not all(
+                    REGISTRY_NAME.fullmatch(name) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for name, digest in pins.items()):
+                raise ValueError()
+    except (OSError, ValueError, TypeError):
+        return [], [], ["Semgrep 規則雜湊清冊無效"]
     for c in configs:
         if not is_registry(c):
             values.append(c)
+            continue
+        if c not in pins:
+            problems.append(f"Semgrep 規則集未核准：{c}")
             continue
         got = fetch(c, dest, get=get, now=now)
         if isinstance(got, str):
             problems.append(got)
         else:
             fetched.append(got)
-            values.append(str(got.path))
+            if pins[c] != got.sha256:
+                problems.append(f"Semgrep 規則集雜湊不同：{c}")
+            else:
+                values.append(str(got.path))
     return values, fetched, problems
 
 
@@ -140,9 +162,28 @@ def log_lines(fetched: list[Fetched], problems: list[str]) -> list[str]:
             + [f"registry 規則集未取得：{p}" for p in problems])
 
 
+def candidate(out: pathlib.Path, get: Getter | None = None) -> int:
+    """只在全新目錄存放待審查的兩份原文與清冊，不更新受信任樹。"""
+    try:
+        out.mkdir(mode=0o700)
+        pins = {}
+        for name in ("p/owasp-top-ten", "p/security-audit"):
+            result = fetch(name, out, get=get)
+            if isinstance(result, str):
+                print(result, file=sys.stderr)
+                return 2
+            pins[name] = result.sha256
+        (out / "registry-lock.json").write_text(json.dumps(pins, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"不能寫入候選目錄（{type(exc).__name__}）", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv=None, *, get: Getter | None = None) -> int:
     ap = argparse.ArgumentParser(description="下載 semgrep registry 規則集並記錄 SHA-256（#374）")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("candidate").add_argument("--out", required=True, type=pathlib.Path)
     f = sub.add_parser("fetch")
     f.add_argument("--out", required=True, type=pathlib.Path, help="下載目錄")
     f.add_argument("--record", required=True, type=pathlib.Path, help="紀錄 JSON 的輸出路徑")
@@ -151,6 +192,8 @@ def main(argv=None, *, get: Getter | None = None) -> int:
     n.add_argument("--sarif", required=True, type=pathlib.Path)
     n.add_argument("--record", required=True, type=pathlib.Path)
     a = ap.parse_args(argv)
+    if a.cmd == "candidate":
+        return candidate(a.out, get)
     if a.cmd == "annotate":
         try:
             rec = json.loads(a.record.read_text(encoding="utf-8"))
@@ -179,9 +222,21 @@ def main(argv=None, *, get: Getter | None = None) -> int:
 
 
 def selftest() -> list[str]:
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d, patch.object(sys.modules[__name__], "RULE_LOCK", pathlib.Path(d) / "lock"):
+        return _selftest()
+
+
+def _selftest() -> list[str]:
     import contextlib, io, tempfile
     fails: list[str] = []
     good = b"rules:\n- id: x\n  pattern: foo()\n  message: m\n  languages: [python]\n  severity: INFO\n"
+    RULE_LOCK.write_text(json.dumps({
+        "p/security-audit": hashlib.sha256(good).hexdigest(),
+        "p/owasp-top-ten": hashlib.sha256(good + b"# 2\n").hexdigest(),
+        "p/a": hashlib.sha256(good).hexdigest(),
+    }))
     calls: list[str] = []
 
     def fake(table):
@@ -284,7 +339,28 @@ def selftest() -> list[str]:
     return fails
 
 
+def hook(argv):
+    """pre-commit 與 CI 使用相同的規則解析。-- 後只當作檔名。"""
+    import subprocess
+    import tempfile
+    boundary = argv.index("--")
+    options = argv[:boundary]
+    configs = [a.split("=", 1)[1] for a in options if a.startswith("--config=")]
+    if not configs:
+        return 2
+    with tempfile.TemporaryDirectory() as d:
+        values, fetched, problems = resolve(configs, pathlib.Path(d))
+        for line in log_lines(fetched, problems):
+            print(line, file=sys.stderr)
+        if problems:
+            return 2
+        args = [a for a in options if not a.startswith("--config=")]
+        return subprocess.run(["semgrep", *args, *("--config=" + c for c in values), *argv[boundary:]]).returncode
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["hook"]:
+        sys.exit(hook(sys.argv[2:]))
     if sys.argv[1:] == ["selftest"]:
         _fails = selftest()
         for _f in _fails:
