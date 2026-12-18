@@ -140,15 +140,19 @@ executed:
   - g4-rls-pos-01
   - g4-rls-table-neg-01
   - g4-rls-table-neg-02
+  - g4-rls-table-neg-03
   - g4-rls-table-pos-01
   - g4-rls-table-pos-02
+  - g4-rls-table-pos-03
   - g4-single-mw-fastapi-neg-01
   - g4-single-mw-fastapi-neg-02
   - g4-single-mw-fastapi-pos-01
   - g4-single-mw-fastapi-pos-02
   - g4-single-mw-pos-01
   - g4-unicode-neg-01
+  - g4-unicode-neg-02
   - g4-unicode-pos-01
+  - g4-unicode-pos-02
   - g5-bola-neg-01
   - g5-bola-pos-01
   - g5-cors-neg-01

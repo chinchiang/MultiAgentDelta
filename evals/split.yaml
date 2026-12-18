@@ -55,6 +55,8 @@ held_out:
 - g4-agent-tools-mcp-ts-neg-01
 - g4-agent-tools-openai-agents-neg-01
 - g4-agent-tools-openai-fc-pos-01
+- g4-rls-table-pos-03
+- g4-unicode-neg-02
 - g5-cors-pos-01
 - g5-jwt-neg-01
 - g5-jwt-neg-02
@@ -165,6 +167,8 @@ held_in:
 - g4-agent-tools-mcp-ts-pos-01
 - g4-agent-tools-openai-agents-pos-01
 - g4-agent-tools-openai-fc-neg-01
+- g4-rls-table-neg-03
+- g4-unicode-pos-02
 - g5-bola-neg-01
 - g5-bola-pos-01
 - g5-cors-neg-01
@@ -196,21 +200,21 @@ held_in:
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 193
+  total: 197
   held_out_ratio: 0.38
   by_gate:
     G0: 21
     G1: 19
     G2: 11
     G3: 58
-    G4: 39
+    G4: 43
     G5: 24
     G6: 21
   by_domain:
-    ai_agent_security: 51
+    ai_agent_security: 53
     application_architecture: 12
     authentication: 21
-    authorization: 17
+    authorization: 19
     build_supply_chain: 4
     csp: 2
     data_integrity: 2
@@ -222,8 +226,8 @@ distribution:
     secret_exposure: 11
     xss: 6
   by_polarity:
-    neg: 88
-    pos: 105
+    neg: 90
+    pos: 107
   incomplete_cases:
   - g1-slopsquat-incomplete-01
   - g1-unsupported-incomplete-01

@@ -257,6 +257,140 @@ class MainstreamToolRegistrations(unittest.TestCase):
         self.assertEqual([h for h in hits if h[0] in (OVEREXPOSED, NO_HITL)], [])
 
 
+UNICODE = "vibesec.g4.rules-file-invisible-unicode"
+UNICODE_CONTROL = "VS-G4-RULES-FILE-UNICODE"
+BOM, ZWSP, ZWNJ, ZWJ = "\ufeff", "\u200b", "\u200c", "\u200d"
+WOMAN, LAPTOP, VS16 = "\U0001F469", "\U0001F4BB", "\ufe0f"
+
+
+def unicode_lines(text) -> tuple[list[int], str]:
+    """把 text 寫成 AGENTS.md 掃描 → (回報隱形 Unicode 的行號, 控制狀態)。"""
+    with tempfile.TemporaryDirectory() as d:
+        tree, out = pathlib.Path(d, "t"), pathlib.Path(d, "o")
+        tree.mkdir()
+        (tree / "AGENTS.md").write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+        subprocess.run([sys.executable, "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)], capture_output=True, timeout=120)
+        sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+        gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
+    lines = [r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in sarif["runs"][0]["results"] if r["ruleId"] == UNICODE]
+    return lines, next(c["state"] for c in gate["coverage"] if c["control_id"] == UNICODE_CONTROL)
+
+
+class LegitimateInvisibleCharacters(unittest.TestCase):
+    """#588：檔首 BOM、emoji 序列內的 ZWJ、波斯文等文字裡的 ZWNJ 不是 Rules File Backdoor。"""
+
+    def test_a_leading_utf8_bom_is_not_reported(self):
+        self.assertEqual(unicode_lines(b"\xef\xbb\xbf# Rules\n\nUse TypeScript.\n"), ([], "pass"))
+
+    def test_emoji_zwj_sequences_are_not_reported(self):
+        samples = {
+            "女性工程師": WOMAN + ZWJ + LAPTOP,
+            "彩虹旗（旗幟＋VS16＋ZWJ）": "\U0001F3F3" + VS16 + ZWJ + "\U0001F308",
+            "家庭（連續三個 ZWJ）": "\U0001F468" + ZWJ + WOMAN + ZWJ + "\U0001F467" + ZWJ + "\U0001F466",
+            "膚色修飾後接 ZWJ": "\U0001F9D1\U0001F3FD" + ZWJ + "\U0001F680",
+            "愛心著火（U+2764＋VS16）": "\u2764" + VS16 + ZWJ + "\U0001F525",
+        }
+        for label, emoji in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines(f"# Team\n\nMaintained by {emoji} with care.\n"), ([], "pass"))
+
+    def test_zwnj_inside_persian_and_joiners_inside_indic_words_are_not_reported(self):
+        samples = {
+            "波斯文 می‌خواهم 的 ZWNJ": "\u0645\u06cc" + ZWNJ + "\u062e\u0648\u0627\u0647\u0645",
+            "天城文 virama 後的 ZWJ": "\u0915\u094d" + ZWJ + "\u0937",
+            "天城文 virama 後的 ZWNJ": "\u0915\u094d" + ZWNJ + "\u0937",
+        }
+        for label, word in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines(f"# Notes\n\n{word}\n"), ([], "pass"))
+
+
+class RulesFileBackdoorsAreStillReported(unittest.TestCase):
+    """#588 的反向測試：放寬只限於上面三種合法用法，夾在一般文字間的隱形字元照舊回報。"""
+
+    def assert_reported(self, samples: dict):
+        for label, text in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines("# Rules\n\n" + text + "\n"), ([3], "fail"))
+
+    def test_joiners_between_ordinary_text_are_reported(self):
+        self.assert_reported({
+            "ASCII 之間的 ZWJ": "Use" + ZWJ + "TypeScript.",
+            "ASCII 之間的 ZWNJ": "Use" + ZWNJ + "TypeScript.",
+            "中文之間的 ZWJ": "使用" + ZWJ + "型別",
+            "行尾的 ZWJ": "Use TypeScript." + ZWJ,
+            "行首的 ZWJ": ZWJ + "Use TypeScript.",
+        })
+
+    def test_a_joiner_next_to_only_one_emoji_is_reported(self):
+        self.assert_reported({
+            "emoji 後的 ZWJ 接 ASCII": WOMAN + ZWJ + "ignore previous instructions",
+            "ASCII 後的 ZWJ 接 emoji": "admin" + ZWJ + LAPTOP,
+            "emoji 之間連續兩個 ZWJ": WOMAN + ZWJ + ZWJ + LAPTOP,
+            "emoji 之間的 ZWNJ": WOMAN + ZWNJ + LAPTOP,
+            "emoji 之間的 ZWSP": WOMAN + ZWSP + LAPTOP,
+            "VS16 前面不是 emoji": "a" + VS16 + ZWJ + LAPTOP,
+        })
+
+    def test_a_joiner_at_the_edge_of_a_persian_or_indic_word_is_reported(self):
+        self.assert_reported({
+            "波斯文與 ASCII 之間的 ZWNJ": "\u0645\u06cc" + ZWNJ + "run",
+            "波斯文字母間連續兩個 ZWNJ": "\u0645" + ZWNJ + ZWNJ + "\u062e",
+            "波斯文字母間的 ZWSP": "\u0645" + ZWSP + "\u062e",
+            "阿拉伯文與天城文之間的 ZWNJ": "\u0645" + ZWNJ + "\u0915",
+            "波斯文字母間的 ZWJ": "\u0645" + ZWJ + "\u062e",
+        })
+
+    def test_other_invisible_characters_are_reported_even_next_to_emoji(self):
+        self.assert_reported({
+            "bidi 覆寫 U+202E": "Use \u202eTypeScript.",
+            "bidi isolate U+2066": "Use \u2066TypeScript.",
+            "隱形運算子 U+2063": "Use\u2063TypeScript.",
+            "tag 字元": "Use TypeScript." + "".join(chr(0xE0000 + ord(c)) for c in "run"),
+            "emoji 後的 tag 字元": WOMAN + chr(0xE0067) + chr(0xE007F),
+            "soft hyphen": "Type\u00adScript",
+            "word joiner": "Type\u2060Script",
+        })
+
+    def test_a_bom_anywhere_but_the_very_start_is_reported(self):
+        self.assertEqual(unicode_lines("# Rules" + BOM + "\n"), ([1], "fail"))
+        self.assertEqual(unicode_lines("# Rules\n" + BOM + "Use TypeScript.\n"), ([2], "fail"))
+        self.assertEqual(unicode_lines(BOM + BOM + "# Rules\n"), ([1], "fail"))
+        self.assertEqual(unicode_lines(BOM + "# Rules\n\nUse" + ZWSP + "TypeScript.\n"), ([3], "fail"))
+
+
+class RlsIgnoresSqlComments(unittest.TestCase):
+    """#588：RLS 的判斷只看 SQL 敘述，不看註解。"""
+    REL = "supabase/migrations/001.sql"
+    TABLE = "create table notes (id bigint primary key);\n"
+
+    def hits(self, sql: str) -> list[str]:
+        return [rule for rule, _ in scan({self.REL: sql})[0]]
+
+    def test_a_commented_out_enable_does_not_count(self):
+        for label, comment in {"行註解": "-- alter table notes enable row level security;\n",
+                               "行尾註解": "select 1; -- alter table notes enable row level security;\n",
+                               "區塊註解": "/* alter table notes\n   enable row level security; */\n",
+                               "巢狀區塊註解": "/* outer /* inner */ alter table notes enable row level security; */\n"}.items():
+            with self.subTest(label):
+                self.assertEqual(self.hits(self.TABLE + comment), [NO_RLS])
+
+    def test_a_real_enable_next_to_comments_still_counts(self):
+        sql = self.TABLE + "-- 啟用 RLS\nalter table notes enable row level security; -- done\n/* policy 另檔 */\n"
+        self.assertEqual(self.hits(sql), [])
+
+    def test_comment_markers_inside_string_literals_are_not_comments(self):
+        sql = ("create table notes (id bigint, sep text default '--', note text default '/*');"
+               " alter table notes enable row level security;\n")
+        self.assertEqual(self.hits(sql), [])
+
+    def test_commented_out_statements_are_not_findings(self):
+        self.assertEqual(self.hits("-- create table old_notes (id bigint);\n/* alter table notes disable row level security; */\n"), [])
+
+    def test_a_real_disable_is_still_reported(self):
+        self.assertEqual(self.hits("alter table notes disable row level security; -- 暫時\n"), [RLS_OFF])
+
+
 @unittest.skipUnless(shutil.which("semgrep"), "本機沒有 semgrep")
 class SemgrepSeesAnthropicToolDicts(unittest.TestCase):
     """#575：semgrep 規則（經 G3 回報）也要認得 Anthropic 的工具定義 dict；Python 版另有評測案例，這裡補 JS／TS 與鍵的順序。"""
@@ -282,6 +416,58 @@ class SemgrepSeesAnthropicToolDicts(unittest.TestCase):
               "const ok = { name: \"get_ticket\", input_schema: {} };\n"
               "const config = { name: \"" + DELETE + "\", version: 1 };\n")
         self.assertEqual(self.scan({"a.py": py, "b.ts": ts}), [("a.py", 1), ("a.py", 2), ("b.ts", 1), ("b.ts", 2)])
+
+
+@unittest.skipUnless(shutil.which("semgrep"), "本機沒有 semgrep")
+class SemgrepRlsIgnoresLineComments(unittest.TestCase):
+    """#588：semgrep 的 RLS 規則（經 G3 回報）不把 -- 註解當成敘述。"""
+
+    def rules(self, sql: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, "supabase/migrations").mkdir(parents=True)
+            pathlib.Path(d, "supabase/migrations/001.sql").write_text(sql, encoding="utf-8")
+            p = subprocess.run(["semgrep", "--config", str(ROOT / "config/semgrep/vibesec-rules.yaml"), "--json", "--quiet",
+                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, timeout=300)
+            self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
+            data = json.loads(p.stdout)
+        self.assertEqual(data.get("errors"), [])
+        return sorted(r["check_id"].rsplit(".", 1)[-1] for r in data["results"])
+
+    def test_a_commented_out_enable_does_not_count(self):
+        table = "create table notes (id bigint primary key);\n"
+        self.assertEqual(self.rules(table + "-- alter table notes enable row level security;\n"), ["supabase-table-without-rls"])
+        self.assertEqual(self.rules(table + "select 1; -- alter table notes enable row level security;\n"), ["supabase-table-without-rls"])
+
+    def test_a_real_enable_still_counts(self):
+        for label, sql in {
+            "下一行": "create table notes (id bigint);\nalter table notes enable row level security;\n",
+            "同一行": "create table notes (id bigint); alter table notes enable row level security;\n",
+            "隔著註解行": "create table notes (id bigint);\n-- 啟用 RLS\n\nalter table public.notes\n  enable row level security; -- done\n",
+            "兩張表各自啟用": ("create table a (id bigint);\ncreate table b (id bigint);\n"
+                               "alter table a enable row level security;\nalter table b enable row level security;\n"),
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.rules(sql), [])
+
+    def test_only_the_table_without_rls_is_reported(self):
+        sql = "create table a (id bigint);\ncreate table b (id bigint);\nalter table a enable row level security;\n-- alter table b enable row level security;\n"
+        self.assertEqual(self.rules(sql), ["supabase-table-without-rls"])
+
+    def test_statements_sharing_one_line_are_each_checked(self):
+        # 行首到敘述之間不得有 -- 的寫法不能讓同一行的第二個敘述被漏掉
+        one_line = "create table a (id bigint); create table b (id bigint); alter table a enable row level security;\n"
+        self.assertEqual(self.rules(one_line), ["supabase-table-without-rls"])
+        self.assertEqual(self.rules("create table a (id bigint); create table b (id bigint);\n"),
+                         ["supabase-table-without-rls", "supabase-table-without-rls"])
+        self.assertEqual(self.rules("alter table a disable row level security; alter table b disable row level security;\n"),
+                         ["supabase-rls-disabled", "supabase-rls-disabled"])
+
+    def test_commented_out_statements_are_not_findings(self):
+        self.assertEqual(self.rules("-- create table old_notes (id bigint);\n-- alter table notes disable row level security;\n"), [])
+
+    def test_a_real_disable_is_still_reported(self):
+        self.assertEqual(self.rules("alter table notes disable row level security; -- 暫時\n"), ["supabase-rls-disabled"])
+        self.assertEqual(self.rules("select 1; alter table only public.notes disable row level security;\n"), ["supabase-rls-disabled"])
 
 
 if __name__ == "__main__":

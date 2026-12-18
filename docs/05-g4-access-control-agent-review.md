@@ -85,6 +85,8 @@ create policy "todos_delete_own" on public.todos
 - SQL 本身用到 Supabase 的結構：`auth.uid()`／`auth.jwt()`／`auth.role()`、`auth.users`、`storage.objects`／`storage.buckets`、`supabase_` 開頭的識別碼、`service_role`；
 - 樹中有 `supabase/config.toml`，相依清單列了 Supabase 套件（`package.json` 的 `@supabase/*` 或 `supabase`；`requirements*.txt`、`pyproject.toml`、`Pipfile` 的 `supabase`；`pubspec.yaml`、`go.mod`），或程式 import 了 Supabase client（`"@supabase/…"`、`from supabase import`）。
 
+判斷前先去掉 SQL 註解（`--` 到行尾、`/* */`，#588）：註解裡的 `enable row level security` 不算已啟用，註解掉的 `create table`、`disable row level security` 也不回報；semgrep 規則只能處理 `--` 行註解。
+
 沒有訊號時不回報建表，coverage `ASVS5-V8.2` 記 `not_applicable` 並寫明理由；判斷訊號時有檔案讀不到 → `untested`（AGENTS.md 規則 2）。`disable row level security` 不看訊號，任何 migration 都回報。semgrep 的 `supabase-table-without-rls`（經 G3 回報）一次只看一個檔，無法判斷整個專案用不用 Supabase，所以只看 `**/supabase/migrations/**`；migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查涵蓋。
 
 ### 3. 單一 middleware 授權 → 資料層縱深防禦（`single_middleware_authz`）
@@ -151,13 +153,21 @@ coverage `VS-G4-AGENT-TOOL-ALLOWLIST` 與 `ASVS5-V2.3`：有發現 → `fail`；
 
 ### 6. Rules File Backdoor：隱形 Unicode 掃描（`rules_file_unicode`）
 
-掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版）：
+掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版，不含合法用法的豁免）：
 
 | 類別 | 碼位 |
 |---|---|
-| 零寬 | U+200B（ZWSP）、U+200C（ZWNJ）、U+200D（ZWJ）、U+2060（WJ）、U+FEFF（BOM / ZWNBSP，CI 的 G4 步驟不豁免檔首 BOM，檔首 BOM 也會報；下方示範腳本的 `i == 0` 豁免為文件簡化） |
+| 零寬 | U+200B（ZWSP）、U+200C（ZWNJ）、U+200D（ZWJ）、U+2060（WJ）、U+FEFF（BOM / ZWNBSP；只有檔案的第一個字元不算，其他位置照報） |
 | Bidi 控制 | U+202A–U+202E（LRE、RLE、PDF、LRO、RLO）、U+2066–U+2069（LRI、RLI、FSI、PDI） |
 | 其他 | U+00AD（soft hyphen）、U+2061–U+2064、Unicode Tag 區 U+E0000–U+E007F |
+
+合法用法只認三種（#588，`scripts/g4_static.py` 的 `invisible_hits`），其餘照舊回報：
+
+- **檔首的 BOM**：整個檔案的第一個字元（Windows 編輯器存成 UTF-8 with BOM）。
+- **emoji 序列內的 ZWJ**：前一個字元（略過一個 U+FE0F）與後一個字元都是 emoji，例如 👩‍💻、🏳️‍🌈。
+- **單字內的連接控制字元**：前後都是阿拉伯文字的 ZWNJ（波斯文、烏爾都文），或前後都是印度系文字（U+0900–U+0DFF）的 ZWNJ／ZWJ。
+
+前後必須都是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間的 ZWJ／ZWNJ、只有一側是 emoji 的 ZWJ、emoji 後面的 Tag 字元，以及 bidi 控制字元，都照報。
 
 ```bash
 # 偵測（任何輸出即 fail）

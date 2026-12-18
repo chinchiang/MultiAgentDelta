@@ -23,6 +23,80 @@ LLM_CONTROL = "VS-G4-LLM-REVIEW"
 CONTROLS = ("VS-G4-RULES-FILE-UNICODE", "ASVS5-V8.2", "ASVS5-V8.3", "VS-G4-AGENT-TOOL-ALLOWLIST", "ASVS5-V2.3",
             "VS-G4-MCP-RESOURCE-INDICATOR", LLM_CONTROL)
 
+# 隱形 Unicode（Rules File Backdoor）：零寬、WJ、BOM、soft hyphen、bidi 控制、bidi isolate、隱形運算子、Tag 字元（可藏 ASCII 指令）
+ZWNJ, ZWJ, BOM, VS16 = "\u200c", "\u200d", "\ufeff", "\ufe0f"
+INVISIBLE = frozenset(["\u200b", ZWNJ, ZWJ, "\u2060", BOM, "\u00ad"]
+                      + [chr(c) for c in range(0x202A, 0x202F)]      # U+202A–U+202E bidi
+                      + [chr(c) for c in range(0x2066, 0x206A)]      # U+2066–U+2069 isolates
+                      + [chr(c) for c in range(0x2061, 0x2065)]      # U+2061–U+2064 invisible operators
+                      + [chr(c) for c in range(0xE0000, 0xE0080)])   # Unicode Tag 字元
+# 合法用法只認三種（#588），其餘照舊回報：
+#   檔首的 BOM（整個檔案的第一個字元）；
+#   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（👩‍💻、🏳️‍🌈、👨‍👩‍👧）；
+#   單字內的連接控制字元：前後都是阿拉伯文字（波斯文、烏爾都文的 ZWNJ），或都是印度系文字（ZWNJ、ZWJ 都用來控制連字）。
+# 前後字元都必須是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間、只有一側是 emoji 的，都不是合法用法。
+_EMOJI = ((0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x2300, 0x23FF))
+_ARABIC = ((0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFC))
+_INDIC = ((0x0900, 0x0DFF),)   # 天城文、孟加拉文、古木基文、古吉拉特文、奧里亞文、坦米爾文、泰盧固文、康納達文、馬拉雅拉姆文、僧伽羅文
+
+
+def _in(ch: str, ranges) -> bool:
+    return len(ch) == 1 and any(lo <= ord(ch) <= hi for lo, hi in ranges)
+
+
+def _legit_joiner(text: str, i: int) -> bool:
+    """text[i] 是 ZWJ 或 ZWNJ：是不是 emoji 序列或阿拉伯文、印度系文字單字內的合法用法。"""
+    prev, nxt = text[i - 1:i], text[i + 1:i + 2]
+    if text[i] == ZWJ:
+        base = text[i - 2:i - 1] if prev == VS16 else prev
+        if _in(base, _EMOJI) and _in(nxt, _EMOJI):
+            return True
+        return _in(prev, _INDIC) and _in(nxt, _INDIC)
+    return (_in(prev, _ARABIC) and _in(nxt, _ARABIC)) or (_in(prev, _INDIC) and _in(nxt, _INDIC))
+
+
+def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
+    """[(行號, [碼位…])]：text 中不屬於合法用法的隱形 Unicode。"""
+    out, line, hits = [], 1, []
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            if hits: out.append((line, hits))
+            line, hits = line + 1, []
+        elif ch in INVISIBLE and not (i == 0 and ch == BOM) and not (ch in (ZWJ, ZWNJ) and _legit_joiner(text, i)):
+            hits.append(hex(ord(ch)))
+    if hits: out.append((line, hits))
+    return out
+
+
+def sql_code(body: str) -> str:
+    """SQL 去掉註解（-- 到行尾、可巢狀的 /* */）後的內容；註解換成空白，換行保留。字串常值與帶引號識別字裡的 --、/* 不是註解。
+    RLS 的判斷只看敘述（#588）：註解裡的 enable row level security 不算已啟用。"""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch in "'\"":
+            j = i + 1
+            while j < n:
+                if body[j] == ch:
+                    if body[j + 1:j + 2] == ch: j += 2; continue   # '' 是字串裡的單引號
+                    break
+                j += 1
+            out.append(body[i:j + 1]); i = j + 1
+        elif body.startswith("--", i):
+            j = body.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif body.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if body.startswith("/*", j): depth, j = depth + 1, j + 2
+                elif body.startswith("*/", j): depth, j = depth - 1, j + 2
+                else: j += 1
+            out.append("".join(c if c == "\n" else " " for c in body[i:j])); i = j
+        else:
+            out.append(ch); i += 1
+    return "".join(out)
+
 
 def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = ROOT) -> None:
     """在目前目錄（受測專案根目錄）執行靜態檢查，結果寫到 REPORTS。主體逐行沿用原 pr-gates.yml 的 inline（純搬遷）。
@@ -86,12 +160,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                                        "region": {"startLine": line}}}],
                         "properties": {"policy_tier": tier}})
 
-    # 1) 隱形 Unicode 掃描
-    INVISIBLE = ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"]  # 零寬、WJ、BOM、soft hyphen
-    INVISIBLE += [chr(c) for c in range(0x202A, 0x202F)]  # U+202A-U+202E bidi
-    INVISIBLE += [chr(c) for c in range(0x2066, 0x206A)]  # U+2066-U+2069 isolates
-    INVISIBLE += [chr(c) for c in range(0x2061, 0x2065)]  # U+2061-U+2064 invisible operators
-    INVISIBLE += [chr(c) for c in range(0xE0000, 0xE0080)]  # Unicode Tag 字元（可藏 ASCII 指令）
+    # 1) 隱形 Unicode 掃描（字元清單與合法用法的判斷：本檔的 INVISIBLE、invisible_hits）
     # 範圍依 docs/05 §6：所有 Markdown（含 .github/copilot-instructions.md、CLAUDE.md、AGENTS.md、SKILL.md）
     # 加上無副檔名的 AI 助理規則檔（Cursor / Windsurf / Cline）
     # 用 os.walk 而非 glob：glob 的 ** 會跳過 .github/、.cursor/ 等隱藏目錄
@@ -107,13 +176,11 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     for p in sorted(set(rule_files)):
         fp = pathlib.Path(p)
         if not fp.exists(): continue
-        try: lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        try: text = fp.read_text(encoding="utf-8", errors="replace")
         except Exception: continue
-        for i, ln in enumerate(lines, 1):
-            hits = [hex(ord(ch)) for ch in ln if ch in INVISIBLE]
-            if hits:
-                add("vibesec.g4.rules-file-invisible-unicode", "error",
-                    f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
+        for i, hits in invisible_hits(text):
+            add("vibesec.g4.rules-file-invisible-unicode", "error",
+                f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
 
     # 2) Supabase migrations RLS
     # 「建表未啟用 RLS」只在有 Supabase 訊號時啟用（#574）：Prisma、Flyway、Knex、Django 的 migrations/*.sql 也建表，
@@ -158,6 +225,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         SQL_MIGRATIONS += 1
         body = _read(p, "ASVS5-V8.2")
         if body is None: continue
+        body = sql_code(body)   # 只看敘述：註解裡的 enable／disable／create table 都不算（#588）
         if re.search(r'disable\s+row\s+level\s+security', body, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
         tables = [m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', body, re.I)]
