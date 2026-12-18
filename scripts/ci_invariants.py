@@ -834,6 +834,11 @@ def nightly_full_wiring(nightly: dict) -> list[str]:
 
 
 LOCKFILE_CHECK_CALL = "python3 -I scripts/lockfile_check.py check"
+# 驅動程式取自 default branch（#596）：PR 同時改鎖定檔與 lockfile_check.py 就能讓檢查變綠。檢查步驟先以 git show
+# 把 default branch 的版本蓋到工作區同一路徑（只用標準函式庫，單檔即可；checkout 的 fetch-depth: 0 已取得 origin/<default>），
+# 被安裝的鎖定檔與冒煙測試仍是 PR 版。git show 失敗 → 重導向的步驟失敗（bash -e），不會退回 PR 版。
+LOCKFILE_TRUSTED_FETCH = 'git show "origin/${DEFAULT_BRANCH}:scripts/lockfile_check.py" > scripts/lockfile_check.py'
+DEFAULT_BRANCH_EXPR = "${{ github.event.repository.default_branch }}"
 _CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
 
 
@@ -875,6 +880,15 @@ def lockfile_check_wiring(pr_gates: dict) -> list[str]:
             continue
         if "if" in st:
             out.append(f"{label}有 if，可能被略過")
+        lines = [ln.strip() for ln in code.splitlines()]
+        fetch_at = next((i for i, ln in enumerate(lines) if ln == LOCKFILE_TRUSTED_FETCH), None)
+        first_call = next(i for i, ln in enumerate(lines) if "lockfile_check.py" in ln and ln != LOCKFILE_TRUSTED_FETCH)
+        if fetch_at is None or fetch_at > first_call:
+            out.append(f"{label}執行前沒有先以 `{LOCKFILE_TRUSTED_FETCH}` 換成 default branch 的版本"
+                       "：PR 同時改鎖定檔與 lockfile_check.py 就能讓檢查變綠（#596）")
+        elif str((st.get("env") or {}).get("DEFAULT_BRANCH") or "").strip() != DEFAULT_BRANCH_EXPR:
+            out.append(f"{label}的 env.DEFAULT_BRANCH 必須是 `{DEFAULT_BRANCH_EXPR}`（不是 PR 可控的 base 或 head）")
+        calls = [ln for ln in calls if ln != LOCKFILE_TRUSTED_FETCH]
         for ln in calls:
             if not ln.startswith(LOCKFILE_CHECK_CALL):
                 out.append(f"{label}沒有以 `{LOCKFILE_CHECK_CALL}` 執行：{ln[:80]}")
@@ -1732,8 +1746,8 @@ def _lockfile_check_selftest() -> list[str]:
             {"uses": "actions/checkout@" + "0" * 40, "with": {"fetch-depth": 0, "persist-credentials": False}},
             {"uses": SETUP_PYTHON_ACTION + "0" * 40},
             {"name": "偵測", "id": "diff", "env": {"BASE_REF": "${{ github.base_ref }}"}, "run": "git diff > x\n"},
-            {"name": "檢查", "env": {"CHECK_ALL": "${{ steps.diff.outputs.all }}"},
-             "run": f'if [ "$CHECK_ALL" = false ]; then\n  {LOCKFILE_CHECK_CALL} --changed-files c.txt --workdir w\nelse\n'
+            {"name": "檢查", "env": {"CHECK_ALL": "${{ steps.diff.outputs.all }}", "DEFAULT_BRANCH": DEFAULT_BRANCH_EXPR},
+             "run": f'{LOCKFILE_TRUSTED_FETCH}\nif [ "$CHECK_ALL" = false ]; then\n  {LOCKFILE_CHECK_CALL} --changed-files c.txt --workdir w\nelse\n'
                     f"  {LOCKFILE_CHECK_CALL} --all --workdir w\nfi\n"}]}
         doc = {"jobs": {"lockfile-check": job, "other": {"steps": [{"run": "echo hi"}]}}}
         if mut:
@@ -1757,8 +1771,17 @@ def _lockfile_check_selftest() -> list[str]:
          "應恰有一個 job"),
         ("另一個呼叫沒帶 -I", wf(lambda d, j: step(j, 3).update(
             run=step(j, 3)["run"] + "python3 scripts/lockfile_check.py check --all --workdir w\n")), "沒有以"),
-        ("沒有 --changed-files／--all", wf(lambda d, j: step(j, 3).update(run=f"{LOCKFILE_CHECK_CALL} --workdir w\n")),
-         "沒有 --changed-files 或 --all"),
+        ("沒有 --changed-files／--all", wf(lambda d, j: step(j, 3).update(
+            run=f"{LOCKFILE_TRUSTED_FETCH}\n{LOCKFILE_CHECK_CALL} --workdir w\n")), "沒有 --changed-files 或 --all"),
+        ("執行 PR 版的 lockfile_check.py（沒有先換成 default branch 版）", wf(lambda d, j: step(j, 3).update(
+            run=step(j, 3)["run"].replace(LOCKFILE_TRUSTED_FETCH + "\n", ""))), "default branch 的版本"),
+        ("換版本在呼叫之後", wf(lambda d, j: step(j, 3).update(
+            run=step(j, 3)["run"].replace(LOCKFILE_TRUSTED_FETCH + "\n", "") + LOCKFILE_TRUSTED_FETCH + "\n")), "default branch 的版本"),
+        ("換版本的那行被註解掉", wf(lambda d, j: step(j, 3).update(
+            run=step(j, 3)["run"].replace(LOCKFILE_TRUSTED_FETCH, "# " + LOCKFILE_TRUSTED_FETCH))), "default branch 的版本"),
+        ("DEFAULT_BRANCH 取自 PR 的 base", wf(lambda d, j: step(j, 3)["env"].update(DEFAULT_BRANCH="${{ github.base_ref }}")),
+         "env.DEFAULT_BRANCH"),
+        ("沒有 DEFAULT_BRANCH", wf(lambda d, j: step(j, 3)["env"].pop("DEFAULT_BRANCH")), "env.DEFAULT_BRANCH"),
     ])
 
 
