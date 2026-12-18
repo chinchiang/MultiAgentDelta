@@ -217,6 +217,94 @@ class PlanTest(unittest.TestCase):
 
 
 
+D1, D2 = "1" * 64, "2" * 64   # 假的 SHA-256（hex）
+
+
+def dart(id_, name, digest):
+    return {**art(id_, name), **({} if digest is None else {"digest": digest})}
+
+
+class DigestPlanTest(PlanTest):
+    """plan --expect-digest（#579）：只採用 digest 等於「上傳它的 job 以 outputs 傳出的值」的那一份。
+    同一個 run 裡執行 PR 程式的 job 可以搶先上傳同名的 artifact；名稱相同不代表是閘門 job 上傳的。"""
+
+    G1, G2, G4 = PlanTest.NAMES
+
+    def expect(self, **digests):
+        return [a for name, d in digests.items() for a in ("--expect-digest", f"{getattr(self, name)}={d}")]
+
+    def entries(self, pages, **digests):
+        self.assertEqual(self.plan(pages, extra=self.expect(**digests)), 0, self.stderr)
+        return self.read_plan()["artifacts"]
+
+    def listing(self, *arts):
+        return [{"total_count": len(arts), "artifacts": list(arts)}]
+
+    def test_matching_digest_is_used(self):
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D1}"), dart(12, self.G2, f"sha256:{D2}")), G1=D1, G2=D2)
+        self.assertEqual((got[self.G1]["id"], got[self.G1]["reason"]), (11, None))
+        self.assertEqual((got[self.G2]["id"], got[self.G2]["reason"]), (12, None))
+        self.assertIn(f"id_vibesec_g1_reports=11", self.outputs())
+
+    def test_expected_digest_may_carry_the_sha256_prefix_and_upper_case(self):
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D1}")), G1=f"sha256:{D1.upper()}")
+        self.assertEqual(got[self.G1]["id"], 11)
+
+    def test_digest_mismatch_blocks_that_name_only(self):
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D2}"), dart(12, self.G2, f"sha256:{D2}")), G1=D1, G2=D2)
+        self.assertIsNone(got[self.G1]["id"])
+        self.assertIn("digest 不符", got[self.G1]["reason"])
+        self.assertEqual((got[self.G2]["id"], got[self.G2]["reason"]), (12, None))
+        self.assertIn("id_vibesec_g1_reports=", self.outputs())
+        self.assertIn("::error::", self.stdout)
+
+    def test_artifact_present_but_job_reported_no_digest_is_blocked(self):
+        """閘門 job 的上傳步驟沒有成功（沒有輸出），卻有同名的 artifact：不是那個 job 上傳的。"""
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D1}")), G1="")
+        self.assertIsNone(got[self.G1]["id"])
+        self.assertIn("沒有傳出", got[self.G1]["reason"])
+
+    def test_listing_without_a_digest_is_blocked(self):
+        for listed in (None, "", "md5:abc", 123):
+            with self.subTest(listed=listed):
+                got = self.entries(self.listing(dart(11, self.G1, listed)), G1=D1)
+                self.assertIsNone(got[self.G1]["id"])
+                self.assertIn("digest", got[self.G1]["reason"])
+
+    def test_malformed_expected_digest_is_blocked(self):
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D1}")), G1="not-a-digest")
+        self.assertIsNone(got[self.G1]["id"])
+        self.assertIn("格式", got[self.G1]["reason"])
+
+    def test_job_reported_a_digest_but_the_artifact_is_not_listed(self):
+        got = self.entries(self.listing(), G1=D1)
+        self.assertEqual((got[self.G1]["id"], got[self.G1]["count"]), (None, 0))
+        self.assertIn("列不到", got[self.G1]["reason"])
+
+    def test_absent_artifact_and_no_digest_keeps_current_behaviour(self):
+        got = self.entries(self.listing(), G1="")
+        self.assertEqual(got[self.G1], {"id": None, "count": 0, "reason": None})
+
+    def test_duplicates_are_still_blocked_even_when_one_copy_matches(self):
+        got = self.entries(self.listing(dart(11, self.G1, f"sha256:{D1}"), dart(12, self.G1, f"sha256:{D2}")), G1=D1)
+        self.assertIsNone(got[self.G1]["id"])
+        self.assertIn("有 2 份", got[self.G1]["reason"])
+
+    def test_names_without_an_expectation_are_decided_by_count_only(self):
+        got = self.entries(self.listing(dart(11, self.G1, None), dart(14, self.G4, f"sha256:{D2}")), G4=D2)
+        self.assertEqual((got[self.G1]["id"], got[self.G1]["reason"]), (11, None))
+        self.assertEqual(got[self.G4]["id"], 14)
+
+    def test_bad_expectations_exit_2(self):
+        for extra in (["--expect-digest", f"vibesec-other={D1}"],                       # 不在 --name 裡
+                      ["--expect-digest", "no-equals-sign"],
+                      ["--expect-digest", f"{self.G1}={D1}", "--expect-digest", f"{self.G1}={D2}"]):   # 重複
+            with self.subTest(extra=extra):
+                self.assertEqual(self.plan(self.listing(dart(11, self.G1, f"sha256:{D1}")), extra=extra), 2)
+                self.assertFalse((self.d / "plan.json").exists())
+                (self.d / "plan.json").unlink(missing_ok=True)
+
+
 class ApplyCase(unittest.TestCase):
     """apply 測試的共用設定（沒有測試）：暫存政策、reports/ 裡四份佔位的 gate JSON、寫 plan、執行 apply。"""
 
@@ -384,6 +472,28 @@ class ApplyScopeTest(ApplyCase):
     def test_full_scope_without_gate_exits_2(self):
         self.plan_with_g4_duplicate()
         self.assertEqual(self.apply("--full-scope", "G5"), 2)
+
+
+class DigestMismatchMakesTheGateIncomplete(ApplyCase):
+    """驗收（#579）：digest 不符 → 該閘門 incomplete，原因寫明；其他閘門不動。plan 的輸出直接交給 apply。"""
+
+    def test_plan_then_apply(self):
+        names = ["vibesec-g1-reports", "vibesec-g2-reports", "vibesec-g3-semgrep-reports", "vibesec-g3-iac-reports",
+                 "vibesec-g4-reports"]
+        listing = {"total_count": 5, "artifacts": [dart(100 + i, n, f"sha256:{D1}") for i, n in enumerate(names)]}
+        args = ["plan", "--repo", "o/r", "--run-id", "1", "--out", str(self.d / "plan.json")]
+        for n in names:   # G4 的 artifact 不是 g4 job 上傳的那一份（job 傳出的是 D2）
+            args += ["--name", n, "--expect-digest", f"{n}={D2 if n == 'vibesec-g4-reports' else D1}"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = artifact_guard.main(args, env=ENV, transport=FakeTransport([listing]), sleep=lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.apply(), 0)
+        g4 = self.gate("g4")
+        self.assertEqual(g4["status"], "incomplete")
+        self.assertIn("digest 不符", g4["status_reason"])
+        for g in ("g1", "g2", "g3"):
+            self.assertEqual((self.reports / f"{g}-gate.json").read_text(encoding="utf-8"), self.original[g], g)
+        self.assertEqual(self.verdict()["G4"]["status"], "incomplete")
 
 
 if __name__ == "__main__":

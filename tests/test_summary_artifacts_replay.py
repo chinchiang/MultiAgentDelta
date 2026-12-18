@@ -5,7 +5,8 @@ summary 的工作區是受驗樹（PR head）。PR 可以提交 `_artifacts/vibe
 
 測試直接解析 .github/workflows/pr-gates.yml，在暫存工作區以 GitHub Actions 的 bash 預設（bash -eo pipefail）依序執行
 summary 中「彙整 gate-status 矩陣」以前的 run 步驟；不另寫一份模擬，workflow 改了這裡就跟著測。只有兩類步驟以替身代替：
-  - plan 步驟（要呼叫 GitHub API）：以 artifact_guard.decide 產生同一份 plan.json 與步驟輸出；
+  - plan 步驟（要呼叫 GitHub API）：以 artifact_guard.decide 產生同一份 plan.json 與步驟輸出；每個 --name 都要有
+    --expect-digest（#579），預期值與 API 列出的 digest 由情境決定（預設相符）；
   - download-artifact：依情境記 skipped／failure／success，success 時把 artifact 的內容寫進 path。
 其餘 uses 步驟（checkout、取出受信任樹、setup-python、pip install）由測試環境提供：_trusted/ 是本 repo 的受信任樹副本。
 """
@@ -33,6 +34,7 @@ from gate_verdict import REQUIRED_CONTROLS  # noqa: E402
 WORKFLOW = ROOT / ".github" / "workflows" / "pr-gates.yml"
 VERDICT_STEP = "彙整 gate-status 矩陣"
 SHA = "0" * 40
+DIGEST = "a" * 64
 EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 
 
@@ -85,8 +87,9 @@ class Replay:
     結果是 success／failure（failure 模擬下載中途失敗：已解壓的檔案留在 path）；本 run 沒有的 artifact 不列（plan 判為缺席、
     下載步驟 skipped）。"""
 
-    def __init__(self, tc: unittest.TestCase, committed: dict, artifacts: dict):
-        self.tc, self.committed, self.artifacts = tc, committed, artifacts
+    def __init__(self, tc: unittest.TestCase, committed: dict, artifacts: dict, digests: dict | None = None):
+        """digests（#579）：{artifact 名稱: (API 列出的 digest, 閘門 job 傳出的 digest)}；沒列的名稱兩邊相同。"""
+        self.tc, self.committed, self.artifacts, self.digests = tc, committed, artifacts, digests or {}
 
     def run(self) -> dict:
         with tempfile.TemporaryDirectory(prefix="vibesec-summary-") as d, vibesec_policy.tree_copy("mode: shadow") as tree:
@@ -119,8 +122,12 @@ class Replay:
 
     def _plan(self, st, temp) -> dict:
         names = re.findall(r"--name\s+(\S+)", st["run"])
-        listed = [{"name": n, "id": 1000 + i} for i, n in enumerate(names) if n in self.artifacts]
-        plan = artifact_guard.decide(names, listed, None)
+        declared = set(re.findall(r'--expect-digest\s+"([\w.-]+)=\$', st["run"]))
+        self.tc.assertEqual(declared, set(names), "plan 步驟的每個 --name 都要有 --expect-digest（#579）")
+        same = (f"sha256:{DIGEST}", DIGEST)
+        listed = [{"name": n, "id": 1000 + i, "digest": self.digests.get(n, same)[0]}
+                  for i, n in enumerate(names) if n in self.artifacts]
+        plan = artifact_guard.decide(names, listed, None, {n: self.digests.get(n, same)[1] for n in names})
         (temp / "artifact-plan.json").write_text(json.dumps({"run_id": 1, "list_problem": None, "artifacts": plan}), encoding="utf-8")
         return {artifact_guard.output_key(n): ("" if e["id"] is None else str(e["id"])) for n, e in plan.items()}
 
@@ -189,6 +196,28 @@ class CommittedArtifactsAreNotEvidence(unittest.TestCase):
 
     def test_the_g1_gate_uploaded_in_this_run_is_used(self):
         gates = Replay(self, committed={}, artifacts={"vibesec-g1-reports": ("success", {"g1-gate.json": g1_gate()})}).run()
+        self.assertEqual(gates["G1"]["status"], "pass", gates["G1"])
+
+
+class ArtifactsFromOtherJobsAreNotEvidence(unittest.TestCase):
+    """#579：同名的 artifact 不是閘門 job 上傳的那一份（digest 不符，或閘門 job 根本沒有上傳成功）→ 不下載，該閘門 incomplete。"""
+
+    UPLOADED = {"vibesec-g1-reports": ("success", {"g1-gate.json": g1_gate()})}
+
+    def test_a_same_named_artifact_with_another_digest_is_not_used(self):
+        gates = Replay(self, committed={}, artifacts=self.UPLOADED,
+                       digests={"vibesec-g1-reports": ("sha256:" + "b" * 64, DIGEST)}).run()
+        self.assertEqual(gates["G1"]["status"], "incomplete", gates["G1"])
+        self.assertIn("digest 不符", gates["G1"]["status_reason"])
+
+    def test_an_artifact_is_not_used_when_the_gate_job_reported_no_digest(self):
+        gates = Replay(self, committed={}, artifacts=self.UPLOADED,
+                       digests={"vibesec-g1-reports": (f"sha256:{DIGEST}", "")}).run()
+        self.assertEqual(gates["G1"]["status"], "incomplete", gates["G1"])
+        self.assertIn("沒有傳出", gates["G1"]["status_reason"])
+
+    def test_a_matching_digest_is_used(self):
+        gates = Replay(self, committed={}, artifacts=self.UPLOADED).run()
         self.assertEqual(gates["G1"]["status"], "pass", gates["G1"])
 
 

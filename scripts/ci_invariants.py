@@ -22,6 +22,10 @@
   g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
   artifact_dirs_not_cleaned(wf)           下載 artifact 的目錄要先以 rm -rf 清除（受驗樹提交的檔案不得留下來，#534）
   semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
+  artifact_digest_wiring(pr)              pr-gates 的 summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
+  nightly_full_wiring(nightly)            nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
+  lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
+  g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -156,6 +160,24 @@ def pip_install_without_setup_python(wf: dict) -> list[str]:
                 ok = ready["always"] or (ready["none"] and "if" not in st)
                 if not ok:
                     out.append(f"{name}「{st.get('name', '?')}」")
+    return out
+
+
+def g4_static_before_locked_install(wf: dict) -> list[str]:
+    """執行 g4_static.py 的步驟，同一個 job 之前要有不帶條件（或 always()）的 vibesec-pip-install（#587）。
+    g4_static.py 以 PyYAML 讀政策、設定與受驗樹的 YAML；沒有先做雜湊鎖定安裝，用到的就是 runner 映像內未釘選的那一份。
+    只看 run 裡實際的指令列（# 註解不算）。回傳「job「步驟」」清單。"""
+    always = lambda st: str(st.get("if") or "").strip() in ("always()", "${{ always() }}")
+    out = []
+    for name, job in (wf.get("jobs") or {}).items():
+        installed = False
+        for st in (job or {}).get("steps") or []:
+            if str(st.get("uses") or "") == PIP_INSTALL_ACTION and ("if" not in st or always(st)):
+                installed = True
+                continue
+            code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
+            if "g4_static.py" in code and not installed:
+                out.append(f"{name}「{st.get('name', '?')}」")
     return out
 
 
@@ -656,6 +678,211 @@ def artifact_apply_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+UPLOAD_ACTION = "actions/upload-artifact@"
+DIGEST_FALLBACK_GUARD = "if ! grep -q -- '--expect-digest' _trusted/scripts/artifact_guard.py; then"
+_NEEDS_OUTPUT = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}$")
+_UPLOAD_DIGEST = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.artifact-digest\s*\}\}$")
+_EXPECT_ARG = re.compile(r"--expect-digest\s+\"([A-Za-z0-9_.-]+)=\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\"")
+
+
+def artifact_digest_wiring(pr_gates: dict) -> list[str]:
+    """summary 不能只憑名稱採信 artifact（#579）：同一個 run 的 repo-validate 會執行 PR 的程式，可以搶先上傳同名的
+    artifact。pr-gates.yml summary 的 plan 步驟，每個 --name 都要有 `--expect-digest "<名稱>=$<變數>"`，而且一路追得回去：
+      - 變數在該步驟的 env 是 `${{ needs.<job>.outputs.<key> }}`，<job> 在 summary 的 needs 裡；
+      - <job> 的 outputs.<key> 是 `${{ steps.<id>.outputs.artifact-digest }}`；
+      - <job> 的步驟 <id> 是 actions/upload-artifact，with.name 就是這個名稱（digest 來自上傳這一份的步驟）。
+    --expect-digest 收在陣列裡時，陣列要原樣交給 plan（"${名稱[@]}"）；把陣列清空（過渡：default branch 的 artifact_guard.py
+    還不認 --expect-digest）只能在 DIGEST_FALLBACK_GUARD 這一個判斷裡，判斷讀的是受信任樹，PR 改不到它的結果。"""
+    jobs = pr_gates.get("jobs") or {}
+    summary = jobs.get("summary") or {}
+    steps = summary.get("steps") or []
+    plans = [st for st in steps if _runs_prefix(_code_lines(st), f"{ARTIFACT_GUARD_TRUSTED} plan")]
+    if len(plans) != 1:
+        return [f"pr-gates.yml summary 應恰有一個以 `{ARTIFACT_GUARD_TRUSTED} plan` 執行的步驟（得到 {len(plans)} 個），無法檢查 digest"]
+    st = plans[0]
+    label, code, env = f"summary「{st.get('name', '?')}」", _code_lines(st), st.get("env") if isinstance(st.get("env"), dict) else {}
+    needs = summary.get("needs") or []
+    needs = [needs] if isinstance(needs, str) else list(needs)
+    expects = dict(_EXPECT_ARG.findall(code))
+    out = []
+    for name in re.findall(r"--name\s+(\S+)", code):
+        var = expects.get(name)
+        if var is None:
+            out.append(f"{label}的 {name} 沒有 --expect-digest：只憑名稱採信，同一個 run 的其他 job 可以搶先上傳同名的 artifact")
+            continue
+        m = _NEEDS_OUTPUT.match(str(env.get(var) or "").strip())
+        if not m:
+            out.append(f"{label}的 {name}：${var} 不是 ${{{{ needs.<job>.outputs.<key> }}}}（digest 要來自上傳它的 job）")
+            continue
+        job_id, key = m.groups()
+        job = jobs.get(job_id) or {}
+        if job_id not in needs:
+            out.append(f"{label}的 {name}：{job_id} 不在 summary 的 needs 裡（needs.{job_id}.outputs 會是空的）")
+            continue
+        outputs = job.get("outputs") if isinstance(job.get("outputs"), dict) else {}
+        d = _UPLOAD_DIGEST.match(str(outputs.get(key) or "").strip())
+        if not d:
+            out.append(f"{label}的 {name}：{job_id} 的 outputs.{key} 不是 ${{{{ steps.<id>.outputs.artifact-digest }}}}")
+            continue
+        up = [x for x in (job.get("steps") or []) if x.get("id") == d.group(1)]
+        if len(up) != 1 or not str(up[0].get("uses") or "").startswith(UPLOAD_ACTION) \
+                or (up[0].get("with") or {}).get("name") != name:
+            out.append(f"{label}的 {name}：{job_id} 的步驟 {d.group(1)} 不是上傳 {name} 的 upload-artifact"
+                       f"（digest 要來自上傳這一份的步驟）")
+    arrays = set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=\(\s*$", code, re.M)) if expects else set()
+    for arr in sorted(arrays):
+        if f'"${{{arr}[@]}}"' not in code:
+            out.append(f'{label}把 --expect-digest 收在 {arr}，卻沒有以 "${{{arr}[@]}}" 交給 plan')
+    resets = re.findall(r"^\s*[A-Za-z_][A-Za-z0-9_]*=\(\)\s*$", code, re.M)
+    lines = [ln.strip() for ln in code.splitlines()]
+    for i, ln in enumerate(lines):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\(\)", ln):
+            before = [x for x in lines[:i] if x.startswith(("if ", "fi", "else", "elif "))]
+            if len(resets) > 1 or not before or before[-1] != DIGEST_FALLBACK_GUARD:
+                out.append(f"{label}清空了 --expect-digest 的陣列，卻不在「{DIGEST_FALLBACK_GUARD}」裡")
+    return out
+
+
+SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@")   # nightly 裡 continue-on-error 的第三方掃描
+REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
+NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
+NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
+NIGHTLY_G3_TOOLS = ("semgrep", "checkov", "trivy")
+_STEP_OUTCOME = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}$")
+
+
+def _joined(code: str) -> str:
+    """shell 續行（行尾的 \\）接成一行，方便檢查同一個指令的旗標。"""
+    return re.sub(r"\\\n\s*", " ", code)
+
+
+def nightly_full_wiring(nightly: dict) -> list[str]:
+    """nightly 是 main 唯一的全量掃描，「任一 job 失敗 → 開 issue」要成立（#582）：
+      1. 第三方掃描步驟（Trivy、Checkov）若是 continue-on-error，失敗是看不見的：它要有 id，同一個 job 後面要有一個
+         if 含 always()、沒有 continue-on-error 的步驟，以 `python3 -I scripts/sarif_notifications.py require` 檢查，而且該步驟的
+         env 有 `${{ steps.<id>.outcome }}`（步驟失敗 → require 退出碼 2 → job 轉紅）。
+      2. G3、G4 全量經 gate_verdict 判定：各恰有一個步驟以 `python3 scripts/gate_verdict.py enforce` 帶 `--gate G<N>=`，
+         同一個指令有 `--trusted-root .` 與 `--mode enforce`（以 enforce 的規則判定；只在 shadow 判定就永遠不轉紅）；步驟與 job
+         都沒有 continue-on-error，步驟的 if 含 always()；腳本最後以 `exit "$rc"` 把判定的退出碼交出去。
+         G3 的 job 要以 sarif_gate.py --gate G3 --scope full 帶齊 semgrep、checkov、trivy；G4 的 job 要執行 g4_static.py。
+      3. 沒有 job 層級的 continue-on-error；notify 的 needs 涵蓋 workflow 的每個其他 job，if 含 always()。"""
+    jobs = nightly.get("jobs") or {}
+    out = []
+    for name, job in jobs.items():
+        steps = (job or {}).get("steps") or []
+        if (job or {}).get("continue-on-error"):
+            out.append(f"{name}：job 有 continue-on-error，失敗不會讓 nightly 轉紅")
+        for i, st in enumerate(steps):
+            if not str(st.get("uses") or "").startswith(SCAN_ACTIONS) or not st.get("continue-on-error"):
+                continue
+            label = f"{name}「{st.get('name', '?')}」"
+            sid = st.get("id")
+            checked = sid and any(
+                _runs_prefix(_code_lines(later), REQUIRE_CALL) and not later.get("continue-on-error")
+                and _ALWAYS.search(str(later.get("if") or ""))
+                and any((m := _STEP_OUTCOME.match(str(v).strip())) and m.group(1) == sid
+                        for v in (later.get("env") if isinstance(later.get("env"), dict) else {}).values())
+                for later in steps[i + 1:])
+            if not checked:
+                out.append(f"{label}是 continue-on-error，卻沒有後續步驟（if: always()、沒有 continue-on-error）以 `{REQUIRE_CALL}` "
+                           f"檢查它的 outcome：掃描失敗時 nightly 不會轉紅")
+    for gate, producer in NIGHTLY_GATES.items():
+        hits = [(name, job, st) for name, job in jobs.items() for st in ((job or {}).get("steps") or [])
+                if re.search(rf"{re.escape(NIGHTLY_VERDICT_CALL)}\b[^\n]*--gate {gate}=", _joined(_code_lines(st)))]
+        if len(hits) != 1:
+            out.append(f"nightly 應恰有一個步驟以 `{NIGHTLY_VERDICT_CALL}` 判定 {gate} 全量（得到 {len(hits)} 個）")
+            continue
+        name, job, st = hits[0]
+        label, code = f"{name}「{st.get('name', '?')}」", _joined(_code_lines(st))
+        call = next(ln for ln in code.splitlines() if NIGHTLY_VERDICT_CALL in ln and f"--gate {gate}=" in ln)
+        if not call.strip().startswith(NIGHTLY_VERDICT_CALL):
+            out.append(f"{label}沒有以 `{NIGHTLY_VERDICT_CALL}` 開頭執行判定")
+        if not re.search(r"--trusted-root \.(?:\s|$)", call):
+            out.append(f"{label}的判定沒有 --trusted-root .（政策要取自 main 自己的 checkout）")
+        if not re.search(r"--mode enforce(?:\s|$)", call):
+            out.append(f"{label}的判定沒有 --mode enforce：shadow 下有 blocking 發現也不會轉紅")
+        if "--report-only" in call:
+            out.append(f"{label}的判定帶 --report-only：永遠不會轉紅")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error：有 blocking 發現時 nightly 不會轉紅")
+        if not _ALWAYS.search(str(st.get("if") or "")):
+            out.append(f"{label}的 if 沒有 always()：前面的步驟失敗時就不判定")
+        if not re.search(r'^\s*exit "\$rc"\s*$', _code_lines(st), re.M):
+            out.append(f'{label}沒有以 exit "$rc" 把判定的退出碼交出去')
+        job_code = "\n".join(_joined(_code_lines(x)) for x in (job or {}).get("steps") or [])
+        made = [ln for ln in job_code.splitlines() if ln.strip().startswith(producer)]
+        if not made:
+            out.append(f"{name}：沒有以 `{producer}` 產生 {gate} 的閘門結果")
+        elif gate == "G3":
+            if not all(re.search(r"--scope full(?:\s|$)", ln) for ln in made):
+                out.append(f"{name}：sarif_gate.py 沒有 --scope full（nightly 是全量）")
+            for tool in NIGHTLY_G3_TOOLS:
+                if not all(re.search(rf'--tool "?{tool}=', ln) for ln in made):
+                    out.append(f"{name}：sarif_gate.py 沒有 --tool {tool}=…（G3 全量要帶齊 {'、'.join(NIGHTLY_G3_TOOLS)}）")
+    notify = jobs.get("notify")
+    if not isinstance(notify, dict):
+        out.append("nightly 沒有 notify job：任一 job 失敗時不會開追蹤 issue")
+    else:
+        needs = notify.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else list(needs)
+        missing = [n for n in jobs if n != "notify" and n not in needs]
+        if missing:
+            out.append(f"notify 的 needs 沒有涵蓋 {'、'.join(missing)}：這些 job 失敗時不會開追蹤 issue")
+        if not _ALWAYS.search(str(notify.get("if") or "")):
+            out.append("notify 的 if 沒有 always()：有 job 失敗時 notify 會被略過")
+    return out
+
+
+LOCKFILE_CHECK_CALL = "python3 -I scripts/lockfile_check.py check"
+_CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
+
+
+def lockfile_check_wiring(pr_gates: dict) -> list[str]:
+    """PR 改了雜湊鎖定檔時，PR 版要實際以 --require-hashes 裝一次（#578）：閘門 job 只安裝 default branch 的版本，雜湊不符
+    或裝不起來的鎖定檔要到合併後才壞。pr-gates.yml 恰有一個 job 以 `python3 -I scripts/lockfile_check.py check` 執行檢查，而且：
+      - job 的 permissions 是空的（{}）：安裝與冒煙測試執行的是 PR 指定的套件，不能拿到任何權限；
+      - job 內（含 env、with、if）不引用 secrets 或 github.token；checkout 都是 persist-credentials: false；
+      - job 沒有 if、job 與每個步驟都沒有 continue-on-error（失敗、略過都不能變成綠燈）；檢查步驟沒有 if；
+      - 檢查步驟的每個呼叫都帶 --changed-files 或 --all；
+      - 不用 vibesec-pip-install（那是把套件裝進 job 的 python；這裡只裝進暫存 venv）。"""
+    jobs = pr_gates.get("jobs") or {}
+    found = [(name, job) for name, job in jobs.items()
+             if any(_runs_prefix(_code_lines(st), LOCKFILE_CHECK_CALL) for st in ((job or {}).get("steps") or []))]
+    if len(found) != 1:
+        return [f"pr-gates.yml 應恰有一個 job 以 `{LOCKFILE_CHECK_CALL}` 檢查 PR 版的鎖定檔（得到 {len(found)} 個）"]
+    name, job = found[0]
+    out = []
+    if job.get("permissions") != {}:
+        out.append(f"{name}：permissions 必須是 {{}}（得到 {job.get('permissions')!r}）：這個 job 執行 PR 指定的套件")
+    if "if" in job:
+        out.append(f"{name}：job 有 if，可能被略過（略過的檢查在 PR 上不是失敗）")
+    if job.get("continue-on-error"):
+        out.append(f"{name}：job 有 continue-on-error：鎖定檔裝不起來時檢查不會失敗")
+    if _CREDENTIAL_EXPR.search(str(job)):
+        out.append(f"{name}：引用了 secrets 或 github.token（這個 job 不得持有任何憑證）")
+    for st in job.get("steps") or []:
+        label = f"{name}「{st.get('name') or st.get('uses') or '?'}」"
+        uses = str(st.get("uses") or "")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error：失敗不會讓檢查失敗")
+        if uses.startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+            out.append(f"{label}沒有 persist-credentials: false")
+        if uses.startswith(PIP_INSTALL_ACTION):
+            out.append(f"{label}用了 vibesec-pip-install：PR 版的鎖定檔只能裝進 lockfile_check.py 的暫存 venv")
+        code = _code_lines(st)
+        calls = [ln.strip() for ln in code.splitlines() if "lockfile_check.py" in ln]
+        if not calls:
+            continue
+        if "if" in st:
+            out.append(f"{label}有 if，可能被略過")
+        for ln in calls:
+            if not ln.startswith(LOCKFILE_CHECK_CALL):
+                out.append(f"{label}沒有以 `{LOCKFILE_CHECK_CALL}` 執行：{ln[:80]}")
+            elif not re.search(r"(?<![\w-])--(?:changed-files|all)(?![\w-])", ln):
+                out.append(f"{label}的呼叫沒有 --changed-files 或 --all：{ln[:80]}")
+    return out
+
+
 SEMGREP_BASELINE_ENVS = ("SEMGREP_BASELINE_COMMIT", "SEMGREP_BASELINE_REF")
 
 
@@ -910,6 +1137,9 @@ def selftest() -> list[str]:
     SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
     PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
+    fails += _lockfile_check_selftest()
+    fails += _artifact_digest_selftest()
+    fails += _nightly_full_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -1477,6 +1707,173 @@ def selftest() -> list[str]:
         elif isinstance(want_bad, str) and not any(want_bad in m for m in got):
             fails.append(f"g6_promptfoo_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
     return fails
+
+
+
+def _wiring_cases(label: str, check, cases) -> list[str]:
+    """(說明, workflow, 預期) 逐一比對：預期 False = 不應回報；字串 = 應回報含該字串的問題。例外也記成 FAIL，不讓 selftest 崩潰。"""
+    fails = []
+    for what, wf, want in cases:
+        try:
+            got = check(wf)
+        except Exception as e:
+            fails.append(f"{label}「{what}」拋出 {type(e).__name__}：{e}")
+            continue
+        if want is False and got:
+            fails.append(f"{label}「{what}」應通過（得到 {got}）")
+        elif want is not False and not any(want in m for m in got):
+            fails.append(f"{label}「{what}」應回報含「{want}」的問題（得到 {got}）")
+    return fails
+
+
+def _lockfile_check_selftest() -> list[str]:
+    def wf(mut=None):
+        job = {"permissions": {}, "steps": [
+            {"uses": "actions/checkout@" + "0" * 40, "with": {"fetch-depth": 0, "persist-credentials": False}},
+            {"uses": SETUP_PYTHON_ACTION + "0" * 40},
+            {"name": "偵測", "id": "diff", "env": {"BASE_REF": "${{ github.base_ref }}"}, "run": "git diff > x\n"},
+            {"name": "檢查", "env": {"CHECK_ALL": "${{ steps.diff.outputs.all }}"},
+             "run": f'if [ "$CHECK_ALL" = false ]; then\n  {LOCKFILE_CHECK_CALL} --changed-files c.txt --workdir w\nelse\n'
+                    f"  {LOCKFILE_CHECK_CALL} --all --workdir w\nfi\n"}]}
+        doc = {"jobs": {"lockfile-check": job, "other": {"steps": [{"run": "echo hi"}]}}}
+        if mut:
+            mut(doc, job)
+        return doc
+    step = lambda j, i: j["steps"][i]
+    return _wiring_cases("lockfile_check_wiring", lockfile_check_wiring, [
+        ("接好的 job", wf(), False),
+        ("沒有這個 job", wf(lambda d, j: d["jobs"].pop("lockfile-check")), "應恰有一個 job"),
+        ("permissions: contents: read", wf(lambda d, j: j.update(permissions={"contents": "read"})), "permissions 必須是 {}"),
+        ("沒有宣告 permissions（繼承 workflow 層級）", wf(lambda d, j: j.pop("permissions")), "permissions 必須是 {}"),
+        ("job 有 if", wf(lambda d, j: j.update({"if": "github.event_name == 'pull_request'"})), "job 有 if"),
+        ("job 有 continue-on-error", wf(lambda d, j: j.update({"continue-on-error": True})), "job 有 continue-on-error"),
+        ("檢查步驟有 continue-on-error", wf(lambda d, j: step(j, 3).update({"continue-on-error": True})), "有 continue-on-error"),
+        ("檢查步驟有 if", wf(lambda d, j: step(j, 3).update({"if": "steps.diff.outputs.all == 'false'"})), "有 if，可能被略過"),
+        ("引用 secrets", wf(lambda d, j: step(j, 3)["env"].update(T="${{ secrets.X }}")), "secrets 或 github.token"),
+        ("引用 github.token", wf(lambda d, j: step(j, 3)["env"].update(T="${{ github.token }}")), "secrets 或 github.token"),
+        ("checkout 留下憑證", wf(lambda d, j: step(j, 0)["with"].pop("persist-credentials")), "persist-credentials: false"),
+        ("用 vibesec-pip-install", wf(lambda d, j: j["steps"].insert(2, {"uses": PIP_INSTALL_ACTION})), "vibesec-pip-install"),
+        ("沒帶 -I", wf(lambda d, j: step(j, 3).update(run="python3 scripts/lockfile_check.py check --all --workdir w\n")),
+         "應恰有一個 job"),
+        ("另一個呼叫沒帶 -I", wf(lambda d, j: step(j, 3).update(
+            run=step(j, 3)["run"] + "python3 scripts/lockfile_check.py check --all --workdir w\n")), "沒有以"),
+        ("沒有 --changed-files／--all", wf(lambda d, j: step(j, 3).update(run=f"{LOCKFILE_CHECK_CALL} --workdir w\n")),
+         "沒有 --changed-files 或 --all"),
+    ])
+
+
+
+def _artifact_digest_selftest() -> list[str]:
+    names = {"vibesec-g1-reports": ("g1", "G1_DIGEST"), "vibesec-g4-reports": ("g4", "G4_DIGEST")}
+
+    def wf(mut=None, *, run=None):
+        gate = lambda n: {"outputs": {"reports_digest": "${{ steps.upload-reports.outputs.artifact-digest }}"}, "steps": [
+            {"run": "echo scan"},
+            {"id": "upload-reports", "if": "always()", "uses": UPLOAD_ACTION + "0" * 40, "with": {"name": n, "path": "reports/"}}]}
+        default_run = ("EXPECT=(\n" + "".join(f'  --expect-digest "{n}=${v}"\n' for n, (_, v) in names.items()) + ")\n"
+                       + DIGEST_FALLBACK_GUARD + "\n  echo warn\n  EXPECT=()\nfi\n"
+                       + f"{ARTIFACT_GUARD_TRUSTED} plan --repo r --run-id 1 \\\n"
+                       + "".join(f"  --name {n} \\\n" for n in names) + '  "${EXPECT[@]}" \\\n  --out p.json\n')
+        plan = {"name": "檢查", "id": "artifacts", "run": run or default_run,
+                "env": {v: f"${{{{ needs.{j}.outputs.reports_digest }}}}" for j, v in names.values()}}
+        doc = {"jobs": {**{j: gate(n) for n, (j, _) in names.items()},
+                        "repo-validate": {"steps": [{"run": "python3 scripts/validate.py"}]},
+                        "summary": {"needs": [j for j, _ in names.values()], "steps": [{"run": "rm -rf _artifacts"}, plan]}}}
+        if mut:
+            mut(doc, plan)
+        return doc
+    direct = (f"{ARTIFACT_GUARD_TRUSTED} plan --name vibesec-g1-reports --name vibesec-g4-reports "
+              '--expect-digest "vibesec-g1-reports=$G1_DIGEST" --expect-digest "vibesec-g4-reports=${G4_DIGEST}" --out p.json\n')
+    up = lambda d, j: d["jobs"][j]["steps"][1]
+    return _wiring_cases("artifact_digest_wiring", artifact_digest_wiring, [
+        ("接好的 workflow（陣列加過渡判斷）", wf(), False),
+        ("--expect-digest 直接寫在 plan 指令上", wf(run=direct), False),
+        ("沒有 plan 步驟", wf(lambda d, p: d["jobs"]["summary"]["steps"].pop()), "無法檢查 digest"),
+        ("少一個 --expect-digest", wf(run=direct.replace('--expect-digest "vibesec-g4-reports=${G4_DIGEST}" ', "")),
+         "vibesec-g4-reports 沒有 --expect-digest"),
+        ("變數是寫死的值", wf(lambda d, p: p["env"].update(G1_DIGEST="1" * 64)), "不是 ${{ needs.<job>.outputs.<key> }}"),
+        ("變數沒有在 env", wf(lambda d, p: p["env"].pop("G1_DIGEST")), "不是 ${{ needs.<job>.outputs.<key> }}"),
+        ("來源 job 不在 needs", wf(lambda d, p: d["jobs"]["summary"].update(needs=["g4"])), "不在 summary 的 needs 裡"),
+        ("來源是執行 PR 程式的 job", wf(lambda d, p: (p["env"].update(G1_DIGEST="${{ needs.repo-validate.outputs.reports_digest }}"),
+                                                    d["jobs"]["summary"]["needs"].append("repo-validate"))), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("job 的 output 不是上傳步驟的 digest", wf(lambda d, p: d["jobs"]["g1"]["outputs"].update(
+            reports_digest="${{ steps.scan.outputs.digest }}")), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("job 沒有 outputs", wf(lambda d, p: d["jobs"]["g1"].pop("outputs")), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("digest 來自上傳別的 artifact 的步驟", wf(lambda d, p: up(d, "g1")["with"].update(name="vibesec-other")),
+         "不是上傳 vibesec-g1-reports 的 upload-artifact"),
+        ("id 指向的不是 upload-artifact", wf(lambda d, p: up(d, "g1").update(uses="actions/cache@" + "0" * 40)),
+         "不是上傳 vibesec-g1-reports 的 upload-artifact"),
+        ("陣列沒有交給 plan", wf(lambda d, p: p.update(run=p["run"].replace('  "${EXPECT[@]}" \\\n', ""))), "卻沒有以"),
+        ("無條件清空陣列", wf(lambda d, p: p.update(run=p["run"].replace(DIGEST_FALLBACK_GUARD, "if true; then"))),
+         "清空了 --expect-digest 的陣列"),
+        ("判斷結束後又清空一次", wf(lambda d, p: p.update(run=p["run"].replace("fi\n", "fi\nEXPECT=()\n", 1))),
+         "清空了 --expect-digest 的陣列"),
+    ])
+
+
+
+def _nightly_full_selftest() -> list[str]:
+    verdict = lambda gate, label: {"name": f"{label} 判定", "if": "always()", "shell": "bash", "run": (
+        "rc=0\n"
+        f"{NIGHTLY_VERDICT_CALL} --trusted-root . --mode enforce --title t \\\n"
+        f"  --gate {gate}=reports/x.json --json-out v.json || rc=$?\n"
+        'exit "$rc"\n')}
+
+    def wf(mut=None):
+        doc = {"jobs": {
+            "g1-full": {"steps": [
+                {"name": "Trivy 全庫", "id": "trivy-full", "continue-on-error": True, "uses": SCAN_ACTIONS[0] + "0" * 40},
+                {"name": "KEV", "run": "python3 scripts/g1_kev.py"},
+                {"name": "Trivy 檢查", "if": "always()", "env": {"TRIVY_OUTCOME": "${{ steps.trivy-full.outcome }}"},
+                 "run": f'{REQUIRE_CALL} --tool trivy=reports/trivy-full.sarif --outcome "trivy=$TRIVY_OUTCOME"\n'}]},
+            "g3-full": {"needs": ["g1-full"], "if": "always()", "steps": [
+                {**verdict("G3", "G3"), "run": (
+                    'python3 scripts/sarif_gate.py --gate G3 --tool "semgrep=$S" --tool "checkov=$C" --tool "trivy=$T" \\\n'
+                    "  --scope full --out reports/x.json\n") + verdict("G3", "G3")["run"]}]},
+            "g4-static-full": {"steps": [
+                {"name": "G4 靜態", "run": 'python3 -I scripts/g4_static.py --target . --out reports --commit "$C"\n'},
+                verdict("G4", "G4")]},
+            "notify": {"needs": ["g1-full", "g3-full", "g4-static-full"], "if": "always() && github.ref == 'refs/heads/main'",
+                       "steps": [{"run": "echo"}]}}}
+        if mut:
+            mut(doc["jobs"])
+        return doc
+    g1 = lambda j, i: j["g1-full"]["steps"][i]
+    g3 = lambda j: j["g3-full"]["steps"][0]
+    g4 = lambda j: j["g4-static-full"]["steps"][1]
+    sub = lambda st, a, b: st.update(run=st["run"].replace(a, b))
+    return _wiring_cases("nightly_full_wiring", nightly_full_wiring, [
+        ("接好的 nightly", wf(), False),
+        ("掃描步驟不是 continue-on-error 就不必另外檢查", wf(lambda j: (g1(j, 0).pop("continue-on-error"), j["g1-full"]["steps"].pop(2))), False),
+        ("Trivy 沒有檢查步驟", wf(lambda j: j["g1-full"]["steps"].pop(2)), "卻沒有後續步驟"),
+        ("Trivy 沒有 id", wf(lambda j: g1(j, 0).pop("id")), "卻沒有後續步驟"),
+        ("檢查步驟沒有傳入 outcome", wf(lambda j: g1(j, 2).pop("env")), "卻沒有後續步驟"),
+        ("檢查步驟傳入別的步驟的 outcome", wf(lambda j: g1(j, 2).update(env={"TRIVY_OUTCOME": "${{ steps.other.outcome }}"})),
+         "卻沒有後續步驟"),
+        ("檢查步驟沒有 always()", wf(lambda j: g1(j, 2).pop("if")), "卻沒有後續步驟"),
+        ("檢查步驟有 continue-on-error", wf(lambda j: g1(j, 2).update({"continue-on-error": True})), "卻沒有後續步驟"),
+        ("檢查步驟在掃描之前", wf(lambda j: j["g1-full"]["steps"].insert(0, j["g1-full"]["steps"].pop(2))), "卻沒有後續步驟"),
+        ("檢查步驟不是 require", wf(lambda j: g1(j, 2).update(run="test -f reports/trivy-full.sarif || true\n")), "卻沒有後續步驟"),
+        ("Checkov 也要檢查", wf(lambda j: j["g1-full"]["steps"].insert(0, {
+            "name": "Checkov", "id": "checkov", "continue-on-error": True, "uses": SCAN_ACTIONS[1] + "0" * 40})), "「Checkov」是 continue-on-error"),
+        ("沒有 G3 判定", wf(lambda j: sub(g3(j), "--gate G3=", "--gate G2=")), "判定 G3 全量（得到 0 個）"),
+        ("沒有 G4 判定", wf(lambda j: j["g4-static-full"]["steps"].pop()), "判定 G4 全量（得到 0 個）"),
+        ("G3 判定沒有 --mode enforce", wf(lambda j: sub(g3(j), " --mode enforce", "")), "沒有 --mode enforce"),
+        ("G4 判定是 --mode shadow", wf(lambda j: sub(g4(j), "--mode enforce", "--mode shadow")), "沒有 --mode enforce"),
+        ("判定帶 --report-only", wf(lambda j: sub(g4(j), "--title t", "--report-only nightly")), "--report-only"),
+        ("判定取別處的政策", wf(lambda j: sub(g4(j), "--trusted-root .", "--trusted-root _other")), "沒有 --trusted-root ."),
+        ("判定步驟有 continue-on-error", wf(lambda j: g3(j).update({"continue-on-error": True})), "有 continue-on-error"),
+        ("判定步驟沒有 always()", wf(lambda j: g4(j).pop("if")), "if 沒有 always()"),
+        ("判定的退出碼被吞掉", wf(lambda j: sub(g3(j), 'exit "$rc"', "exit 0")), '沒有以 exit "$rc"'),
+        ("判定以 || true 執行", wf(lambda j: sub(g4(j), NIGHTLY_VERDICT_CALL, "true || " + NIGHTLY_VERDICT_CALL)), "開頭執行判定"),
+        ("G3 不是 --scope full", wf(lambda j: sub(g3(j), "--scope full", "--scope diff")), "沒有 --scope full"),
+        ("G3 少了 checkov", wf(lambda j: sub(g3(j), ' --tool "checkov=$C"', "")), "沒有 --tool checkov="),
+        ("G4 沒有執行 g4_static.py", wf(lambda j: j["g4-static-full"]["steps"].pop(0)), "產生 G4 的閘門結果"),
+        ("job 有 continue-on-error", wf(lambda j: j["g3-full"].update({"continue-on-error": True})), "job 有 continue-on-error"),
+        ("notify 的 needs 少一個 job", wf(lambda j: j["notify"]["needs"].remove("g4-static-full")), "沒有涵蓋 g4-static-full"),
+        ("notify 沒有 always()", wf(lambda j: j["notify"].update({"if": "github.ref == 'refs/heads/main'"})), "notify 的 if 沒有 always()"),
+        ("沒有 notify", wf(lambda j: j.pop("notify")), "沒有 notify job"),
+    ])
 
 
 if __name__ == "__main__":

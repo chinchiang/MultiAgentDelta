@@ -313,6 +313,36 @@ class ScreenFailClosedAndWaivers(_ScreenCase):
         self.assertTrue(any("boom-pkg" in p and "RuntimeError" in p for p in out.problems))
         self.assertEqual((out.status, out.exit_code), ("fail", 1))
 
+    def test_npm_caret_and_tilde_ranges_are_checked_against_latest_not_the_lower_bound(self):
+        # #580：^1.3.0／~2.0.0 是範圍，沒有鎖定檔時 npm 裝符合範圍的最新版 → 以 registry 最新版（版本 None）查，與 >=1.2.3、latest 一致。
+        # 以前查的是下限版本：下限很舊、最新版兩天前才發布時，冷卻期檢查照樣通過
+        self.write("package.json", json.dumps({"dependencies": {"left-pad": "^1.3.0", "peer-x": "~2.0.0", "pinned": "1.0.0"}}))
+        reg = gr.FakeRegistry({
+            ("npm", "left-pad", "1.3.0"): npm_clean("left-pad", "1.3.0"),      # 下限版本很舊；不該被查
+            ("npm", "left-pad", None): npm_fresh("left-pad", "1.9.0"),         # 最新版兩天前發布
+            ("npm", "peer-x", "2.0.0"): npm_clean("peer-x", "2.0.0"),
+            ("npm", "peer-x", None): npm_fresh("peer-x", "2.0.9"),
+            ("npm", "pinned", "1.0.0"): npm_clean("pinned", "1.0.0"),
+        })
+        out = gs.screen(gs.Request(target=self.D, manifests=("package.json",)), self.env(registry=reg, this_repo=True))
+        self.assertEqual(sorted(reg.calls), [("npm", "left-pad", None), ("npm", "peer-x", None), ("npm", "pinned", "1.0.0")])
+        self.assertEqual(sorted((f["rule_id"], f["package"], f["version"]) for f in out.findings),
+                         [("vibesec.g1.cooldown-violation", "left-pad", "1.9.0"), ("vibesec.g1.cooldown-violation", "peer-x", "2.0.9")])
+        self.assertEqual((out.status, out.exit_code), ("fail", 1))
+
+    def test_requirements_local_archives_make_screen_incomplete_and_are_never_looked_up(self):
+        # #580：本機封存檔裝的是檔案裡那一份，registry 查不到 → 記入未完成原因、閘門 incomplete；不得去 PyPI 查名為 vendor 的套件
+        self.write("requirements.txt", "requests==2.32.0\n./vendor/evil-1.0-py3-none-any.whl\nvendor/evil-1.0.tar.gz\n")
+        reg = gr.FakeRegistry({("pypi", "requests", "2.32.0"): pypi_clean(),
+                               ("pypi", "vendor", None): pypi_clean("vendor", "0.1")})   # 就算 PyPI 上有 vendor 也不能查
+        out = gs.screen(gs.Request(target=self.D, manifests=("requirements.txt",)), self.env(registry=reg, this_repo=True))
+        self.assertEqual(reg.calls, [("pypi", "requests", "2.32.0")])
+        self.assertEqual(out.findings, ())
+        self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
+        self.assertEqual(len(out.problems), 1, out.problems)
+        self.assertIn("requirements.txt: ./vendor/evil-1.0-py3-none-any.whl", out.problems[0])
+        self.assertIn("requirements.txt: vendor/evil-1.0.tar.gz", out.problems[0])
+
     def test_unparsed_lockfile_is_recorded_as_problem_and_never_passes(self):
         self.write("frontend/yarn.lock", "# yarn lockfile v1\n")
         out = gs.screen(gs.Request(target=self.D, manifests=("frontend/yarn.lock",)), self.env())

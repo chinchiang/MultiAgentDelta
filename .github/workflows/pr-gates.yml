@@ -28,6 +28,10 @@ jobs:
       contents: read
       security-events: write   # upload-sarif
     runs-on: ubuntu-latest
+    # 上傳的 reports artifact 的 SHA-256（upload-artifact 的 artifact-digest）：summary 以它核對下載的是這個 job 上傳的那一份，
+    # 不是同一個 run 裡別的 job 以同名上傳的（#579；scripts/artifact_guard.py plan --expect-digest）
+    outputs:
+      reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     steps:
       - name: Checkout（full history for diff）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -219,6 +223,7 @@ jobs:
           category: vibesec-g1-trivy
 
       - name: Upload G1 reports（artifact）
+        id: upload-reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -236,6 +241,8 @@ jobs:
     needs: g1-supply-chain
     if: always()
     runs-on: ubuntu-latest
+    outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
+      reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -328,6 +335,7 @@ jobs:
           # 只採用 gitleaks 這一步真的產生的檔；步驟被略過時工作區的 results.sarif 不是掃描結果（vibesec-trusted 已先清掉）
           if [ "$GITLEAKS_OUTCOME" != "skipped" ] && [ -f results.sarif ]; then cp results.sarif reports/gitleaks.sarif; fi
       - name: Upload G2 artifact
+        id: upload-reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -344,6 +352,8 @@ jobs:
     needs: g2-secrets
     if: always()
     runs-on: ubuntu-latest
+    outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
+      reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     container:
       # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
       image: semgrep/semgrep:1.179.0
@@ -413,6 +423,7 @@ jobs:
           category: vibesec-g3-semgrep
 
       - name: Upload G3 semgrep artifact（summary 推導 G3 gate JSON 用）
+        id: upload-reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -429,6 +440,8 @@ jobs:
     needs: g2-secrets
     if: always()
     runs-on: ubuntu-latest
+    outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
+      reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -505,6 +518,7 @@ jobs:
           category: vibesec-g3-trivy-config
 
       - name: Upload G3 IaC artifact（summary 推導 G3 gate JSON 用）
+        id: upload-reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -515,6 +529,7 @@ jobs:
   # G4 架構與存取控制（靜態檢查 + PR 留言提示 LLM 審查）
   g4-access-control:
     name: G4 架構與存取控制
+    timeout-minutes: 30   # 靜態檢查卡住時及早結束：沒有 gate JSON → summary 記 G4 incomplete（不是等到 6 小時上限）
     permissions:
       contents: read
       security-events: write   # upload-sarif
@@ -522,6 +537,8 @@ jobs:
     needs: g3-sast-iac
     if: always()
     runs-on: ubuntu-latest
+    outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
+      reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -533,6 +550,21 @@ jobs:
       - name: 取出受信任的判定程式與設定（default branch → _trusted/）
         id: trusted
         uses: ./.github/actions/vibesec-trusted
+
+      # vibesec-pip-install 以 python3 -I -m pip 安裝：-I 停用使用者 site-packages，runner 系統的 python3 又不能寫入
+      # 系統 site-packages，所以要先 setup-python（#533；ci_invariants pip_install_without_setup_python）。
+      # 排在 G4 靜態檢查之前（#587）：g4_static.py 讀政策與設定用的 PyYAML 也要是雜湊鎖定的版本，不用 runner 映像內
+      # 未釘選的那一份（ci_invariants g4_static_before_locked_install）。安裝失敗時靜態檢查不執行，G4 沒有 gate JSON、
+      # 由 summary 記為 incomplete。
+      - name: 設定 Python（G4 靜態檢查與審查紀錄驗證）
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 PyYAML / jsonschema（G4 靜態檢查與審查紀錄驗證；雜湊鎖定）
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
 
       - name: G4 靜態檢查（Unicode / RLS / Agent tool allow-list / HITL / 單層 middleware / MCP resource indicator）
         id: g4static
@@ -548,20 +580,6 @@ jobs:
       # LLM 審查不在 CI 跑：/vibesec-harness 產出 reports/g4-review.yaml，由人複製為 reviews/g4/<commit>.yaml 提交。
       # 這一步只讀該紀錄（schema、provider／family 一致性、對 PR head 是否過期），把 VS-G4-LLM-REVIEW 從 pending 推進到
       # pass／pending／fail；無有效紀錄維持 incomplete（incomplete ≠ pass）。規則見 docs/05「阻擋政策」與 scripts/g4_review.py。
-      # vibesec-pip-install 以 python3 -I -m pip 安裝：-I 停用使用者 site-packages，runner 系統的 python3 又不能寫入
-      # 系統 site-packages，所以要先 setup-python（#533；ci_invariants pip_install_without_setup_python）。
-      # if: always()：G4 靜態檢查在 enforce 失敗時，下面的安裝與審查紀錄驗證照樣執行，setup-python 也不能被略過。
-      - name: 設定 Python（審查紀錄驗證）
-        if: always()
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-
-      - name: 安裝 PyYAML / jsonschema（審查紀錄驗證；雜湊鎖定）
-        if: always()
-        uses: ./.github/actions/vibesec-pip-install
-        with:
-          requirements: requirements-ci.txt
 
       # 職責分離（AGENTS.md 規則 6）：本 PR 新增／修改的 reviews/g4 紀錄不能自證。取得「在目前 head SHA 上
       # approve、且不是 PR 作者」的帳號（每人只看最後一次 review；之後的 CHANGES_REQUESTED／DISMISSED 會取消）。
@@ -616,6 +634,7 @@ jobs:
 
       # --findings-out 的審查發現（g4-llm-findings.json）也在 reports/，隨這份 artifact 交給 summary 的報告彙整（#318）
       - name: Upload G4 reports（gate JSON 與審查發現供 summary 彙整）
+        id: upload-reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -771,6 +790,57 @@ jobs:
           cp _trusted/.github/scripts/nightly-issue.test.js _trusted/.github/scripts/staging-issue.test.js "$T/"
           node --test "$T/nightly-issue.test.js" "$T/staging-issue.test.js"
 
+  # 鎖定檔安裝檢查（#578）：閘門 job 一律安裝 default branch（_trusted/）的鎖定檔，所以 PR 改了 requirements-*.txt
+  # （例如 Dependabot 的升版）時，PR CI 驗的仍是舊版本；雜湊不符或裝不起來的鎖定檔要到合併後才壞。這個 job 把 PR 版的
+  # 鎖定檔以 --require-hashes 裝進暫存的 venv 並跑冒煙測試（scripts/lockfile_check.py）；沒有變更鎖定檔時直接結束。
+  # 安裝與冒煙測試執行的是 PR 指定的套件，所以這個 job 沒有任何權限與 secret（permissions: {}；公開 repo 不需要權限就能
+  # checkout），不上傳 artifact、不列入 summary 的 needs，也不改閘門 job 安裝的版本。執行的是 PR 版的 lockfile_check.py：
+  # 它只在這個無權限的 job 裡把 PR 的套件裝起來，沒有判定任何閘門。scripts/ci_invariants.py lockfile_check_wiring 把關。
+  # 不是 G1–G4 閘門：任何失敗都讓這個檢查失敗，不使用 continue-on-error，也不納入 shadow 模式的豁免。
+  lockfile-check:
+    name: 鎖定檔安裝檢查（PR 版本，--require-hashes）
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # 與鎖定檔產生時的 --python-version 3.11 一致（環境標記依此解析）
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      # 取法與 G1 的「偵測變更的 manifest 檔」相同（-z、兩個 git diff 都失敗時步驟失敗，不變成空清單）。
+      # 手動觸發沒有 base_ref：不比對，下一步以 --all 檢查全部鎖定檔。
+      - name: 偵測變更的檔案
+        id: lock-diff
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -z "${BASE_REF}" ]; then echo "all=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git fetch origin "${BASE_REF}" 2>/dev/null || true
+          git diff --name-only -z "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/lock-changed.z" 2>/dev/null \
+            || git diff --name-only -z HEAD~1...HEAD > "$RUNNER_TEMP/lock-changed.z"
+          tr '\0' '\n' < "$RUNNER_TEMP/lock-changed.z" > "$RUNNER_TEMP/lock-changed.txt"
+          echo "all=false" >> "$GITHUB_OUTPUT"
+
+      # 退出碼 1：有鎖定檔裝不起來（雜湊不符、缺雜湊、相依不滿足、冒煙測試失敗）；2：無法判定。兩者都讓檢查失敗。
+      - name: 以 --require-hashes 安裝 PR 版的鎖定檔並跑冒煙測試（scripts/lockfile_check.py）
+        shell: bash
+        env:
+          CHECK_ALL: ${{ steps.lock-diff.outputs.all }}
+        run: |
+          if [ "$CHECK_ALL" = "false" ]; then
+            python3 -I scripts/lockfile_check.py check --changed-files "$RUNNER_TEMP/lock-changed.txt" --workdir "$RUNNER_TEMP/lockfile-venvs"
+          else
+            python3 -I scripts/lockfile_check.py check --all --workdir "$RUNNER_TEMP/lockfile-venvs"
+          fi
+
   summary:
     name: VibeSec Summary
     needs: [g1-supply-chain, g2-secrets, g3-sast-iac, g3-iac, g4-access-control]
@@ -808,20 +878,43 @@ jobs:
       # incomplete 並寫明原因。每個 artifact 一個下載步驟、固定 path：只下載到 1 份時 download-artifact 直接解壓到 path；
       # artifact-ids 為空字串時會退回下載全部，所以 if 必須擋住空值（scripts/ci_invariants.py artifact_download_wiring）。
       # continue-on-error：plan 本身失敗（退出碼 2）時不下載任何一份，後面的推導、apply、判定仍要執行，閘門記 incomplete
-      - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
+      # 名稱相同不代表是閘門 job 上傳的（#579）：同一個 run 的 repo-validate 會執行 PR 的程式，可以搶先上傳同名的 artifact。
+      # 各閘門 job 以 outputs 傳出 upload-artifact 的 artifact-digest，plan 以 --expect-digest 和 API 列出的 digest 比對：
+      # 不符、job 沒有傳出（上傳步驟沒有成功）或無法核對 → 不給 ID、不下載，apply 把依賴它的閘門記 incomplete 並寫明原因。
+      # ci_invariants.artifact_digest_wiring 檢查每個 --name 都有對應的 --expect-digest，而且來源是上傳該 artifact 的步驟。
+      # 過渡：default branch 的 artifact_guard.py 還不認 --expect-digest 時（引入本檢查的 PR 合併前）只檢查同名份數並警告；
+      # _trusted/ 是 default branch，PR 改不到這個判斷的結果。合併後這個分支不會再走到，可以移除。
+      - name: 檢查 artifact 同名份數與 digest（scripts/artifact_guard.py）
         id: artifacts
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          G1_DIGEST: ${{ needs.g1-supply-chain.outputs.reports_digest }}
+          G2_DIGEST: ${{ needs.g2-secrets.outputs.reports_digest }}
+          G3_SEMGREP_DIGEST: ${{ needs.g3-sast-iac.outputs.reports_digest }}
+          G3_IAC_DIGEST: ${{ needs.g3-iac.outputs.reports_digest }}
+          G4_DIGEST: ${{ needs.g4-access-control.outputs.reports_digest }}
         run: |
+          EXPECT=(
+            --expect-digest "vibesec-g1-reports=$G1_DIGEST"
+            --expect-digest "vibesec-g2-reports=$G2_DIGEST"
+            --expect-digest "vibesec-g3-semgrep-reports=$G3_SEMGREP_DIGEST"
+            --expect-digest "vibesec-g3-iac-reports=$G3_IAC_DIGEST"
+            --expect-digest "vibesec-g4-reports=$G4_DIGEST"
+          )
+          if ! grep -q -- '--expect-digest' _trusted/scripts/artifact_guard.py; then
+            echo "::warning::default branch 的 artifact_guard.py 尚不支援 --expect-digest，本次只檢查同名份數（#579 合併後即核對 digest）"
+            EXPECT=()
+          fi
           python3 -I _trusted/scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" \
             --name vibesec-g1-reports \
             --name vibesec-g2-reports \
             --name vibesec-g3-semgrep-reports \
             --name vibesec-g3-iac-reports \
             --name vibesec-g4-reports \
+            "${EXPECT[@]}" \
             --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
 
       - name: 下載 vibesec-g1-reports
@@ -912,7 +1005,7 @@ jobs:
             --tool checkov=$A/vibesec-g3-iac-reports/results_sarif.sarif \
             --tool trivy=$A/vibesec-g3-iac-reports/trivy-config.sarif --out reports/g3-gate.json
 
-      # 同名多份或列不出 artifact 的閘門（#478）：把 reports/g<N>-gate.json 改寫成 incomplete 並寫明原因（G4 是全樹掃描）。
+      # 同名多份、digest 不符（#579）或列不出 artifact 的閘門（#478）：把 reports/g<N>-gate.json 改寫成 incomplete 並寫明原因（G4 是全樹掃描）。
       # 放在推導 G2／G3 之後、判定之前；if: always()：前面的步驟失敗時也要執行（plan 讀不到 → apply 把每個閘門都記 incomplete）。
       # continue-on-error：apply 本身失敗時判定仍要執行；沒有下載的 artifact 照「缺席 → incomplete」處理，仍是 fail-closed。
       # 判定步驟只在 artifact 有下載時才複製 G1／G4 的 gate 檔，所以不會蓋掉這裡寫的結果。

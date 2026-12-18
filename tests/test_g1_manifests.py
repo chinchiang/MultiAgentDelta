@@ -121,6 +121,23 @@ class Pep508(unittest.TestCase):
         self.assertIsNone(gm.pep508("./local"))
         self.assertIsNone(gm.pep508(None))
 
+    def test_local_archives_are_false_not_skipped_or_looked_up(self):
+        # #580：本機封存檔裝的是檔案裡那一份，registry 查不到 → False（呼叫端記無法驗證），與 Poetry／uv 的本地封存檔一致。
+        # 以前 ./ 開頭的回傳 None（靜默略過），不帶 ./ 的回傳 ("vendor", None)（去 PyPI 查名為 vendor 的套件）
+        for req in ("./vendor/evil-1.0-py3-none-any.whl", "vendor/evil-1.0.tar.gz", "../dist/evil-1.0.zip",
+                    "/opt/wheels/evil-1.0.tgz", "evil-1.0-py3-none-any.whl", "vendor/evil-1.0.tar.bz2",
+                    "./vendor/evil-1.0-py3-none-any.whl --hash=sha256:00", "./vendor/evil-1.0.whl[extra]",
+                    "./vendor/evil-1.0.WHL ; python_version > '3'", "vendor\\evil-1.0.whl"):
+            self.assertIs(gm.pep508(req), False, req)
+
+    def test_local_directories_are_skipped_not_looked_up(self):
+        # 本機目錄是專案自己的程式碼（同 Poetry／uv 的 directory、非封存檔的 path）→ 略過；不帶 ./ 的也不得拿第一段當套件名稱去查
+        for req in ("./local", "../shared/lib", "/abs/lib", "vendor/mylib", "vendor/mylib[extra]"):
+            self.assertIsNone(gm.pep508(req), req)
+        # 名稱裡的點、版本裡的字樣不是路徑也不是封存檔
+        self.assertEqual(gm.pep508("zope.interface==6.0"), ("zope.interface", "6.0"))
+        self.assertEqual(gm.pep508("tar.gz-tools>=1"), ("tar.gz-tools", None))
+
     def test_url_and_vcs_sources_are_false(self):
         # 回傳 False（不是 None）：呼叫端要記為無法驗證，不能當成沒有相依
         self.assertIs(gm.pep508("evil @ https://attacker.example/evil.whl"), False)
@@ -139,11 +156,23 @@ class PackageJson(TmpTree):
         got = {(d.eco, d.name, d.version) for d in p.entries}
         self.assertIn(("npm", "evil-pkg", "1.0.0"), got, "npm: 別名以實名查")
         self.assertIn(("npm", "axois", "1.0.0"), got, "optionalDependencies 也查")
-        self.assertIn(("npm", "peer-x", "2.0.0"), got, "peerDependencies 也查")
+        self.assertIn(("npm", "peer-x", None), got, "peerDependencies 也查；~ 是範圍，以最新版查（#580）")
         self.assertIn(("npm", "express", None), got, "tag 以最新版查")
-        self.assertIn(("npm", "left-pad", "1.3.0"), got, "^ 去前綴")
+        self.assertIn(("npm", "left-pad", None), got, "^ 是範圍，以最新版查（#580）")
         self.assertTrue(any("react" in b and "github:" in b for b in p.bad), p.bad)
         self.assertTrue(all(d.direct is True for d in p.entries), "package.json 宣告的相依都是直接相依")
+
+    def test_caret_and_tilde_are_ranges_not_exact_versions(self):
+        # #580：沒有鎖定檔時 npm 會裝符合範圍的最新版，不是下限版本 → 版本 None（以 registry 最新版做冷卻期與 hook 檢查），
+        # 與 >=1.2.3、1.x、latest 一致；只有確切版本（含 = 與 v 前綴、prerelease／build）才回傳該版本
+        for spec in ("^4.17.21", "~4.17.21", "^0.2.3", "~1.2.3-beta.1", "^v1.2.3", ">=1.2.3", "1.x", "latest", "*", "^1.2", "~1"):
+            self.assertEqual(gm._npm_spec("lodash", spec), ("lodash", None, None), spec)
+        for spec, ver in (("4.17.21", "4.17.21"), ("=4.17.21", "4.17.21"), ("v4.17.21", "4.17.21"),
+                          ("1.0.0-rc.1", "1.0.0-rc.1"), ("1.0.0+build.5", "1.0.0+build.5")):
+            self.assertEqual(gm._npm_spec("lodash", spec), ("lodash", ver, None), spec)
+        # 別名裡的範圍也一樣：以實名查、版本 None
+        self.assertEqual(gm._npm_spec("alias", "npm:real-pkg@^1.0.0"), ("real-pkg", None, None))
+        self.assertEqual(gm._npm_spec("alias", "npm:real-pkg@1.0.0"), ("real-pkg", "1.0.0", None))
 
     def test_broken_json_is_reported_not_zero_packages(self):
         self.write("package.json", '{"dependencies": {"axois": "1.0.0",}}')
@@ -210,6 +239,14 @@ class Requirements(TmpTree):
         self.assertEqual(self.names(p), ["requests"])
         self.assertEqual(len(p.bad), 3, p.bad)
         self.assertTrue(any("-r base.txt" in b for b in p.bad), p.bad)
+
+    def test_local_archives_are_reported_and_never_looked_up(self):
+        # #580：requirements 中的本機封存檔記入 bad（閘門 incomplete），不產生套件條目——尤其不能有名為 vendor 的條目
+        self.write("requirements.txt", "requests==2.31.0\n./vendor/evil-1.0-py3-none-any.whl\nvendor/evil-1.0.tar.gz  # 內部\n"
+                                       "./libs/own-project\nvendor/own-dir\n")
+        p = self.parse("requirements.txt")
+        self.assertEqual([(d.eco, d.name, d.version) for d in p.entries], [("pypi", "requests", "2.31.0")])
+        self.assertEqual(p.bad, ("requirements.txt: ./vendor/evil-1.0-py3-none-any.whl", "requirements.txt: vendor/evil-1.0.tar.gz"))
 
     def test_recursive_include_cycle_and_outside_project(self):
         # 從 g1_slopcheck selftest 搬來：-r／--requirement= 引入的套件都要查到；循環與超出目標專案要回報；-c／--pre／--hash 略過

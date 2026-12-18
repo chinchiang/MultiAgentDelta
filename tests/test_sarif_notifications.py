@@ -128,5 +128,61 @@ class ListCliTests(unittest.TestCase):
         self.assertIn("工具通知清單\tsemgrep\t1\n工具通知\tsemgrep\twarning\tTimeout\tr.x\tbig.py", r.stdout)
 
 
+
+class RequireCliTests(unittest.TestCase):
+    """require（#582）：第三方掃描步驟是 continue-on-error 時，由這一步確認它真的跑完；沒跑完 → 退出碼 2（incomplete），
+    nightly 的 job 因此轉紅並開追蹤 issue。"""
+
+    CLEAN = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "Trivy"}}, "results": []}]}
+
+    def setUp(self):
+        self.d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def write(self, name, doc):
+        p = self.d / name
+        p.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+        return p
+
+    def require(self, *argv):
+        try:
+            return run_cli("require", *argv)
+        except SystemExit as e:   # 紅燈要是 FAIL：還沒有 require 子命令時 argparse 會 SystemExit
+            self.fail(f"require 不應該 SystemExit（{e.code}）")
+
+    def test_a_readable_sarif_from_a_successful_step_passes(self):
+        rc, lines = self.require("--tool", f"trivy={self.write('t.sarif', self.CLEAN)}", "--outcome", "trivy=success")
+        self.assertEqual(rc, 0, lines)
+
+    def test_a_failed_step_is_incomplete_even_when_a_sarif_exists(self):
+        """Trivy 步驟失敗（continue-on-error 把它蓋成綠燈）→ 退出碼 2，原因寫明步驟的結果。"""
+        for outcome in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(outcome=outcome):
+                rc, lines = self.require("--tool", f"trivy={self.write('t.sarif', self.CLEAN)}", "--outcome", f"trivy={outcome}")
+                self.assertEqual(rc, 2, lines)
+                self.assertTrue(any(ln.startswith("::error::trivy：") and "incomplete" in ln for ln in lines), lines)
+
+    def test_missing_or_unreadable_output_is_incomplete(self):
+        cases = {"缺席": self.d / "none.sarif", "不是 JSON": self.write("bad.sarif", "{"),
+                 "runs 為空": self.write("empty.sarif", {"version": "2.1.0", "runs": []}),
+                 "run 缺 results": self.write("nores.sarif", {"version": "2.1.0", "runs": [{"tool": {}}]})}
+        for label, path in cases.items():
+            with self.subTest(label=label):
+                rc, lines = self.require("--tool", f"trivy={path}", "--outcome", "trivy=success")
+                self.assertEqual(rc, 2, lines)
+                self.assertTrue(any(ln.startswith("::error::trivy：") for ln in lines), lines)
+
+    def test_every_tool_is_checked_and_one_bad_tool_is_enough(self):
+        ok = self.write("ok.sarif", self.CLEAN)
+        rc, lines = self.require("--tool", f"checkov={ok}", "--tool", f"trivy={self.d / 'none.sarif'}",
+                                 "--outcome", "checkov=success", "--outcome", "trivy=success")
+        self.assertEqual(rc, 2, lines)
+        self.assertEqual([ln for ln in lines if ln.startswith("::error::checkov")], [], lines)
+
+    def test_a_tool_without_a_declared_outcome_is_incomplete(self):
+        """--outcome 沒有涵蓋的工具：不知道步驟有沒有成功，不能當成成功。"""
+        rc, lines = self.require("--tool", f"trivy={self.write('t.sarif', self.CLEAN)}")
+        self.assertEqual(rc, 2, lines)
+
+
 if __name__ == "__main__":
     unittest.main()

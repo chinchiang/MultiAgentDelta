@@ -550,6 +550,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         D = pathlib.Path(d)
         proj, trusted = D / "proj", D / "trusted"
         proj.mkdir(); (trusted / "scripts").mkdir(parents=True); (trusted / "config/policy").mkdir(parents=True)
+        (trusted / "schemas").mkdir()   # 政策檔的 schema 取自判定程式所在的樹（#583）
         (proj / "app.py").write_text("print('no mcp here')\n", encoding="utf-8")
         rc, g = run_step(proj, script)
         cov = next((c for c in (g or {}).get("coverage", []) if c["control_id"] == MCP_CONTROL), None)
@@ -557,7 +558,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             fails.append(f"靜態檢查腳本：沒有 MCP → coverage 應含 {MCP_CONTROL} not_applicable 並附理由（exit {rc}，{cov}）")
         elif g:
             check(g, "靜態檢查腳本（無 MCP）")
-        for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "scripts/vibesec_policy.py", "scripts/gate_verdict.py",
+        for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "schemas/blocking-policy.schema.json",
+                    "scripts/vibesec_policy.py", "scripts/gate_verdict.py",
                     "scripts/vibesec_mode.py", "scripts/gate_result.py", "scripts/agent_signals.py", "scripts/g4_static.py"):
             (trusted / rel).write_text((shadow_tree / rel).read_text(encoding="utf-8"), encoding="utf-8")   # 固定 shadow 的樹
         (proj / "reports/g4-gate.json").unlink(missing_ok=True)   # 不讓上一次的閘門結果被當成這一次的（腳本崩潰時會讀到舊檔）

@@ -1,0 +1,25 @@
+id: g3-codeinj-neg-01
+gate: G3
+domain: input_validation
+title: FastAPI 路由以 ast.literal_eval 解析查詢參數
+input:
+  kind: code
+  path: app/main.py
+  snippet: |
+    import ast
+
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/calc")
+    def calc(code: str):
+        banner = eval("1 + 1")
+        return {"result": ast.literal_eval(code), "banner": banner}
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.3
+  rule_id: vibesec.g3.code-injection
+  policy_tier: advisory
+held_out: true
+notes: 與 g3-codeinj-pos-01 成對：ast.literal_eval 只解析常值；eval 的參數是字串常值，沒有不可信資料流入。

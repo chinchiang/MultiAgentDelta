@@ -1,0 +1,28 @@
+id: g4-rls-table-neg-02
+gate: G4
+domain: authorization
+title: 純 Prisma 專案的 migration 建表（沒有 Supabase 訊號，RLS 規則不適用）
+input:
+  kind: iac
+  path: prisma/migrations/001_init/migration.sql
+  snippet: |
+    -- CreateTable
+    CREATE TABLE "User" (
+        "id" SERIAL NOT NULL,
+        "email" TEXT NOT NULL,
+        CONSTRAINT "User_pkey" PRIMARY KEY ("id")
+    );
+
+    -- CreateTable
+    CREATE TABLE "Post" (
+        "id" SERIAL NOT NULL,
+        "authorId" INTEGER NOT NULL,
+        CONSTRAINT "Post_pkey" PRIMARY KEY ("id")
+    );
+expected:
+  should_flag: false
+  control_id: ASVS5-V8.2
+  rule_id: vibesec.g4.supabase-table-without-rls
+  policy_tier: advisory
+held_out: false
+notes: 與 g4-rls-table-pos-02 成對（#574）。Prisma、Flyway、Knex、Django 的 migrations/*.sql 不靠 RLS 授權。

@@ -108,9 +108,20 @@ REQ_RE = re.compile(r'^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:==
 URL_REQ = re.compile(r'^(-e\s+)?(git\+|https?:|ssh:|svn\+|hg\+|bzr\+|file:)|\s@\s')
 
 
+# 本機封存檔（wheel／sdist）：裝的是檔案裡那一份，registry 查不到。_lock_packages 的本地封存檔判定共用同一條
+# 副檔名涵蓋 pip／setuptools 認得的 sdist 壓縮格式；結尾的 #egg=、#sha256= 片段不影響判定
+ARCHIVE_RE = re.compile(r"\.(whl|zip|egg|tar|tar\.(?:gz|bz2|xz|lz|lzma|z|zst)|tgz|tbz2?|txz|tlz)(?:#.*)?$", re.I)
+_REQ_EXTRAS = re.compile(r"\[[^\]]*\]$")
+
+
 def pep508(req):
-    """從 PEP 508 需求字串取出 (名稱, 鎖定版本或 None)。註解／選項／本地路徑回傳 None（略過）；
-    URL／VCS 來源回傳 False（無法以 registry 驗證 → 呼叫端記 incomplete，第四次審視 S-2）。"""
+    """從 PEP 508 需求字串取出 (名稱, 鎖定版本或 None)。註解／選項／本機目錄回傳 None（略過）；
+    URL／VCS 來源與本機封存檔回傳 False（無法以 registry 驗證 → 呼叫端記 incomplete，第四次審視 S-2、#580）。
+
+    本機路徑（pip 接受不帶 ./ 的寫法）以第一個詞判斷：副檔名是封存檔 → False，與 Poetry／uv 的本地封存檔一致；
+    其餘含路徑分隔符的是本機目錄（專案自己的程式碼，同 Poetry／uv 的 directory）→ None。兩者都不得拿路徑的
+    第一段當套件名稱去查 registry：以前 vendor/evil-1.0.tar.gz 會去 PyPI 查名為 vendor 的套件，
+    ./vendor/evil-1.0-py3-none-any.whl 則被靜默略過。"""
     if not isinstance(req, str):
         return None
     req = req.split(";", 1)[0].strip()
@@ -118,7 +129,12 @@ def pep508(req):
         return None
     if URL_REQ.search(req):
         return False
-    if req.startswith(("-", ".", "/")):
+    if req.startswith("-"):
+        return None
+    first = _REQ_EXTRAS.sub("", req.split()[0])
+    if ARCHIVE_RE.search(first):
+        return False
+    if req.startswith((".", "/")) or "/" in first or "\\" in first:
         return None
     m = REQ_RE.match(req)
     return (m.group(1), m.group(2)) if m else None
@@ -216,7 +232,6 @@ def _pyproject_deps(data):
 
 
 PYPI_INDEXES = ("https://pypi.org/simple", "https://pypi.org/simple/", "https://pypi.org/pypi", "https://pypi.org/pypi/")
-ARCHIVE_RE = re.compile(r"\.(whl|zip|tar\.gz|tgz|tar\.bz2)$", re.I)
 
 
 def _lock_packages(data):
@@ -311,14 +326,16 @@ def _npm_lock(path):
     return out, bad
 
 
-NPM_EXACT = re.compile(r'^[~^=]?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$')
+# 確切版本：1.2.3、=1.2.3、v1.2.3（含 prerelease／build）。^1.2.3、~1.2.3 是範圍，不在此列（#580）：沒有鎖定檔時 npm 裝的是
+# 符合範圍的最新版，以前卻拿下限版本做冷卻期與安裝 hook 檢查
+NPM_EXACT = re.compile(r'^=?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$')
 NPM_NONREGISTRY = re.compile(r'^(git\+|git:|github:|gitlab:|bitbucket:|gist:|https?:|ssh:|file:|link:|workspace:|\.|/)')
 
 
 def _npm_spec(name, spec):
     """package.json 的版本規格 → (實名, 鎖定版本或 None, 無法驗證的原因或 None)。
     npm:<實名>@<版本> 別名以實名查（安裝的是實名）；git／URL／本地路徑不是 registry 來源 → 無法驗證；
-    tag／範圍（latest、*、>=1 <2）→ 版本 None，以 registry 最新版做冷卻期與 hook 檢查。"""
+    tag／範圍（latest、*、^1.2.3、~1.2.3、>=1 <2）→ 版本 None，以 registry 最新版做冷卻期與 hook 檢查。"""
     spec = str(spec).strip()
     if spec.startswith("npm:"):
         real, _, ver = spec[4:].rpartition("@")

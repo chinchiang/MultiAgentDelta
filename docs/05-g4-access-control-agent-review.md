@@ -79,6 +79,16 @@ create policy "todos_delete_own" on public.todos
 
 規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（同一 migration 建表但無 enable，advisory（L3 升 blocking）；經 G3 回報時 semgrep 規則對到 `supabase-rls-disabled`，L3 同樣是 blocking，兩條路徑等級一致，#401）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
 
+「建表未啟用 RLS」只在有 **Supabase 訊號**時啟用（#574）：Prisma、Flyway、Knex、Django 的 `migrations/*.sql` 也建表，但授權不靠 RLS。`scripts/g4_static.py` 認得的訊號：
+
+- migration 檔在 `supabase/` 目錄下（任何層級，例如 `apps/web/supabase/migrations/`）；
+- SQL 本身用到 Supabase 的結構：`auth.uid()`／`auth.jwt()`／`auth.role()`、`auth.users`、`storage.objects`／`storage.buckets`、`supabase_` 開頭的識別碼、`service_role`；
+- 樹中有 `supabase/config.toml`，相依清單列了 Supabase 套件（`package.json` 的 `@supabase/*` 或 `supabase`；`requirements*.txt`、`pyproject.toml`、`Pipfile` 的 `supabase`；`pubspec.yaml`、`go.mod`），`deno.json`／`import_map.json`、`requirements/` 目錄下的 `*.txt`、`setup.cfg`、`setup.py` 與 `uv.lock`、`poetry.lock` 等鎖定檔），程式 import 了 Supabase client（引號內含 `@supabase/`，含 `npm:`、`jsr:`、CDN 網址；`from supabase import`；`.vue`、`.svelte`、`.astro` 也看），或 `.env*` 有 `SUPABASE_` 變數、`*.supabase.co` 網址。
+
+判斷前先去掉 SQL 註解（`--` 到行尾、`/* */`，#588）：註解裡的 `enable row level security` 不算已啟用，註解掉的 `create table`、`disable row level security` 也不回報。去註解不能成為藏敘述的地方：dollar-quoted 字串（`$$…$$`）整段保留；檔案有反斜線或 dollar-quoting 時字串邊界有歧義，`disable` 與 `create table` 改看原文（註解掉的也報），只有 enable 算不算數看去註解後的內容。semgrep 規則只排除整行是 `--` 註解的 `disable`／`create table`，enable 那一行則是行首到敘述之間不得有 `--`；`/* */` 在正則層無法處理。
+
+沒有訊號時不回報建表，coverage `ASVS5-V8.2` 記 `not_applicable` 並寫明理由；判斷訊號時有檔案讀不到 → `untested`（AGENTS.md 規則 2）。`disable row level security` 不看訊號，任何 migration 都回報。semgrep 的 `supabase-table-without-rls`（經 G3 回報）一次只看一個檔，無法判斷整個專案用不用 Supabase，所以只看 `**/supabase/migrations/**`；migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查涵蓋。
+
 ### 3. 單一 middleware 授權 → 資料層縱深防禦（`single_middleware_authz`）
 
 檢查項（LLM 輔助 + 人工）：
@@ -131,23 +141,33 @@ allow if {
 }
 ```
 
-靜態規則 `vibesec.g4.agent-tool-overexposure`（py / ts / js，advisory，L3 升 blocking，CWE-250）只看**註冊給 Agent 的工具名稱**：`@tool`／`@mcp.tool()` 下的 `def`、`tools=[…]`、`register_tool("…")`／`server.tool("…")`、`tool({name: …})`、Vercel AI SDK 的 `tools: { x: tool({…}) }`、LangChain 的 `Tool(name="…")`／`StructuredTool.from_function(name="…")`，名稱含 `delete_user`／`execute_sql`／`drop_table` 即回報（與 `vibesec.g4.missing-hitl` 共用同一份名稱擷取）。註解、字串、判定用的正則或測試資料只是「提到」這些名稱，不算註冊、不回報。
+靜態規則 `vibesec.g4.agent-tool-overexposure`（py / ts / js，advisory，L3 升 blocking，CWE-250）只看**註冊給 Agent 的工具名稱**：`@tool`／`@mcp.tool()` 下的 `def`、`tools=[…]`、`register_tool("…")`／`server.tool("…")`、`tool({name: …})`、Vercel AI SDK 的 `tools: { x: tool({…}) }`、LangChain 的 `Tool(name="…")`／`StructuredTool.from_function(name="…")`；#575 起另認四種主流寫法：Anthropic 的工具定義 dict（`{"name": "…", "input_schema": …}`，不論放在哪個變數）、OpenAI Agents SDK 的 `@function_tool` 與跨行的 `tools=[…]`、OpenAI function calling 的 `{"type": "function", "function": {"name": "…"}}`、MCP TypeScript SDK 的 `server.registerTool("…")`。名稱含 `delete_user`／`execute_sql`／`drop_table` 即回報（與 `vibesec.g4.missing-hitl` 共用同一份名稱擷取）。註解、字串、判定用的正則或測試資料只是「提到」這些名稱，不算註冊、不回報；跨行清單裡 dict 的 `description` 等文字不是工具名稱，一般 JSON 的 `"name"`（所在物件沒有 `input_schema`／`inputSchema`／`parameters`、`"type": "function"`，也不是 `"function"` 的值）不算工具。
+
+coverage `VS-G4-AGENT-TOOL-ALLOWLIST` 與 `ASVS5-V2.3`：有發現 → `fail`；有檔案讀不到 → `untested`；樹中有 agent 訊號（掃描範圍內的檔案有工具註冊脈絡，或是 MCP 程式碼／設定），卻沒有抽到任何工具名稱 → `untested` 並寫明是哪些檔案（#575：看不懂註冊寫法不等於沒有高危工具，AGENTS.md 規則 2）；其餘 → `pass`。這個判斷以整棵樹為單位：只要有一個檔案抽得到工具名稱，其他檔案用了不支援的寫法就看不出來，仍由 LLM 審查（`VS-G4-LLM-REVIEW`）補足。
 
 ### 5. Human-in-the-Loop（`high_impact_actions_require_hitl: true`）
 
 高影響動作定義：刪除 / 不可逆變更、金流、對外送信 / 發布、部署、改權限、對正式 DB 寫入。要求：Agent 先產出「擬執行內容」→ 人工核准（含 diff 或 SQL 預覽）→ 才執行；核准票有時效；全部寫稽核日誌（`ASVS5-V16.1`、MAESTRO-L5）。缺 HITL → `vibesec.g4.missing-hitl`（advisory，CWE-250）。對應 threat-model 的 `agents[].high_impact_tools` 與 `mitigations: [human_in_the_loop]`。
 
-靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py／ts／js／yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`tools=[…]`／`tools:`、`register_tool`、`server.tool("…")`、`tool({name: …})`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
+靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py／ts／js／yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`@function_tool`、`tools=[…]`／`tools:`、`register_tool`／`registerTool`、`server.tool("…")`、`tool({name: …})`、工具定義 dict 的 `"input_schema"` 或 `"type": "function"`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
 
 ### 6. Rules File Backdoor：隱形 Unicode 掃描（`rules_file_unicode`）
 
-掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版）：
+掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版，不含合法用法的豁免）：
 
 | 類別 | 碼位 |
 |---|---|
-| 零寬 | U+200B（ZWSP）、U+200C（ZWNJ）、U+200D（ZWJ）、U+2060（WJ）、U+FEFF（BOM / ZWNBSP，CI 的 G4 步驟不豁免檔首 BOM，檔首 BOM 也會報；下方示範腳本的 `i == 0` 豁免為文件簡化） |
+| 零寬 | U+200B（ZWSP）、U+200C（ZWNJ）、U+200D（ZWJ）、U+2060（WJ）、U+FEFF（BOM / ZWNBSP；只有檔案的第一個字元不算，其他位置照報） |
 | Bidi 控制 | U+202A–U+202E（LRE、RLE、PDF、LRO、RLO）、U+2066–U+2069（LRI、RLI、FSI、PDI） |
 | 其他 | U+00AD（soft hyphen）、U+2061–U+2064、Unicode Tag 區 U+E0000–U+E007F |
+
+合法用法只認三種（#588，`scripts/g4_static.py` 的 `invisible_hits`），其餘照舊回報：
+
+- **檔首的 BOM**：整個檔案的第一個字元（Windows 編輯器存成 UTF-8 with BOM）。
+- **emoji 序列內的 ZWJ**：前一個字元（略過一個 U+FE0F）與後一個字元都是 emoji，例如 U+1F469 U+200D U+1F4BB（女性技術人員）、U+1F3F3 U+FE0F U+200D U+1F308（彩虹旗）。本文件以碼位表示，不放實際的序列。
+- **單字內的連接控制字元**：前後都是阿拉伯文字的 ZWNJ（波斯文、烏爾都文），或前後都是印度系文字（U+0900–U+0DFF）的 ZWNJ／ZWJ。
+
+前後必須都是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間的 ZWJ／ZWNJ、只有一側是 emoji 的 ZWJ、emoji 後面的 Tag 字元，以及 bidi 控制字元，都照報。
 
 ```bash
 # 偵測（任何輸出即 fail）

@@ -1,0 +1,24 @@
+id: g3-cmdi-shc-pos-01
+gate: G3
+domain: input_validation
+title: subprocess 以參數陣列呼叫 sh -c，指令字串拼接使用者輸入
+input:
+  kind: code
+  path: app/tools.py
+  snippet: |
+    import subprocess
+
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/ping")
+    def ping(host: str):
+        return subprocess.run(["sh", "-c", "ping -c 1 " + host], capture_output=True).stdout
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.command-injection-shell-argv
+  policy_tier: advisory
+held_out: true
+notes: "#581：沒有 shell=True，但 -c 後面的字串仍由 shell 解讀。新增規則，blocking-policy.yaml 未列，依 default_tier 為 advisory；是否升 blocking 由人類決定。"

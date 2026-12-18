@@ -10,7 +10,7 @@
 mode 一律取自受信任政策（vibesec_policy.load_policy，ADR 0002）；沒有 --mode 參數（#203 移除）。
 """
 from __future__ import annotations
-import argparse, json, os, pathlib, subprocess, sys, tempfile
+import argparse, json, os, pathlib, re, subprocess, sys, tempfile, unicodedata
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -22,6 +22,99 @@ LLM_CONTROL = "VS-G4-LLM-REVIEW"
 # G4 gate JSON 的控制（順序同 coverage）；政策檔讀不到時靜態控制記 untested、LLM_CONTROL 維持 pending
 CONTROLS = ("VS-G4-RULES-FILE-UNICODE", "ASVS5-V8.2", "ASVS5-V8.3", "VS-G4-AGENT-TOOL-ALLOWLIST", "ASVS5-V2.3",
             "VS-G4-MCP-RESOURCE-INDICATOR", LLM_CONTROL)
+
+# 隱形 Unicode（Rules File Backdoor）：零寬、WJ、BOM、soft hyphen、bidi 控制、bidi isolate、隱形運算子、Tag 字元（可藏 ASCII 指令）
+ZWNJ, ZWJ, BOM, VS16 = "\u200c", "\u200d", "\ufeff", "\ufe0f"
+INVISIBLE = frozenset(["\u200b", ZWNJ, ZWJ, "\u2060", BOM, "\u00ad"]
+                      + [chr(c) for c in range(0x202A, 0x202F)]      # U+202A–U+202E bidi
+                      + [chr(c) for c in range(0x2066, 0x206A)]      # U+2066–U+2069 isolates
+                      + [chr(c) for c in range(0x2061, 0x2065)]      # U+2061–U+2064 invisible operators
+                      + [chr(c) for c in range(0xE0000, 0xE0080)])   # Unicode Tag 字元
+# 合法用法只認三種（#588），其餘照舊回報：
+#   檔首的 BOM（整個檔案的第一個字元）；
+#   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（U+1F469 U+200D U+1F4BB、U+1F3F3 U+FE0F U+200D U+1F308 這類序列）；
+#   單字內的連接控制字元：前後都是阿拉伯文字（波斯文、烏爾都文的 ZWNJ），或都是印度系文字（ZWNJ、ZWJ 都用來控制連字）。
+# 前後字元都必須是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間、只有一側是 emoji 的，都不是合法用法。
+_EMOJI = ((0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x2300, 0x23FF))
+_ARABIC = ((0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFC))
+_INDIC = ((0x0900, 0x0DFF),)   # 天城文、孟加拉文、古木基文、古吉拉特文、奧里亞文、坦米爾文、泰盧固文、康納達文、馬拉雅拉姆文、僧伽羅文
+
+
+def _in(ch: str, ranges) -> bool:
+    return len(ch) == 1 and any(lo <= ord(ch) <= hi for lo, hi in ranges)
+
+
+def _letter(ch: str, ranges) -> bool:
+    """ch 是 ranges 內看得見的字（字母或附加符號）：區段內的格式控制字元（U+061C ALM）與未指派碼位不算。"""
+    return _in(ch, ranges) and unicodedata.category(ch)[0] in "LM"
+
+
+def _legit_joiner(text: str, i: int) -> bool:
+    """text[i] 是 ZWJ 或 ZWNJ：是不是 emoji 序列或阿拉伯文、印度系文字單字內的合法用法。"""
+    prev, nxt = text[i - 1:i], text[i + 1:i + 2]
+    if text[i] == ZWJ:
+        base = text[i - 2:i - 1] if prev == VS16 else prev
+        if _in(base, _EMOJI) and _in(nxt, _EMOJI):
+            return True
+        return _letter(prev, _INDIC) and _letter(nxt, _INDIC)
+    return (_letter(prev, _ARABIC) and _letter(nxt, _ARABIC)) or (_letter(prev, _INDIC) and _letter(nxt, _INDIC))
+
+
+def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
+    """[(行號, [碼位…])]：text 中不屬於合法用法的隱形 Unicode。"""
+    out, line, hits = [], 1, []
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            if hits: out.append((line, hits))
+            line, hits = line + 1, []
+        elif ch in INVISIBLE and not (i == 0 and ch == BOM) and not (ch in (ZWJ, ZWNJ) and _legit_joiner(text, i)):
+            hits.append(hex(ord(ch)))
+    if hits: out.append((line, hits))
+    return out
+
+
+_DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$")
+# 字串邊界有歧義的寫法：反斜線跳脫的引號（E'\''；standard_conforming_strings 關閉時一般字串也是）與 dollar-quoting。
+# sql_code 的切法和資料庫只要有一處不同，就能把敘述藏進「註解」或「字串」；有這些寫法的檔案，
+# 「停用 RLS」與「建表」照原文判定（變嚴，註解掉的敘述也報），只有「enable 算不算數」看去註解後的內容。
+SQL_AMBIGUOUS = re.compile(r"\\|\$[^\s$]*\$")
+
+
+def sql_code(body: str) -> str:
+    """SQL 去掉註解（-- 到行尾、可巢狀的 /* */）後的內容；註解換成空白，換行保留。字串常值與帶引號識別字裡的 --、/* 不是註解。
+    dollar-quoted 字串（$$…$$、$tag$…$tag$）整段保留：裡面的 --、/* 不是註解。
+    RLS 的判斷只看敘述（#588）：註解裡的 enable row level security 不算已啟用。"""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        # 識別字後面的 $ 是識別字的一部分（a$$ 是合法名稱），不是 dollar-quoting 的開頭
+        tag = _DOLLAR_TAG.match(body, i) if ch == "$" and not (body[i - 1:i].isalnum() or body[i - 1:i] in ("_", "$")) else None
+        if tag:
+            j = body.find(tag.group(0), tag.end())
+            j = n if j < 0 else j + len(tag.group(0))
+            out.append(body[i:j]); i = j
+        elif ch in "'\"":
+            j = i + 1
+            while j < n:
+                if body[j] == ch:
+                    if body[j + 1:j + 2] == ch: j += 2; continue   # '' 是字串裡的單引號
+                    break
+                j += 1
+            out.append(body[i:j + 1]); i = j + 1
+        elif body.startswith("--", i):
+            j = body.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif body.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if body.startswith("/*", j): depth, j = depth + 1, j + 2
+                elif body.startswith("*/", j): depth, j = depth - 1, j + 2
+                else: j += 1
+            out.append("".join(c if c == "\n" else " " for c in body[i:j])); i = j
+        else:
+            out.append(ch); i += 1
+    return "".join(out)
 
 
 def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = ROOT) -> None:
@@ -86,12 +179,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                                        "region": {"startLine": line}}}],
                         "properties": {"policy_tier": tier}})
 
-    # 1) 隱形 Unicode 掃描
-    INVISIBLE = ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"]  # 零寬、WJ、BOM、soft hyphen
-    INVISIBLE += [chr(c) for c in range(0x202A, 0x202F)]  # U+202A-U+202E bidi
-    INVISIBLE += [chr(c) for c in range(0x2066, 0x206A)]  # U+2066-U+2069 isolates
-    INVISIBLE += [chr(c) for c in range(0x2061, 0x2065)]  # U+2061-U+2064 invisible operators
-    INVISIBLE += [chr(c) for c in range(0xE0000, 0xE0080)]  # Unicode Tag 字元（可藏 ASCII 指令）
+    # 1) 隱形 Unicode 掃描（字元清單與合法用法的判斷：本檔的 INVISIBLE、invisible_hits）
     # 範圍依 docs/05 §6：所有 Markdown（含 .github/copilot-instructions.md、CLAUDE.md、AGENTS.md、SKILL.md）
     # 加上無副檔名的 AI 助理規則檔（Cursor / Windsurf / Cline）
     # 用 os.walk 而非 glob：glob 的 ** 會跳過 .github/、.cursor/ 等隱藏目錄
@@ -107,32 +195,96 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     for p in sorted(set(rule_files)):
         fp = pathlib.Path(p)
         if not fp.exists(): continue
-        try: lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        try: text = fp.read_text(encoding="utf-8", errors="replace")
         except Exception: continue
-        for i, ln in enumerate(lines, 1):
-            hits = [hex(ord(ch)) for ch in ln if ch in INVISIBLE]
-            if hits:
-                add("vibesec.g4.rules-file-invisible-unicode", "error",
-                    f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
+        for i, hits in invisible_hits(text):
+            add("vibesec.g4.rules-file-invisible-unicode", "error",
+                f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
 
     # 2) Supabase migrations RLS
-    # 兩個 glob 會重疊（supabase/migrations 也符合 **/migrations）→ 去重，避免同一檔案重複回報
+    # 「建表未啟用 RLS」只在有 Supabase 訊號時啟用（#574）：Prisma、Flyway、Knex、Django 的 migrations/*.sql 也建表，
+    # 但授權不靠 RLS，以前每張表都報（L3 下為 blocking）。訊號分三層，由近到遠：
+    #   檔案路徑在 supabase/ 目錄下；SQL 本身用到 Supabase 的結構（SUPABASE_SQL）；
+    #   樹中有 supabase/config.toml、相依清單列了 Supabase 套件、或程式 import 了 Supabase client（supabase_tree_signal）。
+    # 「明確停用 RLS」不看訊號：敘述本身就是證據，任何 migration 都報（與 semgrep 的 supabase-rls-disabled 一致）。
+    SUPABASE_SQL = re.compile(r'\bauth\.(?:uid|jwt|role)\s*\(|\bauth\.users\b|\bstorage\.(?:objects|buckets)\b|'
+                              r'\bsupabase_\w+|\bservice_role\b', re.I)
+    SUPABASE_PKG = {   # 相依清單檔名 → 該檔列出 Supabase 套件的樣式
+        "package.json": re.compile(r'["\']@supabase/[\w.-]+["\']\s*:|["\']supabase["\']\s*:'),
+        "pyproject.toml": re.compile(r'(?m)^\s*["\']?supabase(?:[-_][\w-]+)?["\']?\s*(?:[=<>~!\[,;"\']|$)|["\']supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;"\']|$)', re.I),
+        "Pipfile": re.compile(r'(?m)^\s*["\']?supabase(?:[-_][\w-]+)?["\']?\s*=', re.I),
+        "pubspec.yaml": re.compile(r'(?m)^\s*supabase(?:_flutter)?\s*:', re.I),
+        "go.mod": re.compile(r'github\.com/supabase(?:-community)?/', re.I),
+    }
+    SUPABASE_REQ = re.compile(r'(?m)^[ \t]*supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;#]|$)', re.I)   # requirements*.txt
+    # 引號內任何位置的 @supabase/：npm:@supabase/…、https://esm.sh/@supabase/…、jsr:@supabase/…（Deno、CDN）
+    SUPABASE_IMPORT = re.compile(r'["\'][^"\'\n]{0,200}@supabase/|^[ \t]*(?:from|import)[ \t]+supabase\b', re.M)
+    SUPABASE_CODE_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".astro")
+    SUPABASE_JS_MANIFEST = ("deno.json", "deno.jsonc", "import_map.json")
+    # 其他 Python 相依清單與鎖定檔：以套件名稱一個詞判斷
+    SUPABASE_WORD = re.compile(r'(?<![\w.-])supabase(?:[-_][\w-]+)?(?![\w.-])', re.I)
+    SUPABASE_PY_MANIFEST = ("setup.cfg", "setup.py", "uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock")
+    SUPABASE_ENV = re.compile(r'(?m)^[ \t]*(?:export[ \t]+)?(?:\w+_)?SUPABASE_\w+[ \t]*=|\.supabase\.co\b')
+    _supabase_tree = []   # 只算一次，而且只在需要時才讀檔（有不在 supabase/ 下、SQL 本身也沒有訊號的建表 migration）
+    def supabase_tree_signal():
+        if _supabase_tree:
+            return _supabase_tree[0]
+        found = None
+        for f in _files(""):
+            if _skip(f): continue
+            name = f.rsplit("/", 1)[-1]
+            if f == "supabase/config.toml" or f.endswith("/supabase/config.toml"):
+                found = f; break
+            req_file = re.fullmatch(r'requirements[\w.-]*\.txt', name) or (name.endswith(".txt") and "requirements" in f.split("/")[:-1])
+            pat = SUPABASE_PKG.get(name) or (SUPABASE_REQ if req_file else None) \
+                or (SUPABASE_IMPORT if name.endswith(SUPABASE_CODE_EXT) or name in SUPABASE_JS_MANIFEST else None) \
+                or (SUPABASE_WORD if name in SUPABASE_PY_MANIFEST else None) \
+                or (SUPABASE_ENV if name == ".env" or name.startswith(".env.") else None)
+            if pat is None: continue
+            body = _read(f, "ASVS5-V8.2")   # 讀不到 → 無法確認有沒有訊號，控制記 untested（不是 not_applicable）
+            if body is not None and pat.search(body):
+                found = f; break
+        _supabase_tree.append(found)
+        return found
+    # 兩個條件會重疊（supabase/migrations 也符合 **/migrations）→ 同一檔只看一次
     SQL_MIGRATIONS = 0   # 沒有任何 migration → ASVS5-V8.2 not_applicable（沒有可查的表，不是「已啟用 RLS」）
+    RLS_IN_SCOPE = 0     # 有 Supabase 訊號、實際檢查了建表的 migration 數；0 → 沒有 RLS 靜態檢查的對象
     for p in [f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")]:
         if _skip(p): continue
         SQL_MIGRATIONS += 1
         body = _read(p, "ASVS5-V8.2")
         if body is None: continue
-        if re.search(r'disable\s+row\s+level\s+security', body, re.I):
+        raw, body = body, sql_code(body)   # 只看敘述：註解裡的 enable／disable／create table 都不算（#588）
+        # 命中條件（disable、create table）在字串邊界有歧義時看原文：去註解只能排除真的註解，不能成為藏敘述的地方
+        stmts = raw if SQL_AMBIGUOUS.search(raw) else body
+        if re.search(r'disable\s+row\s+level\s+security', stmts, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
-        for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', body, re.I):
-            tbl = m.group(1)
+        tables = list(dict.fromkeys(m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', stmts, re.I)))
+        if not ("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (tables and supabase_tree_signal())):
+            continue
+        RLS_IN_SCOPE += 1
+        for tbl in tables:
             if not re.search(rf'alter\s+table\s+["`]?{re.escape(tbl)}["`]?\s+enable\s+row\s+level\s+security', body, re.I):
                 add("vibesec.g4.supabase-table-without-rls", "warning",
                     f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import TOOL_CTX, tool_names as _tool_names
+    from agent_signals import MCP_CTX, MCP_SKIP, TOOL_CTX, tool_names as _tool_names
+    # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
+    # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
+    # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
+    SIGNALS = {"VS-G4-AGENT-TOOL-ALLOWLIST": [], "ASVS5-V2.3": []}
+    NAMES = {"VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0}
+    def _registered(p, body, ctl):
+        """body 註冊的工具名稱；順便記下這個檔案的 agent 訊號與抽到的名稱數。沒有工具註冊脈絡 → None。"""
+        ctx = TOOL_CTX.search(body)
+        if ctx or (MCP_CTX.search(body) and not p.startswith(MCP_SKIP)):
+            SIGNALS[ctl].append(p)
+        if not ctx:
+            return None
+        names = _tool_names(body)
+        NAMES[ctl] += len(names)
+        return names
     # 3) Agent 工具 allow-list lint（高危工具暴露）：只看「註冊給 Agent 的工具名稱」（_tool_names）。
     #    以前只要檔案出現 tool 字樣、且任一處提到 delete_user／execute_sql／drop_table 就報：分類工具名稱的正則、
     #    文件字串、測試資料都會誤報（例如 scripts/llm_observations.py 第 23 行判定高影響工具用的 HIGH_IMPACT，L3 下為 blocking）。
@@ -140,8 +292,9 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     for p in _files(".py", ".ts", ".js"):
         if _skip(p): continue
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
-        if body is None or not TOOL_CTX.search(body): continue
-        risky = [(n, i) for n, i in _tool_names(body) if DANGEROUS.search(n)]
+        names = _registered(p, body, "VS-G4-AGENT-TOOL-ALLOWLIST") if body is not None else None
+        if names is None: continue
+        risky = [(n, i) for n, i in names if DANGEROUS.search(n)]
         if risky:
             n, i = risky[0]
             add("vibesec.g4.agent-tool-overexposure", "warning",
@@ -163,9 +316,10 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         if _skip(p): continue
         body = _read(p, "ASVS5-V2.3")
         if body is None: continue
-        if not TOOL_CTX.search(body) or HITL_SIGNAL.search(body):
+        names = _registered(p, body, "ASVS5-V2.3")
+        if names is None or HITL_SIGNAL.search(body):
             continue
-        risky = [(n, i) for n, i in _tool_names(body) if HI_TOOL.search(n)]
+        risky = [(n, i) for n, i in names if HI_TOOL.search(n)]
         if risky:
             n, i = risky[0]
             add("vibesec.g4.missing-hitl", "warning",
@@ -247,14 +401,29 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return "untested" if ctl in READ_ERR else "pass"
     def _why(ctl):
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
+    def _tool_entry(ctl, rule_id, what):
+        state = _state(rule_id, ctl=ctl)
+        if state == "pass" and SIGNALS[ctl] and not NAMES[ctl]:
+            shown = "、".join(SIGNALS[ctl][:3]) + (f" 等 {len(SIGNALS[ctl])} 個檔案" if len(SIGNALS[ctl]) > 3 else "")
+            return {"control_id": ctl, "state": "untested",
+                    "reason": f"樹中有 agent 訊號（{shown}），但認不出任何工具註冊：無法確認{what}（支援的寫法見 docs/05）"}
+        return {"control_id": ctl, "state": state, "reason": _why(ctl)}
+    def _rls_entry():
+        # 有發現 → fail；有檔案讀不到 → untested；有 Supabase 訊號且檢查過 → pass；其餘沒有檢查對象 → not_applicable（附理由）
+        state = _state("vibesec.g4.supabase-rls-disabled", "vibesec.g4.supabase-table-without-rls", ctl="ASVS5-V8.2")
+        if state != "pass" or RLS_IN_SCOPE:
+            return {"control_id": "ASVS5-V8.2", "state": state, "reason": _why("ASVS5-V8.2")}
+        if SQL_MIGRATIONS:
+            return {"control_id": "ASVS5-V8.2", "state": "not_applicable",
+                    "reason": f"有 {SQL_MIGRATIONS} 個 migrations 的 .sql 檔，但沒有 Supabase 訊號（supabase/ 目錄、supabase/config.toml、"
+                              "相依清單的 Supabase 套件、程式 import、SQL 中的 auth.uid() 等）：RLS 靜態檢查不適用"}
+        return {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "沒有 supabase／migrations 的 .sql 檔，RLS 靜態檢查無對象"}
     entries = [
         {"control_id": "VS-G4-RULES-FILE-UNICODE", "state": _state("vibesec.g4.rules-file-invisible-unicode"), "reason": None},
-        ({"control_id": "ASVS5-V8.2", "state": _state("vibesec.g4.supabase-rls-disabled", "vibesec.g4.supabase-table-without-rls", ctl="ASVS5-V8.2"), "reason": _why("ASVS5-V8.2")}
-         if SQL_MIGRATIONS else
-         {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "沒有 supabase／migrations 的 .sql 檔，RLS 靜態檢查無對象"}),
+        _rls_entry(),
         {"control_id": "ASVS5-V8.3", "state": _state("vibesec.g4.single-middleware-authz", ctl="ASVS5-V8.3"), "reason": _why("ASVS5-V8.3")},
-        {"control_id": "VS-G4-AGENT-TOOL-ALLOWLIST", "state": _state("vibesec.g4.agent-tool-overexposure", ctl="VS-G4-AGENT-TOOL-ALLOWLIST"), "reason": _why("VS-G4-AGENT-TOOL-ALLOWLIST")},
-        {"control_id": "ASVS5-V2.3", "state": _state("vibesec.g4.missing-hitl", ctl="ASVS5-V2.3"), "reason": _why("ASVS5-V2.3")},
+        _tool_entry("VS-G4-AGENT-TOOL-ALLOWLIST", "vibesec.g4.agent-tool-overexposure", "工具 allow-list"),
+        _tool_entry("ASVS5-V2.3", "vibesec.g4.missing-hitl", "高影響工具是否有人工核准"),
         MCP_COV,
         {"control_id": LLM_CONTROL, "state": "pending", "reason": "LLM 審查需由 /vibesec-harness 或人工執行"},
     ]

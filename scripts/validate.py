@@ -96,7 +96,7 @@ def _check_schemas_and_examples():
     try:
         from jsonschema import Draft202012Validator
         schemas = {}
-        for name in ("finding", "gate-result", "threat-model"):
+        for name in ("finding", "gate-result", "threat-model", "blocking-policy"):
             p = ROOT / f"schemas/{name}.schema.json"
             if p.exists():
                 s = json.load(open(p)); Draft202012Validator.check_schema(s)
@@ -888,6 +888,9 @@ def _check_ci_invariants():
         for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
                 f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
+        for _s in _ci.g4_static_before_locked_install(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 執行 g4_static.py，但之前沒有雜湊鎖定安裝（vibesec-pip-install）；"
+                f"會用到 runner 映像內未釘選的 PyYAML（#587）"); _n_ci += 1
         for _j in _ci.sarif_jobs_without_permission(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: job {_j} 上傳 SARIF 但有效權限沒有 security-events: write（上傳會失敗）"); _n_ci += 1
         for _s in _ci.self_sarif_uploads_without_hashfiles(yaml.safe_load(_t) or {}):
@@ -953,6 +956,9 @@ def _check_ci_invariants():
     else:
         for _m in _ci.artifact_download_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}, _ci.ARTIFACT_GUARD_LOCAL):
             err(f".github/workflows/nightly-full.yml：{_m}（#478）"); _n_ci += 1
+        # nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
+        for _m in _ci.nightly_full_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}):
+            err(f".github/workflows/nightly-full.yml：{_m}（#582）"); _n_ci += 1
     # pr-gates.yml 缺席時，下面以它為對象的不變式（判定、G4 靜態檢查、本機 gitleaks 旗標）全部無從檢查：不得靜默略過（#366）
     if "pr-gates.yml" not in _wf:
         err(".github/workflows/pr-gates.yml 不存在：無法檢查判定、G4 靜態檢查與本機 gitleaks 旗標的 CI 不變式"); _n_ci += 1
@@ -970,6 +976,12 @@ def _check_ci_invariants():
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
         for _m in _ci.artifact_apply_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
+        # summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
+        for _m in _ci.artifact_digest_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#579）"); _n_ci += 1
+        # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
+        for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1
