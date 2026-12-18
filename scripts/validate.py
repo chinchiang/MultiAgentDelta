@@ -970,6 +970,9 @@ def _check_ci_invariants():
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
         for _m in _ci.artifact_apply_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
+        # summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
+        for _m in _ci.artifact_digest_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#579）"); _n_ci += 1
         # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
         for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1

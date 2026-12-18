@@ -22,6 +22,7 @@
   g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
   artifact_dirs_not_cleaned(wf)           下載 artifact 的目錄要先以 rm -rf 清除（受驗樹提交的檔案不得留下來，#534）
   semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
+  artifact_digest_wiring(pr)              pr-gates 的 summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
 
   python3 scripts/ci_invariants.py selftest
@@ -657,6 +658,71 @@ def artifact_apply_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+UPLOAD_ACTION = "actions/upload-artifact@"
+DIGEST_FALLBACK_GUARD = "if ! grep -q -- '--expect-digest' _trusted/scripts/artifact_guard.py; then"
+_NEEDS_OUTPUT = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}$")
+_UPLOAD_DIGEST = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.artifact-digest\s*\}\}$")
+_EXPECT_ARG = re.compile(r"--expect-digest\s+\"([A-Za-z0-9_.-]+)=\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\"")
+
+
+def artifact_digest_wiring(pr_gates: dict) -> list[str]:
+    """summary 不能只憑名稱採信 artifact（#579）：同一個 run 的 repo-validate 會執行 PR 的程式，可以搶先上傳同名的
+    artifact。pr-gates.yml summary 的 plan 步驟，每個 --name 都要有 `--expect-digest "<名稱>=$<變數>"`，而且一路追得回去：
+      - 變數在該步驟的 env 是 `${{ needs.<job>.outputs.<key> }}`，<job> 在 summary 的 needs 裡；
+      - <job> 的 outputs.<key> 是 `${{ steps.<id>.outputs.artifact-digest }}`；
+      - <job> 的步驟 <id> 是 actions/upload-artifact，with.name 就是這個名稱（digest 來自上傳這一份的步驟）。
+    --expect-digest 收在陣列裡時，陣列要原樣交給 plan（"${名稱[@]}"）；把陣列清空（過渡：default branch 的 artifact_guard.py
+    還不認 --expect-digest）只能在 DIGEST_FALLBACK_GUARD 這一個判斷裡，判斷讀的是受信任樹，PR 改不到它的結果。"""
+    jobs = pr_gates.get("jobs") or {}
+    summary = jobs.get("summary") or {}
+    steps = summary.get("steps") or []
+    plans = [st for st in steps if _runs_prefix(_code_lines(st), f"{ARTIFACT_GUARD_TRUSTED} plan")]
+    if len(plans) != 1:
+        return [f"pr-gates.yml summary 應恰有一個以 `{ARTIFACT_GUARD_TRUSTED} plan` 執行的步驟（得到 {len(plans)} 個），無法檢查 digest"]
+    st = plans[0]
+    label, code, env = f"summary「{st.get('name', '?')}」", _code_lines(st), st.get("env") if isinstance(st.get("env"), dict) else {}
+    needs = summary.get("needs") or []
+    needs = [needs] if isinstance(needs, str) else list(needs)
+    expects = dict(_EXPECT_ARG.findall(code))
+    out = []
+    for name in re.findall(r"--name\s+(\S+)", code):
+        var = expects.get(name)
+        if var is None:
+            out.append(f"{label}的 {name} 沒有 --expect-digest：只憑名稱採信，同一個 run 的其他 job 可以搶先上傳同名的 artifact")
+            continue
+        m = _NEEDS_OUTPUT.match(str(env.get(var) or "").strip())
+        if not m:
+            out.append(f"{label}的 {name}：${var} 不是 ${{{{ needs.<job>.outputs.<key> }}}}（digest 要來自上傳它的 job）")
+            continue
+        job_id, key = m.groups()
+        job = jobs.get(job_id) or {}
+        if job_id not in needs:
+            out.append(f"{label}的 {name}：{job_id} 不在 summary 的 needs 裡（needs.{job_id}.outputs 會是空的）")
+            continue
+        outputs = job.get("outputs") if isinstance(job.get("outputs"), dict) else {}
+        d = _UPLOAD_DIGEST.match(str(outputs.get(key) or "").strip())
+        if not d:
+            out.append(f"{label}的 {name}：{job_id} 的 outputs.{key} 不是 ${{{{ steps.<id>.outputs.artifact-digest }}}}")
+            continue
+        up = [x for x in (job.get("steps") or []) if x.get("id") == d.group(1)]
+        if len(up) != 1 or not str(up[0].get("uses") or "").startswith(UPLOAD_ACTION) \
+                or (up[0].get("with") or {}).get("name") != name:
+            out.append(f"{label}的 {name}：{job_id} 的步驟 {d.group(1)} 不是上傳 {name} 的 upload-artifact"
+                       f"（digest 要來自上傳這一份的步驟）")
+    arrays = set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=\(\s*$", code, re.M)) if expects else set()
+    for arr in sorted(arrays):
+        if f'"${{{arr}[@]}}"' not in code:
+            out.append(f'{label}把 --expect-digest 收在 {arr}，卻沒有以 "${{{arr}[@]}}" 交給 plan')
+    resets = re.findall(r"^\s*[A-Za-z_][A-Za-z0-9_]*=\(\)\s*$", code, re.M)
+    lines = [ln.strip() for ln in code.splitlines()]
+    for i, ln in enumerate(lines):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\(\)", ln):
+            before = [x for x in lines[:i] if x.startswith(("if ", "fi", "else", "elif "))]
+            if len(resets) > 1 or not before or before[-1] != DIGEST_FALLBACK_GUARD:
+                out.append(f"{label}清空了 --expect-digest 的陣列，卻不在「{DIGEST_FALLBACK_GUARD}」裡")
+    return out
+
+
 LOCKFILE_CHECK_CALL = "python3 -I scripts/lockfile_check.py check"
 _CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
 
@@ -962,6 +1028,7 @@ def selftest() -> list[str]:
     PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     fails += _lockfile_check_selftest()
+    fails += _artifact_digest_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -1581,6 +1648,55 @@ def _lockfile_check_selftest() -> list[str]:
             run=step(j, 3)["run"] + "python3 scripts/lockfile_check.py check --all --workdir w\n")), "沒有以"),
         ("沒有 --changed-files／--all", wf(lambda d, j: step(j, 3).update(run=f"{LOCKFILE_CHECK_CALL} --workdir w\n")),
          "沒有 --changed-files 或 --all"),
+    ])
+
+
+
+def _artifact_digest_selftest() -> list[str]:
+    names = {"vibesec-g1-reports": ("g1", "G1_DIGEST"), "vibesec-g4-reports": ("g4", "G4_DIGEST")}
+
+    def wf(mut=None, *, run=None):
+        gate = lambda n: {"outputs": {"reports_digest": "${{ steps.upload-reports.outputs.artifact-digest }}"}, "steps": [
+            {"run": "echo scan"},
+            {"id": "upload-reports", "if": "always()", "uses": UPLOAD_ACTION + "0" * 40, "with": {"name": n, "path": "reports/"}}]}
+        default_run = ("EXPECT=(\n" + "".join(f'  --expect-digest "{n}=${v}"\n' for n, (_, v) in names.items()) + ")\n"
+                       + DIGEST_FALLBACK_GUARD + "\n  echo warn\n  EXPECT=()\nfi\n"
+                       + f"{ARTIFACT_GUARD_TRUSTED} plan --repo r --run-id 1 \\\n"
+                       + "".join(f"  --name {n} \\\n" for n in names) + '  "${EXPECT[@]}" \\\n  --out p.json\n')
+        plan = {"name": "檢查", "id": "artifacts", "run": run or default_run,
+                "env": {v: f"${{{{ needs.{j}.outputs.reports_digest }}}}" for j, v in names.values()}}
+        doc = {"jobs": {**{j: gate(n) for n, (j, _) in names.items()},
+                        "repo-validate": {"steps": [{"run": "python3 scripts/validate.py"}]},
+                        "summary": {"needs": [j for j, _ in names.values()], "steps": [{"run": "rm -rf _artifacts"}, plan]}}}
+        if mut:
+            mut(doc, plan)
+        return doc
+    direct = (f"{ARTIFACT_GUARD_TRUSTED} plan --name vibesec-g1-reports --name vibesec-g4-reports "
+              '--expect-digest "vibesec-g1-reports=$G1_DIGEST" --expect-digest "vibesec-g4-reports=${G4_DIGEST}" --out p.json\n')
+    up = lambda d, j: d["jobs"][j]["steps"][1]
+    return _wiring_cases("artifact_digest_wiring", artifact_digest_wiring, [
+        ("接好的 workflow（陣列加過渡判斷）", wf(), False),
+        ("--expect-digest 直接寫在 plan 指令上", wf(run=direct), False),
+        ("沒有 plan 步驟", wf(lambda d, p: d["jobs"]["summary"]["steps"].pop()), "無法檢查 digest"),
+        ("少一個 --expect-digest", wf(run=direct.replace('--expect-digest "vibesec-g4-reports=${G4_DIGEST}" ', "")),
+         "vibesec-g4-reports 沒有 --expect-digest"),
+        ("變數是寫死的值", wf(lambda d, p: p["env"].update(G1_DIGEST="1" * 64)), "不是 ${{ needs.<job>.outputs.<key> }}"),
+        ("變數沒有在 env", wf(lambda d, p: p["env"].pop("G1_DIGEST")), "不是 ${{ needs.<job>.outputs.<key> }}"),
+        ("來源 job 不在 needs", wf(lambda d, p: d["jobs"]["summary"].update(needs=["g4"])), "不在 summary 的 needs 裡"),
+        ("來源是執行 PR 程式的 job", wf(lambda d, p: (p["env"].update(G1_DIGEST="${{ needs.repo-validate.outputs.reports_digest }}"),
+                                                    d["jobs"]["summary"]["needs"].append("repo-validate"))), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("job 的 output 不是上傳步驟的 digest", wf(lambda d, p: d["jobs"]["g1"]["outputs"].update(
+            reports_digest="${{ steps.scan.outputs.digest }}")), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("job 沒有 outputs", wf(lambda d, p: d["jobs"]["g1"].pop("outputs")), "不是 ${{ steps.<id>.outputs.artifact-digest }}"),
+        ("digest 來自上傳別的 artifact 的步驟", wf(lambda d, p: up(d, "g1")["with"].update(name="vibesec-other")),
+         "不是上傳 vibesec-g1-reports 的 upload-artifact"),
+        ("id 指向的不是 upload-artifact", wf(lambda d, p: up(d, "g1").update(uses="actions/cache@" + "0" * 40)),
+         "不是上傳 vibesec-g1-reports 的 upload-artifact"),
+        ("陣列沒有交給 plan", wf(lambda d, p: p.update(run=p["run"].replace('  "${EXPECT[@]}" \\\n', ""))), "卻沒有以"),
+        ("無條件清空陣列", wf(lambda d, p: p.update(run=p["run"].replace(DIGEST_FALLBACK_GUARD, "if true; then"))),
+         "清空了 --expect-digest 的陣列"),
+        ("判斷結束後又清空一次", wf(lambda d, p: p.update(run=p["run"].replace("fi\n", "fi\nEXPECT=()\n", 1))),
+         "清空了 --expect-digest 的陣列"),
     ])
 
 
