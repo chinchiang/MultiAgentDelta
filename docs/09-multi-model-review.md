@@ -81,8 +81,8 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 規則：
 
-- `proposed_control_id` / `proposed_cwe` **只能是 harness 隨審查包附上的 catalog 片段內的 ID**（`review.ids_from_catalogs_only: true`）。harness 收到不在 catalog 的 ID 一律改 `null` 並在 `notes` 記「reviewer proposed CWE-xxx not in catalog」。
-- `cited_evidence` 為空時，`verdict` 只能是 `uncertain`。
+- `proposed_control_id` / `proposed_cwe` **只能是 harness 隨審查包附上的 catalog 片段內的 ID**（`review.ids_from_catalogs_only: true`）。harness 收到不在 catalog 的 ID 一律改 `null` 並在 `notes` 記「reviewer proposed CWE-xxx not in catalog」。這一步由 harness agent 依 SKILL 步驟執行，目前沒有腳本讀這兩個欄位、也沒有腳本強制（#331、#589）：寫進 finding 的 `cwe`／`control_id` 仍由 `validate.py` 對目錄檢查，所以目錄外的 ID 進不了輸出，但 reviewer 提議的 ID 不會自動被採用。
+- `cited_evidence` 為空時，`verdict` 只能是 `uncertain`；違反時該回應不符格式（處置見 §11）。
 - `verdict: confirm` 不會自動把 finding 設為 `confirmed`；它只是意見。`validation_status` 由 harness 依 docs/10 §2 規則與人工裁決決定。
 - 模型輸出的任何「信心百分比」欄位會被丟棄，不寫入 finding（§10）。
 - `cited_evidence`、`proposed_*`、`defect_kind` 寫入 `evidence_refs[]`（kind `model_review`）與 `notes`，`review.opinions[]` 只保留 schema 定義的欄位。
@@ -189,7 +189,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 | 缺席但 family 數仍 ≥ 2 | 正常結束輪次，`notes` 記缺席 |
 | 資料分級無允許 provider | 同上 pending + incomplete；不得降級資料分類（docs/08 §12） |
 | 模型回傳 catalog 外的 ID | 改 `null` + `notes`；不影響 verdict |
-| 模型回傳 `confirm` 但 `cited_evidence` 為空 | 視為 `uncertain` |
+| 模型回傳 `confirm`／`refute` 但 `cited_evidence` 為空 | 回應不符格式：重試一次，仍不符 → 該 opinion **缺席**（`review_provider.py` 回 `state: error`），family 數可能因此不足（見上兩列）。不改寫成 `uncertain`：那等於替模型編一個它沒給的意見（#589） |
 | 審查預算用盡 | 剩餘高風險發現 `pending` + 閘門 `incomplete`；低風險發現保留工具結果、不送審，`notes` 記原因 |
 
 任何情況下，審查失敗都不會把 finding 變成 `refuted`，也不會把閘門變成 `pass`。
