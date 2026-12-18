@@ -78,7 +78,7 @@ jobs:
           # 引入本 check 的 PR 本身：base 的判定程式還沒有 external-trust。沒有動到外部紀錄就無需判定；
           # 動到了就無法判定，一律失敗（fail closed）。
           if ! python3 _trusted/scripts/g4_review.py external-trust --help > /dev/null 2>&1; then
-            CHANGED=$(git diff --name-only --diff-filter=AMR "$BASE_SHA...$HEAD_SHA" -- 'reviews/g4/external/*.yaml')
+            CHANGED=$(git diff --name-only --diff-filter=AMRT "$BASE_SHA...$HEAD_SHA" -- 'reviews/g4/external/*.yaml')
             if [ -z "$CHANGED" ]; then
               echo "::notice::base 分支的 g4_review.py 還沒有 external-trust；本 PR 沒有新增或修改外部 G4 紀錄，無需判定"
               exit 0

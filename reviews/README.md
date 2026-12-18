@@ -7,6 +7,7 @@
 - CI 的 G4 job（`scripts/g4_review.py gate`）只採用對 PR head **有效**的紀錄：紀錄的 `commit` 是 head 的祖先，且其後只動過 `reviews/g4/`、`rulings/`。再改程式碼就要重跑審查。`scope: diff` 的紀錄另須涵蓋整個 PR（#571）：`diff_base` 與 `commit` 的內容要有差異（空的 diff 不算審過），而且 `diff_base` 要落在目標分支上、不早於 PR 與目標分支的 merge-base（merge-base ≤ `diff_base` ≤ 目標分支）。比 merge-base 早也不採用：變更若把目標分支之後修掉的內容改回去，`diff_base..commit` 的 diff 看不到；只審其中幾個 commit 的紀錄不採用。
 - 紀錄只陳述審查發生了什麼：意見全部保留、不多數決、分歧 → `requires_human: true`（結論只來自 `rulings/` 的人工裁決）。違規的紀錄讓 `validate.py` 失敗。
 - 提交前先跑：`python3 scripts/g4_review.py check reviews/g4/<commit>.yaml`
+- 紀錄與裁決都要是一般檔：`reviews/g4/`、`rulings/` 底下（含路徑上的目錄）是 symlink 的一律不採用（#601）。連結的目標可以放在 CODEOWNERS 沒涵蓋的路徑，改目標就等於改紀錄。
 - 狀態推導規則見 `docs/05-g4-access-control-agent-review.md`「阻擋政策」。
 
 ## 外部專案：`reviews/g4/external/<commit>.yaml`

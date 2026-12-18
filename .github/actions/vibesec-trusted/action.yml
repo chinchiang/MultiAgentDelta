@@ -84,12 +84,15 @@ runs:
         done
         # 工具也會讀「任何深度」或工作目錄的受測方設定：semgrep 採信子目錄的 .semgrepignore（實測 src/.semgrepignore 寫 *
         # 就藏住整個 src/），trivy 自動載入工作目錄的 trivy.yaml（實測 skip-dirs 讓發現歸零），checkov 載入掃描目錄的
-        # .checkov.yaml。工作區只是被掃描的資料，一律刪除；根目錄的忽略清單已在上面換成受信任版本。
+        # .checkov.yaml。grype 與 syft 自動載入工作目錄的 .grype.y(a)ml、.grype/config.y(a)ml（syft 同理；#599 以
+        # grype 0.104.0、syft 1.38.0 的 `config --load` 實測），grype 的 ignore 規則會把 KEV 命中移出 matches。
+        # 工作區只是被掃描的資料，一律刪除；根目錄的忽略清單已在上面換成受信任版本。
         # symlink 也要刪（#569）：只找一般檔時，PR 提交 sub/.semgrepignore -> ../meta/list.txt 就留得下來，工具照樣採信。
         # 路徑以 NUL 分隔：以換行分隔時，放在名稱含換行的目錄裡的設定檔會被切成兩段不存在的路徑，rm 什麼都沒刪。
         # 訊息用 %q 印路徑：路徑是受測方可控的字串，逐字印出時換行後接 ::error:: 之類會被 runner 當成 workflow 指令。
         find . \( -path ./_trusted -o -path ./.git \) -prune -o \( -type f -o -type l \) \
-          \( -name .semgrepignore -o -name .gitleaksignore -o -name '.trivyignore*' -o -name 'trivy.y*ml' -o -name '.checkov.y*ml' \) \
+          \( -name .semgrepignore -o -name .gitleaksignore -o -name '.trivyignore*' -o -name 'trivy.y*ml' -o -name '.checkov.y*ml' \
+             -o -name '.grype.y*ml' -o -name '.syft.y*ml' -o -path '*/.grype/config.y*ml' -o -path '*/.syft/config.y*ml' \) \
           -print0 | while IFS= read -r -d '' f; do
             case "$f" in ./.semgrepignore|./.gitleaksignore|./.trivyignore) continue ;; esac
             rm -f -- "$f"; printf '::warning::移除受測方的工具設定 %q（設定只採用 default branch 的版本）\n' "$f"

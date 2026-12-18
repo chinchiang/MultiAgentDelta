@@ -115,6 +115,9 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
     回傳 (record, evaluation, record_ref, 沒有可用紀錄的理由, 信任上限的理由)。"""
     rel = f"{EXTERNAL_REVIEWS}/{commit}.yaml"
     path = root / rel
+    link = g4_review.symlink_in(root, rel)
+    if link:   # 不跟隨連結（#601）：改連結目標就能改紀錄內容，而 _committed 只核對連結本身
+        return None, None, None, f"{rel}：{link} 是 symlink，外部審查紀錄不經連結讀取", None
     if not path.is_file():
         return None, None, None, (f"沒有 {rel}：外部專案的 G4 LLM 審查紀錄放在本 repo 的 {EXTERNAL_REVIEWS}/<commit>.yaml"
                                   "（見 reviews/README.md）；目標自己的 reviews/g4、rulings 不採信（不得自證）"), None
