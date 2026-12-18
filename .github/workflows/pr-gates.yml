@@ -529,6 +529,7 @@ jobs:
   # G4 架構與存取控制（靜態檢查 + PR 留言提示 LLM 審查）
   g4-access-control:
     name: G4 架構與存取控制
+    timeout-minutes: 30   # 靜態檢查卡住時及早結束：沒有 gate JSON → summary 記 G4 incomplete（不是等到 6 小時上限）
     permissions:
       contents: read
       security-events: write   # upload-sarif

@@ -22,7 +22,7 @@ TOOL_CTX = re.compile(r'@(?:\w+\.)?(?:function_)?tool\b|register_?tool|\btools\s
 # mcpServers 設定鍵。樣式刻意只認 import 行與設定鍵這類結構：本檔的 regex 原文不會讓本 repo 命中自己。
 MCP_EXTS = (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml")
 MCP_SKIP = (".git/", "node_modules/", ".github/", "evals/cases/", "_trusted/", "reports/")
-MCP_CTX = re.compile(r'^\s*(?:from|import)\s+(?:fast)?mcp\b|["\']@modelcontextprotocol/|["\']mcpServers["\']\s*:|^\s*mcpServers\s*:', re.M)
+MCP_CTX = re.compile(r'^[ \t]*(?:from|import)\s+(?:fast)?mcp\b|["\']@modelcontextprotocol/|["\']mcpServers["\']\s*:|^[ \t]*mcpServers\s*:', re.M)
 
 
 _QUOTES = "\"'`"
@@ -144,7 +144,7 @@ def _tool_dicts(body: str, blank: str) -> list[tuple[str, int]]:
                 own.append(body[i])
                 continue
             own.append(" ")
-        if _SCHEMA_KEY.search("".join(own)) or _FUNCTION_VALUE.search(body[:start].rstrip() + ""):
+        if _SCHEMA_KEY.search("".join(own)) or _FUNCTION_VALUE.search(body[max(0, start - 200):start].rstrip()):
             out.append((m.group(1), _line(body, m.start())))
     return out
 

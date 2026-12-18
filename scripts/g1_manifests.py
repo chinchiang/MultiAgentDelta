@@ -109,7 +109,8 @@ URL_REQ = re.compile(r'^(-e\s+)?(git\+|https?:|ssh:|svn\+|hg\+|bzr\+|file:)|\s@\
 
 
 # 本機封存檔（wheel／sdist）：裝的是檔案裡那一份，registry 查不到。_lock_packages 的本地封存檔判定共用同一條
-ARCHIVE_RE = re.compile(r"\.(whl|zip|tar\.gz|tgz|tar\.bz2)$", re.I)
+# 副檔名涵蓋 pip／setuptools 認得的 sdist 壓縮格式；結尾的 #egg=、#sha256= 片段不影響判定
+ARCHIVE_RE = re.compile(r"\.(whl|zip|egg|tar|tar\.(?:gz|bz2|xz|lz|lzma|z|zst)|tgz|tbz2?|txz|tlz)(?:#.*)?$", re.I)
 _REQ_EXTRAS = re.compile(r"\[[^\]]*\]$")
 
 

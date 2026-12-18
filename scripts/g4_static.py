@@ -10,7 +10,7 @@
 mode 一律取自受信任政策（vibesec_policy.load_policy，ADR 0002）；沒有 --mode 參數（#203 移除）。
 """
 from __future__ import annotations
-import argparse, json, os, pathlib, subprocess, sys, tempfile
+import argparse, json, os, pathlib, re, subprocess, sys, tempfile, unicodedata
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -44,6 +44,11 @@ def _in(ch: str, ranges) -> bool:
     return len(ch) == 1 and any(lo <= ord(ch) <= hi for lo, hi in ranges)
 
 
+def _letter(ch: str, ranges) -> bool:
+    """ch 是 ranges 內看得見的字（字母或附加符號）：區段內的格式控制字元（U+061C ALM）與未指派碼位不算。"""
+    return _in(ch, ranges) and unicodedata.category(ch)[0] in "LM"
+
+
 def _legit_joiner(text: str, i: int) -> bool:
     """text[i] 是 ZWJ 或 ZWNJ：是不是 emoji 序列或阿拉伯文、印度系文字單字內的合法用法。"""
     prev, nxt = text[i - 1:i], text[i + 1:i + 2]
@@ -51,8 +56,8 @@ def _legit_joiner(text: str, i: int) -> bool:
         base = text[i - 2:i - 1] if prev == VS16 else prev
         if _in(base, _EMOJI) and _in(nxt, _EMOJI):
             return True
-        return _in(prev, _INDIC) and _in(nxt, _INDIC)
-    return (_in(prev, _ARABIC) and _in(nxt, _ARABIC)) or (_in(prev, _INDIC) and _in(nxt, _INDIC))
+        return _letter(prev, _INDIC) and _letter(nxt, _INDIC)
+    return (_letter(prev, _ARABIC) and _letter(nxt, _ARABIC)) or (_letter(prev, _INDIC) and _letter(nxt, _INDIC))
 
 
 def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
@@ -68,13 +73,26 @@ def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
     return out
 
 
+_DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$")
+# 字串邊界有歧義的寫法：反斜線跳脫的引號（E'\''；standard_conforming_strings 關閉時一般字串也是）與 dollar-quoting。
+# sql_code 的切法和資料庫只要有一處不同，就能把敘述藏進「註解」或「字串」；有這些寫法的檔案，
+# 「停用 RLS」與「建表」照原文判定（變嚴，註解掉的敘述也報），只有「enable 算不算數」看去註解後的內容。
+SQL_AMBIGUOUS = re.compile(r"\\|\$[^\s$]*\$")
+
+
 def sql_code(body: str) -> str:
     """SQL 去掉註解（-- 到行尾、可巢狀的 /* */）後的內容；註解換成空白，換行保留。字串常值與帶引號識別字裡的 --、/* 不是註解。
+    dollar-quoted 字串（$$…$$、$tag$…$tag$）整段保留：裡面的 --、/* 不是註解。
     RLS 的判斷只看敘述（#588）：註解裡的 enable row level security 不算已啟用。"""
     out, i, n = [], 0, len(body)
     while i < n:
         ch = body[i]
-        if ch in "'\"":
+        tag = _DOLLAR_TAG.match(body, i) if ch == "$" else None
+        if tag:
+            j = body.find(tag.group(0), tag.end())
+            j = n if j < 0 else j + len(tag.group(0))
+            out.append(body[i:j]); i = j
+        elif ch in "'\"":
             j = i + 1
             while j < n:
                 if body[j] == ch:
@@ -197,8 +215,15 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         "pubspec.yaml": re.compile(r'(?m)^\s*supabase(?:_flutter)?\s*:', re.I),
         "go.mod": re.compile(r'github\.com/supabase(?:-community)?/', re.I),
     }
-    SUPABASE_REQ = re.compile(r'(?m)^\s*supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;#]|$)', re.I)   # requirements*.txt
-    SUPABASE_IMPORT = re.compile(r'["\']@supabase/|^\s*(?:from|import)\s+supabase\b', re.M)
+    SUPABASE_REQ = re.compile(r'(?m)^[ \t]*supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;#]|$)', re.I)   # requirements*.txt
+    # 引號內任何位置的 @supabase/：npm:@supabase/…、https://esm.sh/@supabase/…、jsr:@supabase/…（Deno、CDN）
+    SUPABASE_IMPORT = re.compile(r'["\'][^"\'\n]{0,200}@supabase/|^[ \t]*(?:from|import)[ \t]+supabase\b', re.M)
+    SUPABASE_CODE_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".astro")
+    SUPABASE_JS_MANIFEST = ("deno.json", "deno.jsonc", "import_map.json")
+    # 其他 Python 相依清單與鎖定檔：以套件名稱一個詞判斷
+    SUPABASE_WORD = re.compile(r'(?<![\w.-])supabase(?:[-_][\w-]+)?(?![\w.-])', re.I)
+    SUPABASE_PY_MANIFEST = ("setup.cfg", "setup.py", "uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock")
+    SUPABASE_ENV = re.compile(r'(?m)^[ \t]*(?:export[ \t]+)?(?:\w+_)?SUPABASE_\w+[ \t]*=|\.supabase\.co\b')
     _supabase_tree = []   # 只算一次，而且只在需要時才讀檔（有不在 supabase/ 下、SQL 本身也沒有訊號的建表 migration）
     def supabase_tree_signal():
         if _supabase_tree:
@@ -209,8 +234,11 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
             name = f.rsplit("/", 1)[-1]
             if f == "supabase/config.toml" or f.endswith("/supabase/config.toml"):
                 found = f; break
-            pat = SUPABASE_PKG.get(name) or (SUPABASE_REQ if re.fullmatch(r'requirements[\w.-]*\.txt', name) else None) \
-                or (SUPABASE_IMPORT if name.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) else None)
+            req_file = re.fullmatch(r'requirements[\w.-]*\.txt', name) or (name.endswith(".txt") and "requirements" in f.split("/")[:-1])
+            pat = SUPABASE_PKG.get(name) or (SUPABASE_REQ if req_file else None) \
+                or (SUPABASE_IMPORT if name.endswith(SUPABASE_CODE_EXT) or name in SUPABASE_JS_MANIFEST else None) \
+                or (SUPABASE_WORD if name in SUPABASE_PY_MANIFEST else None) \
+                or (SUPABASE_ENV if name == ".env" or name.startswith(".env.") else None)
             if pat is None: continue
             body = _read(f, "ASVS5-V8.2")   # 讀不到 → 無法確認有沒有訊號，控制記 untested（不是 not_applicable）
             if body is not None and pat.search(body):
@@ -225,10 +253,12 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         SQL_MIGRATIONS += 1
         body = _read(p, "ASVS5-V8.2")
         if body is None: continue
-        body = sql_code(body)   # 只看敘述：註解裡的 enable／disable／create table 都不算（#588）
-        if re.search(r'disable\s+row\s+level\s+security', body, re.I):
+        raw, body = body, sql_code(body)   # 只看敘述：註解裡的 enable／disable／create table 都不算（#588）
+        # 命中條件（disable、create table）在字串邊界有歧義時看原文：去註解只能排除真的註解，不能成為藏敘述的地方
+        stmts = raw if SQL_AMBIGUOUS.search(raw) else body
+        if re.search(r'disable\s+row\s+level\s+security', stmts, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
-        tables = [m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', body, re.I)]
+        tables = list(dict.fromkeys(m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', stmts, re.I)))
         if not ("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (tables and supabase_tree_signal())):
             continue
         RLS_IN_SCOPE += 1

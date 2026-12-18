@@ -92,7 +92,7 @@ USER app             # ← 最後一個 USER 不得為 root
 | `vibesec.g3.command-injection-shell-argv`（py） | 污點 → 參數陣列裡的 shell 指令字串（`["sh", "-c", …]`，沒有 `shell=True`，#581） | CWE-78 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.code-injection`（py） | 污點 → `eval()` / `exec()`（#581） | CWE-94 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.xss-innerhtml`（js）、`vibesec.g3.xss-unescaped-render-py`（gate 內歸戶為 `xss-innerhtml`） | 污點（含 LLM 輸出）→ HTML sink | CWE-79 | advisory |
-| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`（含先放進變數的 `options`）、以 `jwt.decode()`／`jwtDecode()` 結果的角色、權限欄位做授權（讀 `exp` 等其他欄位不算，#581） | CWE-347 | blocking |
+| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`（含先放進變數的 `options`）、以 `jwt.decode()`／`jwtDecode()` 結果的欄位做判斷（只排除 `exp`、`iat`、`nbf`、`iss`、`aud`、`jti`、`typ`、`alg`、`kid`，#581） | CWE-347 | blocking |
 | `vibesec.g3.jwt-alg-confusion`（py / js） | `algorithms` 同時含 HS256 與 RS256 | CWE-347 | advisory |
 | `vibesec.g3.actions-unpinned-action` | `uses: owner/repo@ref`，ref 非 40 位 commit SHA（workflow 與 composite `action.yml`；`./` 與 `docker://` 除外） | CWE-829 | advisory |
 | `vibesec.g3.actions-pull-request-target` | `pull_request_target` 觸發卻引用 PR head／title／body／`head_ref` | CWE-94 | advisory |

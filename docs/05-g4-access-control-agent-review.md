@@ -83,9 +83,9 @@ create policy "todos_delete_own" on public.todos
 
 - migration 檔在 `supabase/` 目錄下（任何層級，例如 `apps/web/supabase/migrations/`）；
 - SQL 本身用到 Supabase 的結構：`auth.uid()`／`auth.jwt()`／`auth.role()`、`auth.users`、`storage.objects`／`storage.buckets`、`supabase_` 開頭的識別碼、`service_role`；
-- 樹中有 `supabase/config.toml`，相依清單列了 Supabase 套件（`package.json` 的 `@supabase/*` 或 `supabase`；`requirements*.txt`、`pyproject.toml`、`Pipfile` 的 `supabase`；`pubspec.yaml`、`go.mod`），或程式 import 了 Supabase client（`"@supabase/…"`、`from supabase import`）。
+- 樹中有 `supabase/config.toml`，相依清單列了 Supabase 套件（`package.json` 的 `@supabase/*` 或 `supabase`；`requirements*.txt`、`pyproject.toml`、`Pipfile` 的 `supabase`；`pubspec.yaml`、`go.mod`），`deno.json`／`import_map.json`、`requirements/` 目錄下的 `*.txt`、`setup.cfg`、`setup.py` 與 `uv.lock`、`poetry.lock` 等鎖定檔），程式 import 了 Supabase client（引號內含 `@supabase/`，含 `npm:`、`jsr:`、CDN 網址；`from supabase import`；`.vue`、`.svelte`、`.astro` 也看），或 `.env*` 有 `SUPABASE_` 變數、`*.supabase.co` 網址。
 
-判斷前先去掉 SQL 註解（`--` 到行尾、`/* */`，#588）：註解裡的 `enable row level security` 不算已啟用，註解掉的 `create table`、`disable row level security` 也不回報；semgrep 規則只能處理 `--` 行註解。
+判斷前先去掉 SQL 註解（`--` 到行尾、`/* */`，#588）：註解裡的 `enable row level security` 不算已啟用，註解掉的 `create table`、`disable row level security` 也不回報。去註解不能成為藏敘述的地方：dollar-quoted 字串（`$$…$$`）整段保留；檔案有反斜線或 dollar-quoting 時字串邊界有歧義，`disable` 與 `create table` 改看原文（註解掉的也報），只有 enable 算不算數看去註解後的內容。semgrep 規則只排除整行是 `--` 註解的 `disable`／`create table`，enable 那一行則是行首到敘述之間不得有 `--`；`/* */` 在正則層無法處理。
 
 沒有訊號時不回報建表，coverage `ASVS5-V8.2` 記 `not_applicable` 並寫明理由；判斷訊號時有檔案讀不到 → `untested`（AGENTS.md 規則 2）。`disable row level security` 不看訊號，任何 migration 都回報。semgrep 的 `supabase-table-without-rls`（經 G3 回報）一次只看一個檔，無法判斷整個專案用不用 Supabase，所以只看 `**/supabase/migrations/**`；migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查涵蓋。
 
