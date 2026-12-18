@@ -325,14 +325,15 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
     rules = _rules_by_id(entry.get("doc"))
     for r in entry.get("results") or []:
         line = _start_line(r)
-        severity = _severity(r, rules.get(r.get("ruleId")))
+        tool_rule = rules.get(r.get("_rule_id") or r.get("ruleId"))   # _rule_id：read_sarif 解析的工具規則 ID（含 ruleIndex，#584）
+        severity = _severity(r, tool_rule)
         for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, ctx.project):
             meta = ctx.rules.get(f["rule_id"]) or {}
             control_id, control_notes = _control_fields(meta)
             notes = [] if severity else [SEVERITY_NOTE]
             cwe = meta.get("cwe")
             if not meta:
-                cwe, why = _tool_cwe(r, rules.get(r.get("ruleId")), ctx.cwes)
+                cwe, why = _tool_cwe(r, tool_rule, ctx.cwes)
                 notes.append(why)
             notes += control_notes
             loc = {"kind": location_kind(entry["gate"], entry["tool"]), "path": f["location"] or None, "start_line": line}
@@ -379,7 +380,7 @@ def needs_redaction(rule_ids, ctx: Context) -> bool:
 
 def _result_needs_redaction(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
     """這筆 result 對到的規則（與 findings 同一份 result_rule_ids）有沒有祕密類。"""
-    return needs_redaction(sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules)), ctx)
+    return needs_redaction(sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules), rules), ctx)
 
 
 def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) -> dict:
@@ -388,7 +389,7 @@ def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) ->
     rules = sarif_gate.run_rules(run)
     run = _strip(run)
     if isinstance(run.get("results"), list):
-        run["results"] = [_redact_messages(r, str(r.get("ruleId") or ""))
+        run["results"] = [_redact_messages(r, sarif_gate.reported_rule_id(r, rules))
                           if isinstance(r, dict) and (whole_run_secret or _result_needs_redaction(r, tool, rules, ctx)) else r
                           for r in run["results"]]
     return run

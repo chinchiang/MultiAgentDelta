@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""VibeSec：從 SARIF 取出讓工具「沒有跑完」的執行通知（toolExecutionNotifications，#456）。只用標準函式庫。
+"""VibeSec：從 SARIF 取出讓工具「沒有跑完」的通知（toolExecutionNotifications，#456；toolConfigurationNotifications，#584）。
+只用標準函式庫。
 
   python3 -I scripts/sarif_notifications.py list --tool semgrep=reports/semgrep-full.sarif
   python3 -I scripts/sarif_notifications.py require --tool trivy=reports/trivy-full.sarif --outcome trivy=<步驟的 outcome>
@@ -9,7 +10,8 @@
       只看「有沒有跑完」，不看發現，也不看執行通知（通知由 list 與 sarif_gate 處理）。
 
 哪些算（fail-closed，AGENTS.md 規則 2）：warning 以上的通知一律算，不分種類；SARIF 沒寫 level 時預設是 warning。
-note 以下不算。格式錯誤的通知也算，記成「其他通知」。semgrep 的通知種類有：工具剖析失敗（Internal matching error、
+note 以下不算。格式錯誤的通知、不是物件的 invocation 也算，記成「其他通知」。設定通知（toolConfigurationNotifications：
+規則檔載入失敗這類設定問題）一樣列入，沒有 descriptor 時種類記成「工具設定通知」。semgrep 的通知種類有：工具剖析失敗（Internal matching error、
 Syntax error、Other syntax error）與規則逾時（Timeout）；以後出現新的種類也照算。
 清單格式（sarif_gate 的 log 與 nightly 都用，compare_ci 讀取）：每個工具一行表頭，之後每則一行，tab 分隔：
   工具通知清單<TAB><工具><TAB><則數，或「無法讀取（原因）」>
@@ -36,6 +38,9 @@ _IN_RULE = re.compile(r"in rule '(?P<rule>[^']+)'")
 # 算「工具沒有跑完」的等級（fail-closed，AGENTS.md 規則 2）：不以通知種類列舉，新的通知格式也預設算
 COUNTED_LEVELS = frozenset({"warning", "error"})
 OTHER_KIND = "其他通知"   # 文字不是已知格式、也沒有 descriptor 的通知
+CONFIG_KIND = "工具設定通知"   # toolConfigurationNotifications 中沒有 descriptor 的通知（#584）
+# invocation 中列入判定的通知欄位 → 沒有 descriptor、文字也不是已知格式時的種類（SARIF 2.1.0 §3.20.21、§3.20.22）
+NOTIFICATION_FIELDS = (("toolExecutionNotifications", OTHER_KIND), ("toolConfigurationNotifications", CONFIG_KIND))
 # 工具剖析失敗（GLOSSARY）的種類：只用在原因的措辭上，哪些通知要算仍然只看等級
 PARSE_FAILURE_KINDS = frozenset({"Internal matching error", "Syntax error", "Other syntax error"})
 
@@ -49,9 +54,9 @@ class Notification:
     text: str = dataclasses.field(default="", compare=False)   # 原始訊息：只給原因文字用，不參與比較
 
 
-def _classify(n: object) -> Notification | None:
+def _classify(n: object, fallback_kind: str = OTHER_KIND) -> Notification | None:
     """一則通知 → Notification；等級不算未完成 → None。格式錯誤（不是物件、缺 message、等級不是字串）照樣算，
-    記成「其他通知」：拿不到內容不等於沒事（AGENTS.md 規則 2）。"""
+    記成「其他通知」：拿不到內容不等於沒事（AGENTS.md 規則 2）。fallback_kind：文字不是已知格式、也沒有 descriptor 時的種類。"""
     if not isinstance(n, dict):
         return Notification("warning", OTHER_KIND, "", "")
     level = n.get("level", "warning")   # SARIF 2.1.0 §3.58.6：notification 的 level 預設是 warning
@@ -70,7 +75,7 @@ def _classify(n: object) -> Notification | None:
         return Notification(level, at["kind"], rule["rule"] if rule else "", at["file"], text)
     descriptor = n.get("descriptor")
     kind = descriptor.get("id") if isinstance(descriptor, dict) else None
-    return Notification(level, kind if isinstance(kind, str) and kind else OTHER_KIND, "", _location_uri(n), text)
+    return Notification(level, kind if isinstance(kind, str) and kind else fallback_kind, "", _location_uri(n), text)
 
 
 def _location_uri(n: dict) -> str:
@@ -83,16 +88,19 @@ def _location_uri(n: dict) -> str:
 
 
 def incomplete_notifications(sarif: dict) -> list[Notification]:
-    """SARIF 文件 → 代表工具沒有跑完的通知（warning 以上，依出現順序）。sarif 要先經 load() 驗證過結構
-    （runs 是非空的物件陣列）；不是物件的 invocation 略過。"""
+    """SARIF 文件 → 代表工具沒有跑完的通知（warning 以上，依出現順序）：每個 invocation 的 toolExecutionNotifications 與
+    toolConfigurationNotifications（#584：以前只讀前者，規則檔載入失敗的 error 被當成沒事）。sarif 要先經 load() 驗證過結構
+    （runs 是非空的物件陣列）。不是物件的 invocation 讀不出任何通知 → 記成一則「其他通知」，不略過（AGENTS.md 規則 2）。"""
     out: list[Notification] = []
     for run in sarif["runs"]:
         for inv in run.get("invocations") or []:
             if not isinstance(inv, dict):
+                out.append(Notification("warning", OTHER_KIND, "", ""))
                 continue
-            for n in inv.get("toolExecutionNotifications") or []:
-                if (c := _classify(n)) is not None:
-                    out.append(c)
+            for field, fallback in NOTIFICATION_FIELDS:
+                for n in inv.get(field) or []:
+                    if (c := _classify(n, fallback)) is not None:
+                        out.append(c)
     return out
 
 
