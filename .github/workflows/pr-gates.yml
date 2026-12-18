@@ -810,8 +810,9 @@ jobs:
   # （例如 Dependabot 的升版）時，PR CI 驗的仍是舊版本；雜湊不符或裝不起來的鎖定檔要到合併後才壞。這個 job 把 PR 版的
   # 鎖定檔以 --require-hashes 裝進暫存的 venv 並跑冒煙測試（scripts/lockfile_check.py）；沒有變更鎖定檔時直接結束。
   # 安裝與冒煙測試執行的是 PR 指定的套件，所以這個 job 沒有任何權限與 secret（permissions: {}；公開 repo 不需要權限就能
-  # checkout），不上傳 artifact、不列入 summary 的 needs，也不改閘門 job 安裝的版本。執行的是 PR 版的 lockfile_check.py：
-  # 它只在這個無權限的 job 裡把 PR 的套件裝起來，沒有判定任何閘門。scripts/ci_invariants.py lockfile_check_wiring 把關。
+  # checkout），不上傳 artifact、不列入 summary 的 needs，也不改閘門 job 安裝的版本。判定的驅動程式 lockfile_check.py
+  # 取自 default branch（#596）：PR 同時改鎖定檔與這支腳本（例如讓它不檢查、或直接回 0）就能讓檢查變綠。被安裝的鎖定檔
+  # 與冒煙測試呼叫的腳本仍是 PR 版。scripts/ci_invariants.py lockfile_check_wiring 把關。
   # 不是 G1–G4 閘門：任何失敗都讓這個檢查失敗，不使用 continue-on-error，也不納入 shadow 模式的豁免。
   lockfile-check:
     name: 鎖定檔安裝檢查（PR 版本，--require-hashes）
@@ -846,11 +847,16 @@ jobs:
           echo "all=false" >> "$GITHUB_OUTPUT"
 
       # 退出碼 1：有鎖定檔裝不起來（雜湊不符、缺雜湊、相依不滿足、冒煙測試失敗）；2：無法判定。兩者都讓檢查失敗。
-      - name: 以 --require-hashes 安裝 PR 版的鎖定檔並跑冒煙測試（scripts/lockfile_check.py）
+      # 先以 git show 把 default branch 的 lockfile_check.py 蓋到工作區同一路徑（#596；只用標準函式庫，單檔即可）。
+      # fetch-depth: 0 已取得 origin/<default>，不需要權限；git show 失敗時 bash -e 讓步驟失敗，不會退回 PR 版。
+      - name: 以 --require-hashes 安裝 PR 版的鎖定檔並跑冒煙測試（default branch 的 scripts/lockfile_check.py）
         shell: bash
         env:
           CHECK_ALL: ${{ steps.lock-diff.outputs.all }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          LOCKFILE_DRIVER: scripts/lockfile_check.py
         run: |
+          git show "origin/${DEFAULT_BRANCH}:${LOCKFILE_DRIVER}" > "$LOCKFILE_DRIVER"
           if [ "$CHECK_ALL" = "false" ]; then
             python3 -I scripts/lockfile_check.py check --changed-files "$RUNNER_TEMP/lock-changed.txt" --workdir "$RUNNER_TEMP/lockfile-venvs"
           else

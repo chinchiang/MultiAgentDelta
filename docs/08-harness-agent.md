@@ -157,7 +157,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 - `diff_aware: true` 的閘門（G1、G3、G4）在 PR 事件只處理 `git diff --name-only <base>...HEAD` 的檔案；G1 另外比對 lockfile 的新增 / 升版項目。
 - `diff_aware: false` 的閘門（G2）永遠全量：祕密可能在舊 commit。
 - G5、G6 沒有 diff 概念，永遠對目標全量。
-- 夜間工作流（`.github/workflows/nightly-full.yml`）跑 Semgrep 全量、G1 全量／attest、G2 全 Git 歷史、G3 IaC 全量（Checkov／Trivy config）、G4 靜態檢查全量與 evals；G3（Semgrep + IaC）與 G4 靜態的結果經 `gate_verdict.py` 以 enforce 的規則判定，有 blocking 發現 → job 轉紅並開追蹤 issue（nightly 不擋 PR，`mode` 不變；G4 的 LLM 審查不在 CI 執行，#582）。G5／G6 由 `staging-blackbox.yml` 每週日跑；CodeQL 由 repo 的 Code scanning default setup 執行。
+- 夜間工作流（`.github/workflows/nightly-full.yml`）跑 Semgrep 全量、G1 全量／attest、G2 全 Git 歷史、G3 IaC 全量（Checkov／Trivy config）、G4 靜態檢查全量與 evals；G3（Semgrep + IaC）與 G4 靜態的結果經 `gate_verdict.py` 以 enforce 的規則判定，有 blocking 發現 → job 轉紅並開追蹤 issue（nightly 不擋 PR，`mode` 不變；G4 的 LLM 審查不在 CI 執行，#582）。G3、G4 不在 `incomplete_gate_is_blocking_in_enforce`，閘門 incomplete 本身不轉紅；所以兩個 job 另以 `scripts/nightly_expected.py` 把未完成的原因和 `config/nightly/expected-incomplete.yaml` 比對（#597）：清單只列預期內的未完成（G4 的 LLM 審查 pending、semgrep 已知的工具剖析失敗檔案），清單外的原因（新的 untested／pending 控制、新的剖析失敗檔案、規則逾時、工具自報失敗）→ job 轉紅並開追蹤 issue；清單有而這次沒出現的項目印 notice 提醒刪掉。這份清單不是政策，不影響 PR 閘門的狀態與阻擋判定。G5／G6 由 `staging-blackbox.yml` 每週日跑；CodeQL 由 repo 的 Code scanning default setup 執行。
 - gate result 必須記錄 `scope` 與 `diff_base`；PR 階段 `scope: diff` 的「pass」只代表「變更部分通過」，`summary.md` 要寫明。
 
 ## 7. Timeout 與 `incomplete ≠ pass`

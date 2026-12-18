@@ -1,0 +1,40 @@
+# nightly 全量判定的「預期內的未完成」（#597）。只用在 nightly-full.yml 的 g3-full、g4-static-full：
+# scripts/nightly_expected.py 把閘門結果裡每個未完成的原因和這份清單比對，清單外的原因（新的 untested／pending 控制、
+# 新的工具通知、工具自報失敗）→ 退出碼 1，job 轉紅並由 notify 開追蹤 issue。清單內的原因照舊寫成 incomplete，不轉紅。
+#
+# 這份清單不是政策：它不影響 PR 閘門的狀態與阻擋判定（那是 config/policy/blocking-policy.yaml，不得因這裡而改），
+# 也不把任何控制記成 pass。加一筆＝承認 nightly 對該項沒有實測；請在 PR 說明原因並附 issue。
+# 清單有、這次卻沒出現的項目印 ::notice::，提醒刪掉（不轉紅）。
+version: 1
+
+# 控制的預期狀態：只能是 pending 或 untested，以 gate + control_id + state 比對
+coverage:
+  - gate: G4
+    control_id: VS-G4-LLM-REVIEW
+    state: pending
+    reason: LLM 審查不在 CI 執行，需由 /vibesec-harness 或人工完成（docs/05）
+
+# 已知的工具剖析失敗（GLOSSARY「工具剖析失敗」）：semgrep 1.179 無法剖析部分含中文的 workflow 與 YAML（#457、#461）。
+# 以 tool + rule（去掉執行環境的目錄前綴，sarif_notifications.normalize_rule）+ file 比對，不比行號與則數；
+# 只有種類是工具剖析失敗（Internal matching error、Syntax error、Other syntax error）的通知才會比對到，
+# 規則逾時與其他通知一律算預期外。rule 空字串＝通知沒有寫規則。
+# 來源：main nightly 2026-12-17（run 50120737433）semgrep 全量 job log 的工具通知清單。
+tool_notifications:
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/actions/vibesec-pip-install/action.yml, issue: 457}
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/actions/vibesec-trusted/action.yml, issue: 457}
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/nightly-full.yml, issue: 457}
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-base-changed.yml, issue: 457}
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-gates.yml, issue: 457}
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/staging-blackbox.yml, issue: 457}
+  - {tool: semgrep, rule: "", file: .pre-commit-config.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/catalogs/asvs-5.0-controls.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/catalogs/cwe-map.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/catalogs/llm-top10-2025.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/catalogs/maestro-layers.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/policy/blocking-policy.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/promptfoo/tests.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/slopsquat/allowlist.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/slopsquat/blacklist.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: config/zap/two-account-context.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: docs/templates/threat-model.yaml, issue: 457}
+  - {tool: semgrep, rule: "", file: docs/threat-model.yaml, issue: 457}
