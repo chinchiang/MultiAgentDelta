@@ -138,6 +138,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 - 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai, …]`、`supplychain-cicd: [openai, google, deepseek, …]`）。第一個可用且資料分級允許者為主、第二個為第二 family。
 - **資料外傳雙重防線**（`scripts/review_provider.py`）：送出前除了檢查 provider 的 `allowed_data_classes` 是否涵蓋該分級，`confidential`／`pii` 另要求 provider 必須列於 `rotation.sensitive_data_providers`，否則 `state=refused`、不送出任何內容。即使有人誤把某雲端 provider 的 `allowed_data_classes` 開到 `pii`，這道防線仍會擋下（AGENTS.md 規則 7）。
+- **不經 proxy 的直連**（#570）：`rotation.sensitive_data_providers` 列出的 provider，以及 `base_url` 是純 HTTP 的端點，請求不經環境變數（`http_proxy`／`https_proxy`）指定的 proxy（`kind: bedrock` 以 botocore 的 `proxies={}` 達成）：審查包與金鑰不交給第三方。其餘 HTTPS 的雲端 provider 照常使用環境的 proxy。判斷在 `scripts/vibesec_providers.py` 的 `connects_directly`。
 - **審查包的來源標記**（#329、ADR 0004）：上面兩道防線只看分級，而分級來自呼叫端。所以在判斷分級之前，`review_provider.py` 先驗證審查包的來源標記：只送出 `review_packet.py`（`kind: review-packet`，已遮罩）或 `prepare_comparison.py`（`kind: eval-fixture`，合成評測案例）產生、之後沒被改過的審查包。標記是用指紋金鑰對整份審查包計算的 HMAC。缺少、另一把金鑰、內容被改過或拿不到金鑰 → `state=refused`，`note` 寫明原因，不送出任何內容；驗證通過後，標記不會送給模型。**限制**：金鑰在本機，讀得到金鑰的人或 agent 可以自己算出標記，所以這道防線只防意外與被誘導（手組審查包、填錯分級、跳過遮罩），不防刻意偽造。產生後任何修改都會讓標記失效，審查包必須重新產生。
 - 每個發現的審查呼叫上限：`角色數 × 2 family × 3 round`。超過預算（設定於 `config/providers.yaml` 的 `rotation.budget`，**目前只是設定，沒有程式強制執行**）→ 剩餘發現 `pending`，`notes` 記 `review budget exhausted`，**不得**為省錢改用單 family 放行高風險控制。
 - 審查包只送 diff 周邊 ±40 行與被引用的檔案，不送整個 repo；G4 架構審查送威脅模型與元件清單。由 `scripts/review_packet.py` 從受測 commit 產生：full 範圍附威脅模型全文與其以 `path:line` 引用的檔案，diff 範圍附每個變更 hunk 前後 40 行；內容先經 gitleaks 掃描並遮罩命中字串，gitleaks 缺席或超過大小上限就不產生（不截斷）。遮罩用 `config/gitleaks-packet.toml`：與 G2 的 `config/gitleaks.toml` 同一套規則，但沒有任何 allowlist（G2 的 lock 檔路徑、stopwords、`example`／`synthetic` 標記是給掃本 repo 用的，套在遮罩上會讓外部專案的真祕密明文送出），掃描時暫存檔也改用中性檔名，避開 gitleaks 內建預設的路徑 allowlist；內建規則自帶的 allowlist 無法移除，屬已知殘留。命中字串換成遮罩加 HMAC-SHA256 指紋（`[masked hmac-sha256:<12 hex>]`），附上的檔名也一併遮罩；金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時建立，權限 0600，不放進 repo）；兩者都拿不到、短於 32 bytes，或金鑰檔的權限比 0600 寬，就不產生審查包。遮罩後、序列化前逐一檢查每個字串（含 dict 的鍵）不得殘留原文，否則不產生（#230）。只出現在檔名、內容裡沒有的祕密 gitleaks 掃不到，屬已知限制。gitleaks 有命中時，審查包的 `data_class` 至少提升為 `confidential`（docs/08 §12「含祕密（即使已遮罩）」；`pii` 維持不變），呼叫端宣告的 `internal`／`public` 不再沿用，雲端 provider 因此回 `refused`（#489）。
@@ -215,6 +216,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 | `refute` 不得以 `insufficient_evidence` 為依據；證據不足請 `defer` | 沒證據不等於誤報 |
 | `defer` 必填 `next_review_by`，結果維持 `pending` + `requires_human: true` | defer 不是通過；incomplete ≠ pass |
 | 只有 `requires_human: true` 的 finding 可被裁決；同一 finding 不可重複 apply | 避免覆蓋既有裁決 |
+| 裁決必填 `rule_id` 與 `commit`（受審 commit 的完整 40 碼）：`rule_id` 與發現不同，或 `commit` 與審查紀錄（`g4_review.py`）／發現的 `location.commit`（`ruling.py`）不同 → 裁決不適用；G4 的審查紀錄因此整份不採用（`incomplete`）。同 commit、同規則、同 ID 的不同發現要等內容指紋（#540）才分得出來 | 只綁 `finding_id` 時，另一筆發現沿用同一個 ID 就能套用舊裁決（#572） |
 | `apply` 只改 `validation_status`、`evidence_grade`（confirm → E3）、`review.requires_human`、`review.human_decision`、`review.ruling_ref`，並追加裁決證據 | 不改嚴重度、CVSS、policy_tier、priority，也不刪除或改寫任何模型意見 |
 
 裁決不能降低 `policy_tier`。要把 blocking 降為 advisory 屬於政策變更，須由人類在獨立 PR 修改 `config/policy/blocking-policy.yaml`（AGENTS.md #1）。

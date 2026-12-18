@@ -5,10 +5,12 @@
   "description": "人工對 requires_human 發現的裁決紀錄（docs/09 §7）。只決定 validation_status 與（有證據時）evidence_grade；不改嚴重度、CVSS、policy_tier，也不刪除任何模型意見。",
   "type": "object",
   "additionalProperties": false,
-  "required": ["ruling_version", "finding_id", "decided_by", "decided_at", "decision", "basis", "rationale", "minority_acknowledged"],
+  "required": ["ruling_version", "finding_id", "rule_id", "commit", "decided_by", "decided_at", "decision", "basis", "rationale", "minority_acknowledged"],
   "properties": {
     "ruling_version": { "const": 1 },
     "finding_id": { "type": "string", "pattern": "^VS-[0-9]{8}-[0-9a-f]{8}$" },
+    "rule_id": { "type": "string", "minLength": 1, "description": "被裁決發現的 rule_id。裁決只適用於同一條規則的發現：finding_id 相同但 rule_id 不同時，裁決不適用（#572）" },
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "裁決所依據的受審 commit（完整 40 碼），即審查紀錄的 commit。裁決不得沿用到另一個 commit 的審查紀錄（#572）" },
     "decided_by": {
       "type": "object",
       "additionalProperties": false,

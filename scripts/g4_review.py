@@ -21,7 +21,8 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
   （待裁決的 blocking 發現計入 findings_count：enforce 下阻擋判定依計數擋，直到人工裁決；GLOSSARY.md）
   否則無紀錄／紀錄過期／family < min／必要角色缺席／coverage 有 pending、untested → incomplete
   否則                                                                         → pass
-「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/。
+「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/；scope: diff 的紀錄另須涵蓋本次變更
+（diff_base 與 commit 的內容有差異；有 --base 時 merge-base(base, head) ≤ diff_base ≤ base，#571）。
 退出碼：check 0 通過、1 違規；gate 1（受信任政策的 mode 是 enforce，且閘門 fail 或有 blocking 計數——含待裁決的 blocking 發現，
 與阻擋判定相同）、其餘 0；兩者 2 = 工具缺席（不放行）。
 """
@@ -202,7 +203,13 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             else:
                 if ruling.get("finding_id") != fid:
                     errors.append(f"{fid}: {f['ruling_ref']} 的 finding_id 不是本發現")
-                synthetic = {"id": fid, "review": {"requires_human": True, "opinions": f["opinions"]}}
+                # 裁決綁定規則與受審 commit（#572）：只比 finding_id 時，新的紀錄沿用一個已合併的 refute 裁決的 ID，
+                # 就能把無關的 blocking 發現變成 refuted。以「裁決」開頭，下面據此不採用這份裁決
+                if ruling.get("commit") != record["commit"]:
+                    errors.append(f"{fid}: 裁決 {f['ruling_ref']} 的 commit 是 {str(ruling.get('commit'))[:12]}，審查紀錄是 "
+                                  f"{record['commit'][:12]}（裁決不得沿用到另一個 commit 的審查紀錄）")
+                synthetic = {"id": fid, "rule_id": f["rule_id"],   # rule_id 由 ruling.check 核對（G5／G6 的 findings.json 也走它）
+                             "review": {"requires_human": True, "opinions": f["opinions"]}}
                 for e in ruling_tool.check(ruling, synthetic):
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
@@ -248,6 +255,55 @@ def freshness(commit: str, head: str) -> tuple[bool, str, int]:
         shown = "、".join(changed[:5]) + ("…" if len(changed) > 5 else "")
         return False, f"commit {commit[:12]} 之後有程式變更（{len(changed)} 檔：{shown}），審查已過期", n
     return True, f"commit {commit[:12]} 之後只動過 reviews/g4/、rulings/", n
+
+
+def review_scope_problem(record: dict, base: str | None, head: str, repo: pathlib.Path | None = None) -> str | None:
+    """審查紀錄的範圍有沒有涵蓋本次變更（#571）；涵蓋 → None，否則回傳理由（紀錄不採用）。
+    scope: full 審的是整棵樹，不檢查。scope: diff 審的是 git diff diff_base..commit（review_packet 的兩點 diff）：
+      · diff_base 必須在本地歷史、與 commit 有共同祖先，寫的必須是 SHA（不接受同名的 tag／分支），
+        而且兩者的內容要有差異——diff 是空的，審查者什麼都沒看到（diff_base 等於 commit、或中間只有空 commit）。
+      · 有 base（PR 的目標分支）時，diff_base 必須落在目標分支上、不早於 merge-base(base, head)：
+          merge-base ≤ diff_base ≤ base
+        比 merge-base 晚而且不在目標分支上（在 PR 自己的 commit 上）→ 本次變更有一段沒被審到（20 個 commit 只審最後 1 個）。
+        比 merge-base 早 → 變更若把目標分支在 diff_base 之後修掉的東西改回去，兩點 diff 看不到這個還原（內容與 diff_base 相同）。
+        diff_base 在目標分支上、比 merge-base 新（harness 以 --diff origin/main 執行而 main 已前進）是可以的：
+        這時 diff 看不到的只有「與目標分支上的內容完全相同」的部分。
+    沒有 base（本機、workflow_dispatch、外部專案的紀錄）時只能做前一項。
+    repo：git 歷史所在的 repo（預設 PROJECT；外部專案傳受驗樹）。"""
+    if record.get("scope") != "diff":
+        return None
+    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)) if repo else _git
+    commit, declared = record["commit"], record.get("diff_base")
+    if not declared:
+        return "scope: diff 的紀錄沒有 diff_base，無法確認審查範圍"
+    r = git("rev-parse", "--verify", "--quiet", f"{declared}^{{commit}}")
+    start = r.stdout.strip()
+    if r.returncode != 0 or not start:
+        return f"diff_base {declared[:12]} 不在本地歷史，無法確認審查範圍"
+    if not start.startswith(str(declared).lower()):
+        return f"diff_base {declared[:12]} 不是 commit SHA（解析成 {start[:12]}），無法確認審查範圍"
+    if git("merge-base", start, commit).returncode != 0:
+        return f"diff_base {start[:12]} 與 commit {commit[:12]} 沒有共同祖先"
+    same = git("diff", "--quiet", start, commit, "--").returncode
+    if same == 0:
+        return f"diff_base {start[:12]} 與 commit {commit[:12]} 的內容相同：審查範圍是空的"
+    if same != 1:
+        return f"無法比較 diff_base {start[:12]} 與 commit {commit[:12]}，無法確認審查範圍"
+    if not base:
+        return None
+    mb = git("merge-base", base, head)
+    fork = mb.stdout.strip()
+    if mb.returncode != 0 or not fork:
+        return f"無法取得 {base[:12]} 與 {head[:12]} 的 merge-base，無法確認審查範圍"
+    if git("merge-base", "--is-ancestor", start, base).returncode != 0:
+        n = git("rev-list", "--count", f"{fork}..{start}")
+        missed = n.stdout.strip() if n.returncode == 0 and n.stdout.strip() else "?"
+        return (f"審查範圍 {start[:12]}..{commit[:12]} 沒有涵蓋本次變更：變更從 {fork[:12]} 開始，"
+                f"之後的 {missed} 個 commit 不在審查範圍內")
+    if git("merge-base", "--is-ancestor", fork, start).returncode != 0:
+        return (f"diff_base {start[:12]} 比本次變更的起點 {fork[:12]} 早：變更若把目標分支之後修掉的內容改回去，"
+                f"{start[:12]}..{commit[:12]} 的 diff 看不到。請以 {fork[:12]}（或目標分支目前的 commit）為 diff_base 重新審查")
+    return None
 
 
 # ------------------------------------------------------------------ 閘門
@@ -502,9 +558,10 @@ def comment_markdown(gate: dict, record_ref: str | None, llm_findings=()) -> str
     return "\n".join(lines) + "\n"
 
 
-def find_record(head: str, cfg: dict, controls: set[str],
-                policy_load: tuple | None = None) -> tuple[dict | None, dict | None, str | None, str | None]:
-    """對 head 有效、距離最近的紀錄。回傳 (record, evaluation, record_ref, 無紀錄時的理由)。
+def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | None = None,
+                base: str | None = None) -> tuple[dict | None, dict | None, str | None, str | None]:
+    """對 head 有效、審查範圍涵蓋本次變更（review_scope_problem，#571）、距離最近的紀錄。
+    回傳 (record, evaluation, record_ref, 無紀錄時的理由)。base：PR 的目標分支（沒有 → 只檢查審查範圍不是空的）。
     policy_load：vibesec_policy.load_policy 的結果（沒給 → 這裡載入一次，所有紀錄共用）。"""
     from vibesec_policy import load_policy
     policy_load = policy_load if policy_load is not None else load_policy(ROOT)
@@ -521,6 +578,9 @@ def find_record(head: str, cfg: dict, controls: set[str],
         ok, why, dist = freshness(rec["commit"], head)
         if not ok:
             notes.append(f"{rel}：{why}"); continue
+        scope_problem = review_scope_problem(rec, base, head)
+        if scope_problem:
+            notes.append(f"{rel}：{scope_problem}"); continue
         if best is None or dist < best[3]:
             best = (rec, ev, rel, dist)
     if best:
@@ -536,11 +596,21 @@ def _example() -> dict:
     return _yaml(ROOT / "docs/templates/g4-review.example.yaml")
 
 
-def _example_ruling(fid: str) -> dict:
+def _example_ruling(fid: str, rule_id: str | None = None, commit: str | None = None) -> dict:
+    """範例裁決，改成對範例審查紀錄裡 fid 那筆發現的裁決（rule_id、commit 預設取自範例紀錄，#572）。"""
     r = _yaml(ROOT / "docs/templates/human-ruling.example.yaml")
+    ex = _example()
     r["finding_id"] = fid
+    r["rule_id"] = rule_id or next((f["rule_id"] for f in ex["findings"] if f["id"] == fid), ex["findings"][0]["rule_id"])
+    r["commit"] = commit or ex["commit"]
     r["minority_acknowledged"] = [{"role": "identity-authz", "provider": "openai-cloud", "response": "rejected", "comment": "gateway 未綁 owner"}]
     return r
+
+
+def _ruling_for(rec: dict):
+    """selftest 用的 ruling_loader：對 rec 第一筆發現的範例裁決（rule_id、commit 與該紀錄一致，#572）。"""
+    f = rec["findings"][0]
+    return lambda ref: _example_ruling(f["id"], f["rule_id"], rec["commit"])
 
 
 def _static() -> dict:
@@ -578,7 +648,7 @@ def selftest() -> list[str]:
     # 有效裁決 confirm → advisory 發現 confirmed，無 blocking → pass（規則須在政策上也是 advisory）
     r2 = copy.deepcopy(rec); r2["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory",
                                                       rule_id="vibesec.g4.single-middleware-authz")
-    ev2 = evaluate(r2, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev2 = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2))
     if ev2["errors"]:
         fails.append(f"附有效裁決應通過：{ev2['errors']}")
     elif (ev2["findings"][0]["validation_status"], ev2["findings"][0]["requires_human"]) != ("confirmed", False):
@@ -587,7 +657,7 @@ def selftest() -> list[str]:
         fails.append("advisory 發現經裁決 confirm、無其他缺口 → 閘門應為 pass")
     # blocking + 裁決 confirm → fail
     r3 = copy.deepcopy(r2); r3["findings"][0]["policy_tier"] = "blocking"
-    ev3 = evaluate(r3, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev3 = evaluate(r3, cfg, controls, None, ruling_loader=_ruling_for(r3))
     if ev3["errors"] or gate_of(r3, ev3)["status"] != "fail":
         fails.append("blocking 發現經裁決 confirm → 閘門應為 fail")
     # 紀錄不能把政策 blocking 的規則降為 advisory（schema 只收 vibesec.g4.*；本 repo L3 下 missing-owner-filter 等由
@@ -604,7 +674,7 @@ def selftest() -> list[str]:
     try:
         for rid in g4_blocking:
             rd = copy.deepcopy(r2); rd["findings"][0].update(rule_id=rid, policy_tier="advisory")
-            evd = evaluate(rd, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+            evd = evaluate(rd, cfg, controls, None, ruling_loader=_ruling_for(rd))
             gd = gate_of(rd, evd)
             if evd["errors"] or evd["findings"][0]["policy_tier"] != "blocking" or gd["status"] != "fail" \
                     or gd["findings_count"]["blocking"] < 1:
@@ -622,7 +692,7 @@ def selftest() -> list[str]:
 
     # 紀錄比政策嚴（advisory 規則宣告 blocking）→ 採較嚴者、不記 incomplete
     rs = copy.deepcopy(r2); rs["findings"][0]["policy_tier"] = "blocking"
-    evs = evaluate(rs, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    evs = evaluate(rs, cfg, controls, None, ruling_loader=_ruling_for(rs))
     if evs["findings"][0]["policy_tier"] != "blocking" or any("不得降級" in e for e in evs["incomplete"]):
         fails.append("紀錄宣告比政策嚴的 tier → 應採 blocking、不記降級")
     # 政策載入失敗 → 不分類任何發現、記未完成原因、閘門 incomplete（以前 LLM 發現一律以 blocking 照樣判定：
@@ -630,12 +700,12 @@ def selftest() -> list[str]:
     # 跳過檢查會讓違規的紀錄被判為可信
     with vibesec_policy.broken_policy_root() as bpr:
         broken = vibesec_policy.load_policy(bpr)
-    evb = evaluate(r2, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid), policy_load=broken)
+    evb = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2), policy_load=broken)
     if evb["findings"] or evb["errors"] or not any(e.startswith(vibesec_policy.POLICY_UNREADABLE + "（") for e in evb["incomplete"]) \
             or gate_of(r2, evb)["status"] != "incomplete":
         fails.append(f"阻擋政策無法載入 → 不分類 LLM 發現、記 incomplete、閘門 incomplete（得到 {evb}）")
     rbad = copy.deepcopy(r2); rbad["findings"][0]["opinions"][0]["provider"] = "ghost-provider"
-    evbad = evaluate(rbad, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid), policy_load=broken)
+    evbad = evaluate(rbad, cfg, controls, None, ruling_loader=_ruling_for(rbad), policy_load=broken)
     if not any("未執行的 provider" in e for e in evbad["errors"]) or evbad["findings"]:
         fails.append(f"阻擋政策無法載入 → 紀錄的違規檢查照樣執行（意見來自未執行的 provider 應記入 errors；得到 {evbad['errors']}）")
     # 無發現、兩 family、coverage pass → pass
@@ -1001,7 +1071,7 @@ def _findings_out_selftest() -> list[str]:
     fid = rec["findings"][0]["id"]
     ruled = copy.deepcopy(rec)
     ruled["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory")   # 規則在政策上是 blocking
-    ev_ruled = evaluate(ruled, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev_ruled = evaluate(ruled, cfg, controls, None, ruling_loader=_ruling_for(ruled))
     if ev_ruled["errors"]:
         fails.append(f"gate --findings-out：測試用的裁決紀錄應通過驗證（{ev_ruled['errors']}）")
     # 有效狀態和紀錄不同：紀錄寫 advisory／pending／requires_human，但政策是 blocking（紀錄不得降級）、裁決 confirm。
@@ -1122,7 +1192,7 @@ def main(argv=None) -> int:
 
     static = json.loads(pathlib.Path(a.static).read_text(encoding="utf-8"))
     head = _git("rev-parse", a.head).stdout.strip() or a.head
-    record, ev, ref, reason = find_record(head, cfg, controls)
+    record, ev, ref, reason = find_record(head, cfg, controls, base=a.base or None)
     trust = []   # CI 的信任問題：紀錄或裁決由本 PR 引入，確認者必須是在目前 head 上 approve 的非作者
     if record is not None:
         changed = record_changed(a.base, head, ref)

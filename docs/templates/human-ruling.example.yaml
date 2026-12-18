@@ -2,6 +2,8 @@
 # 實際裁決存為 rulings/<finding_id>.yaml，經 PR 審查後合併；PR 本身就是稽核軌跡。
 ruling_version: 1
 finding_id: VS-20261003-1a2b3c4d
+rule_id: vibesec.g5.bola-cross-account          # 被裁決發現的 rule_id；與發現不同 → 裁決不適用
+commit: 0123456789abcdef0123456789abcdef01234567   # 裁決所依據的受審 commit（G4：審查紀錄的 commit）
 decided_by:
   type: human
   handle: appsec-lead

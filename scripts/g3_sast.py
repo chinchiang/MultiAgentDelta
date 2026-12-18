@@ -108,14 +108,47 @@ def sarif_uri(uri: str) -> str:
         return printable(uri)
 
 
-def copy_tracked(target: pathlib.Path, dst: pathlib.Path) -> tuple[int, str | None]:
+UNTRACKED_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}   # 與 g1_sbom 走訪目錄時略過的相同
+
+
+def untracked_files(target: pathlib.Path) -> list[str] | None:
+    """受驗樹未追蹤、未被它自己的 .gitignore 排除的檔（#568）；git 失敗 → None。
+    不用 --exclude-standard：.git/info/exclude 與使用者的全域排除檔不在受驗樹裡，同一棵樹在不同機器會掃出不同範圍。
+    未追蹤的巢狀 git repo 在 git 的輸出裡只是一個目錄（結尾 /）：走訪它（不含它的 .git）。
+    相依套件與快取目錄（UNTRACKED_SKIP_DIRS）不算受驗內容：沒有 .gitignore 的專案不必把整個 node_modules 複製去掃。"""
+    listed = _git_z(target, "ls-files", "-z", "--others", "--exclude-per-directory=.gitignore")
+    if listed is None:
+        return None
+    out = []
+    for f in listed:
+        if UNTRACKED_SKIP_DIRS.intersection(pathlib.PurePosixPath(f).parts):
+            continue
+        if not f.endswith("/"):
+            out.append(f)
+            continue
+        for d, dirs, names in os.walk(target / f):
+            dirs[:] = sorted(x for x in dirs if x not in UNTRACKED_SKIP_DIRS)
+            out += [pathlib.Path(d, n).relative_to(target).as_posix() for n in sorted(names)]
+    return out
+
+
+def copy_tracked(target: pathlib.Path, dst: pathlib.Path, include_untracked: bool = False) -> tuple[int, str | None]:
     """把受驗樹追蹤中的檔案複製到 dst 供掃描：去掉 checkov 設定檔（checkov 會自動載入被掃目錄的設定）
-    與 symlink（可能指向主機上的檔案）。回傳 (略過的 symlink 數, 未完成原因或 None)（#310）。"""
+    與 symlink（可能指向主機上的檔案）。回傳 (略過的 symlink 數, 未完成原因或 None)（#310）。
+    include_untracked：連同未追蹤、未被 .gitignore 排除的檔案一起複製（#568）。本機掃的是工作目錄：AI 助手剛產生、
+    還沒 git add 的檔案也是受驗內容；只複製追蹤檔時，閘門回報 pass 卻沒看過它們。"""
     files = _git_z(target, "ls-files", "-z")
     if files is None:
         return 0, f"無法列出已追蹤檔案（git ls-files 失敗：{printable(str(target))}）"
-    skipped = 0
-    for f in files:
+    skipped, tracked = 0, len(files)
+    if include_untracked:
+        extra = untracked_files(target)
+        if extra is None:
+            return 0, f"無法列出未追蹤檔案（git ls-files --others 失敗：{printable(str(target))}）"
+        seen = set(files)
+        files = files + [f for f in extra if f not in seen]
+    for i, f in enumerate(files):
+        kind = "追蹤檔" if i < tracked else "未追蹤檔"
         if pathlib.PurePosixPath(f).name in CHECKOV_CONFIGS:
             continue
         src = target / f
@@ -124,17 +157,17 @@ def copy_tracked(target: pathlib.Path, dst: pathlib.Path) -> tuple[int, str | No
         except OSError as e:
             if e.errno == errno.ENOENT:
                 continue   # 工作樹已刪除、尚未 git add 的一般檔
-            return skipped, f"無法複製追蹤檔 {printable(f)}（{type(e).__name__}）"
+            return skipped, f"無法複製{kind} {printable(f)}（{type(e).__name__}）"
         if stat.S_ISLNK(st.st_mode):
             skipped += 1
             continue
         if not stat.S_ISREG(st.st_mode):
-            return skipped, f"無法複製追蹤檔 {printable(f)}（不是一般檔案）"
+            return skipped, f"無法複製{kind} {printable(f)}（不是一般檔案）"
         try:
             (dst / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst / f)
         except OSError as e:
-            return skipped, f"無法複製追蹤檔 {printable(f)}（{type(e).__name__}）"
+            return skipped, f"無法複製{kind} {printable(f)}（{type(e).__name__}）"
     return skipped, None
 
 
@@ -146,7 +179,7 @@ def semgrep_tree(target: pathlib.Path, dst: pathlib.Path, base: str | None, dead
     """外部受驗樹給 semgrep 掃的副本（#317）：semgrep 沒有選項可關掉 .semgrepignore，在受驗樹裡執行就會採信任何深度的
     .semgrepignore；沒有 .semgrepignore 時又套用內建預設忽略（tests/、vendor/…）。所以在副本裡刪除任何深度的 .semgrepignore，
     根目錄放一份空的（也一併停用預設忽略）。
-      full：copy_tracked（追蹤檔，去掉 symlink）。
+      full：copy_tracked（追蹤檔與未追蹤、未被忽略的檔，去掉 symlink；#568）。
       diff（base）：--baseline-commit 需要 git 且不得有未暫存變更 → git clone --local --no-hardlinks，刪除後在副本裡 commit；
                     base 先在受驗樹解析成 SHA（clone 沒有受驗樹的 remote-tracking ref）。
     git 呼叫共用 G3 的時間預算（deadline）；git 不在 PATH、逾時、失敗 → 未完成原因（fail-closed，不拋例外）。
@@ -169,7 +202,7 @@ def semgrep_tree(target: pathlib.Path, dst: pathlib.Path, base: str | None, dead
             if deadline - time.monotonic() <= 0:
                 raise TimeoutError
             dst.mkdir(parents=True, exist_ok=True)
-            _, problem = copy_tracked(target, dst)
+            _, problem = copy_tracked(target, dst, include_untracked=True)
             if problem:
                 return [], None, f"semgrep 副本：{problem}"
         removed = sorted(p.relative_to(dst).as_posix() for p in dst.rglob(".semgrepignore") if ".git" not in p.relative_to(dst).parts)
@@ -339,7 +372,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
                     rows["semgrep"] = {**rows["semgrep"], "state": "error", "reason": why}
             copy, cwd, ck_out = tmp / "vibesec-target", tmp / "cwd", tmp / "checkov-out"
             copy.mkdir(); cwd.mkdir()
-            skipped, copy_problem = copy_tracked(target, copy)
+            skipped, copy_problem = copy_tracked(target, copy, include_untracked=True)
             if skipped:
                 notes.append(f"checkov 略過 {skipped} 個 symlink（不跟隨到目標以外的檔案）")
             if copy_problem:
@@ -436,6 +469,7 @@ def _selftest() -> list[str]:
         (repo / ".checkov.yaml").write_text("skip-check: [CKV_AWS_79]\n")
         (repo / "link.tf").symlink_to("/etc/hostname")
         git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "t")
+        (repo / "untracked.tf").write_text('resource "aws_instance" "y" {}\n')   # #568：還沒 git add 的檔也是受驗內容
         for t in TOOLS:
             (bindir / t).write_text(FAKE_TOOL); (bindir / t).chmod(0o755)
         bins = {t: str(bindir / t) for t in TOOLS}
@@ -524,6 +558,8 @@ def _selftest() -> list[str]:
         if ({".checkov.yaml", "link.tf"} & set(ck.get("scanned", []))) or ck.get("scanned_symlinks") \
                 or "infra/main.tf" not in ck.get("scanned", []):
             fails.append(f"checkov 掃目標追蹤中檔案的副本，去掉 .checkov.yaml 與 symlink（得到 {ck.get('scanned')}）")
+        if "untracked.tf" not in ck.get("scanned", []) or "untracked.tf" not in sg.get("cwd_files", []):
+            fails.append(f"semgrep 與 checkov 的副本要包含未追蹤、未被忽略的檔（#568；checkov {ck.get('scanned')}，semgrep {sg.get('cwd_files')}）")
         for name, c in (("checkov", ck), ("trivy", tv)):
             if c.get("cwd_files") != [] or c.get("cwd") in (str(repo.resolve()), str(repo)):
                 fails.append(f"{name} 以空的暫存目錄為工作目錄（不讀目標的設定檔）")

@@ -188,7 +188,8 @@ rotation:
     supplychain-cicd:  [openai, google, deepseek, anthropic, glm, nvidia]
   # 當偏好 family 全部不可用時的遞補順序（provider 名稱，非 family）
   fallback_order: [anthropic-cloud, anthropic-bedrock, openai-cloud, gemini-cloud, intranet-deepseek, intranet-glm, lmstudio-local, onprem_vllm, deepseek-cloud, glm-cloud]
-  # 資料分級為 confidential / pii 時，只允許這些 provider（覆寫上面的偏好）
+  # 資料分級為 confidential / pii 時，只允許這些 provider（覆寫上面的偏好）。
+  # 送往這些 provider 的請求不經環境變數（http_proxy／https_proxy）指定的 proxy，直接連線（#570）；base_url 是純 HTTP 的端點也一樣。
   sensitive_data_providers: [intranet-deepseek, intranet-glm, lmstudio-local, onprem_vllm]
   # 審查預算（每次 harness 執行）；超過 → 剩餘高風險發現 pending、閘門 incomplete（docs/09 §6）
   budget:

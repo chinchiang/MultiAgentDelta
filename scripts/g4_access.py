@@ -32,7 +32,7 @@ import argparse, json, os, pathlib, re, subprocess, sys, tempfile, time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import g4_review  # noqa: E402  審查紀錄的驗證與狀態推導（缺 PyYAML／jsonschema 時以 exit 2 結束）
-from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
+from g3_sast import copy_tracked, untracked_files, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 import gate_result  # noqa: E402  閘門結果的外層欄位與 tool 列（#183）
 import g4_static  # noqa: E402  只取控制清單與 tool 名稱（靜態檢查本身以子行程執行 STATIC_SCRIPT）
 
@@ -54,7 +54,7 @@ def run_static(target: pathlib.Path, out_dir: pathlib.Path, script: pathlib.Path
     with tempfile.TemporaryDirectory(prefix="vibesec-g4-") as tmp:
         copy = pathlib.Path(tmp) / "vibesec-target"
         copy.mkdir()
-        skipped, copy_problem = copy_tracked(target, copy)
+        skipped, copy_problem = copy_tracked(target, copy, include_untracked=True)
         if skipped:
             notes.append(f"靜態檢查略過 {skipped} 個 symlink（不跟隨到目標以外的檔案）")
         if copy_problem:
@@ -118,9 +118,12 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
     if not path.is_file():
         return None, None, None, (f"沒有 {rel}：外部專案的 G4 LLM 審查紀錄放在本 repo 的 {EXTERNAL_REVIEWS}/<commit>.yaml"
                                   "（見 reviews/README.md）；目標自己的 reviews/g4、rulings 不採信（不得自證）"), None
-    dirty = _git(target, "status", "--porcelain", "--untracked-files=no")
+    dirty, untracked = _git(target, "status", "--porcelain", "--untracked-files=no"), untracked_files(target)
     if dirty is None or dirty:
         return None, None, None, f"目標的追蹤中檔案有未提交的修改，掃描的內容不是 {rel} 審查的 commit", None
+    if untracked is None or untracked:   # 靜態檢查掃了它們，審查者沒看過（#568）
+        n = "無法列出" if untracked is None else f"{len(untracked)} 個"
+        return None, None, None, f"目標有未追蹤的檔案（{n}），掃描的內容不是 {rel} 審查的 commit", None
     try:
         rec = g4_review._yaml(path)
     except Exception as e:   # YAML 錯誤：紀錄不可用，不是通過
@@ -128,6 +131,9 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
     ev = g4_review.evaluate(rec, cfg, controls, path)
     if ev["errors"]:
         return None, None, None, f"{rel} 違規：{ev['errors'][0]}", None
+    scope_problem = g4_review.review_scope_problem(rec, None, commit, repo=target)   # 審查範圍不得是空的（#571）
+    if scope_problem:
+        return None, None, None, f"{rel}：{scope_problem}", None
     cap = None if _committed(root, rel) else f"{rel} 尚未提交到本 repo（未經 PR 與 CODEOWNERS 審核）"
     return rec, ev, rel, None, cap
 
@@ -152,9 +158,10 @@ def find_self_record(target: pathlib.Path, commit: str, cfg: dict, controls: set
     record, ev, ref, reason = g4_review.find_record(commit, cfg, controls)
     if record is None:
         return record, ev, ref, reason, None
-    dirty = _dirty_tracked(target)
-    if dirty is None:
+    dirty, untracked = _dirty_tracked(target), untracked_files(target)
+    if dirty is None or untracked is None:
         return None, None, None, f"無法取得工作目錄狀態（git status 失敗），不採用審查紀錄 {ref}", None
+    dirty = dirty + untracked   # 未追蹤的檔靜態檢查掃了、審查者沒看過，與未提交的修改同樣讓紀錄過期（#568）
     changed = [printable(f) for f in dirty if not f.startswith(g4_review.FRESH_PREFIXES)]
     if changed:
         shown = "、".join(changed[:5]) + ("…" if len(changed) > 5 else "")
@@ -301,7 +308,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "c1")
         c1 = git(repo, "rev-parse", "HEAD").stdout.strip()
         # 被測專案自己放一份「有效」的審查紀錄（範本，commit 指向 c1）：外部目標不得採信
-        rec = g4_review._example(); rec["commit"] = c1
+        rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None)
         (repo / "reviews/g4").mkdir(parents=True)
         (repo / f"reviews/g4/{c1}.yaml").write_text(yaml.safe_dump(rec, allow_unicode=True), encoding="utf-8")
         git(repo, "add", "-A"); git(repo, "commit", "-qm", "self-review")
@@ -407,7 +414,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         git(home, "init", "-q"); git(home, "add", "-A"); git(home, "commit", "-qm", "base")
         rel = f"{EXTERNAL_REVIEWS}/{c1}.yaml"
         # 沒有待裁決發現、coverage 全部 pass 的紀錄：條件都滿足時 G4 會是 pass，才看得出信任上限有沒有生效
-        rec = g4_review._example(); rec.update(commit=c1, findings=[])
+        rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
         for c in rec["coverage"]:
             c.update(state="pass", reason=None)
 
@@ -443,7 +450,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         if g["status"] == "pass" or "recorded_by.handle" not in why:
             fails.append(f"recorded_by.handle 空白的外部紀錄不能讓 G4 pass（得到 {g['status']}：{why}）")
         put(rec); git(home, "commit", "-qam", "signed")
-        rec_human = g4_review._example(); rec_human["commit"] = c1   # 有待人工裁決的發現：照 g4_review 的規則推導
+        rec_human = g4_review._example(); rec_human.update(commit=c1, scope="full", diff_base=None)   # 有待人工裁決的發現：照 g4_review 的規則推導
         put(rec_human); git(home, "commit", "-qam", "needs ruling")
         g, why, _ = ext("外部紀錄待裁決")
         ev = g4_review.evaluate(rec_human, g4_review.load_cfg(), g4_review.known_controls())
@@ -475,7 +482,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "c1")
         c1 = git(repo, "rev-parse", "HEAD").stdout.strip()
         rel = f"reviews/g4/{c1}.yaml"
-        rec = g4_review._example(); rec.update(commit=c1, findings=[])
+        rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
         for c in rec["coverage"]:
             c.update(state="pass", reason=None)
         (repo / "reviews/g4").mkdir(parents=True)
