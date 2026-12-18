@@ -87,10 +87,12 @@ USER app             # ← 最後一個 USER 不得為 root
 | 規則 | 偵測 | CWE | 層級 |
 |---|---|---|---|
 | `vibesec.g3.sql-string-concat`（py / js） | 污點 → SQL sink | CWE-89 | blocking |
-| `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，無需來源 | CWE-89 | blocking |
-| `vibesec.g3.command-injection`（py / js） | 污點 → shell | CWE-78 | blocking |
+| `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，或同一函式內先組進變數再執行（`q = f"…{x}…"; conn.execute(q)`，#581），無需來源 | CWE-89 | blocking |
+| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`） | CWE-78 | blocking |
+| `vibesec.g3.command-injection-shell-argv`（py） | 污點 → 參數陣列裡的 shell 指令字串（`["sh", "-c", …]`，沒有 `shell=True`，#581） | CWE-78 | advisory（政策未列，`default_tier`） |
+| `vibesec.g3.code-injection`（py） | 污點 → `eval()` / `exec()`（#581） | CWE-94 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.xss-innerhtml`（js）、`vibesec.g3.xss-unescaped-render-py`（gate 內歸戶為 `xss-innerhtml`） | 污點（含 LLM 輸出）→ HTML sink | CWE-79 | advisory |
-| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`、以 `jwt.decode()` 結果做授權 | CWE-347 | blocking |
+| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`（含先放進變數的 `options`）、以 `jwt.decode()`／`jwtDecode()` 結果的角色、權限欄位做授權（讀 `exp` 等其他欄位不算，#581） | CWE-347 | blocking |
 | `vibesec.g3.jwt-alg-confusion`（py / js） | `algorithms` 同時含 HS256 與 RS256 | CWE-347 | advisory |
 | `vibesec.g3.actions-unpinned-action` | `uses: owner/repo@ref`，ref 非 40 位 commit SHA（workflow 與 composite `action.yml`；`./` 與 `docker://` 除外） | CWE-829 | advisory |
 | `vibesec.g3.actions-pull-request-target` | `pull_request_target` 觸發卻引用 PR head／title／body／`head_ref` | CWE-94 | advisory |
@@ -179,7 +181,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
 | 條件 | 層級 |
 |---|---|
 | `vibesec.g3.sql-*`、`command-injection`、`jwt-alg-none`、`imdsv1-allowed` | blocking |
-| `vibesec.g3.xss-*`、`jwt-alg-confusion` | advisory |
+| `vibesec.g3.xss-*`、`jwt-alg-confusion`、`command-injection-shell-argv`、`code-injection` | advisory |
 | `checkov:CKV_AWS_79`、`CKV2_VIBESEC_1`（經 cwe-map `implemented_by` 對到 `vibesec.g3.imdsv1-allowed`） | blocking |
 | 其他 `semgrep:`、`checkov:`、`trivy:` 原生規則（沒有對到 vibesec 規則者） | advisory（`default_tier`；不看工具自己的 severity） |
 | `vibesec.g3.cors-wildcard`、`dockerfile-root-user` | advisory |
@@ -194,18 +196,23 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
 | 類型 | ID |
 |---|---|
 | ASVS 5.0（節層級，自編） | `ASVS5-V1.1` 輸出編碼、`ASVS5-V1.2` 注入防範、`ASVS5-V1.3` 淨化 / SSRF / eval、`ASVS5-V1.4` 反序列化 / XXE、`ASVS5-V2.2` 輸入驗證、`ASVS5-V3.3` CORS / CSP、`ASVS5-V5.2` 檔案路徑、`ASVS5-V9.1` JWT、`ASVS5-V13.2` 後端通訊 / IMDS |
-| CWE | `CWE-89`、`CWE-78`、`CWE-79`、`CWE-347`、`CWE-918`、`CWE-942`、`CWE-250`、`CWE-798` |
+| CWE | `CWE-89`、`CWE-78`、`CWE-94`、`CWE-79`、`CWE-347`、`CWE-918`、`CWE-942`、`CWE-250`、`CWE-798` |
 | LLM Top 10 2025 | `LLM05:2025` Improper Output Handling（LLM 輸出為污點來源） |
 | MAESTRO | `MAESTRO-L4` Deployment & Infrastructure（IMDSv2、容器 root） |
 
 ## 驗證方式
 
-1. **規則語法**：`semgrep --validate --config config/semgrep/vibesec-rules.yaml`（本 repo 已驗證：20 條規則、0 錯誤）。
+1. **規則語法**：`semgrep --validate --config config/semgrep/vibesec-rules.yaml`（本 repo 已驗證：23 條規則、0 錯誤）。
 2. **正例 / 反例 fixture**（`evals/cases/g3/`，由 `scripts/run_evals.py` 以 CI 同一份 semgrep 規則與 `.checkov.yaml` 實測）：
    - `cur.execute(f"… '{owner}'")` → `sql-fstring-execute`（`g3-sql-fstring-pos-01`，不需污點來源）；`cur.execute("… = ?", (owner,))` → 無（`g3-sql-fstring-neg-01`）。
    - LLM 輸出（`choices[0].message.content`）以 f-string 進 `db.execute` → `sql-string-concat`（`g3-sqli-pos-01`，證明 LLM 來源有效）；`%s` 參數化 → 無（`g3-sqli-neg-01`）。
    - `el.innerHTML = params.get('q')` → `xss-innerhtml`（`g3-xss-pos-01`）；`textContent` → 無（`g3-xss-neg-01`）。
    - FastAPI 路由參數 `+` 拼接進 `HTMLResponse` → `xss-unescaped-render-py`（`g3-xss-py-pos-01`）；先 `html.escape()` → 無（`g3-xss-py-neg-01`）。
+   - 同檔 helper `q = f"… '{name}'"; conn.execute(q)` → `sql-fstring-execute`（`g3-sql-helper-pos-01`）；字串常值相接、值以參數帶入 → 無（`g3-sql-helper-neg-01`）。
+   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。
+   - 路由參數進 `eval()` → `code-injection`（`g3-codeinj-pos-01`）；`ast.literal_eval()` → 無（`g3-codeinj-neg-01`）。
+   - `opts = {"verify_signature": False}; jwt.decode(…, options=opts)` → `jwt-alg-none`（`g3-jwt-opts-pos-01`）；`opts` 沒有停用驗簽 → 無（`g3-jwt-opts-neg-01`）。
+   - `const user = jwtDecode(…); if (user.role === 'admin')` → `jwt-alg-none`（`g3-jwt-decode-authz-pos-01`）；`const payload = jwt.decode(token); if (payload.exp)` → 無（`g3-jwt-decode-authz-neg-01`）。
    - `jwt.decode(t, k, algorithms=["RS256","HS256"])` → `jwt-alg-confusion`（`g3-jwt-confusion-pos-01`）；`["RS256"]` → 無（`g3-jwt-confusion-neg-01`）。
    - Terraform `http_tokens = "optional"` → `CKV_AWS_79` + `CKV2_VIBESEC_1`（`g3-imds-pos-01`）；`http_tokens = "required"` → 無（`g3-imds-neg-01`）。
    - `aws_apigatewayv2_api` 的 `allow_origins = ["*"]` → `CKV2_VIBESEC_2` → `cors-wildcard`（`g3-cors-pos-01`）；明列網域 → 無（`g3-cors-neg-01`）。

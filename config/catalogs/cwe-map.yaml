@@ -178,16 +178,29 @@ rules:
     policy_tier: blocking
   vibesec.g3.sql-fstring-execute:
     cwe: CWE-89
-    title: "SQL 執行點直接使用 f-string / % / .format / + 組字串（無需污點來源即判定）"
+    title: "SQL 執行點使用以 f-string / % / .format / + 組出的字串：當場組，或同一函式內先組進變數再執行（無需污點來源即判定）"
     control_ids: [ASVS5-V1.2]
     gate: G3
     policy_tier: blocking
   vibesec.g3.command-injection:
     cwe: CWE-78
-    title: "污點流入 subprocess(shell=True) / os.system / child_process.exec"
+    title: "污點流入 subprocess(shell=True) / os.system / asyncio.create_subprocess_shell / child_process.exec"
     control_ids: [ASVS5-V1.2]
     gate: G3
     policy_tier: blocking
+  # 以下兩條為 #581 新增。blocking-policy.yaml 未列 → default_tier advisory；要升 blocking 須由人類在獨立 PR 修改政策（AGENTS.md 規則 1）
+  vibesec.g3.command-injection-shell-argv:
+    cwe: CWE-78
+    title: "污點（HTTP 參數或 LLM 輸出）流入參數陣列裡的 shell 指令字串（[\"sh\", \"-c\", …]，沒有 shell=True）"
+    control_ids: [ASVS5-V1.2]
+    gate: G3
+    policy_tier: advisory
+  vibesec.g3.code-injection:
+    cwe: CWE-94
+    title: "污點（HTTP 參數或 LLM 輸出）流入 Python 的 eval() / exec()"
+    control_ids: [ASVS5-V1.3]
+    gate: G3
+    policy_tier: advisory
   vibesec.g3.xss-innerhtml:
     cwe: CWE-79
     title: "污點（含 LLM 輸出）流入 innerHTML / dangerouslySetInnerHTML / Markup / render_template_string"
@@ -223,7 +236,7 @@ rules:
     implemented_by: [checkov:CKV_DOCKER_3, checkov:CKV_DOCKER_8]
   vibesec.g3.jwt-alg-none:
     cwe: CWE-347
-    title: "程式層允許 alg:none 或停用簽章驗證（verify=False / verify_signature: False）"
+    title: "程式層允許 alg:none 或停用簽章驗證（verify=False / verify_signature: False，含先放進變數的 options），或以不驗簽的解碼結果的角色／權限欄位做授權判斷（JS）"
     control_ids: [ASVS5-V9.1]
     gate: G3
     policy_tier: blocking
