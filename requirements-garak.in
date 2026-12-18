@@ -14,4 +14,4 @@
 # UTC 時間（只寫日期時 uv 依本機時區解讀，可能多放進半天內發布的版本）。
 # 重新產生前先刪掉舊的 requirements-garak.txt：uv 會沿用舊檔的釘版，而 PyTorch index 的檔案沒有發布時間，會解不出來。
 torch==2.14.0+cpu
-garak==0.17.0
+garak==0.17.1
