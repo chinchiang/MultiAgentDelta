@@ -3,7 +3,9 @@
 
 nightly 以 actions/attest-build-provenance 為 reports/sbom.cdx.json 簽發來源證明（Sigstore，記錄於 GitHub attestations）。
 本腳本以 `gh attestation verify` 驗證：證明存在、簽章有效，且簽發者是本 repo 指定的 workflow（--signer-workflow），
-避免「任何人替這份檔案簽了一張證明」也算通過。
+避免「任何人替這份檔案簽了一張證明」也算通過。簽發時的 ref 也必須是 --source-ref（預設 refs/heads/main），
+並拒絕 self-hosted runner 簽的證明（#509）：只看 workflow 檔名時，任何分支 dispatch 的 nightly-full.yml 都能替
+任意檔案簽出會通過驗證的證明。
 
 判定：
   - verify 成功 → pass
@@ -12,7 +14,7 @@ nightly 以 actions/attest-build-provenance 為 reports/sbom.cdx.json 簽發來�
 
 用法：
   python3 scripts/g1_provenance.py --sbom reports/sbom.cdx.json --repo owner/repo \\
-      --signer-workflow owner/repo/.github/workflows/nightly-full.yml \\
+      --signer-workflow owner/repo/.github/workflows/nightly-full.yml [--source-ref refs/heads/main] \\
       --sarif reports/g1-provenance.sarif --json reports/g1-provenance.json
   python3 scripts/g1_provenance.py selftest
 退出碼依政策 tier（#246）：0 已完成且沒有 blocking 發現（現行政策 advisory：有無命中皆是）；1 有 blocking 發現
@@ -30,23 +32,29 @@ MISSING = re.compile(r"no attestations? (were )?found|failed to verify|verificat
                      r"HTTP 404: Not Found \(https://api\.github\.com/repos/[^/\s]+/[^/\s]+/attestations/sha256:", re.I)
 
 
-def gh_verify(sbom: pathlib.Path, repo: str, signer_workflow: str) -> tuple[int, str]:
+DEFAULT_SOURCE_REF = "refs/heads/main"
+
+
+def gh_verify(sbom: pathlib.Path, repo: str, signer_workflow: str, source_ref: str = DEFAULT_SOURCE_REF) -> tuple[int, str]:
     gh = shutil.which("gh")
     if not gh:
         raise FileNotFoundError("gh CLI 不存在")
     p = subprocess.run([gh, "attestation", "verify", str(sbom), "--repo", repo,
-                        "--signer-workflow", signer_workflow, "--format", "json"],
+                        "--signer-workflow", signer_workflow, "--source-ref", source_ref,
+                        "--deny-self-hosted-runners", "--format", "json"],
                        capture_output=True, text=True, timeout=180)
     return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
 
 
-def run(sbom: pathlib.Path, repo: str, signer_workflow: str, verify=gh_verify) -> tuple[dict, bool]:
+def run(sbom: pathlib.Path, repo: str, signer_workflow: str, verify=gh_verify,
+        source_ref: str = DEFAULT_SOURCE_REF) -> tuple[dict, bool]:
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
-    base = {"rule_id": RULE, "checked_at": now, "subject": str(sbom), "repo": repo, "signer_workflow": signer_workflow}
+    base = {"rule_id": RULE, "checked_at": now, "subject": str(sbom), "repo": repo, "signer_workflow": signer_workflow,
+            "source_ref": source_ref}
     if not sbom.is_file():
         return {**base, "status": "incomplete", "status_reason": f"缺 SBOM：{sbom}"}, False
     try:
-        code, out = verify(sbom, repo, signer_workflow)
+        code, out = verify(sbom, repo, signer_workflow, source_ref)
     except (OSError, subprocess.SubprocessError) as e:
         return {**base, "status": "incomplete", "status_reason": f"無法執行驗證：{type(e).__name__}: {e}"}, False
     tail = out.strip().splitlines()[-1][:300] if out.strip() else ""
@@ -118,6 +126,7 @@ def selftest() -> list[str]:
             shutil.which = lambda name: "/usr/bin/gh"
             subprocess.run = lambda argv, **k: (seen.append(argv), subprocess.CompletedProcess(argv, 0, "[]", ""))[1]
             gh_verify(sb, "o/r", "o/r/.github/workflows/nightly-full.yml")
+            gh_verify(sb, "o/r", "o/r/.github/workflows/nightly-full.yml", "refs/heads/trunk")
         finally:
             subprocess.run, shutil.which = _run0, _which0
         argv = seen[0] if seen else []
@@ -125,6 +134,17 @@ def selftest() -> list[str]:
         if argv[1:3] != ["attestation", "verify"] or pair("--signer-workflow") != "o/r/.github/workflows/nightly-full.yml" \
                 or pair("--repo") != "o/r":
             fails.append(f"gh_verify 應以 attestation verify --repo o/r --signer-workflow <workflow> 呼叫 gh（得到 {argv}）")
+        # #509：證明的 ref 必須是受信任分支、不得是 self-hosted runner 簽的；少了 --source-ref，任何分支 dispatch 的
+        # nightly-full.yml 簽的證明都會驗過
+        if pair("--source-ref") != DEFAULT_SOURCE_REF or "--deny-self-hosted-runners" not in argv:
+            fails.append(f"gh_verify 預設應帶 --source-ref {DEFAULT_SOURCE_REF} 與 --deny-self-hosted-runners（得到 {argv}）")
+        argv2 = seen[1] if len(seen) > 1 else []
+        if "--source-ref" not in argv2[:-1] or argv2[argv2.index("--source-ref") + 1] != "refs/heads/trunk":
+            fails.append(f"gh_verify 應把指定的 source_ref 傳給 gh（得到 {argv2}）")
+        seen_ref = []
+        run(sb, "o/r", "w", verify=lambda *a: (seen_ref.append(a), (0, "ok"))[1], source_ref="refs/heads/x")
+        if not seen_ref or seen_ref[0][3:] != ("refs/heads/x",):
+            fails.append(f"run 應把 source_ref 交給 verify（得到 {seen_ref}）")
     # 接線（#246）：生命週期（SARIF 寫出或刪掉舊檔、退出碼）在 gate_result 測；這裡確認來源證明經過檢查執行、
     # 驗證經由工廠注入（gh 怎麼被呼叫見上方 gh_verify 的測試），以及來源證明自己的輸出
     import contextlib, io
@@ -166,6 +186,8 @@ def parse_args(argv) -> argparse.Namespace:
     ap.add_argument("--sbom", required=True)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--signer-workflow", required=True)
+    ap.add_argument("--source-ref", default=DEFAULT_SOURCE_REF,
+                    help=f"證明簽發時的 git ref 必須是這個（預設 {DEFAULT_SOURCE_REF}，#509）")
     ap.add_argument("--sarif", required=True)
     ap.add_argument("--json", required=True)
     return ap.parse_args(argv)
@@ -186,7 +208,7 @@ def check_run(a: argparse.Namespace, *, verify=gh_verify) -> gate_result.CheckRu
     # 一般 incomplete（缺 SBOM、gh 缺席或失敗且無法判定）不寫 SARIF：沒有 result 的 SARIF 會被當成「驗證過、沒有發現」（#192）
     return gate_result.CheckRun(
         label="SBOM 來源證明", tool_name=TOOL_NAME, version=TOOL_VERSION,
-        check=lambda policy: run(pathlib.Path(a.sbom), a.repo, a.signer_workflow, verify)[0],
+        check=lambda policy: run(pathlib.Path(a.sbom), a.repo, a.signer_workflow, verify, a.source_ref)[0],
         findings=findings, to_sarif=lambda summary, found, policy: to_sarif(summary, bool(found), policy),
         unreadable=lambda problem: {"rule_id": RULE, "status": "incomplete", "status_reason": problem},
         report=report,

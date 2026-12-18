@@ -339,10 +339,12 @@ jobs:
   # 否則被入侵的 syft／grype／trivy action 可用 OIDC 身分替任意 SBOM 簽出「本 workflow 簽發」的證明，
   # scripts/g1_provenance.py 的 --signer-workflow 檢查就擋不住。這裡只跑官方 attest action 與本 repo 的驗證腳本，
   # 輸入是 g1-full 上傳的 artifact；SBOM 缺席 → 驗證腳本退出碼 2（incomplete ≠ pass）。
+  # 只在 main 執行（#509）：其他分支 dispatch 的 nightly 也有簽章權限，能替任意檔案簽出「本 workflow 簽發」的證明；
+  # 驗證端另以 --source-ref refs/heads/main 與 --deny-self-hosted-runners 拒絕這類證明（scripts/g1_provenance.py）。
   g1-attest:
     name: G1 SBOM 來源證明（簽發 + 驗證）
     needs: g1-full
-    if: always()
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -419,7 +421,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           python3 scripts/g1_provenance.py --sbom reports/sbom.cdx.json --repo "$REPO" \
-            --signer-workflow "$REPO/.github/workflows/nightly-full.yml" \
+            --signer-workflow "$REPO/.github/workflows/nightly-full.yml" --source-ref refs/heads/main \
             --sarif reports/g1-provenance.sarif --json reports/g1-provenance.json
 
       - name: Upload 來源證明 SARIF

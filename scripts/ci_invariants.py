@@ -769,7 +769,9 @@ def nightly_full_wiring(nightly: dict) -> list[str]:
       3. 沒有 job 層級的 continue-on-error；notify 的 needs 涵蓋 workflow 的每個其他 job，if 含 always()。
       4. G3、G4 不在政策的 incomplete 也擋清單，新的未完成原因會被預期內的 incomplete 蓋住（#597）：判定步驟所在的 job
          另有一個步驟以 `NIGHTLY_EXPECTED_CALL` 比對同一份閘門結果（`--gate <判定用的同一個路徑>`），if 含 always()、沒有
-         continue-on-error；G3 另要帶齊 semgrep、checkov、trivy 的 --sarif。"""
+         continue-on-error；G3 另要帶齊 semgrep、checkov、trivy 的 --sarif。
+      5. 有簽章權限（permissions 的 id-token 或 attestations 是 write）的 job 只在 main 執行：job 的 if 含
+         `github.ref == 'refs/heads/main'`（#509）；g1_provenance.py 的呼叫若帶 --source-ref，值必須是 refs/heads/main。"""
     jobs = nightly.get("jobs") or {}
     out = []
     for name, job in jobs.items():
@@ -841,6 +843,17 @@ def nightly_full_wiring(nightly: dict) -> list[str]:
             for tool in NIGHTLY_G3_TOOLS:
                 if not all(re.search(rf'--tool "?{tool}=', ln) for ln in made):
                     out.append(f"{name}：sarif_gate.py 沒有 --tool {tool}=…（G3 全量要帶齊 {'、'.join(NIGHTLY_G3_TOOLS)}）")
+    for name, job in jobs.items():
+        perms = (job or {}).get("permissions") if isinstance((job or {}).get("permissions"), dict) else {}
+        if any(perms.get(k) == "write" for k in ("id-token", "attestations")) \
+                and not re.search(r"github\.ref\s*==\s*'refs/heads/main'", str((job or {}).get("if") or "")):
+            out.append(f"{name}：有簽章權限（id-token／attestations: write）卻沒有限定 github.ref == 'refs/heads/main'："
+                       "其他分支 dispatch 的 nightly 能簽出會通過驗證的證明（#509）")
+        for st in (job or {}).get("steps") or []:
+            for ln in _joined(_code_lines(st)).splitlines():
+                if "g1_provenance.py" in ln and (m := re.search(r"--source-ref[ =](\S+)", ln)) \
+                        and m.group(1).strip("'\"") != "refs/heads/main":
+                    out.append(f"{name}：g1_provenance.py 的 --source-ref 不是 refs/heads/main（得到 {m.group(1)}）")
     notify = jobs.get("notify")
     if not isinstance(notify, dict):
         out.append("nightly 沒有 notify job：任一 job 失敗時不會開追蹤 issue")
@@ -1890,7 +1903,11 @@ def _nightly_full_selftest() -> list[str]:
                 {"name": "G4 靜態", "run": 'python3 -I scripts/g4_static.py --target . --out reports --commit "$C"\n'},
                 verdict("G4", "G4"),
                 {"name": "G4 比對", "if": "always()", "run": f"{NIGHTLY_EXPECTED_CALL} --gate reports/x.json\n"}]},
-            "notify": {"needs": ["g1-full", "g3-full", "g4-static-full"], "if": "always() && github.ref == 'refs/heads/main'",
+            "g1-attest": {"needs": ["g1-full"], "if": "always() && github.ref == 'refs/heads/main'",
+                          "permissions": {"contents": "read", "id-token": "write", "attestations": "write"},
+                          "steps": [{"run": 'python3 scripts/g1_provenance.py --sbom s --repo "$R" --signer-workflow w '
+                                            "--source-ref refs/heads/main --sarif x --json y\n"}]},
+            "notify": {"needs": ["g1-full", "g1-attest", "g3-full", "g4-static-full"], "if": "always() && github.ref == 'refs/heads/main'",
                        "steps": [{"run": "echo"}]}}}
         if mut:
             mut(doc["jobs"])
@@ -1938,6 +1955,11 @@ def _nightly_full_selftest() -> list[str]:
          "預期外的未完成原因不會讓 nightly 轉紅"),
         ("比對步驟沒有 always()", wf(lambda j: j["g4-static-full"]["steps"][2].pop("if")), "判定步驟轉紅時就不比對"),
         ("G3 比對少了 trivy 的 SARIF", wf(lambda j: sub(j["g3-full"]["steps"][1], ' --sarif "trivy=$T"', "")), "沒有 --sarif trivy="),
+        ("簽章 job 沒有限定 main（#509）", wf(lambda j: j["g1-attest"].update({"if": "always()"})), "沒有限定 github.ref"),
+        ("簽章 job 限定成別的分支", wf(lambda j: j["g1-attest"].update({"if": "github.ref == 'refs/heads/dev'"})),
+         "沒有限定 github.ref"),
+        ("驗證的 --source-ref 不是 main", wf(lambda j: j["g1-attest"]["steps"][0].update(
+            run=j["g1-attest"]["steps"][0]["run"].replace("refs/heads/main", "refs/heads/dev"))), "--source-ref 不是 refs/heads/main"),
         ("比對以 || true 執行", wf(lambda j: sub(j["g4-static-full"]["steps"][2], NIGHTLY_EXPECTED_CALL, "true || " + NIGHTLY_EXPECTED_CALL)),
          "比對 G4 的未完成原因"),
     ])
