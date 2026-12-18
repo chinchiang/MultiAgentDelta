@@ -32,7 +32,7 @@ INVISIBLE = frozenset(["\u200b", ZWNJ, ZWJ, "\u2060", BOM, "\u00ad"]
                       + [chr(c) for c in range(0xE0000, 0xE0080)])   # Unicode Tag 字元
 # 合法用法只認三種（#588），其餘照舊回報：
 #   檔首的 BOM（整個檔案的第一個字元）；
-#   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（👩‍💻、🏳️‍🌈、👨‍👩‍👧）；
+#   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（U+1F469 U+200D U+1F4BB、U+1F3F3 U+FE0F U+200D U+1F308 這類序列）；
 #   單字內的連接控制字元：前後都是阿拉伯文字（波斯文、烏爾都文的 ZWNJ），或都是印度系文字（ZWNJ、ZWJ 都用來控制連字）。
 # 前後字元都必須是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間、只有一側是 emoji 的，都不是合法用法。
 _EMOJI = ((0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x2300, 0x23FF))

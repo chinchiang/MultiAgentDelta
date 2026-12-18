@@ -296,7 +296,7 @@ class LegitimateInvisibleCharacters(unittest.TestCase):
 
     def test_zwnj_inside_persian_and_joiners_inside_indic_words_are_not_reported(self):
         samples = {
-            "波斯文 می‌خواهم 的 ZWNJ": "\u0645\u06cc" + ZWNJ + "\u062e\u0648\u0627\u0647\u0645",
+            "波斯文單字內的 ZWNJ": "\u0645\u06cc" + ZWNJ + "\u062e\u0648\u0627\u0647\u0645",
             "天城文 virama 後的 ZWJ": "\u0915\u094d" + ZWJ + "\u0937",
             "天城文 virama 後的 ZWNJ": "\u0915\u094d" + ZWNJ + "\u0937",
         }

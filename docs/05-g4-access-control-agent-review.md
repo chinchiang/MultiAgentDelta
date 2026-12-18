@@ -164,7 +164,7 @@ coverage `VS-G4-AGENT-TOOL-ALLOWLIST` 與 `ASVS5-V2.3`：有發現 → `fail`；
 合法用法只認三種（#588，`scripts/g4_static.py` 的 `invisible_hits`），其餘照舊回報：
 
 - **檔首的 BOM**：整個檔案的第一個字元（Windows 編輯器存成 UTF-8 with BOM）。
-- **emoji 序列內的 ZWJ**：前一個字元（略過一個 U+FE0F）與後一個字元都是 emoji，例如 👩‍💻、🏳️‍🌈。
+- **emoji 序列內的 ZWJ**：前一個字元（略過一個 U+FE0F）與後一個字元都是 emoji，例如 U+1F469 U+200D U+1F4BB（女性技術人員）、U+1F3F3 U+FE0F U+200D U+1F308（彩虹旗）。本文件以碼位表示，不放實際的序列。
 - **單字內的連接控制字元**：前後都是阿拉伯文字的 ZWNJ（波斯文、烏爾都文），或前後都是印度系文字（U+0900–U+0DFF）的 ZWNJ／ZWJ。
 
 前後必須都是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間的 ZWJ／ZWNJ、只有一側是 emoji 的 ZWJ、emoji 後面的 Tag 字元，以及 bidi 控制字元，都照報。
