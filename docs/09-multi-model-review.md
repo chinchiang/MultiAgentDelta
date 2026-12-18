@@ -232,10 +232,13 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 | 規則 | 理由 |
 |---|---|
 | `decided_by.type` 必須是 `human`，handle／role 不得是模型或 bot | 模型不能裁決模型（AGENTS.md #6） |
-| `confirm` 的 basis 只能是 `reproduced` 或 `manual_review`，且附 ≥ 1 筆非 `model_review` 的證據 | 模型共識不是依據；一致最多 E2（§4 第 5 點） |
+| `confirm` 的 basis 只能是 `reproduced` 或 `manual_review`，且附 ≥ 1 筆硬證據（`tool_output`／`http_exchange`／`code_excerpt`／`trace`／`advisory`） | 模型共識不是依據；一致最多 E2（§4 第 5 點） |
+| `human_note` 不單獨構成 `confirm`／`refute`（basis 為 `reproduced`、`manual_review` 時）的硬證據；可以和硬證據一起附上 | 它只是裁決者自己寫的一段話，`ref` 填什麼都行，無法重放或核對（#586）。哪些人的說明可以當依據屬於治理決定，由人類決定（#504）；在那之前採最嚴的作法 |
+| `decided_at` 不得晚於現在 | 未來的時間不是稽核軌跡（#586） |
 | 每則 `minority` 意見都必須在 `minority_acknowledged[]` 回應（`accepted`／`rejected` + 說明），也不能列出不存在的 | 少數意見不得被默默忽略 |
 | `refute` 不得以 `insufficient_evidence` 為依據；證據不足請 `defer` | 沒證據不等於誤報 |
 | `defer` 必填 `next_review_by`，結果維持 `pending` + `requires_human: true` | defer 不是通過；incomplete ≠ pass |
+| `defer` 過了 `next_review_by`（早於今天，UTC；當天仍有效）就失效：`ruling.py check`／`apply` 拒絕（不寫回 findings.json），`g4_review.py` 的閘門理由寫明「defer 已過期」，發現維持待人工裁決，要重新裁決 | 沒有人檢查複查日時，defer 等於永久擱置（#586）。G4 的審查紀錄不因此作廢：待裁決的 blocking 發現照樣計數 |
 | 只有 `requires_human: true` 的 finding 可被裁決；同一 finding 不可重複 apply | 避免覆蓋既有裁決 |
 | 裁決必填 `rule_id` 與 `commit`（受審 commit 的完整 40 碼）：`rule_id` 與發現不同，或 `commit` 與審查紀錄（`g4_review.py`）／發現的 `location.commit`（`ruling.py`）不同 → 裁決不適用；G4 的審查紀錄因此整份不採用（`incomplete`）。同 commit、同規則、同 ID 的不同發現要等內容指紋（#540）才分得出來 | 只綁 `finding_id` 時，另一筆發現沿用同一個 ID 就能套用舊裁決（#572） |
 | `apply` 只改 `validation_status`、`evidence_grade`（confirm → E3）、`review.requires_human`、`review.human_decision`、`review.ruling_ref`，並追加裁決證據 | 不改嚴重度、CVSS、policy_tier、priority，也不刪除或改寫任何模型意見 |

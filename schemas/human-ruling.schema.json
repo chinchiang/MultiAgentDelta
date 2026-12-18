@@ -21,7 +21,7 @@
         "role": { "type": "string", "minLength": 2, "description": "例如 appsec-lead、tech-lead" }
       }
     },
-    "decided_at": { "type": "string", "format": "date-time" },
+    "decided_at": { "type": "string", "format": "date-time", "description": "裁決時間；不得晚於現在（ruling.py 檢查；沒寫時區視為 UTC，#586）" },
     "decision": {
       "type": "string",
       "enum": ["confirm", "refute", "defer"],
@@ -34,7 +34,7 @@
     },
     "evidence_refs": {
       "type": "array",
-      "description": "裁決所依據的證據；model_review 不算",
+      "description": "裁決所依據的證據；model_review 不算。human_note 可以附，但不單獨構成 confirm／refute（reproduced、manual_review）的硬證據（#586）",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -62,7 +62,7 @@
         }
       }
     },
-    "next_review_by": { "type": ["string", "null"], "format": "date", "description": "decision=defer 時必填" },
+    "next_review_by": { "type": ["string", "null"], "format": "date", "description": "decision=defer 時必填。早於今天（UTC）→ defer 已過期，發現回到待人工裁決，需重新裁決（#586）" },
     "follow_up": {
       "type": ["object", "null"],
       "additionalProperties": false,

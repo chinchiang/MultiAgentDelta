@@ -16,7 +16,7 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
 
 狀態推導（docs/05「阻擋政策」；incomplete ≠ pass，AGENTS.md #2）：
   靜態 blocking，或 LLM 審查發現屬 blocking 且經人工裁決 confirm            → fail
-  否則任一發現 requires_human 且沒有有效裁決（rulings/）、有待裁決的 blocking 發現，
+  否則任一發現 requires_human 且沒有有效裁決（rulings/；defer 過了 next_review_by 就不再有效，理由寫明已過期，#586）、有待裁決的 blocking 發現，
       或審查紀錄未獲信任（紀錄或裁決由本 PR 引入卻未經非作者 approve）                → pending
   （待裁決的 blocking 發現計入 findings_count：enforce 下阻擋判定依計數擋，直到人工裁決；GLOSSARY.md）
   否則無紀錄／紀錄過期／family < min／必要角色缺席／coverage 有 pending、untested → incomplete
@@ -125,11 +125,12 @@ def _load_ruling(ref: str) -> dict | None:
 
 # ------------------------------------------------------------------ 規則
 def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pathlib.Path | None = None,
-             ruling_loader=_load_ruling, policy_load: tuple | None = None) -> dict:
+             ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None) -> dict:
     """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...]}。
     errors = 紀錄本身自相矛盾或違規（不得採用）；incomplete = 誠實的缺口（紀錄可採用，但閘門不能 pass）。
     families = 實際執行、而且可核對的 family 數（counted_family，#573）；family_notes = 哪些 provider／意見沒有計入與原因。
-    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。"""
+    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。
+    now：現在（預設 ruling._utcnow()）：裁決的 decided_at 不得在未來、defer 過了 next_review_by 就失效（#586）；測試注入固定值。"""
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errors = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(record), key=str)]
     if errors:
@@ -273,7 +274,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                                   f"{record['commit'][:12]}（裁決不得沿用到另一個 commit 的審查紀錄）")
                 synthetic = {"id": fid, "rule_id": f["rule_id"],   # rule_id 由 ruling.check 核對（G5／G6 的 findings.json 也走它）
                              "review": {"requires_human": True, "opinions": f["opinions"]}}
-                for e in ruling_tool.check(ruling, synthetic):
+                for e in ruling_tool.check(ruling, synthetic, now=now):
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
             if (divergent or has_minority or few_families) and not f["requires_human"]:
@@ -285,16 +286,20 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             if GRADE[f["evidence_grade"]] > 2:
                 errors.append(f"{fid}: 只有模型意見時 evidence_grade 最高 E2（docs/09 §4）")
         # 有效狀態：裁決優先；否則照紀錄
+        expired = None
         if ruling is not None and not any(s.startswith(f"{fid}: 裁決") for s in errors):
             dec = ruling["decision"]
             status = {"confirm": "confirmed", "refute": "refuted", "defer": "pending"}[dec]
             req_human = dec == "defer"
+            # 過期的 defer（#586）：狀態和有效的 defer 一樣是 pending＋requires_human，但它不再是有效的延後，理由要寫出來。
+            # 不列為紀錄違規：紀錄一旦作廢，這筆待裁決的 blocking 發現就從 findings_count 消失（變寬）
+            expired = ruling_tool.defer_expired(ruling, now)
         else:
             status, req_human = f["validation_status"], f["requires_human"] or needs_human
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
-                              "high_risk": risk})
+                              "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
             "families": len(families), "family_notes": family_notes}
 
@@ -436,6 +441,9 @@ def derive_gate(static: dict, record: dict | None, ev: dict | None, fresh_reason
             notes.append("LLM 審查發現經人工裁決 confirm 的 blocking：" + "、".join(confirmed_blocking))
         if human_pending:
             awaiting.append("rulings/：" + "、".join(human_pending))
+        for f in ev["findings"]:
+            if f.get("ruling_expired"):
+                awaiting.append(f"{f['id']} 的裁決 {f['ruling_ref']}：{f['ruling_expired']}")
         gaps = ev.get("coverage_gaps") or []
         notes.append(f"審查紀錄 {record_ref}（{ev['families']} family）")
         notes.extend(ev.get("family_notes") or [])   # 哪些 provider／意見沒有計入 family 與原因（#573）
@@ -687,6 +695,17 @@ def _static() -> dict:
 
 
 def selftest() -> list[str]:
+    """裁決的時間檢查（#586）讀 ruling._utcnow()：selftest 期間固定為 2026-12-01，不依賴真實時鐘。"""
+    import datetime
+    real_now = ruling_tool._utcnow
+    ruling_tool._utcnow = lambda: datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    try:
+        return _selftest()
+    finally:
+        ruling_tool._utcnow = real_now
+
+
+def _selftest() -> list[str]:
     fails: list[str] = []
     cfg = load_cfg(); controls = known_controls()
     gate_schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")),
