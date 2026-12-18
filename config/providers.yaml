@@ -5,6 +5,8 @@
 #   - 金鑰只從環境變數讀（api_key_env），本檔不得出現明文金鑰。
 #   - allowed_data_classes 決定哪些內容可以送給該 provider（AGENTS.md 第 7 條「不得外傳」）。
 #   - family 相同的 provider 只算「一個模型家族」；高風險控制需 ≥ 2 個不同 family。
+#     計算時不只看這裡的 family 標籤：停用（enabled: false）的 provider 不計入，審查紀錄的 model 要與
+#     下方 model_families 的樣式相符（#573）。
 #   - 模型名稱為啟動前需盤點的佔位值；標 "確認可用版本" 者請以供應商當日文件為準。
 
 version: 1
@@ -175,6 +177,22 @@ providers:
     json_mode: false                  # LM Studio 只收 response_format json_schema／text，json_object 會 HTTP 400
     allowed_data_classes: [public, internal, confidential, pii]
     enabled: true
+
+# ------------------------------------------------------------- model_families
+# family → 模型名稱的樣式（正規表示式，不分大小寫，比對審查紀錄裡 provider 回報的 model）。
+# scripts/g4_review.py 計算「至少兩個 family」時用它核對（#573，AGENTS.md 規則 6）：
+#   - 紀錄的 model 必須恰好符合一個 family 的樣式；沒有 model、不符任何樣式、同時符合多個 → 該 provider 不計入。
+#   - 雲端 provider 與 claude-code-subagent：model 的 family 必須等於宣告的 family，否則不計入。
+#   - rotation.sensitive_data_providers（地端／內網）：family 以 model 為準（載入別家的權重就算別家）。
+# 新增 family 或換用樣式沒涵蓋的模型（例如 qwen）時，要在這裡補上樣式，否則該模型的意見不計入任何 family。
+# 本機覆寫檔不能改這一段（只能有 providers 一個鍵）。
+model_families:
+  anthropic: ['claude']
+  openai:    ['(^|[^a-z])(chat)?gpt', '(^|[/.:])o[1-9](-|$)']
+  google:    ['gemini', 'gemma']
+  glm:       ['(^|[^a-z])glm']
+  deepseek:  ['deepseek']
+  nvidia:    ['nemotron']
 
 # ------------------------------------------------------------------- rotation
 # 角色 → 偏好 family 順序。harness 依序挑「enabled、金鑰存在、allowed_data_classes 符合」者，

@@ -21,7 +21,7 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 | 欄位 | 用途 |
 |---|---|
-| `family` | 計算「至少兩個 family」時的鍵 |
+| `family` | 計算「至少兩個 family」時的鍵（宣告的標籤；實際計入與否還要核對紀錄的 model 與 `enabled`，見 §5「family 怎麼算」） |
 | `kind` | `anthropic`（Messages API）、`openai_compatible`（Chat Completions 相容端點）或 `bedrock`（AWS Bedrock Converse API，需 boto3；以明確的 IAM 憑證或明確指名的 profile 呼叫，不使用隱含的預設憑證鏈） |
 | `base_url` | 端點；地端 provider 指向內網。`providers.yaml` 是範本，內網 provider 只放範例佔位網域（`llm.example.internal`）且 `enabled: false`；啟用中的 provider 用範例佔位網域時 validate 報錯（#537） |
 | `api_key_env` | 金鑰環境變數名；harness 只讀環境變數，不接受明文 |
@@ -29,9 +29,11 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 | `model` | 預設模型；標 `確認可用版本` 者啟動前要盤點 |
 | `timeout_seconds` / `max_tokens` / `temperature` / `json_mode` | 呼叫參數；`temperature: null` 表示不送此參數（給不接受 temperature 的模型，輸出可比較性下降）；端點不支援 `response_format: json_object`（例如 LM Studio）時設 `json_mode: false`，改靠事後契約驗證 |
 | `allowed_data_classes` | 可接收的資料分級（`public / internal / confidential / pii`），見 docs/08 §12 |
-| `enabled` | 停用但保留設定 |
+| `enabled` | 停用但保留設定；停用的 provider 不送出任何內容，出現在審查紀錄裡也不計入 family（#573） |
 
 `rotation:` 區塊定義角色 → 偏好 family 順序、`high_risk_min_families: 2`、fallback 順序。
+
+`model_families:` 區塊是 family → 模型名稱樣式（正規表示式，不分大小寫）的對照表，用來核對審查紀錄裡的 `model` 屬於哪個 family（§5「family 怎麼算」）。換用樣式沒涵蓋的模型（例如 qwen）時要先在這裡補樣式；本機覆寫檔不能改這一段。
 
 **本機覆寫（#537）**：組織自己的端點寫在不入版控的 config/providers.local.yaml（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
 - 格式只有 `providers` 一個鍵，例如 `providers: {intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}}`。
@@ -133,6 +135,25 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 高風險分類在 `scripts/review_risk.py`（`high_risk_reason`，G4 審查紀錄由 `scripts/g4_review.py` 呼叫）：政策 tier 先算（blocking 優先），再看控制類別；cwe-map 讀不到 → 無法判斷類別，從嚴視為高風險。高風險的理由寫進錯誤訊息與有效發現的 `high_risk` 欄位，`check` 子指令逐筆列出。
 
 非高風險發現可只用一個 family，但角色提示相同、`prompt_version` 照記。
+
+### family 怎麼算（#573）
+
+`family` 標籤是設定檔宣告的，同一個模型掛在兩個 provider 名稱下就會被算成兩個 family。`scripts/g4_review.py`（`counted_family`）計算時，審查紀錄的 `providers[]` 每一列要同時符合下列條件才計入；任何一項無法確認就不計入（fail-closed）：
+
+1. `state: ran`。
+2. provider 在 `config/providers.yaml`（含本機覆寫檔）是 `enabled: true`。停用的 provider 不該有實際執行的意見。
+3. 紀錄有 `model`（`review_provider.py` 記的是端點回報的模型名稱），而且**恰好**符合 `model_families` 裡一個 family 的樣式。沒有 `model`、不符任何樣式、同時符合多個 → 不計入。
+4. `model` 的 family 等於 provider 宣告的 `family`。不相等時：
+   - 地端／內網 provider（`rotation.sensitive_data_providers`）的 family **由載入的模型決定**，以 `model` 的 family 計入，並在狀態理由附註。例如 `lmstudio-local`（標 `nvidia`）載入 DeepSeek 權重，就是 `deepseek`；它和 `deepseek-cloud` 只算一個 family。
+   - 雲端 provider 與 `claude-code-subagent` 不計入。sub-agent 宣告的 `anthropic` 只是標籤：它是 `model: inherit`，Claude Code 指向相容端點時跑的是別家的模型，所以紀錄要填實際的模型名稱，沒填或不是 Anthropic 的模型就不計入。
+
+發現的意見同樣只算可核對的 family：意見的 provider 要計入；意見自己記了 `model` 時，也要屬於同一個 family。高風險發現的意見來自不足 `min_families_for_high_risk` 個可核對的 family → 該發現的有效狀態是 `requires_human: true`（交人工裁決），閘門不會因為標籤上有兩個 family 而離開 `pending`。
+
+結果：可核對的 family 不足 → 紀錄仍可採用（發現照計），但閘門是 `incomplete`，`status_reason` 列出每個沒計入的 provider 與原因。
+
+**與本機覆寫檔的關係**：`enabled` 取自執行 `g4_review.py` 的那棵樹。本機有覆寫檔啟用內網 provider 時，`check` 會計入它們；CI 從受信任樹讀設定，那裡沒有覆寫檔，內網 provider 是 `enabled: false`，所以**只靠內網 provider 達成兩個 family 的紀錄，在 CI 的 G4 是 `incomplete`**（不會是 `pass`）。CI 無從確認覆寫檔的內容；要讓這類紀錄在 CI 也計入，須由維護者另外決定可稽核的作法（例如把啟用狀態納入版控），不在本檔處理。
+
+這裡核對的是紀錄內容是否自相一致；紀錄本身是人提交的，內容是否屬實仍靠「不得自證」的審核（`reviews/README.md`）。
 
 ## 6. 輪替與成本政策
 
