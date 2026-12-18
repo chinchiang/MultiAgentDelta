@@ -516,7 +516,45 @@ def findings_out(record: dict | None, ev: dict | None, record_ref: str | None, r
     return {"gate": "G4", "record": record_ref, "commit": record["commit"], "reason": None, "findings": out}
 
 
-def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers: list[str]) -> str | None:
+# GitHub 網頁操作（網頁編輯、squash）的提交者帳號：是 GitHub 本身，不是人
+GITHUB_WEB_COMMITTERS = {"web-flow"}
+LIST_COMMITS_LIMIT = 250   # pulls.listCommits 最多回傳 250 個 commit：到上限就列不全
+
+
+def pr_contributors(commits) -> tuple[set[str], str | None]:
+    """GitHub pulls.listCommits 的結果 → (PR 內 commit 的作者與提交者帳號（小寫）, 無法確認時的理由)。
+    「不得自證」以前只排除 PR 開啟者（#603）：推送程式與紀錄的人只要不是開 PR 的帳號，就能自己 approve 並當確認者。
+    有 commit 的作者或提交者認不出帳號（email 沒有連結 GitHub 帳號）、清單不是 list、或到 API 上限 → 無法確認（fail closed）。"""
+    if not isinstance(commits, list):
+        return set(), "commit 清單不是 list"
+    if len(commits) >= LIST_COMMITS_LIMIT:
+        return set(), f"PR 有 {LIST_COMMITS_LIMIT} 個以上的 commit，API 列不全"
+    who: set[str] = set()
+    unknown = 0
+    for c in commits:
+        for role in ("author", "committer"):
+            login = (((c or {}).get(role) or {}) if isinstance(c, dict) else {}).get("login")
+            login = str(login or "").strip().lower()
+            if not login:
+                unknown += 1
+            elif login not in GITHUB_WEB_COMMITTERS:
+                who.add(login)
+    return who, (f"{unknown} 個 commit 作者／提交者認不出 GitHub 帳號" if unknown else None)
+
+
+def load_contributors(path: str | None) -> tuple[set[str], str | None]:
+    """--commits 的檔案 → pr_contributors。沒給 → 空集合、無問題（本機或非 PR 事件）；讀不到或不是 JSON → 無法確認。"""
+    if not path:
+        return set(), None
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return set(), f"無法讀取 commit 清單（{type(e).__name__}）"
+    return pr_contributors(data)
+
+
+def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers: list[str],
+              contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> str | None:
     """紀錄能否把 G4 推到 pass。回傳 None = 可信；否則回傳理由（閘門最高 pending）。
     紀錄由本 PR 新增或修改時不能自證：recorded_by 不得是 PR 作者，且必須是在目前 head SHA 上 approve 的
     非作者之一——確認紀錄的人要親自核准，不能只填別人的帳號（比照 rulings/ 的職責分離，AGENTS.md 規則 6；N6）。已在 base 分支上的紀錄經過另一個 PR 審查合併，視為可信。"""
@@ -526,9 +564,14 @@ def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers
         return "recorded_by.handle 未填，紀錄未經人確認"
     if not changed_in_pr:
         return None
+    if contributors_problem:
+        return f"審查紀錄由本 PR 新增／修改，但{contributors_problem}，無法確認確認者沒有參與本 PR 的變更（不得自證）"
     if author and h == author:
         return f"審查紀錄由本 PR 新增／修改，且 recorded_by 是 PR 作者 @{author}（不得自證）"
-    others = sorted({x.lstrip("@").strip().lower() for x in approvers if x.strip()} - {author, ""})
+    pushers = {x.lstrip("@").strip().lower() for x in contributors}
+    if h in pushers:
+        return f"審查紀錄由本 PR 新增／修改，且 recorded_by @{h} 是本 PR commit 的作者或提交者（不得自證）"
+    others = sorted({x.lstrip("@").strip().lower() for x in approvers if x.strip()} - {author, ""} - pushers)
     if not others:
         return "審查紀錄由本 PR 新增／修改，尚無非 PR 作者在目前 head 上 approve（approve 後再 push 需重新 approve）"
     if h not in others:
@@ -540,7 +583,8 @@ def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
-def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str) -> list[str]:
+def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str,
+                      contributors: set[str] | frozenset = frozenset()) -> list[str]:
     """GitHub pulls.listReviews 的結果 → 在 head_sha 上 approve、且不是 PR 作者的帳號（小寫）。
     每人只看最後一次非 COMMENTED／PENDING 的 review：之後的 CHANGES_REQUESTED、DISMISSED 會取消先前的 approve。
     名稱不用 trusted：CodeQL 的「secret」名稱規則包含 trusted，會把回傳的帳號清單當成機密（#230，比照 #208、#229）。"""
@@ -551,13 +595,15 @@ def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str) -> lis
             continue
         last[login] = r
     author = str(pr_author or "").lstrip("@").strip().lower()
+    pushers = {x.lstrip("@").strip().lower() for x in contributors}   # PR 內 commit 的作者／提交者（#603）
     return sorted(login for login, r in last.items()
-                  if login != author and r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  if login != author and login not in pushers and r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
                   and r.get("author_association") in TRUSTED_ASSOCIATIONS)
 
 
 def external_trust(records: dict[str, dict | None], pr_author: str, approvers: list[str],
-                   cfg: dict, controls: set[str], policy_load: tuple | None = None) -> list[str]:
+                   cfg: dict, controls: set[str], policy_load: tuple | None = None,
+                   contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> list[str]:
     """本 PR 新增／修改的外部紀錄 {路徑: 內容（無法解析為 None）} → 問題清單（空 = 全部可信）。
     policy_load：vibesec_policy.load_policy 的結果（沒給 → 這裡載入一次）；政策讀不到 → 無法判定，一律不可信（fail closed）。"""
     from vibesec_policy import load_policy
@@ -569,13 +615,15 @@ def external_trust(records: dict[str, dict | None], pr_author: str, approvers: l
         ev = evaluate(rec, cfg, controls, pathlib.Path(ref), policy_load=policy_load)
         if ev["errors"]:
             problems.append(f"{ref}：違規：{ev['errors'][0]}"); continue
-        cap = trust_cap(True, (rec.get("recorded_by") or {}).get("handle", ""), pr_author, approvers)
+        cap = trust_cap(True, (rec.get("recorded_by") or {}).get("handle", ""), pr_author, approvers,
+                        contributors, contributors_problem)
         if cap:
             problems.append(f"{ref}：{cap}")
     return problems
 
 
-def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers: list[str], load) -> list[str]:
+def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers: list[str], load,
+                contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> list[str]:
     """本 PR 新增或修改的人工裁決同樣不能自證：以前只檢查審查紀錄，PR 可以不動紀錄、只新增一份把發現翻成 refuted 的
     ruling（decided_by 隨便填別人的帳號），G4 就變 pass，而那個人根本不必 approve（第二輪審查 M4）。
     規則同 trust_cap：decided_by 必須是在目前 head 上 approve 的非作者。changed(path) 判斷是否由本 PR 引入。"""
@@ -586,9 +634,26 @@ def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers:
             continue
         r = load(ref) or {}
         c = trust_cap(True, str(((r.get("decided_by") or {}) if isinstance(r, dict) else {}).get("handle") or ""),
-                      pr_author, approvers)
+                      pr_author, approvers, contributors, contributors_problem)
         if c:
             out.append(f"裁決 {ref}：" + c.replace("審查紀錄", "裁決").replace("recorded_by", "decided_by"))
+    return out
+
+
+def external_ruling_caps(records: dict[str, dict | None], changed_rulings: set[str], pr_author: str | None,
+                         approvers: list[str], load, contributors: set[str] | frozenset = frozenset(),
+                         contributors_problem: str | None = None) -> list[str]:
+    """外部紀錄（不論本 PR 有沒有改紀錄本身）引用的裁決若由本 PR 新增或修改，同樣套用 ruling_caps（#600）。
+    以前 external-trust 只看本 PR 改過的紀錄：base 上已有的外部紀錄，PR 只改它引用的 rulings/<id>.yaml
+    （defer 改 refute、decided_by 填別人）就能翻轉結論，而那個人不必 approve。records：{路徑: 內容（無法解析為 None）}。"""
+    out = []
+    for ref, rec in sorted(records.items()):
+        findings = (rec or {}).get("findings") if isinstance(rec, dict) else None
+        if not isinstance(findings, list):
+            continue
+        caps = ruling_caps([f for f in findings if isinstance(f, dict)], lambda r: str(r).lstrip("./") in changed_rulings,
+                           pr_author, approvers, load, contributors, contributors_problem)
+        out += [f"{ref} 引用的{c}" for c in caps]
     return out
 
 
@@ -1233,10 +1298,13 @@ def main(argv=None) -> int:
     g.add_argument("--base", help="PR base SHA；有值時檢查紀錄是否由本 PR 新增／修改")
     g.add_argument("--pr-author", default="")
     g.add_argument("--approvers", default="", help="在目前 head SHA 上 approve 的帳號，逗號分隔")
+    g.add_argument("--commits", help="GitHub pulls.listCommits 結果的 JSON 檔：commit 的作者／提交者不得自證（#603）")
     x = sub.add_parser("external-trust")
     x.add_argument("--base", required=True); x.add_argument("--head", required=True)
     x.add_argument("--pr-author", required=True)
     x.add_argument("--reviews", required=True, help="GitHub pulls.listReviews 結果的 JSON 檔（無法取得時傳空檔 → 無核准者）")
+    x.add_argument("--commits", help="GitHub pulls.listCommits 結果的 JSON 檔：commit 的作者／提交者不得自證（#603）；"
+                                     "讀不到 → 無法確認，本 PR 動到的紀錄與裁決一律不可信")
     x.add_argument("--single-maintainer", action="store_true",
                    help="只有一位維護者、無法職責分離：問題改為警告（仍逐筆列出），不使 job 失敗")
     sub.add_parser("selftest")
@@ -1285,10 +1353,31 @@ def main(argv=None) -> int:
             reviews = json.loads(pathlib.Path(a.reviews).read_text(encoding="utf-8") or "[]")
         except (OSError, json.JSONDecodeError):
             reviews = []   # 取不到 review → 沒有核准者 → 紀錄不可信（fail closed）
-        approvers = approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head)
+        who, who_problem = load_contributors(a.commits)
+        approvers = approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head, who)
         problems = [f"{ref}：{links[ref]} 是 symlink，外部紀錄不經連結讀取" for ref in sorted(links)]
-        problems += external_trust(records, a.pr_author, approvers, cfg, controls)
-        print(f"本 PR 新增／修改的外部 G4 紀錄 {len(refs)} 份；head {a.head[:12]} 上的非作者核准者：{', '.join(approvers) or '（無）'}")
+        problems += external_trust(records, a.pr_author, approvers, cfg, controls,
+                                   contributors=who, contributors_problem=who_problem)
+        # 本 PR 改過的裁決：所有外部紀錄（含本 PR 沒動到的）引用到它時，decided_by 也必須在 head 上 approve（#600）。
+        # --no-renames 與 T 同 pr-gates 的裁決檢查（改名、換成 symlink 都算修改）
+        rr = _git("diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", f"{a.base}...{a.head}", "--", "rulings/*.yaml")
+        if rr.returncode != 0:
+            print(f"::error::無法取得 {a.base[:12]}...{a.head[:12]} 的裁決變更清單：{rr.stderr.strip()[-200:]}")
+            return 1
+        changed_rulings = {l.strip() for l in rr.stdout.splitlines() if l.strip()}
+        if changed_rulings:
+            every: dict[str, dict | None] = {}
+            for p in sorted((PROJECT / "reviews/g4/external").glob("*.yaml")):
+                rel = p.relative_to(PROJECT).as_posix()
+                if symlink_in(PROJECT, rel):
+                    continue   # 讀取端不採用 symlink 形式的紀錄（#601）；本 PR 引入的已在上面列為問題
+                try:
+                    every[rel] = _yaml(p)
+                except Exception:
+                    every[rel] = None   # 讀取端同樣不採用；本 PR 改過的已在上面列為「無法解析」
+            problems += external_ruling_caps(every, changed_rulings, a.pr_author, approvers, _load_ruling,
+                                             who, who_problem)
+        print(f"本 PR 新增／修改的外部 G4 紀錄 {len(refs)} 份、裁決 {len(changed_rulings)} 份；head {a.head[:12]} 上的非作者核准者：{', '.join(approvers) or '（無）'}")
         level = "warning" if a.single_maintainer else "error"
         for pb in problems:
             print(f"::{level}::{pb}" + ("（單一維護者，無法職責分離，僅警告）" if a.single_maintainer else ""))
@@ -1300,13 +1389,14 @@ def main(argv=None) -> int:
     trust = []   # CI 的信任問題：紀錄或裁決由本 PR 引入，確認者必須是在目前 head 上 approve 的非作者
     if record is not None:
         changed = record_changed(a.base, head, ref)
+        who, who_problem = load_contributors(a.commits)
         cap = trust_cap(changed, record["recorded_by"].get("handle", ""), a.pr_author,
-                        [x for x in a.approvers.split(",") if x])
+                        [x for x in a.approvers.split(",") if x], who, who_problem)
         if cap and not a.base:
             cap = "無 base 可比對（非 pull_request 事件），無法確認紀錄不是本次變更引入；" + cap
         trust += [cap] if cap else []
         trust += ruling_caps(ev["findings"] if ev else [], lambda ref: record_changed(a.base, head, ref), a.pr_author,
-                             [x for x in a.approvers.split(",") if x], lambda ref: _yaml(PROJECT / ref))
+                             [x for x in a.approvers.split(",") if x], _load_ruling, who, who_problem)
     gate, llm_findings = derive_gate(static, record, ev, reason, ref, trust_problems=trust)
     md = comment_markdown(gate, ref, llm_findings)
     if a.out:

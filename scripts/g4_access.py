@@ -138,6 +138,11 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
     if scope_problem:
         return None, None, None, f"{rel}：{scope_problem}", None
     cap = None if _committed(root, rel) else f"{rel} 尚未提交到本 repo（未經 PR 與 CODEOWNERS 審核）"
+    if cap is None:   # 紀錄引用的裁決也要已提交（#600）：以前只核對紀錄檔，本機改過的裁決照樣翻轉結論
+        dirty = sorted({str(f.get("ruling_ref")) for f in rec.get("findings") or []
+                        if isinstance(f, dict) and f.get("ruling_ref") and not _committed(root, str(f["ruling_ref"]))})
+        if dirty:
+            cap = f"{rel} 引用的裁決 {', '.join(dirty)} 尚未提交到本 repo（未經 PR 與 CODEOWNERS 審核）"
     return rec, ev, rel, None, cap
 
 
