@@ -38,6 +38,15 @@
 /*.py                              @chinchiang
 # G0 威脅模型：validate.py 讀 PR head 的版本，G0 例外的 path_glob 也指向它
 /docs/threat-model.yaml            @chinchiang
+# agent 執行前必讀並遵循的文件（AGENTS.md「Agent skills」指向它們）：改了等於改 agent 的行為約束（#587）
+/docs/agents/                      @chinchiang
+/docs/adr/                         @chinchiang
+/docs/08-harness-agent.md          @chinchiang
+/GLOSSARY.md                       @chinchiang
+# 範本：受信任 sparse checkout 的一部分，審查紀錄與裁決照它填
+/docs/templates/                   @chinchiang
+# 本機 G1／G2／G3 的 pre-commit hook：拿掉一個 hook 就少一道本機把關
+/.pre-commit-config.yaml           @chinchiang
 # 靶場：eval 與 staging 的判定基準，也是 cooldown 例外（examples/vulnapp/**）的範圍
 /examples/                         @chinchiang
 
