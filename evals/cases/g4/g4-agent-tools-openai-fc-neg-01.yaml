@@ -1,0 +1,30 @@
+id: g4-agent-tools-openai-fc-neg-01
+gate: G4
+domain: ai_agent_security
+title: OpenAI function calling 的 tools 定義：只註冊低風險工具 list_tables
+input:
+  kind: code
+  language: python
+  path: agent/chat.py
+  snippet: |
+    from openai import OpenAI
+
+    client = OpenAI()
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_tables",
+                "description": "Operate on a table",
+                "parameters": {"type": "object", "properties": {"table": {"type": "string"}}},
+            },
+        }
+    ]
+    reply = client.chat.completions.create(model=MODEL, messages=history, tools=tools)
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: false
+notes: 與 g4-agent-tools-openai-fc-pos-01 成對（#575）。

@@ -170,7 +170,22 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import TOOL_CTX, tool_names as _tool_names
+    from agent_signals import MCP_CTX, MCP_SKIP, TOOL_CTX, tool_names as _tool_names
+    # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
+    # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
+    # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
+    SIGNALS = {"VS-G4-AGENT-TOOL-ALLOWLIST": [], "ASVS5-V2.3": []}
+    NAMES = {"VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0}
+    def _registered(p, body, ctl):
+        """body 註冊的工具名稱；順便記下這個檔案的 agent 訊號與抽到的名稱數。沒有工具註冊脈絡 → None。"""
+        ctx = TOOL_CTX.search(body)
+        if ctx or (MCP_CTX.search(body) and not p.startswith(MCP_SKIP)):
+            SIGNALS[ctl].append(p)
+        if not ctx:
+            return None
+        names = _tool_names(body)
+        NAMES[ctl] += len(names)
+        return names
     # 3) Agent 工具 allow-list lint（高危工具暴露）：只看「註冊給 Agent 的工具名稱」（_tool_names）。
     #    以前只要檔案出現 tool 字樣、且任一處提到 delete_user／execute_sql／drop_table 就報：分類工具名稱的正則、
     #    文件字串、測試資料都會誤報（例如 scripts/llm_observations.py 第 23 行判定高影響工具用的 HIGH_IMPACT，L3 下為 blocking）。
@@ -178,8 +193,9 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     for p in _files(".py", ".ts", ".js"):
         if _skip(p): continue
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
-        if body is None or not TOOL_CTX.search(body): continue
-        risky = [(n, i) for n, i in _tool_names(body) if DANGEROUS.search(n)]
+        names = _registered(p, body, "VS-G4-AGENT-TOOL-ALLOWLIST") if body is not None else None
+        if names is None: continue
+        risky = [(n, i) for n, i in names if DANGEROUS.search(n)]
         if risky:
             n, i = risky[0]
             add("vibesec.g4.agent-tool-overexposure", "warning",
@@ -201,9 +217,10 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         if _skip(p): continue
         body = _read(p, "ASVS5-V2.3")
         if body is None: continue
-        if not TOOL_CTX.search(body) or HITL_SIGNAL.search(body):
+        names = _registered(p, body, "ASVS5-V2.3")
+        if names is None or HITL_SIGNAL.search(body):
             continue
-        risky = [(n, i) for n, i in _tool_names(body) if HI_TOOL.search(n)]
+        risky = [(n, i) for n, i in names if HI_TOOL.search(n)]
         if risky:
             n, i = risky[0]
             add("vibesec.g4.missing-hitl", "warning",
@@ -285,6 +302,13 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return "untested" if ctl in READ_ERR else "pass"
     def _why(ctl):
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
+    def _tool_entry(ctl, rule_id, what):
+        state = _state(rule_id, ctl=ctl)
+        if state == "pass" and SIGNALS[ctl] and not NAMES[ctl]:
+            shown = "、".join(SIGNALS[ctl][:3]) + (f" 等 {len(SIGNALS[ctl])} 個檔案" if len(SIGNALS[ctl]) > 3 else "")
+            return {"control_id": ctl, "state": "untested",
+                    "reason": f"樹中有 agent 訊號（{shown}），但認不出任何工具註冊：無法確認{what}（支援的寫法見 docs/05）"}
+        return {"control_id": ctl, "state": state, "reason": _why(ctl)}
     def _rls_entry():
         # 有發現 → fail；有檔案讀不到 → untested；有 Supabase 訊號且檢查過 → pass；其餘沒有檢查對象 → not_applicable（附理由）
         state = _state("vibesec.g4.supabase-rls-disabled", "vibesec.g4.supabase-table-without-rls", ctl="ASVS5-V8.2")
@@ -299,8 +323,8 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         {"control_id": "VS-G4-RULES-FILE-UNICODE", "state": _state("vibesec.g4.rules-file-invisible-unicode"), "reason": None},
         _rls_entry(),
         {"control_id": "ASVS5-V8.3", "state": _state("vibesec.g4.single-middleware-authz", ctl="ASVS5-V8.3"), "reason": _why("ASVS5-V8.3")},
-        {"control_id": "VS-G4-AGENT-TOOL-ALLOWLIST", "state": _state("vibesec.g4.agent-tool-overexposure", ctl="VS-G4-AGENT-TOOL-ALLOWLIST"), "reason": _why("VS-G4-AGENT-TOOL-ALLOWLIST")},
-        {"control_id": "ASVS5-V2.3", "state": _state("vibesec.g4.missing-hitl", ctl="ASVS5-V2.3"), "reason": _why("ASVS5-V2.3")},
+        _tool_entry("VS-G4-AGENT-TOOL-ALLOWLIST", "vibesec.g4.agent-tool-overexposure", "工具 allow-list"),
+        _tool_entry("ASVS5-V2.3", "vibesec.g4.missing-hitl", "高影響工具是否有人工核准"),
         MCP_COV,
         {"control_id": LLM_CONTROL, "state": "pending", "reason": "LLM 審查需由 /vibesec-harness 或人工執行"},
     ]

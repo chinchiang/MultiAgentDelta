@@ -896,6 +896,9 @@ rules:
           - pattern: tools=[..., $NAME, ...]
           - pattern: 'tools=[..., {..., "name": $NAME, ...}, ...]'
           - pattern: 'tools=[..., {..., "function": {..., "name": $NAME, ...}, ...}, ...]'
+          # Anthropic Messages API 的工具定義 dict（#575）：常先放進模組層級的 TOOLS 清單，再以 tools=TOOLS 傳入，
+          # 所以不靠 tools=[…] 的脈絡，改認「同一個 dict 有 name 與 input_schema」（semgrep 比對 dict 不看鍵的順序）
+          - pattern: '{..., "name": $NAME, ..., "input_schema": $SCHEMA, ...}'
           - pattern: Tool(name=$NAME, ...)
           - pattern: StructuredTool.from_function(..., name=$NAME, ...)
       - metavariable-regex:
@@ -924,6 +927,7 @@ rules:
           - pattern: 'tools: [..., {..., name: $NAME, ...}, ...]'
           - pattern: 'tools: [..., {..., function: {..., name: $NAME, ...}, ...}, ...]'
           - pattern: 'tools: {..., $NAME: ..., ...}'
+          - pattern: '{..., name: $NAME, ..., input_schema: $SCHEMA, ...}'   # Anthropic 的工具定義物件（#575）
           - pattern: 'new DynamicTool({..., name: $NAME, ...})'
           - pattern: 'new DynamicStructuredTool({..., name: $NAME, ...})'
       - metavariable-regex:

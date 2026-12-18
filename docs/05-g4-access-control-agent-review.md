@@ -139,13 +139,15 @@ allow if {
 }
 ```
 
-靜態規則 `vibesec.g4.agent-tool-overexposure`（py / ts / js，advisory，L3 升 blocking，CWE-250）只看**註冊給 Agent 的工具名稱**：`@tool`／`@mcp.tool()` 下的 `def`、`tools=[…]`、`register_tool("…")`／`server.tool("…")`、`tool({name: …})`、Vercel AI SDK 的 `tools: { x: tool({…}) }`、LangChain 的 `Tool(name="…")`／`StructuredTool.from_function(name="…")`，名稱含 `delete_user`／`execute_sql`／`drop_table` 即回報（與 `vibesec.g4.missing-hitl` 共用同一份名稱擷取）。註解、字串、判定用的正則或測試資料只是「提到」這些名稱，不算註冊、不回報。
+靜態規則 `vibesec.g4.agent-tool-overexposure`（py / ts / js，advisory，L3 升 blocking，CWE-250）只看**註冊給 Agent 的工具名稱**：`@tool`／`@mcp.tool()` 下的 `def`、`tools=[…]`、`register_tool("…")`／`server.tool("…")`、`tool({name: …})`、Vercel AI SDK 的 `tools: { x: tool({…}) }`、LangChain 的 `Tool(name="…")`／`StructuredTool.from_function(name="…")`；#575 起另認四種主流寫法：Anthropic 的工具定義 dict（`{"name": "…", "input_schema": …}`，不論放在哪個變數）、OpenAI Agents SDK 的 `@function_tool` 與跨行的 `tools=[…]`、OpenAI function calling 的 `{"type": "function", "function": {"name": "…"}}`、MCP TypeScript SDK 的 `server.registerTool("…")`。名稱含 `delete_user`／`execute_sql`／`drop_table` 即回報（與 `vibesec.g4.missing-hitl` 共用同一份名稱擷取）。註解、字串、判定用的正則或測試資料只是「提到」這些名稱，不算註冊、不回報；跨行清單裡 dict 的 `description` 等文字不是工具名稱，一般 JSON 的 `"name"`（所在物件沒有 `input_schema`／`inputSchema`／`parameters`、`"type": "function"`，也不是 `"function"` 的值）不算工具。
+
+coverage `VS-G4-AGENT-TOOL-ALLOWLIST` 與 `ASVS5-V2.3`：有發現 → `fail`；有檔案讀不到 → `untested`；樹中有 agent 訊號（掃描範圍內的檔案有工具註冊脈絡，或是 MCP 程式碼／設定），卻沒有抽到任何工具名稱 → `untested` 並寫明是哪些檔案（#575：看不懂註冊寫法不等於沒有高危工具，AGENTS.md 規則 2）；其餘 → `pass`。這個判斷以整棵樹為單位：只要有一個檔案抽得到工具名稱，其他檔案用了不支援的寫法就看不出來，仍由 LLM 審查（`VS-G4-LLM-REVIEW`）補足。
 
 ### 5. Human-in-the-Loop（`high_impact_actions_require_hitl: true`）
 
 高影響動作定義：刪除 / 不可逆變更、金流、對外送信 / 發布、部署、改權限、對正式 DB 寫入。要求：Agent 先產出「擬執行內容」→ 人工核准（含 diff 或 SQL 預覽）→ 才執行；核准票有時效；全部寫稽核日誌（`ASVS5-V16.1`、MAESTRO-L5）。缺 HITL → `vibesec.g4.missing-hitl`（advisory，CWE-250）。對應 threat-model 的 `agents[].high_impact_tools` 與 `mitigations: [human_in_the_loop]`。
 
-靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py／ts／js／yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`tools=[…]`／`tools:`、`register_tool`、`server.tool("…")`、`tool({name: …})`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
+靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；py／ts／js／yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`@function_tool`、`tools=[…]`／`tools:`、`register_tool`／`registerTool`、`server.tool("…")`、`tool({name: …})`、工具定義 dict 的 `"input_schema"` 或 `"type": "function"`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
 
 ### 6. Rules File Backdoor：隱形 Unicode 掃描（`rules_file_unicode`）
 

@@ -1,0 +1,26 @@
+id: g4-agent-tools-mcp-ts-neg-01
+gate: G4
+domain: ai_agent_security
+title: MCP TypeScript SDK 的 server.registerTool：只註冊低風險工具 get_ticket
+input:
+  kind: code
+  language: typescript
+  path: server/index.ts
+  snippet: |
+    import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+    import { z } from "zod";
+
+    const server = new McpServer({ name: "admin-tools", version: "1.0.0" });
+
+    server.registerTool(
+      "get_ticket",
+      { title: "Operator action", inputSchema: { userId: z.string() } },
+      async ({ userId }) => ({ content: [{ type: "text", text: await run(userId) }] })
+    );
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: true
+notes: 與 g4-agent-tools-mcp-ts-pos-01 成對（#575）。

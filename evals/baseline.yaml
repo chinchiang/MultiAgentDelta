@@ -110,7 +110,15 @@ executed:
   - g3-xss-pos-02
   - g3-xss-py-neg-01
   - g3-xss-py-pos-01
+  - g4-agent-tools-anthropic-neg-01
+  - g4-agent-tools-anthropic-pos-01
+  - g4-agent-tools-mcp-ts-neg-01
+  - g4-agent-tools-mcp-ts-pos-01
   - g4-agent-tools-neg-01
+  - g4-agent-tools-openai-agents-neg-01
+  - g4-agent-tools-openai-agents-pos-01
+  - g4-agent-tools-openai-fc-neg-01
+  - g4-agent-tools-openai-fc-pos-01
   - g4-agent-tools-pos-01
   - g4-bola-neg-01
   - g4-hitl-neg-01
