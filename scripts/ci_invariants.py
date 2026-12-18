@@ -25,6 +25,7 @@
   artifact_digest_wiring(pr)              pr-gates 的 summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
   nightly_full_wiring(nightly)            nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
+  trusted_validate_wiring(pr)             pr-gates 的受信任驗證 job 不執行 PR 的任何程式，只以 -I 執行 _trusted/ 的腳本（#508）
   g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
 
   python3 scripts/ci_invariants.py selftest
@@ -938,6 +939,100 @@ def lockfile_check_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+TRUSTED_VALIDATE_JOB = "repo-validate-trusted"
+TRUSTED_VALIDATE_SCRIPT = "_trusted/scripts/validate.py"
+NO_TARGET_CODE_ENV = "VIBESEC_VALIDATE_NO_TARGET_CODE"
+# 受信任驗證 job 裡會執行程式的其他指令：node 系列、以路徑執行的檔案（./x、scripts/x）、source／.
+_OTHER_EXEC = re.compile(r"(?:^|[\s;&|(`])(?:node|npm|npx|pnpm|yarn|deno|bun|source|\.)(?=\s)"
+                         r"|(?:^|[\s;&|(`])\.{0,2}/?(?:scripts|tests|\.github)/\S+\.(?:py|sh|js|mjs|cjs)\b(?!\S)"
+                         r"|(?:^|[\s;&|(`])\./\S")
+
+
+def _strip_heredocs(code: str) -> str:
+    """去掉 here-document 的內容（<<'X' … X）：那是餵給 stdin 的資料（例如 python3 -I - 的程式），不是 shell 指令。"""
+    out, end = [], None
+    for ln in code.splitlines():
+        if end is not None:
+            if ln.strip() == end:
+                end = None
+            continue
+        out.append(ln)
+        if m := re.search(r"<<-?\s*(['\"]?)(\w+)\1", ln):
+            end = m[2]
+    return "\n".join(out)
+
+
+def _python_target(args: list[str]) -> str | None:
+    """python 直譯器後面的參數 → 執行的對象（腳本路徑、"-" 表示 stdin、"-m <mod>"、"-c"）；旗標沒有 -I 時回傳 "no -I"。"""
+    rest, isolated = iter(args), False
+    for arg in rest:
+        if arg == "-":
+            return "-" if isolated else "no -I"
+        if arg.startswith("-c") or (arg.startswith("-") and not arg.startswith(("--", "-X", "-W")) and arg.endswith("m")):
+            return ("-m" if arg.endswith("m") and not arg.startswith("-c") else "-c") if isolated else "no -I"
+        if arg in ("-X", "-W"):
+            next(rest, None)
+        elif arg.startswith("-") and not arg.startswith(("--", "-X", "-W")):
+            isolated = isolated or "I" in arg
+        elif not arg.startswith("-"):
+            return arg if isolated else "no -I"
+    return None
+
+
+def trusted_validate_wiring(pr_gates: dict) -> list[str]:
+    """受信任驗證 job（repo-validate-trusted，#508）不執行 PR 的任何程式。以前 default branch 的 validate.py 與 PR 版在同一個
+    job，PR 的程式先跑，可以改寫 _trusted/、$GITHUB_PATH 或 site-packages，只改 scripts/ 就讓受信任檢查失去意義。檢查：
+      - job 存在，permissions 是 {contents: read}，job 沒有 if，job 與步驟都沒有 continue-on-error，不引用 secrets／github.token；
+      - checkout 都是 persist-credentials: false；本地 action（uses: ./…）只能是 vibesec-pip-install（它以 -I 安裝 _trusted/ 的鎖定檔）；
+      - run 裡每個 python 呼叫都帶 -I，執行的只能是 _trusted/ 的腳本或 stdin（-）；不執行 node／npm、./x、scripts/x 這類 PR 的檔案；
+      - 有一步以 -I 執行 _trusted/scripts/validate.py，且 env 設 VIBESEC_VALIDATE_NO_TARGET_CODE: "1"（不跑受驗樹的 selftest）。
+    here-document 的內容是餵給 python3 -I - 的程式，不當成 shell 指令檢查。"""
+    job = (pr_gates.get("jobs") or {}).get(TRUSTED_VALIDATE_JOB)
+    if not isinstance(job, dict):
+        return [f"pr-gates.yml 沒有受信任驗證 job `{TRUSTED_VALIDATE_JOB}`：default branch 的 validate.py 不得與 PR 的程式同一個 job"]
+    name, out = TRUSTED_VALIDATE_JOB, []
+    if job.get("permissions") != {"contents": "read"}:
+        out.append(f"{name}：permissions 必須是 {{contents: read}}（得到 {job.get('permissions')!r}）")
+    if "if" in job:
+        out.append(f"{name}：job 有 if，可能被略過（略過的檢查在 PR 上不是失敗）")
+    if job.get("continue-on-error"):
+        out.append(f"{name}：job 有 continue-on-error：受信任檢查失敗不會讓檢查失敗")
+    if _CREDENTIAL_EXPR.search(str(job)):
+        out.append(f"{name}：引用了 secrets 或 github.token")
+    validate_ok = False
+    for st in job.get("steps") or []:
+        label = f"{name}「{st.get('name') or st.get('uses') or '?'}」"
+        uses = str(st.get("uses") or "")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error：失敗不會讓檢查失敗")
+        if uses.startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+            out.append(f"{label}沒有 persist-credentials: false")
+        if uses.startswith("./") and uses != PIP_INSTALL_ACTION:
+            out.append(f"{label}使用工作區的 action `{uses}`：只允許 {PIP_INSTALL_ACTION}")
+        code = _strip_heredocs(_code_lines(st))
+        for i in untrusted_script_runs(code):
+            out.append(f"{label}執行 PR 的 scripts/：{code.splitlines()[i - 1].strip()[:80]}")
+        for ln in code.splitlines():
+            bare = ln.split(" #", 1)[0]
+            if _OTHER_EXEC.search(bare):
+                out.append(f"{label}執行工作區的程式（node／./x／scripts/x）：{ln.strip()[:80]}")
+            for m in _PYTHON_CMD.finditer(bare):
+                tgt = _python_target(bare[m.end():].split())
+                if tgt == "no -I":
+                    out.append(f"{label}的 python 沒有帶 -I：{ln.strip()[:80]}")
+                elif tgt is not None and tgt != "-" and not tgt.startswith("_trusted/"):
+                    out.append(f"{label}的 python 執行的不是 _trusted/ 的腳本或 stdin（{tgt}）：{ln.strip()[:80]}")
+                elif tgt == TRUSTED_VALIDATE_SCRIPT:
+                    env = st.get("env") if isinstance(st.get("env"), dict) else {}
+                    if str(env.get(NO_TARGET_CODE_ENV)) != "1":
+                        out.append(f"{label}的 env 沒有 {NO_TARGET_CODE_ENV}: \"1\"：validate.py 會執行受驗樹的 selftest 與 tests/")
+                    else:
+                        validate_ok = True
+    if not validate_ok and not any(TRUSTED_VALIDATE_SCRIPT in m for m in out):
+        out.append(f"{name}：沒有以 python3 -I 執行 {TRUSTED_VALIDATE_SCRIPT}（並設 {NO_TARGET_CODE_ENV}: \"1\"）的步驟")
+    return out
+
+
 SEMGREP_BASELINE_ENVS = ("SEMGREP_BASELINE_COMMIT", "SEMGREP_BASELINE_REF")
 
 
@@ -1193,6 +1288,7 @@ def selftest() -> list[str]:
     PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     fails += _lockfile_check_selftest()
+    fails += _trusted_validate_selftest()
     fails += _artifact_digest_selftest()
     fails += _nightly_full_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
@@ -1827,6 +1923,57 @@ def _lockfile_check_selftest() -> list[str]:
         ("換掉的是別的檔案", wf(lambda d, j: step(j, 3)["env"].update(LOCKFILE_DRIVER="scripts/other.py")), "env.LOCKFILE_DRIVER"),
     ])
 
+
+
+def _trusted_validate_selftest() -> list[str]:
+    def wf(mut=None):
+        job = {"permissions": {"contents": "read"}, "steps": [
+            {"uses": "actions/checkout@" + "0" * 40, "with": {"persist-credentials": False}},
+            {"uses": "actions/checkout@" + "0" * 40, "with": {"path": "_trusted", "persist-credentials": False}},
+            {"uses": SETUP_PYTHON_ACTION + "0" * 40},
+            {"uses": PIP_INSTALL_ACTION, "with": {"requirements": "requirements-ci.txt"}},
+            {"name": "驗證", "env": {NO_TARGET_CODE_ENV: "1"},
+             "run": "# 過渡說明 python3 scripts/x.py\nif ! grep -q X _trusted/scripts/validate.py; then echo w; fi\n"
+                    f'VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I {TRUSTED_VALIDATE_SCRIPT}\n'},
+            {"name": "裁決", "if": "github.event_name == 'pull_request'",
+             "run": "git fetch --no-tags --depth=1 origin \"$BASE_SHA\"\npython3 -I - a.txt <<'PY'\nimport os, sys\n"
+                    "print(open(sys.argv[1]).read())\nPY\n"}]}
+        doc = {"jobs": {TRUSTED_VALIDATE_JOB: job, "repo-validate": {"steps": [{"run": "python3 scripts/validate.py"}]}}}
+        if mut:
+            mut(doc, job)
+        return doc
+    step = lambda j, i: j["steps"][i]
+    add = lambda cmd: lambda d, j: step(j, 4).update(run=step(j, 4)["run"] + cmd + "\n")
+    return _wiring_cases("trusted_validate_wiring", trusted_validate_wiring, [
+        ("接好的 job", wf(), False),
+        ("沒有這個 job（受信任版與 PR 版同一個 job）", wf(lambda d, j: d["jobs"].pop(TRUSTED_VALIDATE_JOB)), "沒有受信任驗證 job"),
+        ("執行 PR 的 scripts/", wf(add("python3 scripts/validate.py")), "執行 PR 的 scripts/"),
+        ("帶 -I 也不行", wf(add("python3 -I scripts/validate.py")), "執行 PR 的 scripts/"),
+        ("以 ./ 執行", wf(add("./scripts/run.sh")), "執行工作區的程式"),
+        ("bash scripts/", wf(add("bash scripts/x.sh")), "執行 PR 的 scripts/"),
+        ("node 測試", wf(add("node --test .github/scripts/a.test.js")), "執行工作區的程式"),
+        ("npm", wf(add("npm test")), "執行工作區的程式"),
+        ("source", wf(add("source tests/env.sh")), "執行工作區的程式"),
+        ("python 沒有 -I", wf(lambda d, j: step(j, 4).update(
+            run=f'VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 {TRUSTED_VALIDATE_SCRIPT}\n')), "沒有帶 -I"),
+        ("stdin 沒有 -I", wf(lambda d, j: step(j, 5).update(run="python3 - a.txt <<'PY'\nprint(1)\nPY\n")), "沒有帶 -I"),
+        ("python -m 執行工作區的模組", wf(add("python3 -I -m tests.helper")), "不是 _trusted/"),
+        ("python 執行工作區的其他檔案", wf(add("python3 -I tools/x.py")), "不是 _trusted/"),
+        ("沒有 VIBESEC_VALIDATE_NO_TARGET_CODE", wf(lambda d, j: step(j, 4).pop("env")), NO_TARGET_CODE_ENV),
+        ("VIBESEC_VALIDATE_NO_TARGET_CODE 不是 1", wf(lambda d, j: step(j, 4).update(env={NO_TARGET_CODE_ENV: "0"})),
+         NO_TARGET_CODE_ENV),
+        ("沒有執行受信任的 validate", wf(lambda d, j: j["steps"].pop(4)), "沒有以 python3 -I 執行"),
+        ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./.github/actions/vibesec-trusted"})),
+         "使用工作區的 action"),
+        ("permissions 有寫入", wf(lambda d, j: j.update(permissions={"contents": "write"})), "permissions 必須是"),
+        ("沒宣告 permissions", wf(lambda d, j: j.pop("permissions")), "permissions 必須是"),
+        ("job 有 if", wf(lambda d, j: j.update({"if": "false"})), "job 有 if"),
+        ("步驟 continue-on-error", wf(lambda d, j: step(j, 4).update({"continue-on-error": True})), "continue-on-error"),
+        ("checkout 留下憑證", wf(lambda d, j: step(j, 0)["with"].pop("persist-credentials")), "persist-credentials: false"),
+        ("引用 secrets", wf(lambda d, j: step(j, 4)["env"].update(T="${{ secrets.X }}")), "secrets 或 github.token"),
+        ("heredoc 內容不當成指令（內文提到 node、scripts/）", wf(lambda d, j: step(j, 5).update(
+            run="python3 -I - <<'PY'\nprint('node x; python3 scripts/a.py')\nPY\n")), False),
+    ])
 
 
 def _artifact_digest_selftest() -> list[str]:

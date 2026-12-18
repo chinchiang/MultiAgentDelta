@@ -99,9 +99,23 @@ VALIDATE_LABELS = ("PR 版", "受信任樹版", "enforce 副本")
 _VALIDATE_SUMMARY = re.compile(r"通過 (\d+) 項；警告 (\d+)；錯誤 (\d+)")
 
 
-def parse_validate(text: str) -> list[ValidateRun]:
-    """repo-validate job log → 三次執行（依序：PR 版、受信任樹版、enforce 副本）。摘要行不是剛好三行 → InputError。
+def parse_validate(text: str, trusted: str | None = None) -> list[ValidateRun]:
+    """validate 的 job log → 三次執行（依序：PR 版、受信任樹版、enforce 副本）。
+    trusted 是受信任驗證 job 的 log（#508 起受信任樹版移到獨立的 job）：有它時 text 應剛好兩行摘要（PR 版、enforce 副本）、
+    trusted 剛好一行；沒有它（#508 之前的 run）時 text 應剛好三行。行數不對 → InputError。
     摘要行之後緊接著的 WARN／ERR 行屬於那一次；中間隔了別的行就不再收。"""
+    if trusted is not None:
+        own, tr = _validate_runs(text), _validate_runs(trusted)
+        if len(own) != 2 or len(tr) != 1:
+            raise InputError(f"repo-validate 的 log 應有 2 行 validate 摘要、受信任驗證的 log 應有 1 行（找到 {len(own)}、{len(tr)} 行）")
+        return [own[0], tr[0], own[1]]
+    runs = _validate_runs(text)
+    if len(runs) != len(VALIDATE_LABELS):
+        raise InputError(f"repo-validate 的 log 應有 {len(VALIDATE_LABELS)} 行 validate 摘要（找到 {len(runs)} 行）")
+    return runs
+
+
+def _validate_runs(text: str) -> list[ValidateRun]:
     runs: list[ValidateRun] = []
     collecting = False
     for ln in log_lines(text):
@@ -113,8 +127,6 @@ def parse_validate(text: str) -> list[ValidateRun]:
             runs[-1] = runs[-1]._replace(**{field: getattr(runs[-1], field) + (ln.strip(),)})
         else:
             collecting = False
-    if len(runs) != len(VALIDATE_LABELS):
-        raise InputError(f"repo-validate 的 log 應有 {len(VALIDATE_LABELS)} 行 validate 摘要（找到 {len(runs)} 行）")
     return runs
 
 
@@ -234,7 +246,7 @@ class _Acc(NamedTuple):
 
 
 def compare(pr: dict, base: dict, nightly: dict) -> Report:
-    """pr、base：{"number", "checks", "logs": {"summary", "validate", "g1"}}；
+    """pr、base：{"number", "checks", "logs": {"summary", "validate", "g1"[, "validate_trusted"]}}；
     nightly：{"date", "same_day", "run_id", "g1_log", "semgrep_log"}。log 解析失敗 → InputError
     （PR 的 summary 與 nightly 的 semgrep 全量 job 讀不到工具通知清單也是，#456）。"""
     acc = _Acc([], [], [])
@@ -251,7 +263,8 @@ def compare(pr: dict, base: dict, nightly: dict) -> Report:
     _compare_hypothetical(acc, P, parse_hypothetical(pr["logs"]["summary"]), B, parse_hypothetical(base["logs"]["summary"]),
                           g3_explained)
     _compare_g1(acc, P, pg, B, bg, nightly, nightly_known)
-    _compare_validate(acc, P, parse_validate(pr["logs"]["validate"]), B, parse_validate(base["logs"]["validate"]))
+    _compare_validate(acc, P, parse_validate(pr["logs"]["validate"], pr["logs"].get("validate_trusted")),
+                      B, parse_validate(base["logs"]["validate"], base["logs"].get("validate_trusted")))
     acc.out.append("## 結論")
     acc.out.append("- 預期內：" + ("無" if not acc.expected else ""))
     acc.out.extend(f"  - {x}" for x in acc.expected)
@@ -535,6 +548,7 @@ def _pick_job(jobs: list[dict], prefix: str, where: str) -> dict:
 
 PR_GATES = ".github/workflows/pr-gates.yml"
 JOB_SUMMARY, JOB_VALIDATE, JOB_G1 = "VibeSec Summary", "倉庫驗證", "G1 供應鏈"
+JOB_VALIDATE_TRUSTED = "受信任驗證"   # #508 起受信任樹版的 validate 在這個 job；之前的 run 沒有它
 NIGHTLY, JOB_NIGHTLY_G1, JOB_NIGHTLY_SEMGREP = "nightly-full.yml", "G1 全量供應鏈", "Semgrep 全量"
 
 
@@ -564,7 +578,8 @@ def fetch_side(gh, number: int) -> dict:
 
 
 def fetch_logs(gh, side: dict) -> dict:
-    """side 加上最近一次 pr-gates（pull_request）run 的建立時間，以及 Summary、repo-validate、G1 三個 job 的 log。"""
+    """side 加上最近一次 pr-gates（pull_request）run 的建立時間，以及 Summary、repo-validate、G1 三個 job 的 log；
+    有受信任驗證 job（#508）時再加它的 log。"""
     number, head = side["number"], side["head"]
     gates = sorted((r for r in side["runs"] if r["path"].startswith(PR_GATES) and r["event"] == "pull_request"),
                    key=lambda r: r["created_at"])
@@ -575,6 +590,8 @@ def fetch_logs(gh, side: dict) -> dict:
     side["gates_created"] = g["created_at"]
     side["logs"] = {key: _job_log(gh, _pick_job(g["job_list"], prefix, where)["id"])
                     for key, prefix in (("summary", JOB_SUMMARY), ("validate", JOB_VALIDATE), ("g1", JOB_G1))}
+    if any(j["name"].startswith(JOB_VALIDATE_TRUSTED) for j in g["job_list"]):
+        side["logs"]["validate_trusted"] = _job_log(gh, _pick_job(g["job_list"], JOB_VALIDATE_TRUSTED, where)["id"])
     return side
 
 
@@ -751,6 +768,22 @@ def selftest() -> list[str]:
         except InputError:
             return None
     check("validate：摘要行不是三行 → 無法比對", t_validate_bad)
+
+    def t_validate_split():
+        own = _fx_log("通過 378 項；警告 1；錯誤 0", "##[group]Run x", "通過 379 項；警告 2；錯誤 0")
+        tr = _fx_log("通過 377 項；警告 1；錯誤 3")
+        got = parse_validate(own, tr)
+        if [(r.passed, r.errors) for r in got] != [(378, 0), (377, 3), (379, 0)]:
+            return f"順序應為 PR 版、受信任樹版、enforce 副本：{got}"
+        bad = []
+        for label, a, b in (("PR job 三行", _fx_validate(), tr), ("受信任 job 兩行", own, own), ("受信任 job 零行", own, "")):
+            try:
+                parse_validate(a, b)
+                bad.append(label)
+            except InputError:
+                pass
+        return f"應 InputError：{bad}" if bad else None
+    check("validate：受信任樹版在獨立 job（#508）→ 依序組回三次；行數不對 → 無法比對", t_validate_split)
 
     def t_g1():
         a, b = parse_g1(_fx_g1()), parse_g1(_fx_g1(known=7, kev=1, skipped=True))
@@ -996,11 +1029,14 @@ def selftest() -> list[str]:
     check("G3 工具剖析失敗和 nightly 比對（#456）", t_g3_notes)
 
     # ---- main：退出碼；gh 注入，不連網
-    def fake_gh(pr_checks=None, base_checks=None, pr_g1=None, runs_status="completed", fail_path=None):
+    def fake_gh(pr_checks=None, base_checks=None, pr_g1=None, runs_status="completed", fail_path=None, pr_split=None):
+        """pr_split：PR 那一邊的受信任樹版 validate 在獨立 job（#508）；值為 (PR job 的 log, 受信任 job 的 log)。"""
         heads = {"250": "a" * 40, "249": "b" * 40}
         side_checks = {"a" * 40: pr_checks or _fx_checks(), "b" * 40: base_checks or _fx_checks()}
         logs = {"1": _fx_summary(), "2": _fx_validate(), "3": pr_g1 or _fx_g1(), "4": _fx_summary(), "5": _fx_validate(),
                 "6": _fx_g1(), "9": _fx_nightly()["g1_log"], "8": _fx_nightly()["semgrep_log"]}
+        if pr_split:
+            logs["2"], logs["7"] = pr_split
 
         def gh(args):
             if args == ["--version"]:
@@ -1027,7 +1063,10 @@ def selftest() -> list[str]:
                                                               {"id": 8, "name": "Semgrep 全量（無 baseline）", "status": "completed"}))
                 ids = {"1": (1, 2, 3), "2": (4, 5, 6)}[m[1]]
                 names = {1: JOB_SUMMARY, 2: "倉庫驗證（validate.py）", 3: "G1 供應鏈與 Slopsquatting"}
-                return "\n".join(json.dumps({"id": i, "name": names[(i - 1) % 3 + 1], "status": "completed"}) for i in ids)
+                jobs = [{"id": i, "name": names[(i - 1) % 3 + 1], "status": "completed"} for i in ids]
+                if pr_split and m[1] == "1":
+                    jobs.append({"id": 7, "name": "受信任驗證（default branch 的 validate.py 驗 PR head）", "status": "completed"})
+                return "\n".join(json.dumps(j) for j in jobs)
             if NIGHTLY in path:
                 return json.dumps({"id": 9, "created_at": "2026-11-01T18:01:10Z", "status": "completed"})
             if m := re.search(r"/jobs/(\d+)/logs", path):
@@ -1044,12 +1083,19 @@ def selftest() -> list[str]:
 
     def t_main():
         bad = []
+        # #508 之後 PR job 的 log：PR 版與 enforce 副本兩次（警告內容與單一 job 時相同）
+        own = _fx_log("通過 378 項；警告 1；錯誤 0", WARN_TRIFECTA, "##[group]Run x",
+                      "通過 378 項；警告 2；錯誤 0", WARN_G4, WARN_TRIFECTA, "##[group]Run y")
         for label, gh, want in (
             ("相同", fake_gh(), 0),
             ("只有 Dependabot", fake_gh(pr_checks=_fx_checks(extra=[DEPENDABOT])), 0),
             ("KEV 不同", fake_gh(pr_g1=_fx_g1(kev=1)), 1),
             ("API 失敗", fake_gh(fail_path="/jobs/2/logs"), 2),
             ("找不到 nightly", fake_gh(fail_path=NIGHTLY), 2),
+            # #508：PR 的受信任樹版在獨立 job、基準是舊的單一 job → 照樣組回三次比對
+            ("受信任樹版在獨立 job", fake_gh(pr_split=(own, _fx_validate(runs=((1, 0),)))), 0),
+            ("獨立 job 的錯誤數不同", fake_gh(pr_split=(own, _fx_validate(runs=((1, 1),)))), 1),
+            ("獨立 job 的 log 拿不到", fake_gh(pr_split=(own, ""), fail_path="/jobs/7/logs"), 2),
         ):
             rc, out = run(["250", "--baseline", "249"], gh)
             if rc != want:

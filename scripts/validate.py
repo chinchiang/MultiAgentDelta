@@ -16,6 +16,11 @@ ROOT = pathlib.Path(os.environ.get("VIBESEC_PROJECT_ROOT") or pathlib.Path(__fil
 # 例外：selftest 與 tests/ 的 unittest 執行的是受驗樹（ROOT）的程式，見 _check_rulings_and_selftests 的說明。
 CODE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(CODE))
+# 受信任 job（pr-gates.yml repo-validate-trusted，#508）不得執行受驗樹的任何程式：設了這個變數就不跑受驗樹的 selftest 與
+# tests/ 的 unittest（改由 PR 版本的 repo-validate job 執行），其餘檢查照常，含「不得刪掉 selftest／測試」的靜態比對。
+# 只在驗另一棵樹（VIBESEC_PROJECT_ROOT 指向本腳本所在樹以外）時有效：驗自己時設了它，等於少跑檢查，視為錯誤。
+NO_TARGET_CODE_ENV = "VIBESEC_VALIDATE_NO_TARGET_CODE"
+NO_TARGET_CODE = os.environ.get(NO_TARGET_CODE_ENV, "").strip() == "1"
 errors: list[str] = []
 warns: list[str] = []
 oks: list[str] = []
@@ -23,6 +28,9 @@ oks: list[str] = []
 def ok(m): oks.append(m)
 def err(m): errors.append(m)
 def warn(m): warns.append(m)
+
+if NO_TARGET_CODE and ROOT == CODE.parent:
+    err(f"{NO_TARGET_CODE_ENV}=1 只能搭配指向另一棵樹的 VIBESEC_PROJECT_ROOT（驗自己時不得略過 selftest 與 unittest）")
 
 # --- YAML 語法 ---
 try:
@@ -545,9 +553,10 @@ def _check_rulings_and_selftests():
             # 有 selftest 的腳本：自動偵測（以前是手寫清單，新增腳本的 selftest 沒加進清單就永遠不會跑）。
             # 本腳本所在樹（CI 為 default branch）有 selftest 的腳本，受驗樹不得刪掉該腳本或它的 selftest。
             # 執行的是受驗樹的程式（ROOT/scripts，下方 tests/ 的 unittest 也一樣）：要驗的就是受驗樹的 selftest。
-            # 受信任的只有檢查邏輯（本函式與「不得刪掉」的比對），不包括 selftest 的內容。這樣沒有多出風險：
-            # CI 的 repo-validate job 權限唯讀、checkout 不保留憑證、不使用 secrets，而且同一個 job 第 1 次執行
-            # （PR 版本的 validate.py）本來就會跑受驗樹的程式。
+            # 受信任的只有檢查邏輯（本函式與「不得刪掉」的比對），不包括 selftest 的內容。
+            # CI 的受信任版本（repo-validate-trusted job）設 VIBESEC_VALIDATE_NO_TARGET_CODE=1，不在這裡執行：以前它與 PR 版本
+            # 同一個 job，PR 的程式先跑，就能改寫 _trusted/、$GITHUB_PATH 或 site-packages，讓之後的受信任檢查失去意義（#508）。
+            # 受驗樹的 selftest 與 unittest 改由 PR 版本的 repo-validate job 執行（權限唯讀、checkout 不保留憑證、不使用 secrets）。
             # semgrep 的 dangerous-subprocess-use-tainted-env-args 因 ROOT 可取自 VIBESEC_PROJECT_ROOT 而報在這裡：
             # 參數以 list 傳入、不經 shell，_tool 是 glob 得到的檔名，判斷為誤報（false positive，#441）。
             # CI 的 semgrep 帶 --disable-nosem，所以不用 # nosemgrep 壓掉；不為了讓掃描器安靜而改寫。
@@ -555,7 +564,10 @@ def _check_rulings_and_selftests():
             _selftest_tools = sorted(_has_st(ROOT / "scripts"))
             for _gone in sorted(_has_st(CODE) - set(_selftest_tools)):
                 err(f"scripts/{_gone} 的 selftest 在受驗樹中被移除（default branch 有）")
-            for _tool in _selftest_tools:
+            if NO_TARGET_CODE:
+                ok(f"受驗樹的 {len(_selftest_tools)} 個 selftest 與 tests/ unittest 不在此執行（{NO_TARGET_CODE_ENV}=1，"
+                   "由 PR 版本的 repo-validate job 執行，#508）")
+            for _tool in ([] if NO_TARGET_CODE else _selftest_tools):
                 _r = subprocess.run([sys.executable, str(ROOT / "scripts" / _tool), "selftest"], capture_output=True, text=True)
                 if _r.returncode == 0: ok(f"{_tool} selftest")
                 else: err(f"{_tool} selftest 失敗：" + (_r.stdout + _r.stderr).strip()[:300])
@@ -575,7 +587,7 @@ def _check_rulings_and_selftests():
                     err(f"tests/{_t.name} 的測試由 {_need} 個減為 {_have} 個")
             if not (ROOT / "tests").is_dir():
                 err("缺 tests/ 目錄（unittest 無法執行；incomplete ≠ pass）")
-            else:
+            elif not NO_TARGET_CODE:
                 _r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT,
                                     capture_output=True, text=True)
                 _ran = re.search(r"Ran (\d+) tests?", _r.stderr or "")
@@ -982,6 +994,9 @@ def _check_ci_invariants():
         # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
         for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1
+        # default branch 的 validate.py 在獨立的 job 執行，那個 job 不執行 PR 的任何程式（#508）
+        for _m in _ci.trusted_validate_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#508）"); _n_ci += 1
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1

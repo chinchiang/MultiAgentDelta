@@ -57,7 +57,7 @@ flowchart TB
   end
 
   subgraph GHA["GitHub Actions"]
-    PRG["pr-gates.yml（每個 PR，diff-aware）<br/>G1 → G2 → G3 SAST ∥ G3 IaC；G4 接在 G3 SAST 之後<br/>＋ repo-validate（validate.py）＋ summary 彙整"]
+    PRG["pr-gates.yml（每個 PR，diff-aware）<br/>G1 → G2 → G3 SAST ∥ G3 IaC；G4 接在 G3 SAST 之後<br/>＋ repo-validate（validate.py）＋ repo-validate-trusted ＋ summary 彙整"]
     RRT["review-record-trust.yml<br/>外部 G4 紀錄不得自證"]
     NF["nightly-full.yml（每日）<br/>Semgrep 全量 · G2 全 Git 歷史（gitleaks）<br/>G1 全量：SBOM/Grype/Trivy/KEV/維護度/provenance<br/>G3 IaC 全量與 G3 全量判定 · G4 靜態檢查全量<br/>evals（run_evals.py vs baseline）"]
     SB["staging-blackbox.yml（每週）<br/>G5：ZAP + api-probes（雙帳號 BOLA、JWT、SSRF…）<br/>G6：promptfoo eval/redteam + garak + 成本探針 → g6_gate"]
@@ -176,7 +176,7 @@ MultiAgentDelta/
 │   ├── dependabot.yml
 │   ├── scripts/                   # 失敗通知開 issue（nightly-issue.js、staging-issue.js + 測試）
 │   └── workflows/
-│       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate、summary
+│       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate（含受信任版）、summary
 │       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、G3 IaC 全量與 G3 全量判定、G4 靜態全量、evals、notify
 │       ├── staging-blackbox.yml   # 每週：G5 DAST/API + G6 AI 紅隊、notify
 │       ├── pr-base-changed.yml    # PR 的目標分支改變時標示 pr-gates 結果作廢、須重跑（#368）
