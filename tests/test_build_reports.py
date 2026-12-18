@@ -33,6 +33,11 @@ def gate_json(gate: str, **over) -> dict:
     return g
 
 
+def counted(n: int) -> dict:
+    """gate JSON 的 findings_count，總數為 n：和這個測試輸出的發現數一致時，彙整不會多記一則「計數不一致」（#576）。"""
+    return {"blocking": 0, "advisory": n}
+
+
 def sarif_result(rule_id: str, path: str, line: int) -> dict:
     return {"ruleId": rule_id, "_vibesec_rule_id": None, "message": {"text": "m"},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": path}, "region": {"startLine": line}}}]}
@@ -571,7 +576,7 @@ class FamilyThresholdTest(ReportsTestCase):
     ONE_FAMILY = [OPINIONS[0]]
 
     def incomplete_for(self, finding: dict) -> list[str]:
-        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(finding)}
+        inputs = {"gates": {"G4": gate_json("G4", findings_count=counted(1))}, "sarif": [], "review_findings": review_doc(finding)}
         out = build_reports.build(inputs, self.ctx)
         self.assertEqual(len(out["findings"].get("findings") or []), 1)   # 違規也照常輸出
         return (out.get("incomplete") or {}).get("G4") or []
@@ -686,7 +691,7 @@ class InvalidFindingTest(ReportsTestCase):
     def test_invalid_g0_finding_is_dropped_and_gate_is_incomplete(self):
         doc = g0_doc()
         doc["findings"][2]["control_id"] = "ASVS5-V99.99"   # 不在 config/catalogs/
-        out = self.safe_build({"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": doc})
+        out = self.safe_build({"gates": {"G0": gate_json("G0", findings_count=counted(3))}, "sarif": [], "g0_findings": doc})
         rules = [f["rule_id"] for f in out["findings"].get("findings") or []]
         self.assertEqual(rules, ["vibesec.g0.lethal-trifecta-open", "vibesec.g0.lethal-trifecta-open",
                                  "vibesec.g0.model-tree-mismatch"])
@@ -698,7 +703,7 @@ class InvalidFindingTest(ReportsTestCase):
 
     def test_invalid_review_finding_is_dropped_and_gate_is_incomplete(self):
         bad = review_finding(id="VS-20261005-00000000", evidence_grade="E9")
-        out = self.safe_build({"gates": {"G4": gate_json("G4")}, "sarif": [],
+        out = self.safe_build({"gates": {"G4": gate_json("G4", findings_count=counted(1))}, "sarif": [],
                                "review_findings": review_doc(review_finding(), bad)})
         self.assertEqual([f["id"] for f in out["findings"].get("findings") or []], ["VS-20261005-9f3e2a1c"])
         got = (out.get("incomplete") or {}).get("G4") or []
@@ -1051,7 +1056,7 @@ class SummaryMdSectionsTest(ReportsTestCase):
 class ToolReportedFailureTest(ReportsTestCase):
     def test_sarif_with_results_but_tool_error_is_incomplete(self):
         """read_sarif 回傳 (results, 錯誤)：工具自報執行失敗，發現照列，但閘門要記 incomplete（AGENTS.md 規則 2）。"""
-        inputs = {"gates": {"G3": gate_json("G3")}, "sarif": [{
+        inputs = {"gates": {"G3": gate_json("G3", findings_count=counted(1))}, "sarif": [{
             "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": "executionSuccessful=false",
             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
         out = build_reports.build(inputs, self.ctx)
@@ -1241,7 +1246,7 @@ class MalformedInputTest(ReportsTestCase):
     def test_malformed_g0_entries(self):
         doc = g0_doc()
         doc["findings"] += [{"x": 1}, "not-a-dict"]
-        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings=doc)
+        out = self.safe_build(gates={"G0": gate_json("G0", findings_count=counted(4))}, sarif=[], g0_findings=doc)
         self.assertEqual(len(out["findings"]["findings"]), 4)
         got = out["incomplete"].get("G0") or []
         self.assertEqual(len(got), 2, got)
@@ -1258,7 +1263,8 @@ class MalformedInputTest(ReportsTestCase):
 
     def test_malformed_review_entries(self):
         cases = [{"x": 1}, review_finding(id="not-an-id"), review_finding(opinions="x"), review_finding(requires_human="yes")]
-        out = self.safe_build(gates={"G4": gate_json("G4")}, sarif=[], review_findings=review_doc(review_finding(), *cases))
+        out = self.safe_build(gates={"G4": gate_json("G4", findings_count=counted(1))}, sarif=[],
+                              review_findings=review_doc(review_finding(), *cases))
         self.assertEqual([f["id"] for f in out["findings"]["findings"]], ["VS-20261005-9f3e2a1c"])
         got = out["incomplete"].get("G4") or []
         self.assertEqual(len(got), 4, got)
