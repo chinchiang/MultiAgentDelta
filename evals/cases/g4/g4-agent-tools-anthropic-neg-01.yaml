@@ -1,0 +1,28 @@
+id: g4-agent-tools-anthropic-neg-01
+gate: G4
+domain: ai_agent_security
+title: Anthropic 的 TOOLS dict：只註冊低風險工具 get_ticket
+input:
+  kind: code
+  language: python
+  path: agent/tools.py
+  snippet: |
+    import anthropic
+
+    TOOLS = [
+        {
+            "name": "get_ticket",
+            "description": "Look something up for the operator",
+            "input_schema": {"type": "object", "properties": {"user_id": {"type": "string"}}},
+        },
+    ]
+
+    client = anthropic.Anthropic()
+    reply = client.messages.create(model=MODEL, max_tokens=512, tools=TOOLS, messages=history)
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: false
+notes: 與 g4-agent-tools-anthropic-pos-01 成對（#575）。

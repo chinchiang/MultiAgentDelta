@@ -4,7 +4,7 @@
 review_version: 1
 gate: G4
 commit: 0123456789abcdef0123456789abcdef01234567
-diff_base: 89abcdef0123456789abcdef0123456789abcdef
+diff_base: 89abcdef0123456789abcdef0123456789abcdef   # scope: diff 時必填：審查範圍是 diff_base..commit，須涵蓋整個 PR：填 PR 與目標分支的 merge-base，或目標分支目前的 commit（#571）
 scope: diff
 data_class: internal                 # 送審內容的資料分級；每個 ran 的 provider 都必須允許此分級（規則 7）
 reviewed_at: "2026-10-05T08:00:00Z"
@@ -15,7 +15,7 @@ prompt_versions:
 providers:
   - provider: claude-code-subagent     # Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）
     family: anthropic
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-5           # 實際的模型名稱；要符合 providers.yaml model_families 的樣式才計入 family（#573）
     state: ran
   - provider: openai-cloud             # 第二個 family（高風險控制必需，docs/09 §5）
     family: openai

@@ -19,7 +19,7 @@
 | 時機 | 範圍 | 工具 | 時間目標 |
 |---|---|---|---|
 | 每次 PR（`diff_aware: true`） | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
-| 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量（夜間 workflow 目前沒有獨立 Checkov job） | 不限 |
+| 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量、Checkov 與 Trivy config（`g3-iac-full`），三者的 SARIF 由 `g3-full` 經 `sarif_gate.py --scope full` 與 `gate_verdict.py` 以 enforce 的規則判定：有 blocking 發現或 SARIF 缺席 → job 轉紅並開追蹤 issue（#582）；G3 因工具通知 incomplete 時，通知另和 `config/nightly/expected-incomplete.yaml` 的已知工具剖析失敗（tool、去掉目錄前綴的規則、檔案）比對，清單外的通知或工具自報失敗 → 轉紅（`scripts/nightly_expected.py`，#597） | 不限 |
 | PR、push 到 main、每週排程（Code scanning default setup） | 全 repo | CodeQL（跨檔跨函式；語言 python、actions，query suite default；repo 設定，不在任何 workflow 檔） | 不限 |
 | 手動 | 指定目錄 | 同上 | — |
 
@@ -87,10 +87,12 @@ USER app             # ← 最後一個 USER 不得為 root
 | 規則 | 偵測 | CWE | 層級 |
 |---|---|---|---|
 | `vibesec.g3.sql-string-concat`（py / js） | 污點 → SQL sink | CWE-89 | blocking |
-| `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，無需來源 | CWE-89 | blocking |
-| `vibesec.g3.command-injection`（py / js） | 污點 → shell | CWE-78 | blocking |
+| `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，或同一函式內先組進變數再執行（`q = f"…{x}…"; conn.execute(q)`，#581），無需來源 | CWE-89 | blocking |
+| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`） | CWE-78 | blocking |
+| `vibesec.g3.command-injection-shell-argv`（py） | 污點 → 參數陣列裡的 shell 指令字串（`["sh", "-c", …]`，沒有 `shell=True`，#581） | CWE-78 | advisory（政策未列，`default_tier`） |
+| `vibesec.g3.code-injection`（py） | 污點 → `eval()` / `exec()`（#581） | CWE-94 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.xss-innerhtml`（js）、`vibesec.g3.xss-unescaped-render-py`（gate 內歸戶為 `xss-innerhtml`） | 污點（含 LLM 輸出）→ HTML sink | CWE-79 | advisory |
-| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`、以 `jwt.decode()` 結果做授權 | CWE-347 | blocking |
+| `vibesec.g3.jwt-alg-none`（py / js） | `algorithms=["none"]`、`verify=False`、`verify_signature: False`（含先放進變數的 `options`）、以 `jwt.decode()`／`jwtDecode()` 結果的欄位做判斷（只排除 `exp`、`iat`、`nbf`、`iss`、`aud`、`jti`、`typ`、`alg`、`kid`，#581） | CWE-347 | blocking |
 | `vibesec.g3.jwt-alg-confusion`（py / js） | `algorithms` 同時含 HS256 與 RS256 | CWE-347 | advisory |
 | `vibesec.g3.actions-unpinned-action` | `uses: owner/repo@ref`，ref 非 40 位 commit SHA（workflow 與 composite `action.yml`；`./` 與 `docker://` 除外） | CWE-829 | advisory |
 | `vibesec.g3.actions-pull-request-target` | `pull_request_target` 觸發卻引用 PR head／title／body／`head_ref` | CWE-94 | advisory |
@@ -148,8 +150,8 @@ python3 scripts/g3_sast.py --target ../MultiAgentBeta [--base <ref>] --out-dir r
 
 | 工具 | 做法 | 原因 |
 |---|---|---|
-| semgrep | 一律加 `--disable-nosem`（本 repo 也一樣，#442）；外部專案改掃副本（#317），本 repo 照舊在根目錄掃 `.` | `# nosemgrep` 是目標自己的抑制，寫在一般程式碼裡、不受 CODEOWNERS 把關，加一行就能讓發現消失；本 repo 的 harness 也不採信，與 PR 閘門、nightly、pre-commit 一致，例外只能經 blocking-policy 核准。semgrep 沒有選項可關掉 `.semgrepignore`，在受驗樹裡執行就會採信任何深度的 `.semgrepignore`；沒有 `.semgrepignore` 時又套用內建預設忽略（`tests/`、`vendor/`…）。所以外部專案的 semgrep 在副本上執行：full 模式以 `copy_tracked` 複製追蹤檔；diff 模式（`--base`）以 `git clone --local --no-hardlinks` 複製，刪除後在副本裡 commit，`--baseline-commit` 傳在受驗樹解析出的 SHA。副本中任何深度的 `.semgrepignore` 都刪除，根目錄放一份空的（一併停用預設忽略），`status_reason` 寫「已移除目標專案的 N 個 .semgrepignore（…）；semgrep 的預設忽略已停用」。副本建不出來 → semgrep 記 error、G3 `incomplete`，不退回直接掃受驗樹。已知殘留：diff 模式的 baseline 一側由 semgrep 自己 checkout，仍套用 base commit 的 `.semgrepignore`，那些路徑的既有發現會被當成新增（偏嚴） |
-| checkov | 掃目標**追蹤中檔案的暫存副本**（去掉 `.checkov.yaml`／`.checkov.yml` 與 symlink），工作目錄為空的暫存目錄；SARIF 路徑改回相對目標根目錄 | checkov 會自動載入被掃目錄與工作目錄的 `.checkov.yaml`，可停用檢查，或以 `external-checks-dir` 載入並**執行**目標的 Python 檢查；symlink 可能指向主機上的檔案 |
+| semgrep | 一律加 `--disable-nosem`（本 repo 也一樣，#442）；外部專案改掃副本（#317），本 repo 照舊在根目錄掃 `.` | `# nosemgrep` 是目標自己的抑制，寫在一般程式碼裡、不受 CODEOWNERS 把關，加一行就能讓發現消失；本 repo 的 harness 也不採信，與 PR 閘門、nightly、pre-commit 一致，例外只能經 blocking-policy 核准。semgrep 沒有選項可關掉 `.semgrepignore`，在受驗樹裡執行就會採信任何深度的 `.semgrepignore`；沒有 `.semgrepignore` 時又套用內建預設忽略（`tests/`、`vendor/`…）。所以外部專案的 semgrep 在副本上執行：full 模式以 `copy_tracked` 複製追蹤檔與未追蹤、未被 `.gitignore` 排除的檔（#568；未追蹤的檔只依目標自己的 `.gitignore` 排除（不看全域排除檔與 `.git/info/exclude`），並略過未追蹤的 `node_modules`、`.venv`、`venv`、`__pycache__`）；diff 模式（`--base`）以 `git clone --local --no-hardlinks` 複製，刪除後在副本裡 commit，`--baseline-commit` 傳在受驗樹解析出的 SHA。副本中任何深度的 `.semgrepignore` 都刪除，根目錄放一份空的（一併停用預設忽略），`status_reason` 寫「已移除目標專案的 N 個 .semgrepignore（…）；semgrep 的預設忽略已停用」。副本建不出來 → semgrep 記 error、G3 `incomplete`，不退回直接掃受驗樹。已知殘留：diff 模式的 baseline 一側由 semgrep 自己 checkout，仍套用 base commit 的 `.semgrepignore`，那些路徑的既有發現會被當成新增（偏嚴） |
+| checkov | 掃目標**追蹤中檔案（含未追蹤、未被 `.gitignore` 排除的檔案，#568）的暫存副本**（去掉 `.checkov.yaml`／`.checkov.yml` 與 symlink），工作目錄為空的暫存目錄；SARIF 路徑改回相對目標根目錄 | checkov 會自動載入被掃目錄與工作目錄的 `.checkov.yaml`，可停用檢查，或以 `external-checks-dir` 載入並**執行**目標的 Python 檢查；symlink 可能指向主機上的檔案 |
 | trivy | `trivy config <target>`，工作目錄為空的暫存目錄 | trivy 從工作目錄讀 `.trivyignore`／`trivy.yaml` |
 
 registry 規則集（`p/owasp-top-ten`、`p/security-audit`）由 `scripts/semgrep_registry.py` 下載一次、算出 SHA-256，再把**同一份檔案**交給 `--config`，不再讓 semgrep 自己在執行時下載（#374）。以前同一份程式碼在不同時間掃描，G3 的結果時有時無（nightly 11/23 與 11/24 掃同一個 commit，`validate.py:520` 的 `tainted-env-args` 一次有、一次沒有），卻沒有任何紀錄能分辨是規則集變了，還是 semgrep 不穩定；另外下載一份來算雜湊也沒用，因為 semgrep 會自己再下載一次，兩次的內容可能不同。名稱、SHA-256、位元組數與下載時間寫到 `<out-dir>/semgrep-rulesets.json` 並印進 log；任一份下載失敗、HTTP 狀態不是 200，或內容不是 semgrep 規則檔，semgrep 就記 error、G3 記 `incomplete`，不退回 `--config p/<名稱>`。內容不是 UTF-8 或不是規則檔時，原因會附上收到的位元組數與前 200 bytes（以 bytes 的 repr 轉義成一行），從 log 就能分辨收到的是錯誤頁、空內容還是別的東西。規則集不收進 repo（registry 規則多半採 Semgrep Rules License，公開 repo 重新散布可能不被允許）。本機的 `g3_sast.py`、`pr-gates.yml` 與 `nightly-full.yml` 都用這個方式：CI 下載到 `$RUNNER_TEMP`（工作區之外），紀錄同時寫進 SARIF 每個 run 的 `properties.vibesec_semgrep_rulesets` 並以 artifact 上傳（`reports/semgrep-rulesets.json`）。取得失敗時，pr-gates 不執行 semgrep、沒有 SARIF，G3 記 `incomplete`；nightly 的 job 變紅。`scripts/ci_invariants.py` 的 `semgrep_registry_wiring` 擋下 workflow 再出現 `--config p/`，也要求 semgrep 帶 `-j`，數值取自 `scripts/g3_sast.py` 的 `SEMGREP_MAX_JOBS`。`.pre-commit-config.yaml` 仍直接用 registry，沒有記錄雜湊。
@@ -174,12 +176,12 @@ semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；
 
 ## 阻擋政策
 
-CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從semgrep、Checkov、Trivy config 的 SARIF推導（gate JSON，`schemas/gate-result.schema.json`）：外部工具規則經 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 對回 vibesec 規則，tier 依 `config/policy/blocking-policy.yaml`（含 `tier_overrides` 與未過期的 `exceptions`）；有 blocking → `fail`；任一工具輸出缺席、無法解析或 SARIF 自報執行失敗（`invocations[].executionSuccessful: false`，或 `toolExecutionNotifications` 有 `warning` 以上的通知）→ `incomplete`；其餘 → `pass`。執行通知不分種類一律算（fail-closed，#456）：工具剖析失敗、規則逾時與不認得的通知，都代表有規則在某個檔案上沒有實際跑完；未完成原因依「種類 × 檔案」彙整。summary job 也在 log 印出各工具的通知清單（`scripts/sarif_notifications.py`），nightly 的全量 semgrep 印出同格式的清單供比對。本 repo semgrep 規則以規則檔的 `metadata.vibesec_rule_id` 歸戶（semgrep 的 SARIF 不帶自訂 metadata，由規則檔反查；例如 `supabase-table-without-rls` → `vibesec.g4.supabase-rls-disabled`，L3 升為 blocking）。enforce 模式下 incomplete 是否擋 merge 依政策的 `incomplete_gate_is_blocking_in_enforce`。
+CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從semgrep、Checkov、Trivy config 的 SARIF推導（gate JSON，`schemas/gate-result.schema.json`）：外部工具規則經 `config/catalogs/cwe-map.yaml` 的 `implemented_by` 對回 vibesec 規則，tier 依 `config/policy/blocking-policy.yaml`（含 `tier_overrides` 與未過期的 `exceptions`）；有 blocking → `fail`；任一工具輸出缺席、無法解析或 SARIF 自報執行失敗（`invocations[].executionSuccessful: false`、沒寫 `executionSuccessful` 而 `exitCode` 非 0，或 `toolExecutionNotifications`／`toolConfigurationNotifications` 有 `warning` 以上的通知）、`results` 內有不是物件的項目、結果解析不出規則 ID（沒有 `ruleId`、`rule.id`，`ruleIndex` 也對不到；#584）→ `incomplete`；其餘 → `pass`。執行通知不分種類一律算（fail-closed，#456）：工具剖析失敗、規則逾時與不認得的通知，都代表有規則在某個檔案上沒有實際跑完；未完成原因依「種類 × 檔案」彙整。summary job 也在 log 印出各工具的通知清單（`scripts/sarif_notifications.py`），nightly 的全量 semgrep 印出同格式的清單供比對。本 repo semgrep 規則以規則檔的 `metadata.vibesec_rule_id` 歸戶（semgrep 的 SARIF 不帶自訂 metadata，由規則檔反查；例如 `supabase-table-without-rls` → `vibesec.g4.supabase-rls-disabled`，L3 升為 blocking）。enforce 模式下 incomplete 是否擋 merge 依政策的 `incomplete_gate_is_blocking_in_enforce`。
 
 | 條件 | 層級 |
 |---|---|
 | `vibesec.g3.sql-*`、`command-injection`、`jwt-alg-none`、`imdsv1-allowed` | blocking |
-| `vibesec.g3.xss-*`、`jwt-alg-confusion` | advisory |
+| `vibesec.g3.xss-*`、`jwt-alg-confusion`、`command-injection-shell-argv`、`code-injection` | advisory |
 | `checkov:CKV_AWS_79`、`CKV2_VIBESEC_1`（經 cwe-map `implemented_by` 對到 `vibesec.g3.imdsv1-allowed`） | blocking |
 | 其他 `semgrep:`、`checkov:`、`trivy:` 原生規則（沒有對到 vibesec 規則者） | advisory（`default_tier`；不看工具自己的 severity） |
 | `vibesec.g3.cors-wildcard`、`dockerfile-root-user` | advisory |
@@ -194,18 +196,23 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
 | 類型 | ID |
 |---|---|
 | ASVS 5.0（節層級，自編） | `ASVS5-V1.1` 輸出編碼、`ASVS5-V1.2` 注入防範、`ASVS5-V1.3` 淨化 / SSRF / eval、`ASVS5-V1.4` 反序列化 / XXE、`ASVS5-V2.2` 輸入驗證、`ASVS5-V3.3` CORS / CSP、`ASVS5-V5.2` 檔案路徑、`ASVS5-V9.1` JWT、`ASVS5-V13.2` 後端通訊 / IMDS |
-| CWE | `CWE-89`、`CWE-78`、`CWE-79`、`CWE-347`、`CWE-918`、`CWE-942`、`CWE-250`、`CWE-798` |
+| CWE | `CWE-89`、`CWE-78`、`CWE-94`、`CWE-79`、`CWE-347`、`CWE-918`、`CWE-942`、`CWE-250`、`CWE-798` |
 | LLM Top 10 2025 | `LLM05:2025` Improper Output Handling（LLM 輸出為污點來源） |
 | MAESTRO | `MAESTRO-L4` Deployment & Infrastructure（IMDSv2、容器 root） |
 
 ## 驗證方式
 
-1. **規則語法**：`semgrep --validate --config config/semgrep/vibesec-rules.yaml`（本 repo 已驗證：20 條規則、0 錯誤）。
+1. **規則語法**：`semgrep --validate --config config/semgrep/vibesec-rules.yaml`（本 repo 已驗證：23 條規則、0 錯誤）。
 2. **正例 / 反例 fixture**（`evals/cases/g3/`，由 `scripts/run_evals.py` 以 CI 同一份 semgrep 規則與 `.checkov.yaml` 實測）：
    - `cur.execute(f"… '{owner}'")` → `sql-fstring-execute`（`g3-sql-fstring-pos-01`，不需污點來源）；`cur.execute("… = ?", (owner,))` → 無（`g3-sql-fstring-neg-01`）。
    - LLM 輸出（`choices[0].message.content`）以 f-string 進 `db.execute` → `sql-string-concat`（`g3-sqli-pos-01`，證明 LLM 來源有效）；`%s` 參數化 → 無（`g3-sqli-neg-01`）。
    - `el.innerHTML = params.get('q')` → `xss-innerhtml`（`g3-xss-pos-01`）；`textContent` → 無（`g3-xss-neg-01`）。
    - FastAPI 路由參數 `+` 拼接進 `HTMLResponse` → `xss-unescaped-render-py`（`g3-xss-py-pos-01`）；先 `html.escape()` → 無（`g3-xss-py-neg-01`）。
+   - 同檔 helper `q = f"… '{name}'"; conn.execute(q)` → `sql-fstring-execute`（`g3-sql-helper-pos-01`）；字串常值相接、值以參數帶入 → 無（`g3-sql-helper-neg-01`）。
+   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。
+   - 路由參數進 `eval()` → `code-injection`（`g3-codeinj-pos-01`）；`ast.literal_eval()` → 無（`g3-codeinj-neg-01`）。
+   - `opts = {"verify_signature": False}; jwt.decode(…, options=opts)` → `jwt-alg-none`（`g3-jwt-opts-pos-01`）；`opts` 沒有停用驗簽 → 無（`g3-jwt-opts-neg-01`）。
+   - `const user = jwtDecode(…); if (user.role === 'admin')` → `jwt-alg-none`（`g3-jwt-decode-authz-pos-01`）；`const payload = jwt.decode(token); if (payload.exp)` → 無（`g3-jwt-decode-authz-neg-01`）。
    - `jwt.decode(t, k, algorithms=["RS256","HS256"])` → `jwt-alg-confusion`（`g3-jwt-confusion-pos-01`）；`["RS256"]` → 無（`g3-jwt-confusion-neg-01`）。
    - Terraform `http_tokens = "optional"` → `CKV_AWS_79` + `CKV2_VIBESEC_1`（`g3-imds-pos-01`）；`http_tokens = "required"` → 無（`g3-imds-neg-01`）。
    - `aws_apigatewayv2_api` 的 `allow_origins = ["*"]` → `CKV2_VIBESEC_2` → `cors-wildcard`（`g3-cors-pos-01`）；明列網域 → 無（`g3-cors-neg-01`）。

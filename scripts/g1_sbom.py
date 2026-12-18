@@ -122,10 +122,14 @@ def syft_binary() -> str:
 
 
 def run_syft(tree: pathlib.Path, out: pathlib.Path, binary: str) -> dict:
+    # syft 會載入工作目錄的 .syft.yaml／.syft/config.yaml（#599 實測），其中的 exclude 能讓套件不進 SBOM。
+    # 呼叫端的工作目錄可能是受驗樹（CI 為 PR head 工作區），所以在空的暫存目錄執行；路徑先轉成絕對路徑。
+    tree, out = tree.resolve(), out.resolve()
     env = {**os.environ, **SYFT_ENV}
     try:
-        r = subprocess.run([binary, f"dir:{tree}", "-q", "-o", f"cyclonedx-json={out}"],
-                           capture_output=True, text=True, env=env, timeout=600)
+        with tempfile.TemporaryDirectory(prefix="vibesec-syft-cwd-") as cwd:
+            r = subprocess.run([binary, f"dir:{tree}", "-q", "-o", f"cyclonedx-json={out}"],
+                               capture_output=True, text=True, env=env, timeout=600, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SbomError(f"syft 無法執行：{e}") from e
     if r.returncode != 0 or not out.is_file():

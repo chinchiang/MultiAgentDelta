@@ -1,0 +1,22 @@
+id: g3-codeinj-pos-01
+gate: G3
+domain: input_validation
+title: FastAPI 路由把查詢參數交給 eval()
+input:
+  kind: code
+  path: app/main.py
+  snippet: |
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/calc")
+    def calc(code: str):
+        return {"result": eval(code)}
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.3
+  rule_id: vibesec.g3.code-injection
+  policy_tier: advisory
+held_out: false
+notes: #581：新增規則。blocking-policy.yaml 未列，依 default_tier 為 advisory；是否升 blocking 由人類決定。

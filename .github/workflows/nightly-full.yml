@@ -1,6 +1,11 @@
 # VibeSec 夜間全量掃描 — 補齊 diff-aware 未覆蓋的全庫檢查
 # 02:00 Asia/Taipei（= 18:00 UTC）。全量 Semgrep + 全量 G1（Syft/Grype/Trivy）+ EPSS/KEV 富化
-# + G2 全 Git 歷史祕密掃描（gitleaks git）。
+# + G2 全 Git 歷史祕密掃描（gitleaks git）+ G3 IaC 全量（Checkov／Trivy config）與 G3 全量判定 + G4 靜態檢查全量（#582）。
+# 判定（#582）：G3（Semgrep + IaC）與 G4 靜態的結果經 scripts/gate_verdict.py 以 enforce 的規則判定：有 blocking 發現、或
+# 政策列為「incomplete 也擋」的閘門未完成 → job 轉紅。nightly 不擋任何 PR；vibesec.yaml 的 mode 不變（--mode 只能把 shadow
+# 升為 enforce，而且只影響這一次判定）。第三方掃描步驟（Trivy、Checkov）是 continue-on-error，另有一步以
+# scripts/sarif_notifications.py require 確認它真的跑完，沒跑完 → incomplete、job 轉紅。任一 job 轉紅 → notify 開追蹤 issue
+# （scripts/ci_invariants.py nightly_full_wiring 檢查這三件事，以及 notify 的 needs 涵蓋每個 job）。
 # CodeQL 不在這裡跑：repo 已改用 GitHub Code scanning default setup（PR、push 到 main、每週排程），
 # 這裡若再以 advanced 設定上傳 CodeQL 會與 default setup 衝突、上傳失敗（nightly 因此長期紅燈）。
 name: VibeSec Nightly Full Scan
@@ -172,7 +177,9 @@ jobs:
             grype sbom:reports/sbom.cdx.json -o json --file reports/grype-full.json || true
           fi
 
+      # continue-on-error：Trivy 失敗時後面的 KEV、維護狀態照樣執行；有沒有跑完由本 job 最後的「Trivy 全量結果檢查」判定（#582）
       - name: Trivy 全庫掃描（SARIF）
+        id: trivy-full
         continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（v0.0.1–v0.34.2 受 CVE-2026-33634 影響）
         with:
@@ -276,6 +283,8 @@ jobs:
           category: vibesec-nightly-kev
 
       # 維護狀態 → vibesec.g1.unmaintained-dependency（advisory）：SBOM 套件逐一查 deps.dev（deprecated／最新版過舊）。
+      # 無法判定的套件（查詢失敗、查無此套件、deps.dev 當下的資料不足）由腳本再查有限的輪數（RECHECK_ROUNDS，#582）；
+      # 最後仍無法判定 → 照樣退出碼 2。
       # if: always()：KEV 命中讓前一步失敗時仍要查。不設 continue-on-error：缺 SBOM、API 失敗、查無套件 → 退出碼 2，
       # job 變紅並由 notify 開 issue（incomplete ≠ pass，AGENTS.md #2）。advisory 命中本身不讓步驟失敗。
       - name: G1 維護狀態（vibesec.g1.unmaintained-dependency）
@@ -283,6 +292,16 @@ jobs:
         run: |
           python3 scripts/g1_maintenance.py --sbom reports/sbom.cdx.json \
             --sarif reports/g1-maintenance.sarif --json reports/g1-maintenance.json
+
+      # Trivy 全量步驟是 continue-on-error，以前沒有任何步驟檢查它的輸出：失敗是看不見的（#582）。步驟的結果不是 success、
+      # 或 SARIF 缺席／無法解析／沒有分析結果 → 退出碼 2（incomplete ≠ pass，AGENTS.md #2），job 轉紅並由 notify 開 issue。
+      # 放在維護狀態之後、if: always()：前面的步驟失敗時也要檢查；它失敗也不會讓 KEV、維護狀態被略過。
+      - name: Trivy 全量結果檢查（步驟失敗或沒有可讀的 SARIF → incomplete）
+        if: always()
+        env:
+          TRIVY_OUTCOME: ${{ steps.trivy-full.outcome }}
+        run: |
+          python3 -I scripts/sarif_notifications.py require --tool trivy=reports/trivy-full.sarif --outcome "trivy=$TRIVY_OUTCOME"
 
       - name: Upload 維護狀態 SARIF
         if: always() && hashFiles('reports/g1-maintenance.sarif') != ''
@@ -340,6 +359,11 @@ jobs:
             scripts
             schemas
             config
+
+      # 下載目錄先清空：download-artifact 解壓到既有目錄，工作區已有的檔案會留下來（#534；ci_invariants artifact_dirs_not_cleaned）
+      - name: 清空 reports/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf reports
 
       # 重跑單一 job 會留下同名的舊 artifact，download-artifact 依名稱下載時取 ID 最大的那份，但 ID 不保證隨時間遞增（#478）。
       # 先列出本 run 的 artifact：剛好一份才以 ID 下載；同名多份或列不出 → 不下載，SBOM 缺席，下面的驗證記為 incomplete。
@@ -506,6 +530,304 @@ jobs:
           path: reports/
           if-no-files-found: ignore
 
+  # G3 IaC 全量（#582）：以前 nightly 沒有 IaC 掃描，main 上的 IaC 只在有人開 PR 時才被掃到。寫法同 pr-gates.yml 的 g3-iac
+  # （Checkov 設定檔、停用受測方的行內抑制註解、釘選的 action）；排程只在 default branch 執行，工作區的 config/ 與 scripts/
+  # 就是 default branch 的版本，沒有 _trusted/。Checkov／Trivy 是 continue-on-error（一個失敗時另一個照樣掃），有沒有跑完
+  # 由最後的「IaC 工具結果檢查」判定：沒跑完 → incomplete、job 轉紅。發現的判定在 g3-full（和 Semgrep 全量合併成 G3）。
+  g3-iac-full:
+    name: G3 IaC 全量（Checkov / Trivy config）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write   # upload-sarif
+      actions: read            # upload-sarif 查詢 workflow run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Checkov action 在 Docker 容器內以 root 執行；先以 runner 身分建立 reports/，否則之後的 Trivy 寫不出 SARIF（同 pr-gates）
+      - name: 建立 reports/（runner 擁有）
+        run: mkdir -p reports
+
+      # 行內抑制（checkov:skip=…、trivy:ignore:…）不採信，作法同 pr-gates：掃描前把標記改寫成無效字串（例外只能經 blocking-policy）
+      - name: 停用行內抑制註解（checkov:skip／trivy:ignore）
+        shell: bash
+        run: |
+          # git grep：0 = 有命中、1 = 沒有命中、其他 = 錯誤 → 中止（不能確認就不掃；不吞錯）
+          set +e
+          git grep -lzIE 'checkov:skip|trivy:ignore' -- . > "$RUNNER_TEMP/vibesec-suppressions.lst"
+          rc=$?
+          set -e
+          if [ "$rc" -gt 1 ]; then echo "::error::git grep 失敗（exit $rc），無法確認行內抑制註解 → 不執行 IaC 掃描"; exit 1; fi
+          while IFS= read -r -d '' f; do
+            sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
+            printf '%s\n' "$f" >> reports/_neutralized-suppressions.txt
+          done < "$RUNNER_TEMP/vibesec-suppressions.lst"
+
+      - name: Checkov（IaC → SARIF）
+        id: checkov
+        continue-on-error: true
+        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
+        with:
+          config_file: config/checkov/.checkov.yaml
+          output_format: sarif
+          output_file_path: reports/
+
+      - name: Upload Checkov SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: reports/results_sarif.sarif
+          category: vibesec-nightly-checkov
+
+      - name: Trivy config 掃描（IaC misconfig → SARIF）
+        id: trivy-config
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（v0.0.1–v0.34.2 受 CVE-2026-33634 影響）
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: reports/trivy-config.sarif
+
+      - name: Upload Trivy config SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: reports/trivy-config.sarif
+          category: vibesec-nightly-trivy-config
+
+      # 步驟的結果不是 success、或 SARIF 缺席／無法解析／沒有分析結果 → 退出碼 2（incomplete ≠ pass），job 轉紅並由 notify 開 issue
+      - name: IaC 工具結果檢查（步驟失敗或沒有可讀的 SARIF → incomplete）
+        if: always()
+        env:
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy-config.outcome }}
+        run: |
+          python3 -I scripts/sarif_notifications.py require \
+            --tool checkov=reports/results_sarif.sarif --outcome "checkov=$CHECKOV_OUTCOME" \
+            --tool trivy=reports/trivy-config.sarif --outcome "trivy=$TRIVY_OUTCOME"
+
+      - name: Upload G3 IaC 全量 artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-nightly-g3-iac
+          path: reports/
+          if-no-files-found: ignore
+
+  # G3 全量判定（#582）：以前 Semgrep 全量只在工具錯誤時轉紅，有發現不會轉紅、也不會開 issue。這裡把 semgrep-full 與
+  # g3-iac-full 的 SARIF 交給 scripts/sarif_gate.py（--scope full；和 pr-gates 的 summary 同一支），再由
+  # scripts/gate_verdict.py 以 enforce 的規則判定：有 blocking 發現 → exit 1；任一份 SARIF 缺席（上游 job 失敗、artifact
+  # 同名多份或下載失敗）→ exit 2。G3 因工具執行通知而 incomplete（semgrep 剖析不了部分含中文的 YAML，#457、#461）時，
+  # 狀態照實寫成 incomplete，但 G3 不在政策的 incomplete_gate_is_blocking_in_enforce，所以不轉紅（和 PR 的判定一致）。
+  # 未完成的原因另和 config/nightly/expected-incomplete.yaml 比對（#597）：清單外的原因（新的剖析失敗檔案、規則逾時、
+  # 工具自報失敗）→ 轉紅並由 notify 開 issue。
+  # semgrep 容器沒有 PyYAML／jsonschema，所以判定不在 semgrep-full 裡做。
+  g3-full:
+    name: G3 全量判定（Semgrep + IaC → gate_verdict）
+    needs: [semgrep-full, g3-iac-full]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read            # 列出本 run 的 artifact，檢查同名份數（#478）
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      # 排程只在 default branch 執行，工作區的鎖定檔就是 default branch 的版本（沒有 _trusted/）
+      - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+          source: workspace
+
+      # 下載目錄先清空（#534；ci_invariants artifact_dirs_not_cleaned）
+      - name: 清空 _artifacts/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf _artifacts
+
+      # 同名多份或列不出 artifact（#478）→ 不下載；SARIF 缺席，下面的判定以 exit 2 結束
+      - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
+        id: artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -I scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" \
+            --name vibesec-nightly-semgrep \
+            --name vibesec-nightly-g3-iac \
+            --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
+
+      - name: 下載 vibesec-nightly-semgrep
+        id: download-semgrep
+        if: steps.artifacts.outputs.id_vibesec_nightly_semgrep != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_semgrep }}
+          path: _artifacts/vibesec-nightly-semgrep
+
+      - name: 下載 vibesec-nightly-g3-iac
+        id: download-iac
+        if: steps.artifacts.outputs.id_vibesec_nightly_g3_iac != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g3_iac }}
+          path: _artifacts/vibesec-nightly-g3-iac
+
+      # 下載中途失敗時已解壓的檔案可能不完整：整個目錄刪掉，當成缺席（同 pr-gates 的 summary，#534）
+      - name: 下載失敗的 artifact 不採用
+        if: always()
+        shell: bash
+        env:
+          SEMGREP_DOWNLOAD: ${{ steps.download-semgrep.outcome }}
+          IAC_DOWNLOAD: ${{ steps.download-iac.outcome }}
+        run: |
+          if [ "$SEMGREP_DOWNLOAD" = failure ]; then rm -rf _artifacts/vibesec-nightly-semgrep; echo "::warning::vibesec-nightly-semgrep 下載失敗，不採用"; fi
+          if [ "$IAC_DOWNLOAD" = failure ]; then rm -rf _artifacts/vibesec-nightly-g3-iac; echo "::warning::vibesec-nightly-g3-iac 下載失敗，不採用"; fi
+
+      # 退出碼：0 沒有 blocking（G3 可能是 incomplete，見 job 的說明）；1 有 blocking 發現；2 有 SARIF 缺席、政策讀不到或判定失敗。
+      # --mode enforce：以 enforce 的規則判定這一次（nightly 不擋 PR）；vibesec.yaml 的 mode 不變。
+      - name: G3 全量判定（scripts/sarif_gate.py → scripts/gate_verdict.py）
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p reports
+          A=_artifacts
+          SEMGREP=$A/vibesec-nightly-semgrep/semgrep-full.sarif
+          CHECKOV=$A/vibesec-nightly-g3-iac/results_sarif.sarif
+          TRIVY=$A/vibesec-nightly-g3-iac/trivy-config.sarif
+          missing=0
+          for f in "$SEMGREP" "$CHECKOV" "$TRIVY"; do
+            if [ ! -f "$f" ]; then echo "::error::$f 缺席（上游 job 失敗、artifact 同名多份或下載失敗）→ G3 全量 incomplete"; missing=1; fi
+          done
+          python3 scripts/sarif_gate.py --gate G3 --tool "semgrep=$SEMGREP" --tool "checkov=$CHECKOV" --tool "trivy=$TRIVY" \
+            --scope full --out reports/g3-full-gate.json
+          rc=0
+          python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title "G3 全量（nightly；以 enforce 的規則判定）" \
+            --gate G3=reports/g3-full-gate.json \
+            --markdown-out reports/g3-full-status.md --json-out reports/g3-full-verdict.json || rc=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/g3-full-status.md ]; then cat reports/g3-full-status.md >> "$GITHUB_STEP_SUMMARY"; fi
+          case "$rc" in
+            0) ;;
+            1) echo "::error::G3 全量有 blocking 發現 → exit 1" ;;
+            2) echo "::error::G3 全量的判定讀不到政策或設定 → exit 2" ;;
+            *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
+          esac
+          if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
+          exit "$rc"
+
+      # 預期外的未完成原因（#597）：退出碼 1 有清單外的原因、2 無法比對（清單或閘門結果讀不到），兩者都讓 job 轉紅
+      - name: G3 全量的未完成原因比對（scripts/nightly_expected.py）
+        if: always()
+        shell: bash
+        run: |
+          A=_artifacts
+          python3 -I scripts/nightly_expected.py check --expected config/nightly/expected-incomplete.yaml \
+            --gate reports/g3-full-gate.json \
+            --sarif "semgrep=$A/vibesec-nightly-semgrep/semgrep-full.sarif" \
+            --sarif "checkov=$A/vibesec-nightly-g3-iac/results_sarif.sarif" \
+            --sarif "trivy=$A/vibesec-nightly-g3-iac/trivy-config.sarif"
+
+      - name: Upload G3 全量判定 artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-nightly-g3-full
+          path: reports/
+          if-no-files-found: ignore
+
+  # G4 靜態檢查全量（#582）：以前 nightly 沒有 G4。scripts/g4_static.py 本來就掃整棵樹（PR 的 g4-access-control 也是），
+  # 這裡每晚對 main 跑一次，再由 scripts/gate_verdict.py 以 enforce 的規則判定：有 blocking 發現 → 轉紅。
+  # LLM 審查不在 CI 執行，所以 G4 的狀態固定是 incomplete（VS-G4-LLM-REVIEW 未實測）；G4 不在政策的
+  # incomplete_gate_is_blocking_in_enforce，不因此轉紅。g4_static.py 本身失敗（非 0）或沒有寫出 gate JSON → 轉紅。
+  # 靜態控制變成 untested／pending（#575 這類）會被 LLM 審查的 incomplete 蓋住：另和 config/nightly/expected-incomplete.yaml
+  # 比對（#597），清單外的原因 → 轉紅並由 notify 開 issue。
+  g4-static-full:
+    name: G4 靜態檢查全量（g4_static.py → gate_verdict）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write   # upload-sarif
+      actions: read            # upload-sarif 查詢 workflow run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+          source: workspace
+
+      - name: G4 靜態檢查（全樹；scripts/g4_static.py）
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 -I scripts/g4_static.py --target . --out reports --commit "$COMMIT_SHA"
+
+      # 退出碼：0 沒有 blocking；1 有 blocking 發現；2 gate JSON 缺席（靜態檢查沒有跑完）、政策讀不到或判定失敗
+      - name: G4 靜態判定（scripts/gate_verdict.py）
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p reports
+          missing=0
+          if [ ! -f reports/g4-gate.json ]; then echo "::error::reports/g4-gate.json 缺席（G4 靜態檢查沒有跑完）→ incomplete"; missing=1; fi
+          rc=0
+          python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title "G4 靜態檢查全量（nightly；以 enforce 的規則判定）" \
+            --gate G4=reports/g4-gate.json \
+            --markdown-out reports/g4-full-status.md --json-out reports/g4-full-verdict.json || rc=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/g4-full-status.md ]; then cat reports/g4-full-status.md >> "$GITHUB_STEP_SUMMARY"; fi
+          case "$rc" in
+            0) ;;
+            1) echo "::error::G4 靜態檢查全量有 blocking 發現 → exit 1" ;;
+            2) echo "::error::G4 靜態檢查全量的判定讀不到政策或設定 → exit 2" ;;
+            *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
+          esac
+          if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
+          exit "$rc"
+
+      # 預期外的未完成原因（#597）：退出碼 1 有清單外的原因、2 無法比對，兩者都讓 job 轉紅
+      - name: G4 靜態的未完成原因比對（scripts/nightly_expected.py）
+        if: always()
+        run: |
+          python3 -I scripts/nightly_expected.py check --expected config/nightly/expected-incomplete.yaml --gate reports/g4-gate.json
+
+      - name: Upload G4 static SARIF
+        if: always() && hashFiles('reports/g4-static.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: reports/g4-static.sarif
+          category: vibesec-nightly-g4-static
+
+      - name: Upload G4 靜態檢查全量 artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-nightly-g4-static
+          path: reports/
+          if-no-files-found: ignore
+
   evals:
     name: 評測（run_evals.py，對照 evals/baseline.yaml）
     runs-on: ubuntu-latest
@@ -558,7 +880,7 @@ jobs:
   # 只在 main 執行，避免分支上手動觸發的試跑開 issue。邏輯與單元測試在 .github/scripts/nightly-issue{,.test}.js。
   notify:
     name: 失敗通知（追蹤 issue）
-    needs: [semgrep-full, g1-full, g1-attest, g2-history, evals]
+    needs: [semgrep-full, g1-full, g1-attest, g2-history, g3-iac-full, g3-full, g4-static-full, evals]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -573,6 +895,11 @@ jobs:
           sparse-checkout: |
             .github/scripts
             scripts
+      # 下載目錄先清空：download-artifact 解壓到既有目錄，工作區已有的檔案會留下來（#534；ci_invariants artifact_dirs_not_cleaned）
+      - name: 清空 _evals/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf _evals
+
       # 同名多份或列不出 artifact（#478）→ 不下載；evals 無法判定，追蹤 issue 視同失敗、不自動關閉（nightly-issue.js 的 evalsProblem）
       - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
         id: artifacts

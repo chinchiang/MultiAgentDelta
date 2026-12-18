@@ -99,6 +99,37 @@ class SubprocessGitContract(unittest.TestCase):
             r.write("untracked.txt"); r.write("ignored/x.txt"); r.write("added.txt"); r.git("add", "added.txt")
             self.assertEqual(sorted(gg.SubprocessGit(r.dir).tracked_files()), [".gitignore", "a.txt", "added.txt", "deep/er/b.txt"])
 
+    # ---- untracked_files ----
+    def test_untracked_files_are_the_ones_git_neither_tracks_nor_ignores(self):
+        # #568：未追蹤、也沒被 .gitignore 排除的檔；已 git add 的在索引裡，屬於 tracked_files
+        with TempRepo() as r:
+            r.write(".gitignore", "ignored/\n"); r.write("a.txt"); r.commit()
+            r.write("package.json"); r.write("deep/中文 x.txt"); r.write("ignored/x.txt"); r.write("added.txt"); r.git("add", "added.txt")
+            self.assertEqual(sorted(gg.SubprocessGit(r.dir).untracked_files()), ["deep/中文 x.txt", "package.json"])
+
+    def test_untracked_files_ignore_only_the_trees_own_gitignore(self):
+        # 使用者的全域排除檔與 .git/info/exclude 不在受驗樹裡：列了 package.json 也不能讓它離開掃描範圍
+        with TempRepo() as r, tempfile.TemporaryDirectory() as d:
+            excludes = pathlib.Path(d) / "global-ignore"
+            excludes.write_text("package.json\n", encoding="utf-8")
+            r.git("config", "core.excludesFile", str(excludes))
+            (r.dir / ".git/info").mkdir(exist_ok=True)
+            (r.dir / ".git/info/exclude").write_text("requirements.txt\n", encoding="utf-8")
+            r.write("package.json"); r.write("requirements.txt")
+            self.assertEqual(sorted(gg.SubprocessGit(r.dir).untracked_files()), ["package.json", "requirements.txt"])
+
+    def test_an_untracked_nested_repo_is_listed_as_a_directory(self):
+        with TempRepo() as r:
+            r.write("a.txt"); r.git("add", "-A"); r.git("commit", "-q", "-m", "c")
+            (r.dir / "nested").mkdir(); r.git("-C", "nested", "init", "-q"); r.write("nested/package.json")
+            self.assertEqual(gg.SubprocessGit(r.dir).untracked_files(), ["nested/"])
+
+    def test_untracked_files_is_none_outside_a_git_work_tree_or_without_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(gg.SubprocessGit(pathlib.Path(d)).untracked_files())
+            with mock.patch.dict(os.environ, NO_GIT):
+                self.assertIsNone(gg.SubprocessGit(pathlib.Path(d)).untracked_files())
+
     def test_tracked_files_keeps_spaces_and_non_ascii_names_verbatim(self):
         with TempRepo() as r:
             r.write("sub/b c.txt"); r.write("中文/requirements.txt"); r.commit()

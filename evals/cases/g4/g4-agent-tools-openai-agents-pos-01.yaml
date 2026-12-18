@@ -1,0 +1,31 @@
+id: g4-agent-tools-openai-agents-pos-01
+gate: G4
+domain: ai_agent_security
+title: OpenAI Agents SDK 的 @function_tool 與跨行 tools=[…]：註冊高危工具 delete_user
+input:
+  kind: code
+  language: python
+  path: agent/support.py
+  snippet: |
+    from agents import Agent, function_tool
+
+
+    @function_tool
+    def delete_user(user_id: str) -> str:
+        return backend.run(user_id)
+
+
+    agent = Agent(
+        name="Support",
+        tools=[
+            search_docs,
+            delete_user,
+        ],
+    )
+expected:
+  should_flag: true
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: false
+notes: 與 g4-agent-tools-openai-agents-neg-01 成對（#575）。

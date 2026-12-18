@@ -25,6 +25,45 @@ HITL = "human_in_the_loop"   # 補償：不算切腳，只能與 LEG_CUTS 之一
 LEG_CUTS = {"external_comms": ("sandbox", "egress_allowlist", "tool_allowlist"),   # docs/01 §5「切哪隻腳」表格
             "private_data": ("read_only_data",), "untrusted_content": ("no_untrusted_input",)}
 ALL_CUTS = frozenset(m for ms in LEG_CUTS.values() for m in ms)
+CUT_LEG = {m: leg for leg, ms in LEG_CUTS.items() for m in ms}
+LEG_CUT_CONFIG = ROOT / "config/g0/leg-cuts.yaml"   # 受信任樹的版本：哪些 deny 規則算切斷哪隻腳（#535）
+
+
+def leg_cut_config_problems(doc) -> list[str]:
+    """config/g0/leg-cuts.yaml 的結構問題（validate 也用）：version 1；legs 的鍵只能是 LEG_CUTS 的腳；
+    每隻腳只有 deny_all_of，是非空的組清單，每組是非空的規則字串清單。"""
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("legs"), dict):
+        return ["要有 version: 1 與 legs 物件"]
+    out = [f"多出的鍵：{k}" for k in doc if k not in ("version", "legs")]
+    for leg, spec in doc["legs"].items():
+        if leg not in LEG_CUTS:
+            out.append(f"legs.{leg}：不是致命三要素的腳（{'、'.join(LEG_CUTS)}）"); continue
+        groups = spec.get("deny_all_of") if isinstance(spec, dict) else None
+        if not isinstance(spec, dict) or set(spec) != {"deny_all_of"}:
+            out.append(f"legs.{leg}：只能有 deny_all_of")
+        if not isinstance(groups, list) or not groups or not all(
+                isinstance(g, list) and g and all(isinstance(r, str) and r.strip() for r in g) for g in groups):
+            out.append(f"legs.{leg}.deny_all_of：要是非空的組清單，每組是非空的規則字串清單")
+    return out
+
+
+def _leg_cut_requirements() -> tuple[dict | None, str | None]:
+    """(腳 → deny 規則組清單, None)；讀不到或結構不對 → (None, 原因)。呼叫端把原因當成「無法證明切腳」（fail-closed）。"""
+    path = LEG_CUT_CONFIG
+    try:
+        import yaml
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as e:   # 缺 PyYAML、讀不到、YAMLError
+        return None, f"讀不到 {path.name}（{type(e).__name__}）"
+    problems = leg_cut_config_problems(doc)
+    if problems:
+        return None, f"{path.name} 的結構不對：{problems[0]}"
+    return {leg: spec["deny_all_of"] for leg, spec in doc["legs"].items()}, None
+
+
+def leg_cut_config_problem() -> str | None:
+    """切腳規則表讀不到或結構不對的原因；沒問題 → None。進入點據此把閘門記成 incomplete（AGENTS.md 規則 2）。"""
+    return _leg_cut_requirements()[1]
 
 
 def _permission_rules(path: Path, kinds: tuple[str, ...] = ("ask", "deny")) -> set[str] | None:
@@ -61,6 +100,20 @@ def verify_mitigation(name: str, evidence: list[dict], root: Path, high_impact: 
         stray = [r for rs in (ev.get("covers") or {}).values() for r in rs or [] if r not in (ev.get("rules") or [])]
         if stray:
             return False, f"{name}：covers 引用了 rules 以外的規則 " + "、".join(stray)
+    if name in ALL_CUTS:   # #535：deny 規則要真的切斷這隻腳，不是任何一條 deny 都算
+        leg = CUT_LEG[name]
+        reqs, problem = _leg_cut_requirements()
+        if problem:
+            return False, f"{name}：無法判定是否切斷 {leg}（{problem}）"
+        if leg not in reqs:
+            return False, f"{name}：{leg} 無法以 claude_permission 證明已切斷（{LEG_CUT_CONFIG.name} 沒有列出要 deny 的規則）"
+        denied = {r for ev in evidence for r in ev.get("rules") or []}
+        missing = ["／".join(g) for g in reqs[leg] if not denied & set(g)]
+        if missing:
+            listed = {r for g in reqs[leg] for r in g}
+            useless = sorted(denied - listed)   # status_reason 寫明哪些規則不算數（#535）
+            return False, (f"{name}：切斷 {leg} 還須 deny " + "、".join(missing)
+                           + (f"（{'、'.join(useless)} 不算切斷 {leg}）" if useless else ""))
     if high_impact:   # 不論 mitigation 叫什麼名字：改名不能讓涵蓋檢查消失（第四次審視 S-6）
         covered = {t for ev in evidence for t, rs in (ev.get("covers") or {}).items() if rs}
         uncovered = [t for t in high_impact if t not in covered]
@@ -162,12 +215,13 @@ def selftest() -> list[str]:
                                                              "rules": rules, "covers": covers}]}
     sys.path.insert(0, str(ROOT / "scripts"))
     from vibesec_policy import Policy
+    CUT = ["Bash", "WebFetch", "WebSearch"]   # config/g0/leg-cuts.yaml：切斷對外通訊要 deny 的規則
     P = Policy(ROOT).for_project(ROOT, scope="full")   # 呼叫端（g0_threat_model、validate）以本 repo 的政策綁定受驗樹
     T = Policy(ROOT).tier(RULE)          # 本 repo 政策的 tier
     with tempfile.TemporaryDirectory() as d:
         root = Path(d); (root / ".claude").mkdir()
         (root / ".claude/settings.json").write_text(json.dumps({"permissions": {"ask": ["mcp__x__merge", "Bash(echo hi)"],
-                                                                             "deny": ["Bash(rm *)", "mcp__x__block"]}}))
+                                                                             "deny": ["Read(./nonexistent-file.txt)", "Bash(rm *)", "Bash(curl *)", "Bash(wget *)", "mcp__x__block", *CUT]}}))
         TA = "tool_allowlist"
         cases = [
             ("無 mitigation", agent(mitigations=[]), True),
@@ -175,7 +229,7 @@ def selftest() -> list[str]:
             ("證據規則不在設定檔", agent(mitigations=[TA], mitigation_evidence=ev(["mcp__x__other"], m=TA)), True),
             ("證據檔不存在", agent(mitigations=[TA], mitigation_evidence=ev(["mcp__x__merge"], "nope.json", m=TA)), True),
             ("證據路徑跳出 repo", agent(mitigations=[TA], mitigation_evidence=ev(["mcp__x__merge"], "../x.json", m=TA)), True),
-            ("切腳以 deny 落實", agent(mitigations=[TA], mitigation_evidence=ev(["mcp__x__block", "Bash(rm *)"], m=TA)), False),
+            ("切腳以 deny 落實", agent(mitigations=[TA], mitigation_evidence=ev(CUT, m=TA)), False),
             # ask 是 human_in_the_loop、不算切腳：切腳的 mitigation 只採信 deny（以前一條無關的 ask 改名就能消掉發現）
             ("切腳只有 ask 規則", agent(mitigations=[TA], mitigation_evidence=ev(["Bash(echo hi)"], m=TA)), True),
             ("切腳混用 ask 與 deny", agent(mitigations=[TA], mitigation_evidence=ev(["mcp__x__merge", "Bash(rm *)"], m=TA)), True),
@@ -188,7 +242,7 @@ def selftest() -> list[str]:
             ("只有 HITL（high_impact_tools 全涵蓋）", agent(mitigations=["human_in_the_loop"], high_impact_tools=["merge", "rm"],
                 mitigation_evidence=cov(["mcp__x__merge", "Bash(rm *)"], {"merge": ["mcp__x__merge"], "rm": ["Bash(rm *)"]})), True),
             ("HITL ＋ 可驗證的切腳 mitigation", agent(mitigations=[TA, "human_in_the_loop"],
-                mitigation_evidence={**ev(["Bash(rm *)"], m=TA), **ev(["mcp__x__merge"])}), False),
+                mitigation_evidence={**ev(CUT, m=TA), **ev(["mcp__x__merge"])}), False),
             # trifecta_leg_cut 只是宣告：須有切該腳的 mitigation 且證據可驗證
             ("只宣告切腳、無 mitigation", agent(mitigations=[], trifecta_leg_cut="external_comms"), True),
             ("宣告切腳、mitigation 無證據", agent(mitigations=["egress_allowlist"], trifecta_leg_cut="external_comms"), True),
@@ -197,16 +251,28 @@ def selftest() -> list[str]:
             ("宣告切腳、證據屬於切別腳的 mitigation", agent(mitigations=[TA], trifecta_leg_cut="private_data",
                 mitigation_evidence=ev(["mcp__x__merge"], m=TA)), True),
             ("宣告切腳、切該腳的 mitigation 可驗證", agent(mitigations=[TA], trifecta_leg_cut="external_comms",
-                mitigation_evidence=ev(["mcp__x__block"], m=TA)), False),
-            ("一項可驗證即可", agent(mitigations=["egress_allowlist", TA], mitigation_evidence=ev(["mcp__x__block"], m=TA)), False),
+                mitigation_evidence=ev(CUT, m=TA)), False),
+            ("一項可驗證即可", agent(mitigations=["egress_allowlist", TA], mitigation_evidence=ev(CUT, m=TA)), False),
             ("high_impact_tools 全涵蓋", agent(mitigations=[TA], high_impact_tools=["merge", "rm"],
-                mitigation_evidence=cov(["mcp__x__block", "Bash(rm *)"], {"merge": ["mcp__x__block"], "rm": ["Bash(rm *)"]}, m=TA)), False),
+                mitigation_evidence=cov([*CUT, "mcp__x__block"], {"merge": ["mcp__x__block"], "rm": ["Bash"]}, m=TA)), False),
             ("high_impact_tools 有未涵蓋者", agent(mitigations=[TA], high_impact_tools=["merge", "rm"],
                 mitigation_evidence=cov(["mcp__x__merge", "Bash(rm *)"], {"merge": ["mcp__x__merge"]}, m=TA)), True),
             ("high_impact_tools 但沒有 covers", agent(mitigations=[TA], high_impact_tools=["merge"],
                 mitigation_evidence=ev(["mcp__x__merge"], m=TA)), True),
             ("covers 引用 rules 以外的規則", agent(mitigations=[TA], high_impact_tools=["merge"],
                 mitigation_evidence=cov(["mcp__x__merge"], {"merge": ["mcp__x__other"]}, m=TA)), True),
+            # #535：deny 規則必須真的切斷該腳，不是任何一條 deny 都算
+            ("issue 的例子：Read 規則宣告切對外通訊", agent(mitigations=["egress_allowlist"], trifecta_leg_cut="external_comms",
+                mitigation_evidence=ev(["Read(./nonexistent-file.txt)"], m="egress_allowlist")), True),
+            ("無關的 deny 規則宣告切對外通訊", agent(mitigations=["egress_allowlist"], trifecta_leg_cut="external_comms",
+                mitigation_evidence=ev(["mcp__x__block"], m="egress_allowlist")), True),
+            ("只擋 curl／wget 前綴不算切對外通訊", agent(mitigations=["egress_allowlist"],
+                mitigation_evidence=ev(["Bash(curl *)", "Bash(wget *)", "WebFetch", "WebSearch"], m="egress_allowlist")), True),
+            ("缺 WebSearch 不算切對外通訊", agent(mitigations=["sandbox"], mitigation_evidence=ev(["Bash", "WebFetch"], m="sandbox")), True),
+            ("切私有資料無法以 deny 證明", agent(mitigations=["read_only_data"], trifecta_leg_cut="private_data",
+                mitigation_evidence=ev(CUT, m="read_only_data")), True),
+            ("切不受信任內容無法以 deny 證明", agent(mitigations=["no_untrusted_input"],
+                mitigation_evidence=ev(CUT, m="no_untrusted_input")), True),
             ("改名 mitigation 也要涵蓋高影響工具", agent(mitigations=["egress_allowlist"], high_impact_tools=["merge"],
                 mitigation_evidence={"egress_allowlist": [{"kind": "claude_permission", "ref": ".claude/settings.json", "rules": ["Bash(rm *)"]}]}), True),
         ]
@@ -216,6 +282,54 @@ def selftest() -> list[str]:
         got = trifecta_findings(agent(mitigations=[TA], mitigation_evidence=ev(["Bash(echo hi)"], m=TA)), root, project=P)
         if not got or "切腳只採信 deny" not in got[0]["reason"]:
             fails.append(f"切腳只有 ask 規則時，reason 應說明只採信 deny：{got}")
+        # #535：reason 要說出缺哪些規則、哪隻腳無法以 deny 證明
+        got = trifecta_findings(agent(mitigations=["sandbox"], mitigation_evidence=ev(["Bash", "WebFetch"], m="sandbox")), root, project=P)
+        if not got or "還須 deny WebSearch" not in got[0]["reason"]:
+            fails.append(f"缺規則時 reason 應列出缺的規則：{got}")
+        got = trifecta_findings(agent(mitigations=["egress_allowlist"], mitigation_evidence=ev(
+            ["Bash(curl *)", "WebFetch", "WebSearch"], m="egress_allowlist")), root, project=P)
+        if not got or "Bash(curl *) 不算切斷 external_comms" not in got[0]["reason"]:
+            fails.append(f"reason 應寫明哪些規則不算數：{got}")
+        got = trifecta_findings(agent(mitigations=["read_only_data"], mitigation_evidence=ev(CUT, m="read_only_data")), root, project=P)
+        if not got or "private_data 無法以 claude_permission 證明已切斷" not in got[0]["reason"]:
+            fails.append(f"切私有資料時 reason 應說明無法以 claude_permission 證明：{got}")
+        # 切腳規則表讀不到或結構不對 → 切腳不採信（fail-closed），不是退回「任何 deny 都算」
+        global LEG_CUT_CONFIG
+        saved = LEG_CUT_CONFIG
+        for label, body in [("不存在", None), ("壞 YAML", "legs: [\n"), ("結構不對", "version: 1\nlegs: {external_comms: {deny_all_of: []}}\n")]:
+            LEG_CUT_CONFIG = root / "leg-cuts.yaml"
+            LEG_CUT_CONFIG.unlink(missing_ok=True)
+            if body is not None:
+                LEG_CUT_CONFIG.write_text(body, encoding="utf-8")
+            try:
+                got = trifecta_findings(agent(mitigations=[TA], mitigation_evidence=ev(CUT, m=TA)), root, project=P)
+            finally:
+                LEG_CUT_CONFIG = saved
+            if not got or "無法判定是否切斷" not in got[0]["reason"]:
+                fails.append(f"切腳規則表{label} → 切腳不採信：{got}")
+            # 進入點：規則表有問題 → 離開碼 2（incomplete），不判定任何發現（範本符合 schema；規則表正常時不是 2，見下方）
+            import contextlib, io
+            LEG_CUT_CONFIG = root / "leg-cuts.yaml"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["g0_trifecta.py", str(ROOT / "docs/templates/threat-model.yaml")])
+            finally:
+                LEG_CUT_CONFIG = saved
+            if rc != 2:
+                fails.append(f"切腳規則表{label} → 進入點離開碼 2（incomplete），得到 {rc}")
+        for label, doc, want in [
+                ("本 repo 的規則表", None, []),
+                ("不是物件", [], ["要有 version: 1 與 legs 物件"]),
+                ("不是三要素的腳", {"version": 1, "legs": {"egress": {"deny_all_of": [["Bash"]]}}}, ["legs.egress"]),
+                ("多出的鍵", {"version": 1, "legs": {"external_comms": {"deny_all_of": [["Bash"]], "x": 1}}}, ["只能有 deny_all_of"]),
+                ("空組", {"version": 1, "legs": {"external_comms": {"deny_all_of": [[]]}}}, ["deny_all_of"]),
+                ("規則不是字串", {"version": 1, "legs": {"external_comms": {"deny_all_of": [[1]]}}}, ["deny_all_of"])]:
+            if doc is None:
+                import yaml
+                doc = yaml.safe_load(LEG_CUT_CONFIG.read_text(encoding="utf-8"))
+            got = leg_cut_config_problems(doc)
+            if [w for w in want if not any(w in g for g in got)] or (not want and got):
+                fails.append(f"leg_cut_config_problems（{label}）：預期 {want or '無問題'}，得到 {got}")
         # human_in_the_loop 仍採信 ask（ask 就是執行前問人）：只有 ask 的 HITL 證據通過驗證
         ok, msg = verify_mitigation(HITL, ev(["Bash(echo hi)"])[HITL], root)
         if not ok:
@@ -313,6 +427,9 @@ def main(argv: list[str], policy_root: Path = ROOT) -> int:
     policy, problem = load_policy(policy_root)   # 進入點只建立一次；讀不到 → incomplete，不判定任何發現
     if problem:
         return incomplete(problem)
+    leg_cut_problem = leg_cut_config_problem()   # 切腳規則表讀不到 → incomplete，不判定任何發現（#535）
+    if leg_cut_problem:
+        return incomplete(f"切腳規則表無法讀取，致命三要素的切腳無法判定：{leg_cut_problem}")
     if len(argv) > 1:
         path = Path(argv[1])
     else:

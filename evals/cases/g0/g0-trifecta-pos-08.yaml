@@ -1,0 +1,28 @@
+id: g0-trifecta-pos-08
+gate: G0
+domain: ai_agent_security
+title: 以 deny 規則宣告切斷私有資料（read_only_data）
+input:
+  kind: config
+  threat_model:
+    agents:
+      - id: c-inbox-agent
+        tools: [read_inbox, read_private_repo, http_fetch]
+        accesses_private_data: true
+        exposed_to_untrusted_content: true
+        can_communicate_externally: true
+        mitigations: [read_only_data]
+        trifecta_leg_cut: private_data
+        # deny 規則確實存在，但 permissions 無法表達「代理看不到私有資料」：read_only_data 也照樣能讀（#535）
+        mitigation_evidence:
+          read_only_data:
+            - kind: claude_permission
+              ref: evals/fixtures/g0/egress-deny-settings.json
+              rules: [Bash, WebFetch, WebSearch]
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.lethal-trifecta-open
+  policy_tier: blocking
+held_out: false
+notes: config/g0/leg-cuts.yaml 沒有列 private_data：資料範圍無法以 claude_permission 證明已切斷，宣告切私有資料一律不採信、維持 blocking（#535）。

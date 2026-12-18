@@ -39,6 +39,7 @@ try:
     import yaml
 except ImportError:
     print("工具缺席：PyYAML", file=sys.stderr); sys.exit(4)
+import vibesec_providers   # noqa: E402  providers.yaml 與本機覆寫檔的讀取只有一份（#537）；需要 PyYAML，放在缺席檢查之後
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_CLASSES = ("public", "internal", "confidential", "pii")   # 與 review_provider.py 相同，由寬到嚴
@@ -315,7 +316,7 @@ def selftest() -> list[str]:
     # 本 repo 的預設三組計畫在現行 providers.yaml 下必須合法（不呼叫模型）
     try:
         real = B(load_cases(), yaml.safe_load((ROOT / "evals/split.yaml").read_text(encoding="utf-8")),
-                     yaml.safe_load((ROOT / "config/providers.yaml").read_text(encoding="utf-8")),
+                     vibesec_providers.load_config(ROOT),
                      {k: parse_arm(v) for k, v in DEFAULT_ARMS.items()}, salt="00" * 16)
         held = set(yaml.safe_load((ROOT / "evals/split.yaml").read_text(encoding="utf-8"))["held_out"])
         if not {v["case_id"] for v in real["key"]["cases"].values()} <= held: fails.append("預設只能用 held_out 案例")
@@ -420,7 +421,7 @@ def main(argv: list[str], environ=None) -> int:
         pepper = provenance.load_pepper(environ)   # 不自動建立：沒有就照下面的錯誤處理結束（只有 review_packet 會建立）
         if a.split != "held_out": print(f"注意：--split {a.split} 含 held_in 案例，結果不可當作未調整 prompt 的量測", file=sys.stderr)
         r = build(load_cases(), yaml.safe_load((ROOT / "evals/split.yaml").read_text(encoding="utf-8")),
-                  yaml.safe_load((ROOT / "config/providers.yaml").read_text(encoding="utf-8")),
+                  vibesec_providers.load_config(ROOT),   # 含本機覆寫檔（#537）
                   {k: parse_arm(v) for k, v in specs.items()}, a.data_class, a.split, a.salt, pepper=pepper)
         write(r, a.out)
     except (ValueError, OSError, provenance.PepperUnavailable) as e:

@@ -1,0 +1,20 @@
+id: g3-jwt-opts-pos-01
+gate: G3
+domain: authentication
+title: jwt.decode 的 options 是變數，內容停用簽章驗證
+input:
+  kind: code
+  path: app/auth.py
+  snippet: |
+    import jwt
+
+    def current_user(tok, key):
+        opts = {"verify_signature": False, "verify_exp": True}
+        return jwt.decode(tok, key, algorithms=["HS256"], options=opts)
+expected:
+  should_flag: true
+  control_id: ASVS5-V9.1
+  rule_id: vibesec.g3.jwt-alg-none
+  policy_tier: blocking
+held_out: true
+notes: #581：以前只認 options={...} 直接寫在呼叫裡的字典常值。

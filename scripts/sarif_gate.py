@@ -12,6 +12,7 @@
 
 規則對應：
   - SARIF rule／result properties 帶 vibesec_rule_id（或 properties.metadata.vibesec_rule_id）且在 cwe-map → 該規則
+  - 工具規則 ID 取 result 的 ruleId，否則 rule.id，否則 ruleIndex／rule.index 指到的 tool.driver.rules 條目（#584）
   - SARIF ruleId 結尾是 vibesec.gN.x（semgrep 自訂規則）→ 規則檔 metadata.vibesec_rule_id（semgrep SARIF 不帶 metadata，
     由本 repo 規則檔反查）；否則該規則（-js / -supabase-js 變體歸回本名）
   - 否則以 config/catalogs/cwe-map.yaml 的 implemented_by（<tool>:<id>）對回 vibesec 規則
@@ -19,7 +20,8 @@
 tier：blocking-policy.yaml 的 blocking 清單 + tier_overrides[risk_tier]；exceptions（未過期）把 blocking 降為 advisory，發現保留。
 狀態（incomplete ≠ pass，AGENTS.md #2）：
   有 blocking → fail；否則任一工具輸出缺席、無法解析或自報執行失敗（invocations executionSuccessful=false、
-  toolExecutionNotifications 有 warning 以上的通知，見 sarif_notifications.py，#456）→ incomplete；否則 → pass。
+  沒寫 executionSuccessful 而 exitCode 非 0、toolExecutionNotifications／toolConfigurationNotifications 有 warning 以上的通知，
+  見 sarif_notifications.py，#456、#584）、results 內有不是物件的項目、結果解析不出規則 ID（#584）→ incomplete；否則 → pass。
 印出：閘門狀態一行，之後是各工具的執行通知清單（sarif_notifications 的格式；compare_ci 讀取）。
 退出碼：0（寫出 gate JSON；狀態由 summary 依 mode 決定是否阻擋）；2 = 缺 PyYAML（無法判定）。
 """
@@ -74,25 +76,93 @@ def load_context(policy: Policy) -> dict:
             "semgrep_aliases": load_semgrep_aliases()}   # 政策例外不在這裡：呼叫端以 Policy.for_project(受驗樹) 傳入
 
 
+def run_rules(run) -> list[dict]:
+    """run 的 tool.driver.rules（只留 dict；形狀不對時為空清單）。"""
+    tool = run.get("tool") if isinstance(run, dict) else None
+    rules = ((tool.get("driver") or {}).get("rules") if isinstance(tool, dict) and isinstance(tool.get("driver"), dict) else None)
+    return [x for x in rules if isinstance(x, dict)] if isinstance(rules, list) else []
+
+
+def _referenced_rule(result: dict, rules: list[dict]) -> dict:
+    """result 指到的 tool.driver.rules 條目：依 ruleId／rule.id 比對 id，否則依 ruleIndex／rule.index 取位置
+    （SARIF 2.1.0 §3.27.5–§3.27.7：三種寫法擇一即可）；找不到 → {}。"""
+    ref = result.get("rule") if isinstance(result.get("rule"), dict) else {}
+    by_id = {x.get("id"): x for x in rules if isinstance(x.get("id"), str) and x.get("id")}
+    for rid in (result.get("ruleId"), ref.get("id")):
+        if isinstance(rid, str) and rid in by_id:
+            return by_id[rid]
+    for idx in (result.get("ruleIndex"), ref.get("index")):
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(rules):
+            return rules[idx]
+    return {}
+
+
+def reported_rule_id(result: dict, rules: list[dict]) -> str:
+    """result 的工具規則 ID：ruleId，否則 rule.id，否則 ruleIndex／rule.index 指到的 tool.driver.rules 條目的 id（#584：
+    以前只讀 ruleId，只帶 ruleIndex 的結果被歸成「<tool>:」→ advisory）。都解析不出來 → 空字串（read_sarif 記為未完成）。"""
+    ref = result.get("rule") if isinstance(result.get("rule"), dict) else {}
+    for rid in (result.get("ruleId"), ref.get("id"), _referenced_rule(result, rules).get("id")):
+        if isinstance(rid, str) and rid:
+            return rid
+    return ""
+
+
+def declared_rule_id(result: dict, rules: list[dict]) -> str | None:
+    """result 自帶的 vibesec 規則 ID：result 或它的 rule（_referenced_rule）的 properties.vibesec_rule_id
+    （或 properties.metadata.vibesec_rule_id）。rules 是 run_rules(run)。read_sarif 與報告彙整的遮罩共用這一份。"""
+    rule = _referenced_rule(result, rules)
+    vid = None
+    for props in (result.get("properties"), rule.get("properties")):
+        if isinstance(props, dict):
+            md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
+            vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
+    return vid if isinstance(vid, str) else None
+
+
+def result_rule_ids(tool: str, result: dict, pol: dict, declared: str | None, rules: list[dict] | None = None) -> list[str]:
+    """這筆 result 對到的規則 ID（map_rule）。declared 是 declared_rule_id 的結果（read_sarif 附在 _vibesec_rule_id）。
+    工具規則 ID 取 read_sarif 附上的 _rule_id；沒有（原始 SARIF 的 result）→ 以 rules（run_rules(run)）當場解析。
+    to_findings 與報告彙整的遮罩共用這一份，兩邊對同一筆 result 一定對到同一組規則。"""
+    rid = result["_rule_id"] if isinstance(result.get("_rule_id"), str) else reported_rule_id(result, rules or [])
+    return map_rule(tool, rid, pol, declared)
+
+
+def _invocation_problems(inv: dict) -> list[str]:
+    """一個 invocation 自報的執行失敗（SARIF 2.1.0 §3.20）。executionSuccessful 為 true → 採信（有些工具有發現就以非 0 結束）；
+    為 false → 失敗；沒寫時看 exitCode，非 0 即失敗（#584：以前只看 executionSuccessful，exitCode 2 的掃描判成 pass）。
+    欄位型別不對 → 無法判定，一樣算失敗（AGENTS.md 規則 2）。"""
+    ok, code = inv.get("executionSuccessful"), inv.get("exitCode")
+    out = []
+    if ok is False:
+        out.append("executionSuccessful=false")
+    elif ok is not None and ok is not True:
+        out.append("executionSuccessful 不是布林值")
+    if ok is not True and code is not None:
+        if not isinstance(code, int) or isinstance(code, bool):
+            out.append("exitCode 不是整數")
+        elif code != 0:
+            out.append(f"exitCode={code}")
+    return out
+
+
 def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
     """回傳 (results, 錯誤)。檔案缺席或無法解析 → (None, 原因)。
-    工具自報執行失敗（invocations[].executionSuccessful == false 或 toolExecutionNotifications 有 warning 以上的通知）
-    → (results, 原因)：結果可能不完整，發現照算，但該工具不算跑完（incomplete ≠ pass）。
-    每筆 result 附 `_vibesec_rule_id`：取自 SARIF rule／result 的 properties.vibesec_rule_id（或 properties.metadata.vibesec_rule_id）。"""
+    工具自報執行失敗（invocations[] 的 executionSuccessful == false、沒寫 executionSuccessful 而 exitCode 非 0，或
+    toolExecutionNotifications／toolConfigurationNotifications 有 warning 以上的通知）、results 內有不是物件的項目、
+    結果解析不出規則 ID → (results, 原因)：結果可能不完整，發現照算，但該工具不算跑完（incomplete ≠ pass）。
+    每筆 result 附 `_rule_id`（reported_rule_id：工具規則 ID，解析不出來為空字串）與 `_vibesec_rule_id`
+    （SARIF rule／result 的 properties.vibesec_rule_id，或 properties.metadata.vibesec_rule_id）。"""
     data, problem = sarif_notifications.load(path)   # 檔案、JSON、runs 的結構檢查只有一份（和工具通知清單共用）
     if data is None:
         return None, problem
     runs = data["runs"]
     out, failed = [], []
+    not_objects = unresolved = 0
     for run in runs:
         for inv in run.get("invocations") or []:
-            if not isinstance(inv, dict):
-                continue
-            if inv.get("executionSuccessful") is False:
-                failed.append("executionSuccessful=false")
-        rules = ((run.get("tool") or {}).get("driver") or {}).get("rules") if isinstance(run.get("tool"), dict) else None
-        rules = [x for x in rules or [] if isinstance(x, dict)] if isinstance(rules, list) else []
-        by_id = {x.get("id"): x for x in rules if x.get("id")}
+            if isinstance(inv, dict):   # 不是物件的 invocation 由 sarif_notifications 記成一則通知
+                failed += _invocation_problems(inv)
+        rules = run_rules(run)
         # SARIF 2.1.0 §3.14.23：results 缺席或為 null 代表分析沒有完成；空陣列才代表「沒有發現」。
         # 實測 semgrep／checkov／gitleaks／trivy 乾淨掃描都輸出 "results": []。
         if run.get("results") is None:
@@ -102,16 +172,17 @@ def read_sarif(path: pathlib.Path) -> tuple[list[dict] | None, str | None]:
         if not isinstance(results, list):
             return None, f"{path.name} 的 results 不是陣列（不是有效的 SARIF）"
         for r in results:
-            if not isinstance(r, dict):
+            if not isinstance(r, dict):   # 看不懂的項目可能是一筆發現：不靜默略過（#584）
+                not_objects += 1
                 continue
-            idx = r.get("ruleIndex")
-            rule = by_id.get(r.get("ruleId")) or (rules[idx] if isinstance(idx, int) and 0 <= idx < len(rules) else {})
-            vid = None
-            for props in (r.get("properties"), rule.get("properties")):
-                if isinstance(props, dict):
-                    md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
-                    vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
-            out.append(dict(r, _vibesec_rule_id=vid if isinstance(vid, str) else None))
+            rid, declared = reported_rule_id(r, rules), declared_rule_id(r, rules)
+            if not rid and not declared:
+                unresolved += 1
+            out.append(dict(r, _rule_id=rid, _vibesec_rule_id=declared))
+    if not_objects:
+        failed.append(f"results 內有 {not_objects} 個項目不是物件（無法判讀，可能漏掉發現）")
+    if unresolved:
+        failed.append(f"{unresolved} 筆結果解析不出規則 ID（沒有 ruleId、rule.id，ruleIndex 也對不到 tool.driver.rules），無法決定 tier")
     # warning 以上的執行通知一律算未完成（#456，fail-closed）：工具剖析失敗、規則逾時、不認得的通知，都代表有規則
     # 在某個檔案上沒有實際跑完。以前只認 error 等級與「文字含 timeout」，被引用的 shell 內容會誤判成逾時
     notes = sarif_notifications.incomplete_notifications(data)
@@ -171,7 +242,7 @@ def to_findings(tool: str, results: list[dict], pol: dict, project: ProjectPolic
     out = []
     for r in results:
         loc = _location(r)
-        for rid in map_rule(tool, r.get("ruleId") or "", pol, r.get("_vibesec_rule_id")):
+        for rid in result_rule_ids(tool, r, pol, r.get("_vibesec_rule_id")):
             c = project.classify(rid, loc)   # tier 唯一來源；命中例外 → advisory、發現保留
             f = {"rule_id": rid, "tool": tool, "location": loc, "policy_tier": c["policy_tier"]}
             if c["exception"]:

@@ -21,17 +21,28 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 | 欄位 | 用途 |
 |---|---|
-| `family` | 計算「至少兩個 family」時的鍵 |
+| `family` | 計算「至少兩個 family」時的鍵（宣告的標籤；實際計入與否還要核對紀錄的 model 與 `enabled`，見 §5「family 怎麼算」） |
 | `kind` | `anthropic`（Messages API）、`openai_compatible`（Chat Completions 相容端點）或 `bedrock`（AWS Bedrock Converse API，需 boto3；以明確的 IAM 憑證或明確指名的 profile 呼叫，不使用隱含的預設憑證鏈） |
-| `base_url` | 端點；地端 provider 指向內網 |
+| `base_url` | 端點；地端 provider 指向內網。`providers.yaml` 是範本，內網 provider 只放範例佔位網域（`llm.example.internal`）且 `enabled: false`；啟用中的 provider 用範例佔位網域時 validate 報錯（#537） |
 | `api_key_env` | 金鑰環境變數名；harness 只讀環境變數，不接受明文 |
 | `aws_profile_env` | 只用於 `bedrock`：沒有明確金鑰時，從這個環境變數讀 profile 名稱（例如 AWS SSO） |
 | `model` | 預設模型；標 `確認可用版本` 者啟動前要盤點 |
 | `timeout_seconds` / `max_tokens` / `temperature` / `json_mode` | 呼叫參數；`temperature: null` 表示不送此參數（給不接受 temperature 的模型，輸出可比較性下降）；端點不支援 `response_format: json_object`（例如 LM Studio）時設 `json_mode: false`，改靠事後契約驗證 |
 | `allowed_data_classes` | 可接收的資料分級（`public / internal / confidential / pii`），見 docs/08 §12 |
-| `enabled` | 停用但保留設定 |
+| `enabled` | 停用但保留設定；停用的 provider 不送出任何內容，出現在審查紀錄裡也不計入 family（#573） |
 
 `rotation:` 區塊定義角色 → 偏好 family 順序、`high_risk_min_families: 2`、fallback 順序。
+
+`model_families:` 區塊是 family → 模型名稱樣式（正規表示式，不分大小寫）的對照表，用來核對審查紀錄裡的 `model` 屬於哪個 family（§5「family 怎麼算」）。換用樣式沒涵蓋的模型（例如 qwen）時要先在這裡補樣式；本機覆寫檔不能改這一段。
+
+**本機覆寫（#537）**：組織自己的端點寫在不入版控的 config/providers.local.yaml（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
+- 格式只有 `providers` 一個鍵，例如 `providers: {intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}}`。
+- 只能改 `providers.yaml` 已有的 provider，可以改 `allowed_data_classes` 以外的任何設定。
+  - 注意：改 `kind`、`base_url` 就是改「資料送到哪裡」，改 `family` 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
+  - 例如把能收 `pii` 的內網 provider 的 `base_url` 改成雲端端點，`pii` 就會送到雲端。覆寫檔只放本機確實是地端／內網的端點。
+- `allowed_data_classes` 與 `rotation` 只由 `providers.yaml` 決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
+- 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider，或合併後啟用中的 provider 仍是範例佔位網域（例如只寫了 `enabled: true`）→ 載入失敗，不送出任何內容。
+- CI 從受信任樹讀設定，那裡沒有覆寫檔；覆寫檔被 git 追蹤時 validate 報錯。
 
 ## 2. 四個審查角色
 
@@ -72,8 +83,8 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 規則：
 
-- `proposed_control_id` / `proposed_cwe` **只能是 harness 隨審查包附上的 catalog 片段內的 ID**（`review.ids_from_catalogs_only: true`）。harness 收到不在 catalog 的 ID 一律改 `null` 並在 `notes` 記「reviewer proposed CWE-xxx not in catalog」。
-- `cited_evidence` 為空時，`verdict` 只能是 `uncertain`。
+- `proposed_control_id` / `proposed_cwe` **只能是 harness 隨審查包附上的 catalog 片段內的 ID**（`review.ids_from_catalogs_only: true`）。harness 收到不在 catalog 的 ID 一律改 `null` 並在 `notes` 記「reviewer proposed CWE-xxx not in catalog」。這一步由 harness agent 依 SKILL 步驟執行，目前沒有腳本讀這兩個欄位、也沒有腳本強制（#331、#589）：寫進 finding 的 `cwe`／`control_id` 仍由 `validate.py` 對目錄檢查，所以目錄外的 ID 進不了輸出，但 reviewer 提議的 ID 不會自動被採用。
+- `cited_evidence` 為空時，`verdict` 只能是 `uncertain`；違反時該回應不符格式（處置見 §11）。
 - `verdict: confirm` 不會自動把 finding 設為 `confirmed`；它只是意見。`validation_status` 由 harness 依 docs/10 §2 規則與人工裁決決定。
 - 模型輸出的任何「信心百分比」欄位會被丟棄，不寫入 finding（§10）。
 - `cited_evidence`、`proposed_*`、`defect_kind` 寫入 `evidence_refs[]`（kind `model_review`）與 `notes`，`review.opinions[]` 只保留 schema 定義的欄位。
@@ -125,10 +136,30 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 非高風險發現可只用一個 family，但角色提示相同、`prompt_version` 照記。
 
+### family 怎麼算（#573）
+
+`family` 標籤是設定檔宣告的，同一個模型掛在兩個 provider 名稱下就會被算成兩個 family。`scripts/g4_review.py`（`counted_family`）計算時，審查紀錄的 `providers[]` 每一列要同時符合下列條件才計入；任何一項無法確認就不計入（fail-closed）：
+
+1. `state: ran`。
+2. provider 在 `config/providers.yaml`（含本機覆寫檔）是 `enabled: true`。停用的 provider 不該有實際執行的意見。
+3. 紀錄有 `model`（`review_provider.py` 記的是端點回報的模型名稱），而且**恰好**符合 `model_families` 裡一個 family 的樣式。沒有 `model`、不符任何樣式、同時符合多個 → 不計入。
+4. `model` 的 family 等於 provider 宣告的 `family`。不相等時：
+   - 地端／內網 provider（`rotation.sensitive_data_providers`）的 family **由載入的模型決定**，以 `model` 的 family 計入，並在狀態理由附註。例如 `lmstudio-local`（標 `nvidia`）載入 DeepSeek 權重，就是 `deepseek`；它和 `deepseek-cloud` 只算一個 family。
+   - 雲端 provider 與 `claude-code-subagent` 不計入。sub-agent 宣告的 `anthropic` 只是標籤：它是 `model: inherit`，Claude Code 指向相容端點時跑的是別家的模型，所以紀錄要填實際的模型名稱，沒填或不是 Anthropic 的模型就不計入。
+
+發現的意見同樣只算可核對的 family：意見的 provider 要計入；意見自己記了 `model` 時，也要屬於同一個 family。高風險發現的意見來自不足 `min_families_for_high_risk` 個可核對的 family → 該發現的有效狀態是 `requires_human: true`（交人工裁決），閘門不會因為標籤上有兩個 family 而離開 `pending`。
+
+結果：可核對的 family 不足 → 紀錄仍可採用（發現照計），但閘門是 `incomplete`，`status_reason` 列出每個沒計入的 provider 與原因。
+
+**與本機覆寫檔的關係**：`enabled` 取自執行 `g4_review.py` 的那棵樹。本機有覆寫檔啟用內網 provider 時，`check` 會計入它們；CI 從受信任樹讀設定，那裡沒有覆寫檔，內網 provider 是 `enabled: false`，所以**只靠內網 provider 達成兩個 family 的紀錄，在 CI 的 G4 是 `incomplete`**（不會是 `pass`）。CI 無從確認覆寫檔的內容；要讓這類紀錄在 CI 也計入，須由維護者另外決定可稽核的作法（例如把啟用狀態納入版控），不在本檔處理。
+
+這裡核對的是紀錄內容是否自相一致；紀錄本身是人提交的，內容是否屬實仍靠「不得自證」的審核（`reviews/README.md`）。
+
 ## 6. 輪替與成本政策
 
 - 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai, …]`、`supplychain-cicd: [openai, google, deepseek, …]`）。第一個可用且資料分級允許者為主、第二個為第二 family。
 - **資料外傳雙重防線**（`scripts/review_provider.py`）：送出前除了檢查 provider 的 `allowed_data_classes` 是否涵蓋該分級，`confidential`／`pii` 另要求 provider 必須列於 `rotation.sensitive_data_providers`，否則 `state=refused`、不送出任何內容。即使有人誤把某雲端 provider 的 `allowed_data_classes` 開到 `pii`，這道防線仍會擋下（AGENTS.md 規則 7）。
+- **不經 proxy 的直連**（#570）：`rotation.sensitive_data_providers` 列出的 provider，以及 `base_url` 是純 HTTP 的端點，請求不經環境變數（`http_proxy`／`https_proxy`）指定的 proxy（`kind: bedrock` 以 botocore 的 `proxies={}` 達成）：審查包與金鑰不交給第三方。其餘 HTTPS 的雲端 provider 照常使用環境的 proxy。判斷在 `scripts/vibesec_providers.py` 的 `connects_directly`。
 - **審查包的來源標記**（#329、ADR 0004）：上面兩道防線只看分級，而分級來自呼叫端。所以在判斷分級之前，`review_provider.py` 先驗證審查包的來源標記：只送出 `review_packet.py`（`kind: review-packet`，已遮罩）或 `prepare_comparison.py`（`kind: eval-fixture`，合成評測案例）產生、之後沒被改過的審查包。標記是用指紋金鑰對整份審查包計算的 HMAC。缺少、另一把金鑰、內容被改過或拿不到金鑰 → `state=refused`，`note` 寫明原因，不送出任何內容；驗證通過後，標記不會送給模型。**限制**：金鑰在本機，讀得到金鑰的人或 agent 可以自己算出標記，所以這道防線只防意外與被誘導（手組審查包、填錯分級、跳過遮罩），不防刻意偽造。產生後任何修改都會讓標記失效，審查包必須重新產生。
 - 每個發現的審查呼叫上限：`角色數 × 2 family × 3 round`。超過預算（設定於 `config/providers.yaml` 的 `rotation.budget`，**目前只是設定，沒有程式強制執行**）→ 剩餘發現 `pending`，`notes` 記 `review budget exhausted`，**不得**為省錢改用單 family 放行高風險控制。
 - 審查包只送 diff 周邊 ±40 行與被引用的檔案，不送整個 repo；G4 架構審查送威脅模型與元件清單。由 `scripts/review_packet.py` 從受測 commit 產生：full 範圍附威脅模型全文與其以 `path:line` 引用的檔案，diff 範圍附每個變更 hunk 前後 40 行；內容先經 gitleaks 掃描並遮罩命中字串，gitleaks 缺席或超過大小上限就不產生（不截斷）。遮罩用 `config/gitleaks-packet.toml`：與 G2 的 `config/gitleaks.toml` 同一套規則，但沒有任何 allowlist（G2 的 lock 檔路徑、stopwords、`example`／`synthetic` 標記是給掃本 repo 用的，套在遮罩上會讓外部專案的真祕密明文送出），掃描時暫存檔也改用中性檔名，避開 gitleaks 內建預設的路徑 allowlist；內建規則自帶的 allowlist 無法移除，屬已知殘留。命中字串換成遮罩加 HMAC-SHA256 指紋（`[masked hmac-sha256:<12 hex>]`），附上的檔名也一併遮罩；金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時建立，權限 0600，不放進 repo）；兩者都拿不到、短於 32 bytes，或金鑰檔的權限比 0600 寬，就不產生審查包。遮罩後、序列化前逐一檢查每個字串（含 dict 的鍵）不得殘留原文，否則不產生（#230）。只出現在檔名、內容裡沒有的祕密 gitleaks 掃不到，屬已知限制。gitleaks 有命中時，審查包的 `data_class` 至少提升為 `confidential`（docs/08 §12「含祕密（即使已遮罩）」；`pii` 維持不變），呼叫端宣告的 `internal`／`public` 不再沿用，雲端 provider 因此回 `refused`（#489）。
@@ -179,7 +210,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 | 缺席但 family 數仍 ≥ 2 | 正常結束輪次，`notes` 記缺席 |
 | 資料分級無允許 provider | 同上 pending + incomplete；不得降級資料分類（docs/08 §12） |
 | 模型回傳 catalog 外的 ID | 改 `null` + `notes`；不影響 verdict |
-| 模型回傳 `confirm` 但 `cited_evidence` 為空 | 視為 `uncertain` |
+| 模型回傳 `confirm`／`refute` 但 `cited_evidence` 為空 | 回應不符格式：重試一次，仍不符 → 該 opinion **缺席**（`review_provider.py` 回 `state: error`），family 數可能因此不足（見上兩列）。不改寫成 `uncertain`：那等於替模型編一個它沒給的意見（#589） |
 | 審查預算用盡 | 剩餘高風險發現 `pending` + 閘門 `incomplete`；低風險發現保留工具結果、不送審，`notes` 記原因 |
 
 任何情況下，審查失敗都不會把 finding 變成 `refuted`，也不會把閘門變成 `pass`。
@@ -201,11 +232,15 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 | 規則 | 理由 |
 |---|---|
 | `decided_by.type` 必須是 `human`，handle／role 不得是模型或 bot | 模型不能裁決模型（AGENTS.md #6） |
-| `confirm` 的 basis 只能是 `reproduced` 或 `manual_review`，且附 ≥ 1 筆非 `model_review` 的證據 | 模型共識不是依據；一致最多 E2（§4 第 5 點） |
+| `confirm` 的 basis 只能是 `reproduced` 或 `manual_review`，且附 ≥ 1 筆硬證據（`tool_output`／`http_exchange`／`code_excerpt`／`trace`／`advisory`） | 模型共識不是依據；一致最多 E2（§4 第 5 點） |
+| `human_note` 不單獨構成 `confirm`／`refute`（basis 為 `reproduced`、`manual_review` 時）的硬證據；可以和硬證據一起附上 | 它只是裁決者自己寫的一段話，`ref` 填什麼都行，無法重放或核對（#586）。哪些人的說明可以當依據屬於治理決定，由人類決定（#504）；在那之前採最嚴的作法 |
+| `decided_at` 不得晚於現在 | 未來的時間不是稽核軌跡（#586） |
 | 每則 `minority` 意見都必須在 `minority_acknowledged[]` 回應（`accepted`／`rejected` + 說明），也不能列出不存在的 | 少數意見不得被默默忽略 |
 | `refute` 不得以 `insufficient_evidence` 為依據；證據不足請 `defer` | 沒證據不等於誤報 |
 | `defer` 必填 `next_review_by`，結果維持 `pending` + `requires_human: true` | defer 不是通過；incomplete ≠ pass |
+| `defer` 過了 `next_review_by`（早於今天，UTC；當天仍有效）就失效：`ruling.py check`／`apply` 拒絕（不寫回 findings.json），`g4_review.py` 的閘門理由寫明「defer 已過期」，發現維持待人工裁決，要重新裁決 | 沒有人檢查複查日時，defer 等於永久擱置（#586）。G4 的審查紀錄不因此作廢：待裁決的 blocking 發現照樣計數 |
 | 只有 `requires_human: true` 的 finding 可被裁決；同一 finding 不可重複 apply | 避免覆蓋既有裁決 |
+| 裁決必填 `rule_id` 與 `commit`（受審 commit 的完整 40 碼）：`rule_id` 與發現不同，或 `commit` 與審查紀錄（`g4_review.py`）／發現的 `location.commit`（`ruling.py`）不同 → 裁決不適用；G4 的審查紀錄因此整份不採用（`incomplete`）。同 commit、同規則、同 ID 的不同發現要等內容指紋（#540）才分得出來 | 只綁 `finding_id` 時，另一筆發現沿用同一個 ID 就能套用舊裁決（#572） |
 | `apply` 只改 `validation_status`、`evidence_grade`（confirm → E3）、`review.requires_human`、`review.human_decision`、`review.ruling_ref`，並追加裁決證據 | 不改嚴重度、CVSS、policy_tier、priority，也不刪除或改寫任何模型意見 |
 
 裁決不能降低 `policy_tier`。要把 blocking 降為 advisory 屬於政策變更，須由人類在獨立 PR 修改 `config/policy/blocking-policy.yaml`（AGENTS.md #1）。

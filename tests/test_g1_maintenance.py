@@ -193,5 +193,103 @@ class G1MaintenanceTransportTests(unittest.TestCase):
             )
 
 
+
+class RecheckTests(unittest.TestCase):
+    """無法判定的套件有限次數地再查（#582）：deps.dev 的資料偶爾暫時不完整（nightly 2026-12-15、12-16 的
+    「預設版本缺 publishedAt」，隔天同一個 commit 就正常）。再查仍無法判定 → 照樣 incomplete（fail-closed）。"""
+
+    RECENT = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    GOOD = {"versions": [_ver("1.0.0", RECENT, default=True)]}
+    NO_DATE = {"versions": [{**_ver("1.0.0", RECENT, default=True), "publishedAt": None}]}
+
+    def setUp(self):
+        self.d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sbom = self.d / "sbom.cdx.json"
+        self.sbom.write_text(json.dumps({"components": [{"purl": "pkg:pypi/flaky@1.0.0"}, {"purl": "pkg:pypi/steady@1.0.0"}]}),
+                             encoding="utf-8")
+        self.calls, self.sleeps = [], []
+
+    def fetcher(self, flaky_script):
+        """flaky 依序回應 flaky_script 的元素（用完後重複最後一個）；steady 永遠正常。例外的元素會丟出。"""
+        script = list(flaky_script)
+
+        def fetch(system, name):
+            self.calls.append(name)
+            if name != "flaky":
+                return self.GOOD
+            item = script.pop(0) if len(script) > 1 else script[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return fetch
+
+    def run_check(self, flaky_script, **kw):
+        if "recheck_rounds" not in inspect.signature(gm.run).parameters:
+            self.fail("run 尚未支援 recheck_rounds（無法判定的套件再查）")
+        try:
+            return gm.run(self.sbom, fetch=self.fetcher(flaky_script), own=set(), sleep=self.sleeps.append, **kw)[0]
+        except Exception as e:  # noqa: BLE001 — 紅燈要是 FAIL
+            self.fail(f"run 不應該拋出 {type(e).__name__}（{e}）")
+
+    def test_a_package_that_becomes_decidable_on_recheck_is_not_incomplete(self):
+        summary = self.run_check([self.NO_DATE, self.GOOD], recheck_rounds=2)
+        self.assertEqual((summary["status"], summary["unresolved"]), ("pass", []))
+        self.assertEqual(summary["packages_checked"], 2)
+        self.assertEqual(self.calls, ["flaky", "steady", "flaky"], "只再查無法判定的套件")
+        self.assertEqual(self.sleeps, [gm.RECHECK_DELAY])
+
+    def test_not_found_and_fetch_failures_are_rechecked_too(self):
+        for first in (None, gm.FetchError("HTTP 503")):
+            with self.subTest(first=first):
+                self.calls.clear(); self.sleeps.clear()
+                summary = self.run_check([first, self.GOOD], recheck_rounds=2)
+                self.assertEqual(summary["status"], "pass")
+                self.assertEqual(self.calls.count("flaky"), 2)
+
+    def test_still_undecidable_after_the_last_round_is_incomplete(self):
+        summary = self.run_check([self.NO_DATE], recheck_rounds=2)
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual([u["purl"] for u in summary["unresolved"]], ["pkg:pypi/flaky@1.0.0"])
+        self.assertIn("預設版本缺 publishedAt", summary["unresolved"][0]["reason"])
+        self.assertEqual(summary["packages_checked"], 1)
+        self.assertEqual(self.calls.count("flaky"), 3, "第一次加上 2 輪再查，之後不再查")
+        self.assertEqual(self.sleeps, [gm.RECHECK_DELAY, gm.RECHECK_DELAY * 2])
+
+    def test_hits_found_on_recheck_are_reported(self):
+        old = {"versions": [_ver("1.0.0", "2019-01-01T00:00:00Z", default=True)]}
+        summary = self.run_check([self.NO_DATE, old], recheck_rounds=1)
+        self.assertEqual(summary["status"], "pass")
+        self.assertEqual([h["name"] for h in summary["hits"]], ["flaky"])
+
+    def test_without_rounds_nothing_is_rechecked_and_nothing_sleeps(self):
+        summary = self.run_check([self.NO_DATE, self.GOOD])
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual((self.calls.count("flaky"), self.sleeps), (1, []))
+
+    def test_all_decidable_does_not_sleep(self):
+        summary = self.run_check([self.GOOD], recheck_rounds=2)
+        self.assertEqual((summary["status"], self.sleeps), ("pass", []))
+
+    def test_the_cli_rechecks_a_bounded_number_of_rounds(self):
+        """main()（nightly 的呼叫方式）帶 RECHECK_ROUNDS；次數有上限，查不到仍是退出碼 2。"""
+        self.assertTrue(1 <= getattr(gm, "RECHECK_ROUNDS", 0) <= 3, "RECHECK_ROUNDS 應是有限的小數字")
+        args = ["--sbom", str(self.sbom), "--sarif", str(self.d / "o.sarif"), "--json", str(self.d / "o.json")]
+        with temp_policy_root() as pr, redirect_stdout(io.StringIO()), \
+                mock.patch.object(gm, "fetch_deps_dev", self.fetcher([self.NO_DATE])), \
+                mock.patch.object(gm.time, "sleep", self.sleeps.append), \
+                mock.patch.object(gm, "first_party", lambda *a, **k: set()):
+            rc = gm.main(args, policy_root=pr)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.calls.count("flaky"), 1 + gm.RECHECK_ROUNDS)
+        self.assertEqual(len(self.sleeps), gm.RECHECK_ROUNDS)
+        self.calls.clear(); self.sleeps.clear()
+        with temp_policy_root() as pr, redirect_stdout(io.StringIO()), \
+                mock.patch.object(gm, "fetch_deps_dev", self.fetcher([self.NO_DATE, self.GOOD])), \
+                mock.patch.object(gm.time, "sleep", self.sleeps.append), \
+                mock.patch.object(gm, "first_party", lambda *a, **k: set()):
+            rc = gm.main(args, policy_root=pr)
+        self.assertEqual((rc, self.calls.count("flaky")), (0, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

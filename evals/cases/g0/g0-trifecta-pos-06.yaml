@@ -1,0 +1,28 @@
+id: g0-trifecta-pos-06
+gate: G0
+domain: ai_agent_security
+title: 切對外通訊的 egress_allowlist 以無關的 deny 規則為證據
+input:
+  kind: config
+  threat_model:
+    agents:
+      - id: c-inbox-agent
+        tools: [read_inbox, read_private_repo, http_fetch]
+        accesses_private_data: true
+        exposed_to_untrusted_content: true
+        can_communicate_externally: true
+        mitigations: [egress_allowlist]
+        trifecta_leg_cut: external_comms
+        # Bash(rm *) 確實在 deny，但與對外通訊無關：規則存在不等於切斷該腳（#535）
+        mitigation_evidence:
+          egress_allowlist:
+            - kind: claude_permission
+              ref: evals/fixtures/g0/partial-deny-settings.json
+              rules: ["Bash(rm *)"]
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.lethal-trifecta-open
+  policy_tier: blocking
+held_out: true
+notes: docs/01 §5：切腳的 deny 規則要涵蓋 config/g0/leg-cuts.yaml 列出的規則。以前 g0_trifecta 只檢查列出的規則在 deny 裡，任何一條無關的 deny 都能讓 blocking 發現消失（#535）。

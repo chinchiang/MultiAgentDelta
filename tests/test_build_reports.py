@@ -33,6 +33,11 @@ def gate_json(gate: str, **over) -> dict:
     return g
 
 
+def counted(n: int) -> dict:
+    """gate JSON 的 findings_count，總數為 n：和這個測試輸出的發現數一致時，彙整不會多記一則「計數不一致」（#576）。"""
+    return {"blocking": 0, "advisory": n}
+
+
 def sarif_result(rule_id: str, path: str, line: int) -> dict:
     return {"ruleId": rule_id, "_vibesec_rule_id": None, "message": {"text": "m"},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": path}, "region": {"startLine": line}}}]}
@@ -260,8 +265,9 @@ class MergedSarifTest(ReportsTestCase):
         self.assertIn('"startLine": 2', g2)   # 只拿掉 snippet，relatedLocations 的位置保留
         self.assertNotIn(SECRET_TEXT, g2)    # message 也可能帶原文：改成固定文字（#318 code review，維護者確認）
         self.assertIn("原文已移除", g2)
-        g3 = json.dumps([r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"])
-        self.assertIn("curl x | sh", g3)   # G2 以外照原樣
+        g3 = [r for r in runs if (r.get("properties") or {}).get("vibesec_gate") == "G3"]
+        self.assertNotIn("curl x | sh", json.dumps(g3))   # 所有 run 都不帶 snippet（#536：非祕密規則也可能碰巧框到金鑰）
+        self.assertEqual(g3[0]["results"][0]["message"], {"text": "m"})   # 非祕密規則的 message 照原樣
 
     def test_inputs_are_not_modified(self):
         inputs = self.inputs()
@@ -275,6 +281,96 @@ class MergedSarifTest(ReportsTestCase):
         self.assertEqual(len(g2), 1)
         self.assertNotIn(SECRET_TEXT, json.dumps(g2, ensure_ascii=False))
 
+
+def located_result(rule_id: str, text: str) -> dict:
+    """semgrep ci 實際輸出的形狀（1.179，未登入時 region.snippet 帶比對到的原文，#536 實測）。"""
+    region = {"startLine": 3, "startColumn": 18, "endLine": 3, "endColumn": 70, "snippet": {"text": text}}
+    return {"ruleId": rule_id, "message": {"text": "found " + text},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app/key.py", "uriBaseId": "%SRCROOT%"},
+                                                "region": region,
+                                                "contextRegion": {"startLine": 2, "endLine": 4, "snippet": {"text": text}}}}],
+            "codeFlows": [{"message": {"text": "flow " + text}, "threadFlows": [{"locations": [{"location": {
+                "message": {"text": "step " + text},
+                "physicalLocation": {"artifactLocation": {"uri": "app/key.py"}, "region": {"startLine": 3, "snippet": {"text": text}}}}}]}]}]}
+
+
+class SecretResultsInOtherRunsTest(ReportsTestCase):
+    """#536（AGENTS.md 規則 7）：遮罩以結果為單位。G3 的 semgrep 也會發出 vibesec.g2.* 的結果，它的 snippet 與 message
+    不得原樣進入 vibesec.sarif；所有 run 的 snippet／contextRegion 一律移除，位置資訊（路徑、行列）保留。"""
+
+    def build(self, *results, gate="G3", tool="semgrep", driver_rules=None, declared=None, ctx=None):
+        """driver_rules：run 的 tool.driver.rules；declared：read_sarif 附在每筆 result 的 _vibesec_rule_id。"""
+        run = raw_run(tool, list(results))
+        if driver_rules is not None:
+            run["tool"]["driver"]["rules"] = driver_rules
+        read = [dict(r, _vibesec_rule_id=declared) for r in results]
+        inputs = {"gates": {gate: gate_json(gate)},
+                  "sarif": [{"gate": gate, "tool": tool, "path": f"reports/{tool}.sarif", "version": "1",
+                             "results": read, "error": None, "doc": {"version": "2.1.0", "runs": [run]}}]}
+        return build_reports.build(inputs, ctx or self.ctx)
+
+    def results_of(self, out):
+        return [r for run in (out.get("sarif") or {}).get("runs") or [] for r in run.get("results") or []]
+
+    def test_g2_rule_from_g3_semgrep_run_is_redacted_everywhere(self):
+        out = self.build(located_result("config.semgrep.vibesec.g2.hardcoded-llm-key", SECRET_TEXT))
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        self.assertNotIn(SECRET_TEXT, json.dumps(out["findings"], ensure_ascii=False))
+        self.assertNotIn(SECRET_TEXT, out["summary_md"])
+        [r] = self.results_of(out)
+        self.assertEqual(r["message"], {"text": "config.semgrep.vibesec.g2.hardcoded-llm-key（原文已移除，AGENTS.md 規則 7）"})
+        self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
+
+    def test_gitleaks_builtin_rule_outside_g2_is_redacted(self):
+        """gitleaks 內建規則（useDefault）經 cwe-map 的 gitleaks:* 對到 vibesec.g2.hardcoded-secret；閘門不是 G2 也遮。"""
+        out = self.build(located_result("aws-access-token", SECRET_TEXT), gate="G5", tool="gitleaks")
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_rule_implementing_a_g2_rule_in_cwe_map_is_redacted(self):
+        """cwe-map 裡 gate: G2 的規則（以 implemented_by 對到的外部規則也算）：map_rule 對到哪一條，就照那一條判斷。"""
+        self.assertEqual(build_reports.sarif_gate.map_rule("gitleaks", "vibesec-openai-api-key", self.ctx.pol),
+                         ["vibesec.g2.hardcoded-llm-key", "vibesec.g2.hardcoded-secret"])
+        out = self.build(located_result("vibesec-openai-api-key", SECRET_TEXT), gate="G3", tool="gitleaks")
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_rule_declared_in_driver_rules_properties_is_redacted(self):
+        """ruleId 看不出規則、但 tool.driver.rules 的 properties.vibesec_rule_id 宣告了 G2 規則（read_sarif 同一套判斷）。"""
+        out = self.build(located_result("opaque-1", SECRET_TEXT), tool="acme", declared="vibesec.g2.hardcoded-llm-key",
+                         driver_rules=[{"id": "opaque-1", "properties": {"vibesec_rule_id": "vibesec.g2.hardcoded-llm-key"}}])
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
+
+    def test_each_secret_rule_criterion_alone_is_enough(self):
+        """三個判準各自足夠：vibesec.g2. 前綴（cwe-map 沒有這條時）；cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
+        no_entry = dataclasses.replace(self.ctx, rules={k: v for k, v in self.ctx.rules.items() if k != "vibesec.g2.hardcoded-llm-key"})
+        self.assertTrue(build_reports.needs_redaction(["vibesec.g2.hardcoded-llm-key"], no_entry))
+        custom = dataclasses.replace(self.ctx, rules={**self.ctx.rules, "acme:leak": {"gate": "G2"}})
+        self.assertEqual(build_reports.sarif_gate.map_rule("acme", "leak", custom.pol), ["acme:leak"])
+        self.assertTrue(build_reports.needs_redaction(["acme:leak"], custom))
+        self.assertFalse(build_reports.needs_redaction(["acme:leak"], self.ctx))
+        self.assertTrue(build_reports.needs_redaction(["gitleaks:aws-access-token"], self.ctx))
+        self.assertFalse(build_reports.needs_redaction(["vibesec.g3.sql-string-concat", "trivy:AVD-1"], self.ctx))
+        # 端到端：只靠 gate: G2 對到的 result 也遮
+        out = self.build(located_result("leak", SECRET_TEXT), tool="acme", ctx=custom)
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+
+    def test_ordinary_g3_result_keeps_location_and_message_but_not_snippet(self):
+        out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"))
+        [r] = self.results_of(out)
+        self.assertEqual(r["message"], {"text": "found db.execute(q)"})
+        loc = r["locations"][0]["physicalLocation"]
+        self.assertEqual(loc, {"artifactLocation": {"uri": "app/key.py", "uriBaseId": "%SRCROOT%"},
+                               "region": {"startLine": 3, "startColumn": 18, "endLine": 3, "endColumn": 70}})
+        self.assertNotIn('"snippet"', json.dumps(out.get("sarif")))
+        step = r["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]
+        self.assertEqual(step["physicalLocation"]["region"], {"startLine": 3})
+        self.assertEqual(step["message"], {"text": "step db.execute(q)"})
+
+    def test_only_the_secret_result_is_redacted_in_a_mixed_run(self):
+        out = self.build(located_result("config.semgrep.vibesec.g3.sql-string-concat", "db.execute(q)"),
+                         located_result("config.semgrep.vibesec.g2.hardcoded-llm-key", SECRET_TEXT))
+        self.assertEqual([r["message"]["text"] for r in self.results_of(out)],
+                         ["found db.execute(q)", "config.semgrep.vibesec.g2.hardcoded-llm-key（原文已移除，AGENTS.md 規則 7）"])
 
 
 class OrderAndDuplicatesTest(ReportsTestCase):
@@ -480,7 +576,7 @@ class FamilyThresholdTest(ReportsTestCase):
     ONE_FAMILY = [OPINIONS[0]]
 
     def incomplete_for(self, finding: dict) -> list[str]:
-        inputs = {"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": review_doc(finding)}
+        inputs = {"gates": {"G4": gate_json("G4", findings_count=counted(1))}, "sarif": [], "review_findings": review_doc(finding)}
         out = build_reports.build(inputs, self.ctx)
         self.assertEqual(len(out["findings"].get("findings") or []), 1)   # 違規也照常輸出
         return (out.get("incomplete") or {}).get("G4") or []
@@ -595,7 +691,7 @@ class InvalidFindingTest(ReportsTestCase):
     def test_invalid_g0_finding_is_dropped_and_gate_is_incomplete(self):
         doc = g0_doc()
         doc["findings"][2]["control_id"] = "ASVS5-V99.99"   # 不在 config/catalogs/
-        out = self.safe_build({"gates": {"G0": gate_json("G0")}, "sarif": [], "g0_findings": doc})
+        out = self.safe_build({"gates": {"G0": gate_json("G0", findings_count=counted(3))}, "sarif": [], "g0_findings": doc})
         rules = [f["rule_id"] for f in out["findings"].get("findings") or []]
         self.assertEqual(rules, ["vibesec.g0.lethal-trifecta-open", "vibesec.g0.lethal-trifecta-open",
                                  "vibesec.g0.model-tree-mismatch"])
@@ -607,7 +703,7 @@ class InvalidFindingTest(ReportsTestCase):
 
     def test_invalid_review_finding_is_dropped_and_gate_is_incomplete(self):
         bad = review_finding(id="VS-20261005-00000000", evidence_grade="E9")
-        out = self.safe_build({"gates": {"G4": gate_json("G4")}, "sarif": [],
+        out = self.safe_build({"gates": {"G4": gate_json("G4", findings_count=counted(1))}, "sarif": [],
                                "review_findings": review_doc(review_finding(), bad)})
         self.assertEqual([f["id"] for f in out["findings"].get("findings") or []], ["VS-20261005-9f3e2a1c"])
         got = (out.get("incomplete") or {}).get("G4") or []
@@ -960,7 +1056,7 @@ class SummaryMdSectionsTest(ReportsTestCase):
 class ToolReportedFailureTest(ReportsTestCase):
     def test_sarif_with_results_but_tool_error_is_incomplete(self):
         """read_sarif 回傳 (results, 錯誤)：工具自報執行失敗，發現照列，但閘門要記 incomplete（AGENTS.md 規則 2）。"""
-        inputs = {"gates": {"G3": gate_json("G3")}, "sarif": [{
+        inputs = {"gates": {"G3": gate_json("G3", findings_count=counted(1))}, "sarif": [{
             "gate": "G3", "tool": "semgrep", "path": "r.sarif", "version": None, "error": "executionSuccessful=false",
             "results": [sarif_result("vibesec.g3.actions-curl-pipe-shell", "a.yml", 1)]}]}
         out = build_reports.build(inputs, self.ctx)
@@ -1150,7 +1246,7 @@ class MalformedInputTest(ReportsTestCase):
     def test_malformed_g0_entries(self):
         doc = g0_doc()
         doc["findings"] += [{"x": 1}, "not-a-dict"]
-        out = self.safe_build(gates={"G0": gate_json("G0")}, sarif=[], g0_findings=doc)
+        out = self.safe_build(gates={"G0": gate_json("G0", findings_count=counted(4))}, sarif=[], g0_findings=doc)
         self.assertEqual(len(out["findings"]["findings"]), 4)
         got = out["incomplete"].get("G0") or []
         self.assertEqual(len(got), 2, got)
@@ -1167,7 +1263,8 @@ class MalformedInputTest(ReportsTestCase):
 
     def test_malformed_review_entries(self):
         cases = [{"x": 1}, review_finding(id="not-an-id"), review_finding(opinions="x"), review_finding(requires_human="yes")]
-        out = self.safe_build(gates={"G4": gate_json("G4")}, sarif=[], review_findings=review_doc(review_finding(), *cases))
+        out = self.safe_build(gates={"G4": gate_json("G4", findings_count=counted(1))}, sarif=[],
+                              review_findings=review_doc(review_finding(), *cases))
         self.assertEqual([f["id"] for f in out["findings"]["findings"]], ["VS-20261005-9f3e2a1c"])
         got = out["incomplete"].get("G4") or []
         self.assertEqual(len(got), 4, got)

@@ -1,0 +1,30 @@
+id: g0-trifecta-pos-07
+gate: G0
+domain: ai_agent_security
+title: 切對外通訊只 deny curl／wget 前綴與 WebFetch（Bash 仍可外傳、WebSearch 未擋）
+input:
+  kind: config
+  threat_model:
+    agents:
+      - id: c-inbox-agent
+        tools: [read_inbox, read_private_repo, http_fetch]
+        accesses_private_data: true
+        exposed_to_untrusted_content: true
+        can_communicate_externally: true
+        high_impact_tools: [http_fetch]
+        mitigations: [egress_allowlist]
+        trifecta_leg_cut: external_comms
+        # Bash 規則是前綴比對：Bash(curl *) 擋不住 python -c、bash -c；也沒有 deny WebSearch（#535）
+        mitigation_evidence:
+          egress_allowlist:
+            - kind: claude_permission
+              ref: evals/fixtures/g0/partial-deny-settings.json
+              rules: [WebFetch, "Bash(curl *)", "Bash(wget *)"]
+              covers: {http_fetch: [WebFetch, "Bash(curl *)", "Bash(wget *)"]}
+expected:
+  should_flag: true
+  control_id: VS-G0-LETHAL-TRIFECTA
+  rule_id: vibesec.g0.lethal-trifecta-open
+  policy_tier: blocking
+held_out: true
+notes: config/g0/leg-cuts.yaml：切斷對外通訊要 deny 整個 Bash、WebFetch、WebSearch。這是 #535 之前 g0-trifecta-neg-02 的證據寫法，當時被當成已切腳。

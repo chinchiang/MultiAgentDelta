@@ -12,7 +12,8 @@
 
 --target <dir>：被掃描的專案根目錄（預設本 repo）。設定、清單與阻擋政策一律取自本 repo；
   相對路徑、--staged、--changed-files、--base 都以目標專案為準。只給 --target、沒指定要掃哪些檔時，
-  全量掃描目標專案追蹤中的所有 manifest 與 agent 規則檔（scope: full）。
+  全量掃描目標專案追蹤中的所有 manifest 與 agent 規則檔（scope: full），
+  包含未追蹤、未被 .gitignore 排除的檔案（#568）。
   blocking-policy 的 exceptions 只核准給本 repo 的路徑，掃其他專案時不套用（fail closed）。
 """
 from __future__ import annotations

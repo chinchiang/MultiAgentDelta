@@ -16,12 +16,16 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
 
 狀態推導（docs/05「阻擋政策」；incomplete ≠ pass，AGENTS.md #2）：
   靜態 blocking，或 LLM 審查發現屬 blocking 且經人工裁決 confirm            → fail
-  否則任一發現 requires_human 且沒有有效裁決（rulings/）、有待裁決的 blocking 發現，
+  否則任一發現 requires_human 且沒有有效裁決（rulings/；defer 過了 next_review_by 就不再有效，理由寫明已過期，#586）、有待裁決的 blocking 發現，
       或審查紀錄未獲信任（紀錄或裁決由本 PR 引入卻未經非作者 approve）                → pending
   （待裁決的 blocking 發現計入 findings_count：enforce 下阻擋判定依計數擋，直到人工裁決；GLOSSARY.md）
   否則無紀錄／紀錄過期／family < min／必要角色缺席／coverage 有 pending、untested → incomplete
+  family 只算「實際執行、provider 啟用中、紀錄的 model 符合該 family 樣式」的（counted_family，#573）：停用的 provider、
+      沒有 model 或 model 屬於別家的 provider（含 claude-code-subagent）不計入；地端／內網 provider 以 model 的 family 為準。
+      高風險發現的意見來自不足 min 個可核對的 family → 該發現交人工裁決（requires_human）
   否則                                                                         → pass
-「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/。
+「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/；scope: diff 的紀錄另須涵蓋本次變更
+（diff_base 與 commit 的內容有差異；有 --base 時 merge-base(base, head) ≤ diff_base ≤ base，#571）。
 退出碼：check 0 通過、1 違規；gate 1（受信任政策的 mode 是 enforce，且閘門 fail 或有 blocking 計數——含待裁決的 blocking 發現，
 與阻擋判定相同）、其餘 0；兩者 2 = 工具缺席（不放行）。
 """
@@ -37,7 +41,9 @@ SCHEMA = ROOT / "schemas/g4-review.schema.json"
 REVIEWS_DIR = PROJECT / "reviews/g4"
 # 審查紀錄與其裁決之外的任何變更都讓紀錄過期（審的不是現在的程式碼）
 FRESH_PREFIXES = ("reviews/g4/", "rulings/")
-# Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）不在 providers.yaml，但 family 固定
+# Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）不在 providers.yaml。宣告的 family 是 anthropic，但這只是標籤：
+# sub-agent 是 model: inherit，Claude Code 指向相容端點時跑的是別家的模型。所以它和其他 provider 一樣，
+# 紀錄裡的 model 要符合 anthropic 的樣式才計入 family（counted_family，#573）；沒有 model → 不計入
 PROVIDER_ALIASES = {"claude-code-subagent": "anthropic"}
 # sub-agent 的內容送到 Anthropic 雲端：資料分級比照 providers.yaml 的 anthropic-cloud（SKILL.md 步驟 4）
 ALIAS_DATA_CLASSES = {"claude-code-subagent": ["public", "internal"]}
@@ -56,45 +62,91 @@ import gate_result  # noqa: E402  G4 組裝經 GateRun（#213）：外層欄位�
 from g4_static import LLM_CONTROL  # noqa: E402  LLM 審查控制 ID 的唯一來源（g4_static 不依賴 PyYAML）
 # 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）：G4 與 #318 的彙整程式共用一份（#423）
 from review_risk import high_risk_reason, rule_controls  # noqa: E402
+import vibesec_providers  # noqa: E402  providers.yaml 與本機覆寫檔的讀取只有一份（#537）
 
 
 def _yaml(p: pathlib.Path) -> dict:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
-def load_cfg() -> dict:
-    vb = _yaml(ROOT / "vibesec.yaml")
+def load_cfg(root: pathlib.Path = ROOT) -> dict:
+    vb = _yaml(root / "vibesec.yaml")
     g4 = ((vb.get("gates") or {}).get("g4_access_control_review") or {})
-    pv = (_yaml(ROOT / "config/providers.yaml").get("providers") or {})
+    pv = vibesec_providers.load_config(root)["providers"]   # 含本機覆寫檔（#537）：family 與 review_provider 記下的一致
     families = {name: (meta or {}).get("family") for name, meta in pv.items()}
     families.update(PROVIDER_ALIASES)
     classes = {name: list((meta or {}).get("allowed_data_classes") or []) for name, meta in pv.items()}
     classes.update(ALIAS_DATA_CLASSES)
     review = vb.get("review") or {}
+    config = vibesec_providers.load_config(root)
+    # 啟用與否取自 root 的設定（含本機覆寫檔）：CI 讀受信任樹，那裡沒有覆寫檔，內網 provider 是 enabled: false（#573）。
+    # sub-agent 不在 providers.yaml、沒有開關，視為啟用；它是否計入只看 model
+    enabled = {name: (meta or {}).get("enabled") is True for name, meta in pv.items()}
+    enabled.update({name: True for name in PROVIDER_ALIASES})
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
-            "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls()}
+            "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls(),
+            "provider_enabled": enabled, "model_families": config.get("model_families"),
+            "local_providers": sorted((config.get("rotation") or {}).get("sensitive_data_providers") or [])}
+
+
+def counted_family(cfg: dict, provider: str, model) -> tuple[str | None, str | None]:
+    """這個 provider（或它的一則意見）計入哪個 family（#573，AGENTS.md 規則 6）。回傳 (family, 說明)：
+    family 是 None → 不計入，說明是原因；family 有值而說明也有值 → 計入，但標籤與模型不同（附註）。
+    只比設定檔的 family 標籤時，同一個模型可以算成兩個 family，所以依序檢查：
+      1. provider 在設定裡是 enabled: true（停用的 provider 不該有 state: ran 的意見）；
+      2. 紀錄有 model，而且恰好符合一個 family 的樣式（config/providers.yaml 的 model_families）；
+      3. model 的 family 等於 provider 宣告的 family。不等時：地端／內網 provider（rotation.sensitive_data_providers）
+         的 family 由載入的模型決定，以 model 的 family 計入；其餘（雲端、claude-code-subagent）不計入。
+    任何一項無法確認都不計入（fail-closed）；cfg 缺這些鍵也一樣。"""
+    declared = cfg["provider_family"].get(provider)
+    if not (cfg.get("provider_enabled") or {}).get(provider, False):
+        return None, "在 config/providers.yaml 是 enabled: false（本機覆寫檔不在受信任樹）"
+    if not isinstance(model, str) or not model.strip():
+        return None, "紀錄沒有 model，無法核對 family"
+    actual = vibesec_providers.model_family({"model_families": cfg.get("model_families")}, model)
+    if actual is None:
+        return None, f"model {model!r} 不符任何一個 family 的樣式，或同時符合多個（config/providers.yaml 的 model_families）"
+    if actual == declared:
+        return actual, None
+    if provider in (cfg.get("local_providers") or ()):
+        return actual, f"宣告的 family 是 {declared}，紀錄的 model {model!r} 屬於 {actual}：地端 provider 以載入的模型為準，計為 {actual}"
+    return None, f"宣告的 family 是 {declared}，紀錄的 model {model!r} 卻屬於 {actual}"
 
 
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
 
 
+def symlink_in(root: pathlib.Path, rel: str) -> str | None:
+    """rel（相對 root）路徑上第一個是 symlink 的元件；沒有 → None。
+    審查紀錄與裁決不經 symlink 讀取（#601）：連結的目標可以放在 CODEOWNERS 沒涵蓋、也不在「本 PR 修改」判斷範圍的路徑，
+    改目標就等於改紀錄。本 repo 其他讀取受驗內容的地方同樣不跟隨 symlink（g4_mcp、g0_threat_model、g4_access）。"""
+    cur = root
+    for part in pathlib.PurePosixPath(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur.relative_to(root).as_posix()
+    return None
+
+
 def _load_ruling(ref: str) -> dict | None:
     p = PROJECT / ref
-    return _yaml(p) if p.is_file() else None
+    return _yaml(p) if p.is_file() and not symlink_in(PROJECT, ref) else None
 
 
 # ------------------------------------------------------------------ 規則
 def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pathlib.Path | None = None,
-             ruling_loader=_load_ruling, policy_load: tuple | None = None) -> dict:
-    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n}。
+             ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None) -> dict:
+    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...]}。
     errors = 紀錄本身自相矛盾或違規（不得採用）；incomplete = 誠實的缺口（紀錄可採用，但閘門不能 pass）。
-    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。"""
+    families = 實際執行、而且可核對的 family 數（counted_family，#573）；family_notes = 哪些 provider／意見沒有計入與原因。
+    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。
+    now：現在（預設 ruling._utcnow()）：裁決的 decided_at 不得在未來、defer 過了 next_review_by 就失效（#586）；測試注入固定值。"""
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errors = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(record), key=str)]
     if errors:
-        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0}
+        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": []}
     incomplete: list[str] = []
     # reviews/g4/<commit>.yaml（本 repo）與 reviews/g4/external/<commit>.yaml（外部專案）都以審查的 commit 命名
     if path is not None and path.parent.name in ("g4", "external") and path.stem != record["commit"]:
@@ -103,6 +155,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
     pf = cfg["provider_family"]
     ran: set[str] = set()
+    family_notes: list[str] = []
+    counted: dict[str, str] = {}   # state: ran 而且可核對的 provider → 計入的 family（#573）
+    uncounted: list[str] = []
     for p in record["providers"]:
         fam = pf.get(p["provider"])
         if fam is None:
@@ -114,10 +169,20 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             allowed = cfg["provider_classes"].get(p["provider"])
             if allowed is not None and record["data_class"] not in allowed:   # 規則 7：審查內容不得送到不收該分級的 provider
                 errors.append(f"provider {p['provider']} 只收 {allowed}，卻收到 data_class={record['data_class']} 的審查內容（不得外傳）")
-    families = {p["family"] for p in record["providers"] if p["state"] == "ran"}
+            if fam is not None:
+                family, why = counted_family(cfg, p["provider"], p.get("model"))
+                if family is None:
+                    uncounted.append(f"{p['provider']}（{why}）")
+                else:
+                    counted[p["provider"]] = family
+                    family_notes += [f"provider {p['provider']}：{why}"] if why else []
+    families = set(counted.values())
     if len(families) < cfg["min_families"]:
         incomplete.append(f"只有 {len(families)} 個 family 實際執行（需 ≥ {cfg['min_families']}）："
-                          + "、".join(f"{p['provider']}={p['state']}" for p in record["providers"]))
+                          + "、".join(f"{p['provider']}={p['state']}" for p in record["providers"])
+                          + ("；不計入：" + "、".join(uncounted) if uncounted else ""))
+    else:   # family 夠了也要看得到誰沒被計入（不夠時已寫在上面的缺口裡）
+        family_notes += [f"不計入 family 的 provider：{u}" for u in uncounted]
     if not str(record["recorded_by"].get("handle") or "").strip():
         incomplete.append("recorded_by.handle 未填：紀錄尚未經人確認（harness 產出時留空，由複製提交的人填寫）")
     missing_roles = [r for r in cfg["roles"] if r not in record["roles"]]
@@ -188,11 +253,24 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 errors.append(f"{fid}: 有第 {r} 輪意見但沒有第 {r - 1} 輪（交叉輪須依序進行，不能跳輪）")
         verdicts = {o["verdict"] for o in latest.values()}
         op_families = {o["family"] for o in f["opinions"]}
+        # 可核對的 family（#573）：意見的 provider 要計入，意見自己記了 model 時也要屬於同一個 family
+        op_verified = set()
+        for o in f["opinions"]:
+            family = counted.get(o["provider"])
+            if family is not None and o.get("model") and counted_family(cfg, o["provider"], o["model"])[0] != family:
+                family = None
+            if family is not None:
+                op_verified.add(family)
         divergent = len(verdicts) > 1 or "uncertain" in verdicts
         has_minority = any(o.get("minority") for o in f["opinions"])
         risk = high_risk_reason(f["rule_id"], tier, cfg.get("rule_controls"))
         few_families = risk is not None and len(op_families) < cfg["min_families"]
-        needs_human = divergent or has_minority or few_families
+        # 標籤上夠、可核對的不夠：紀錄不算違規（產生紀錄的環境可能有本機覆寫檔），但這筆發現要交人工裁決
+        few_verified = risk is not None and len(op_verified) < cfg["min_families"]
+        if few_verified and not few_families:
+            family_notes.append(f"{fid}: 高風險（{risk}）的意見只來自 {len(op_verified)} 個可核對的 family"
+                                f"（需 ≥ {cfg['min_families']}，標籤上有 {len(op_families)} 個）→ 交人工裁決")
+        needs_human = divergent or has_minority or few_families or few_verified
         ruling = None
         if f.get("ruling_ref"):
             ruling = ruling_loader(f["ruling_ref"])
@@ -201,11 +279,17 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             else:
                 if ruling.get("finding_id") != fid:
                     errors.append(f"{fid}: {f['ruling_ref']} 的 finding_id 不是本發現")
-                synthetic = {"id": fid, "review": {"requires_human": True, "opinions": f["opinions"]}}
-                for e in ruling_tool.check(ruling, synthetic):
+                # 裁決綁定規則與受審 commit（#572）：只比 finding_id 時，新的紀錄沿用一個已合併的 refute 裁決的 ID，
+                # 就能把無關的 blocking 發現變成 refuted。以「裁決」開頭，下面據此不採用這份裁決
+                if ruling.get("commit") != record["commit"]:
+                    errors.append(f"{fid}: 裁決 {f['ruling_ref']} 的 commit 是 {str(ruling.get('commit'))[:12]}，審查紀錄是 "
+                                  f"{record['commit'][:12]}（裁決不得沿用到另一個 commit 的審查紀錄）")
+                synthetic = {"id": fid, "rule_id": f["rule_id"],   # rule_id 由 ruling.check 核對（G5／G6 的 findings.json 也走它）
+                             "review": {"requires_human": True, "opinions": f["opinions"]}}
+                for e in ruling_tool.check(ruling, synthetic, now=now):
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
-            if needs_human and not f["requires_human"]:
+            if (divergent or has_minority or few_families) and not f["requires_human"]:
                 errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）"
                               + (f"；高風險：{risk}，需 ≥ {cfg['min_families']} 個 family（只有 {len(op_families)} 個）"
                                  if few_families else ""))
@@ -214,18 +298,22 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             if GRADE[f["evidence_grade"]] > 2:
                 errors.append(f"{fid}: 只有模型意見時 evidence_grade 最高 E2（docs/09 §4）")
         # 有效狀態：裁決優先；否則照紀錄
+        expired = None
         if ruling is not None and not any(s.startswith(f"{fid}: 裁決") for s in errors):
             dec = ruling["decision"]
             status = {"confirm": "confirmed", "refute": "refuted", "defer": "pending"}[dec]
             req_human = dec == "defer"
+            # 過期的 defer（#586）：狀態和有效的 defer 一樣是 pending＋requires_human，但它不再是有效的延後，理由要寫出來。
+            # 不列為紀錄違規：紀錄一旦作廢，這筆待裁決的 blocking 發現就從 findings_count 消失（變寬）
+            expired = ruling_tool.defer_expired(ruling, now)
         else:
             status, req_human = f["validation_status"], f["requires_human"] or needs_human
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
-                              "high_risk": risk})
+                              "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
-            "families": len(families)}
+            "families": len(families), "family_notes": family_notes}
 
 
 # ------------------------------------------------------------------ git
@@ -247,6 +335,55 @@ def freshness(commit: str, head: str) -> tuple[bool, str, int]:
         shown = "、".join(changed[:5]) + ("…" if len(changed) > 5 else "")
         return False, f"commit {commit[:12]} 之後有程式變更（{len(changed)} 檔：{shown}），審查已過期", n
     return True, f"commit {commit[:12]} 之後只動過 reviews/g4/、rulings/", n
+
+
+def review_scope_problem(record: dict, base: str | None, head: str, repo: pathlib.Path | None = None) -> str | None:
+    """審查紀錄的範圍有沒有涵蓋本次變更（#571）；涵蓋 → None，否則回傳理由（紀錄不採用）。
+    scope: full 審的是整棵樹，不檢查。scope: diff 審的是 git diff diff_base..commit（review_packet 的兩點 diff）：
+      · diff_base 必須在本地歷史、與 commit 有共同祖先，寫的必須是 SHA（不接受同名的 tag／分支），
+        而且兩者的內容要有差異——diff 是空的，審查者什麼都沒看到（diff_base 等於 commit、或中間只有空 commit）。
+      · 有 base（PR 的目標分支）時，diff_base 必須落在目標分支上、不早於 merge-base(base, head)：
+          merge-base ≤ diff_base ≤ base
+        比 merge-base 晚而且不在目標分支上（在 PR 自己的 commit 上）→ 本次變更有一段沒被審到（20 個 commit 只審最後 1 個）。
+        比 merge-base 早 → 變更若把目標分支在 diff_base 之後修掉的東西改回去，兩點 diff 看不到這個還原（內容與 diff_base 相同）。
+        diff_base 在目標分支上、比 merge-base 新（harness 以 --diff origin/main 執行而 main 已前進）是可以的：
+        這時 diff 看不到的只有「與目標分支上的內容完全相同」的部分。
+    沒有 base（本機、workflow_dispatch、外部專案的紀錄）時只能做前一項。
+    repo：git 歷史所在的 repo（預設 PROJECT；外部專案傳受驗樹）。"""
+    if record.get("scope") != "diff":
+        return None
+    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)) if repo else _git
+    commit, declared = record["commit"], record.get("diff_base")
+    if not declared:
+        return "scope: diff 的紀錄沒有 diff_base，無法確認審查範圍"
+    r = git("rev-parse", "--verify", "--quiet", f"{declared}^{{commit}}")
+    start = r.stdout.strip()
+    if r.returncode != 0 or not start:
+        return f"diff_base {declared[:12]} 不在本地歷史，無法確認審查範圍"
+    if not start.startswith(str(declared).lower()):
+        return f"diff_base {declared[:12]} 不是 commit SHA（解析成 {start[:12]}），無法確認審查範圍"
+    if git("merge-base", start, commit).returncode != 0:
+        return f"diff_base {start[:12]} 與 commit {commit[:12]} 沒有共同祖先"
+    same = git("diff", "--quiet", start, commit, "--").returncode
+    if same == 0:
+        return f"diff_base {start[:12]} 與 commit {commit[:12]} 的內容相同：審查範圍是空的"
+    if same != 1:
+        return f"無法比較 diff_base {start[:12]} 與 commit {commit[:12]}，無法確認審查範圍"
+    if not base:
+        return None
+    mb = git("merge-base", base, head)
+    fork = mb.stdout.strip()
+    if mb.returncode != 0 or not fork:
+        return f"無法取得 {base[:12]} 與 {head[:12]} 的 merge-base，無法確認審查範圍"
+    if git("merge-base", "--is-ancestor", start, base).returncode != 0:
+        n = git("rev-list", "--count", f"{fork}..{start}")
+        missed = n.stdout.strip() if n.returncode == 0 and n.stdout.strip() else "?"
+        return (f"審查範圍 {start[:12]}..{commit[:12]} 沒有涵蓋本次變更：變更從 {fork[:12]} 開始，"
+                f"之後的 {missed} 個 commit 不在審查範圍內")
+    if git("merge-base", "--is-ancestor", fork, start).returncode != 0:
+        return (f"diff_base {start[:12]} 比本次變更的起點 {fork[:12]} 早：變更若把目標分支之後修掉的內容改回去，"
+                f"{start[:12]}..{commit[:12]} 的 diff 看不到。請以 {fork[:12]}（或目標分支目前的 commit）為 diff_base 重新審查")
+    return None
 
 
 # ------------------------------------------------------------------ 閘門
@@ -316,8 +453,12 @@ def derive_gate(static: dict, record: dict | None, ev: dict | None, fresh_reason
             notes.append("LLM 審查發現經人工裁決 confirm 的 blocking：" + "、".join(confirmed_blocking))
         if human_pending:
             awaiting.append("rulings/：" + "、".join(human_pending))
+        for f in ev["findings"]:
+            if f.get("ruling_expired"):
+                awaiting.append(f"{f['id']} 的裁決 {f['ruling_ref']}：{f['ruling_expired']}")
         gaps = ev.get("coverage_gaps") or []
         notes.append(f"審查紀錄 {record_ref}（{ev['families']} family）")
+        notes.extend(ev.get("family_notes") or [])   # 哪些 provider／意見沒有計入 family 與原因（#573）
     coverage = _merge_coverage(static_cov + record_cov)
     # 紀錄 coverage 的缺口：untested 由 coverage 表達（判定看得到），pending 是「待併入」、判定看不到 → 仍以未完成原因傳入
     # （#213 決定 1：否則紀錄 pending 會讓 G4 從 incomplete 變 pass）。合併後不是 untested 的（例如被靜態的 fail 蓋過）也照舊傳入
@@ -375,7 +516,45 @@ def findings_out(record: dict | None, ev: dict | None, record_ref: str | None, r
     return {"gate": "G4", "record": record_ref, "commit": record["commit"], "reason": None, "findings": out}
 
 
-def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers: list[str]) -> str | None:
+# GitHub 網頁操作（網頁編輯、squash）的提交者帳號：是 GitHub 本身，不是人
+GITHUB_WEB_COMMITTERS = {"web-flow"}
+LIST_COMMITS_LIMIT = 250   # pulls.listCommits 最多回傳 250 個 commit：到上限就列不全
+
+
+def pr_contributors(commits) -> tuple[set[str], str | None]:
+    """GitHub pulls.listCommits 的結果 → (PR 內 commit 的作者與提交者帳號（小寫）, 無法確認時的理由)。
+    「不得自證」以前只排除 PR 開啟者（#603）：推送程式與紀錄的人只要不是開 PR 的帳號，就能自己 approve 並當確認者。
+    有 commit 的作者或提交者認不出帳號（email 沒有連結 GitHub 帳號）、清單不是 list、或到 API 上限 → 無法確認（fail closed）。"""
+    if not isinstance(commits, list):
+        return set(), "commit 清單不是 list"
+    if len(commits) >= LIST_COMMITS_LIMIT:
+        return set(), f"PR 有 {LIST_COMMITS_LIMIT} 個以上的 commit，API 列不全"
+    who: set[str] = set()
+    unknown = 0
+    for c in commits:
+        for role in ("author", "committer"):
+            login = (((c or {}).get(role) or {}) if isinstance(c, dict) else {}).get("login")
+            login = str(login or "").strip().lower()
+            if not login:
+                unknown += 1
+            elif login not in GITHUB_WEB_COMMITTERS:
+                who.add(login)
+    return who, (f"{unknown} 個 commit 作者／提交者認不出 GitHub 帳號" if unknown else None)
+
+
+def load_contributors(path: str | None) -> tuple[set[str], str | None]:
+    """--commits 的檔案 → pr_contributors。沒給 → 空集合、無問題（本機或非 PR 事件）；讀不到或不是 JSON → 無法確認。"""
+    if not path:
+        return set(), None
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return set(), f"無法讀取 commit 清單（{type(e).__name__}）"
+    return pr_contributors(data)
+
+
+def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers: list[str],
+              contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> str | None:
     """紀錄能否把 G4 推到 pass。回傳 None = 可信；否則回傳理由（閘門最高 pending）。
     紀錄由本 PR 新增或修改時不能自證：recorded_by 不得是 PR 作者，且必須是在目前 head SHA 上 approve 的
     非作者之一——確認紀錄的人要親自核准，不能只填別人的帳號（比照 rulings/ 的職責分離，AGENTS.md 規則 6；N6）。已在 base 分支上的紀錄經過另一個 PR 審查合併，視為可信。"""
@@ -385,9 +564,14 @@ def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers
         return "recorded_by.handle 未填，紀錄未經人確認"
     if not changed_in_pr:
         return None
+    if contributors_problem:
+        return f"審查紀錄由本 PR 新增／修改，但{contributors_problem}，無法確認確認者沒有參與本 PR 的變更（不得自證）"
     if author and h == author:
         return f"審查紀錄由本 PR 新增／修改，且 recorded_by 是 PR 作者 @{author}（不得自證）"
-    others = sorted({x.lstrip("@").strip().lower() for x in approvers if x.strip()} - {author, ""})
+    pushers = {x.lstrip("@").strip().lower() for x in contributors}
+    if h in pushers:
+        return f"審查紀錄由本 PR 新增／修改，且 recorded_by @{h} 是本 PR commit 的作者或提交者（不得自證）"
+    others = sorted({x.lstrip("@").strip().lower() for x in approvers if x.strip()} - {author, ""} - pushers)
     if not others:
         return "審查紀錄由本 PR 新增／修改，尚無非 PR 作者在目前 head 上 approve（approve 後再 push 需重新 approve）"
     if h not in others:
@@ -399,7 +583,8 @@ def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
-def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str) -> list[str]:
+def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str,
+                      contributors: set[str] | frozenset = frozenset()) -> list[str]:
     """GitHub pulls.listReviews 的結果 → 在 head_sha 上 approve、且不是 PR 作者的帳號（小寫）。
     每人只看最後一次非 COMMENTED／PENDING 的 review：之後的 CHANGES_REQUESTED、DISMISSED 會取消先前的 approve。
     名稱不用 trusted：CodeQL 的「secret」名稱規則包含 trusted，會把回傳的帳號清單當成機密（#230，比照 #208、#229）。"""
@@ -410,13 +595,15 @@ def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str) -> lis
             continue
         last[login] = r
     author = str(pr_author or "").lstrip("@").strip().lower()
+    pushers = {x.lstrip("@").strip().lower() for x in contributors}   # PR 內 commit 的作者／提交者（#603）
     return sorted(login for login, r in last.items()
-                  if login != author and r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  if login != author and login not in pushers and r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
                   and r.get("author_association") in TRUSTED_ASSOCIATIONS)
 
 
 def external_trust(records: dict[str, dict | None], pr_author: str, approvers: list[str],
-                   cfg: dict, controls: set[str], policy_load: tuple | None = None) -> list[str]:
+                   cfg: dict, controls: set[str], policy_load: tuple | None = None,
+                   contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> list[str]:
     """本 PR 新增／修改的外部紀錄 {路徑: 內容（無法解析為 None）} → 問題清單（空 = 全部可信）。
     policy_load：vibesec_policy.load_policy 的結果（沒給 → 這裡載入一次）；政策讀不到 → 無法判定，一律不可信（fail closed）。"""
     from vibesec_policy import load_policy
@@ -428,13 +615,15 @@ def external_trust(records: dict[str, dict | None], pr_author: str, approvers: l
         ev = evaluate(rec, cfg, controls, pathlib.Path(ref), policy_load=policy_load)
         if ev["errors"]:
             problems.append(f"{ref}：違規：{ev['errors'][0]}"); continue
-        cap = trust_cap(True, (rec.get("recorded_by") or {}).get("handle", ""), pr_author, approvers)
+        cap = trust_cap(True, (rec.get("recorded_by") or {}).get("handle", ""), pr_author, approvers,
+                        contributors, contributors_problem)
         if cap:
             problems.append(f"{ref}：{cap}")
     return problems
 
 
-def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers: list[str], load) -> list[str]:
+def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers: list[str], load,
+                contributors: set[str] | frozenset = frozenset(), contributors_problem: str | None = None) -> list[str]:
     """本 PR 新增或修改的人工裁決同樣不能自證：以前只檢查審查紀錄，PR 可以不動紀錄、只新增一份把發現翻成 refuted 的
     ruling（decided_by 隨便填別人的帳號），G4 就變 pass，而那個人根本不必 approve（第二輪審查 M4）。
     規則同 trust_cap：decided_by 必須是在目前 head 上 approve 的非作者。changed(path) 判斷是否由本 PR 引入。"""
@@ -445,9 +634,26 @@ def ruling_caps(findings: list[dict], changed, pr_author: str | None, approvers:
             continue
         r = load(ref) or {}
         c = trust_cap(True, str(((r.get("decided_by") or {}) if isinstance(r, dict) else {}).get("handle") or ""),
-                      pr_author, approvers)
+                      pr_author, approvers, contributors, contributors_problem)
         if c:
             out.append(f"裁決 {ref}：" + c.replace("審查紀錄", "裁決").replace("recorded_by", "decided_by"))
+    return out
+
+
+def external_ruling_caps(records: dict[str, dict | None], changed_rulings: set[str], pr_author: str | None,
+                         approvers: list[str], load, contributors: set[str] | frozenset = frozenset(),
+                         contributors_problem: str | None = None) -> list[str]:
+    """外部紀錄（不論本 PR 有沒有改紀錄本身）引用的裁決若由本 PR 新增或修改，同樣套用 ruling_caps（#600）。
+    以前 external-trust 只看本 PR 改過的紀錄：base 上已有的外部紀錄，PR 只改它引用的 rulings/<id>.yaml
+    （defer 改 refute、decided_by 填別人）就能翻轉結論，而那個人不必 approve。records：{路徑: 內容（無法解析為 None）}。"""
+    out = []
+    for ref, rec in sorted(records.items()):
+        findings = (rec or {}).get("findings") if isinstance(rec, dict) else None
+        if not isinstance(findings, list):
+            continue
+        caps = ruling_caps([f for f in findings if isinstance(f, dict)], lambda r: str(r).lstrip("./") in changed_rulings,
+                           pr_author, approvers, load, contributors, contributors_problem)
+        out += [f"{ref} 引用的{c}" for c in caps]
     return out
 
 
@@ -501,15 +707,19 @@ def comment_markdown(gate: dict, record_ref: str | None, llm_findings=()) -> str
     return "\n".join(lines) + "\n"
 
 
-def find_record(head: str, cfg: dict, controls: set[str],
-                policy_load: tuple | None = None) -> tuple[dict | None, dict | None, str | None, str | None]:
-    """對 head 有效、距離最近的紀錄。回傳 (record, evaluation, record_ref, 無紀錄時的理由)。
+def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | None = None,
+                base: str | None = None) -> tuple[dict | None, dict | None, str | None, str | None]:
+    """對 head 有效、審查範圍涵蓋本次變更（review_scope_problem，#571）、距離最近的紀錄。
+    回傳 (record, evaluation, record_ref, 無紀錄時的理由)。base：PR 的目標分支（沒有 → 只檢查審查範圍不是空的）。
     policy_load：vibesec_policy.load_policy 的結果（沒給 → 這裡載入一次，所有紀錄共用）。"""
     from vibesec_policy import load_policy
     policy_load = policy_load if policy_load is not None else load_policy(ROOT)
     best = None; notes: list[str] = []
     for p in sorted(REVIEWS_DIR.glob("*.yaml")):
         rel = str(p.relative_to(PROJECT))
+        link = symlink_in(PROJECT, rel)
+        if link:
+            notes.append(f"{rel}：{link} 是 symlink，審查紀錄不經連結讀取"); continue
         try:
             rec = _yaml(p)
         except yaml.YAMLError as e:
@@ -520,6 +730,9 @@ def find_record(head: str, cfg: dict, controls: set[str],
         ok, why, dist = freshness(rec["commit"], head)
         if not ok:
             notes.append(f"{rel}：{why}"); continue
+        scope_problem = review_scope_problem(rec, base, head)
+        if scope_problem:
+            notes.append(f"{rel}：{scope_problem}"); continue
         if best is None or dist < best[3]:
             best = (rec, ev, rel, dist)
     if best:
@@ -535,11 +748,21 @@ def _example() -> dict:
     return _yaml(ROOT / "docs/templates/g4-review.example.yaml")
 
 
-def _example_ruling(fid: str) -> dict:
+def _example_ruling(fid: str, rule_id: str | None = None, commit: str | None = None) -> dict:
+    """範例裁決，改成對範例審查紀錄裡 fid 那筆發現的裁決（rule_id、commit 預設取自範例紀錄，#572）。"""
     r = _yaml(ROOT / "docs/templates/human-ruling.example.yaml")
+    ex = _example()
     r["finding_id"] = fid
+    r["rule_id"] = rule_id or next((f["rule_id"] for f in ex["findings"] if f["id"] == fid), ex["findings"][0]["rule_id"])
+    r["commit"] = commit or ex["commit"]
     r["minority_acknowledged"] = [{"role": "identity-authz", "provider": "openai-cloud", "response": "rejected", "comment": "gateway 未綁 owner"}]
     return r
+
+
+def _ruling_for(rec: dict):
+    """selftest 用的 ruling_loader：對 rec 第一筆發現的範例裁決（rule_id、commit 與該紀錄一致，#572）。"""
+    f = rec["findings"][0]
+    return lambda ref: _example_ruling(f["id"], f["rule_id"], rec["commit"])
 
 
 def _static() -> dict:
@@ -552,6 +775,17 @@ def _static() -> dict:
 
 
 def selftest() -> list[str]:
+    """裁決的時間檢查（#586）讀 ruling._utcnow()：selftest 期間固定為 2026-12-01，不依賴真實時鐘。"""
+    import datetime
+    real_now = ruling_tool._utcnow
+    ruling_tool._utcnow = lambda: datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    try:
+        return _selftest()
+    finally:
+        ruling_tool._utcnow = real_now
+
+
+def _selftest() -> list[str]:
     fails: list[str] = []
     cfg = load_cfg(); controls = known_controls()
     gate_schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")),
@@ -577,7 +811,7 @@ def selftest() -> list[str]:
     # 有效裁決 confirm → advisory 發現 confirmed，無 blocking → pass（規則須在政策上也是 advisory）
     r2 = copy.deepcopy(rec); r2["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory",
                                                       rule_id="vibesec.g4.single-middleware-authz")
-    ev2 = evaluate(r2, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev2 = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2))
     if ev2["errors"]:
         fails.append(f"附有效裁決應通過：{ev2['errors']}")
     elif (ev2["findings"][0]["validation_status"], ev2["findings"][0]["requires_human"]) != ("confirmed", False):
@@ -586,7 +820,7 @@ def selftest() -> list[str]:
         fails.append("advisory 發現經裁決 confirm、無其他缺口 → 閘門應為 pass")
     # blocking + 裁決 confirm → fail
     r3 = copy.deepcopy(r2); r3["findings"][0]["policy_tier"] = "blocking"
-    ev3 = evaluate(r3, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev3 = evaluate(r3, cfg, controls, None, ruling_loader=_ruling_for(r3))
     if ev3["errors"] or gate_of(r3, ev3)["status"] != "fail":
         fails.append("blocking 發現經裁決 confirm → 閘門應為 fail")
     # 紀錄不能把政策 blocking 的規則降為 advisory（schema 只收 vibesec.g4.*；本 repo L3 下 missing-owner-filter 等由
@@ -603,7 +837,7 @@ def selftest() -> list[str]:
     try:
         for rid in g4_blocking:
             rd = copy.deepcopy(r2); rd["findings"][0].update(rule_id=rid, policy_tier="advisory")
-            evd = evaluate(rd, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+            evd = evaluate(rd, cfg, controls, None, ruling_loader=_ruling_for(rd))
             gd = gate_of(rd, evd)
             if evd["errors"] or evd["findings"][0]["policy_tier"] != "blocking" or gd["status"] != "fail" \
                     or gd["findings_count"]["blocking"] < 1:
@@ -621,7 +855,7 @@ def selftest() -> list[str]:
 
     # 紀錄比政策嚴（advisory 規則宣告 blocking）→ 採較嚴者、不記 incomplete
     rs = copy.deepcopy(r2); rs["findings"][0]["policy_tier"] = "blocking"
-    evs = evaluate(rs, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    evs = evaluate(rs, cfg, controls, None, ruling_loader=_ruling_for(rs))
     if evs["findings"][0]["policy_tier"] != "blocking" or any("不得降級" in e for e in evs["incomplete"]):
         fails.append("紀錄宣告比政策嚴的 tier → 應採 blocking、不記降級")
     # 政策載入失敗 → 不分類任何發現、記未完成原因、閘門 incomplete（以前 LLM 發現一律以 blocking 照樣判定：
@@ -629,12 +863,12 @@ def selftest() -> list[str]:
     # 跳過檢查會讓違規的紀錄被判為可信
     with vibesec_policy.broken_policy_root() as bpr:
         broken = vibesec_policy.load_policy(bpr)
-    evb = evaluate(r2, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid), policy_load=broken)
+    evb = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2), policy_load=broken)
     if evb["findings"] or evb["errors"] or not any(e.startswith(vibesec_policy.POLICY_UNREADABLE + "（") for e in evb["incomplete"]) \
             or gate_of(r2, evb)["status"] != "incomplete":
         fails.append(f"阻擋政策無法載入 → 不分類 LLM 發現、記 incomplete、閘門 incomplete（得到 {evb}）")
     rbad = copy.deepcopy(r2); rbad["findings"][0]["opinions"][0]["provider"] = "ghost-provider"
-    evbad = evaluate(rbad, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid), policy_load=broken)
+    evbad = evaluate(rbad, cfg, controls, None, ruling_loader=_ruling_for(rbad), policy_load=broken)
     if not any("未執行的 provider" in e for e in evbad["errors"]) or evbad["findings"]:
         fails.append(f"阻擋政策無法載入 → 紀錄的違規檢查照樣執行（意見來自未執行的 provider 應記入 errors；得到 {evbad['errors']}）")
     # 無發現、兩 family、coverage pass → pass
@@ -1000,7 +1234,7 @@ def _findings_out_selftest() -> list[str]:
     fid = rec["findings"][0]["id"]
     ruled = copy.deepcopy(rec)
     ruled["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory")   # 規則在政策上是 blocking
-    ev_ruled = evaluate(ruled, cfg, controls, None, ruling_loader=lambda ref: _example_ruling(fid))
+    ev_ruled = evaluate(ruled, cfg, controls, None, ruling_loader=_ruling_for(ruled))
     if ev_ruled["errors"]:
         fails.append(f"gate --findings-out：測試用的裁決紀錄應通過驗證（{ev_ruled['errors']}）")
     # 有效狀態和紀錄不同：紀錄寫 advisory／pending／requires_human，但政策是 blocking（紀錄不得降級）、裁決 confirm。
@@ -1064,10 +1298,13 @@ def main(argv=None) -> int:
     g.add_argument("--base", help="PR base SHA；有值時檢查紀錄是否由本 PR 新增／修改")
     g.add_argument("--pr-author", default="")
     g.add_argument("--approvers", default="", help="在目前 head SHA 上 approve 的帳號，逗號分隔")
+    g.add_argument("--commits", help="GitHub pulls.listCommits 結果的 JSON 檔：commit 的作者／提交者不得自證（#603）")
     x = sub.add_parser("external-trust")
     x.add_argument("--base", required=True); x.add_argument("--head", required=True)
     x.add_argument("--pr-author", required=True)
     x.add_argument("--reviews", required=True, help="GitHub pulls.listReviews 結果的 JSON 檔（無法取得時傳空檔 → 無核准者）")
+    x.add_argument("--commits", help="GitHub pulls.listCommits 結果的 JSON 檔：commit 的作者／提交者不得自證（#603）；"
+                                     "讀不到 → 無法確認，本 PR 動到的紀錄與裁決一律不可信")
     x.add_argument("--single-maintainer", action="store_true",
                    help="只有一位維護者、無法職責分離：問題改為警告（仍逐筆列出），不使 job 失敗")
     sub.add_parser("selftest")
@@ -1085,6 +1322,7 @@ def main(argv=None) -> int:
         ev = evaluate(_yaml(p), cfg, controls, p)
         for e in ev["errors"]: print(f"違規：{e}")
         for i in ev["incomplete"]: print(f"缺口：{i}（紀錄可採用，但閘門不能 pass）")
+        for n in ev["family_notes"]: print(f"family：{n}")
         for f in ev["findings"]:
             if f["high_risk"]:
                 print(f"高風險：{f['id']}（{f['high_risk']}；需 ≥ {cfg['min_families']} 個 family）")
@@ -1096,13 +1334,17 @@ def main(argv=None) -> int:
         return 1 if ev["errors"] else 0
 
     if a.cmd == "external-trust":
-        r = _git("diff", "--name-only", "--diff-filter=AMR", f"{a.base}...{a.head}", "--", "reviews/g4/external/*.yaml")
+        # T（typechange）：一般檔換成 symlink 也是修改（#601）；以前漏掉 T，換成連結的紀錄被當成「沒有變更」
+        r = _git("diff", "--name-only", "--diff-filter=AMRT", f"{a.base}...{a.head}", "--", "reviews/g4/external/*.yaml")
         if r.returncode != 0:   # 無法判斷本 PR 動了哪些紀錄 → 不放行（fail closed）
             print(f"::error::無法取得 {a.base[:12]}...{a.head[:12]} 的變更清單：{r.stderr.strip()[-200:]}")
             return 1
         refs = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        links = {ref: link for ref in refs if (link := symlink_in(PROJECT, ref))}
         records: dict[str, dict | None] = {}
         for ref in refs:
+            if ref in links:
+                continue
             try:
                 records[ref] = _yaml(PROJECT / ref)
             except Exception:
@@ -1111,9 +1353,31 @@ def main(argv=None) -> int:
             reviews = json.loads(pathlib.Path(a.reviews).read_text(encoding="utf-8") or "[]")
         except (OSError, json.JSONDecodeError):
             reviews = []   # 取不到 review → 沒有核准者 → 紀錄不可信（fail closed）
-        approvers = approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head)
-        problems = external_trust(records, a.pr_author, approvers, cfg, controls)
-        print(f"本 PR 新增／修改的外部 G4 紀錄 {len(refs)} 份；head {a.head[:12]} 上的非作者核准者：{', '.join(approvers) or '（無）'}")
+        who, who_problem = load_contributors(a.commits)
+        approvers = approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head, who)
+        problems = [f"{ref}：{links[ref]} 是 symlink，外部紀錄不經連結讀取" for ref in sorted(links)]
+        problems += external_trust(records, a.pr_author, approvers, cfg, controls,
+                                   contributors=who, contributors_problem=who_problem)
+        # 本 PR 改過的裁決：所有外部紀錄（含本 PR 沒動到的）引用到它時，decided_by 也必須在 head 上 approve（#600）。
+        # --no-renames 與 T 同 pr-gates 的裁決檢查（改名、換成 symlink 都算修改）
+        rr = _git("diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", f"{a.base}...{a.head}", "--", "rulings/*.yaml")
+        if rr.returncode != 0:
+            print(f"::error::無法取得 {a.base[:12]}...{a.head[:12]} 的裁決變更清單：{rr.stderr.strip()[-200:]}")
+            return 1
+        changed_rulings = {l.strip() for l in rr.stdout.splitlines() if l.strip()}
+        if changed_rulings:
+            every: dict[str, dict | None] = {}
+            for p in sorted((PROJECT / "reviews/g4/external").glob("*.yaml")):
+                rel = p.relative_to(PROJECT).as_posix()
+                if symlink_in(PROJECT, rel):
+                    continue   # 讀取端不採用 symlink 形式的紀錄（#601）；本 PR 引入的已在上面列為問題
+                try:
+                    every[rel] = _yaml(p)
+                except Exception:
+                    every[rel] = None   # 讀取端同樣不採用；本 PR 改過的已在上面列為「無法解析」
+            problems += external_ruling_caps(every, changed_rulings, a.pr_author, approvers, _load_ruling,
+                                             who, who_problem)
+        print(f"本 PR 新增／修改的外部 G4 紀錄 {len(refs)} 份、裁決 {len(changed_rulings)} 份；head {a.head[:12]} 上的非作者核准者：{', '.join(approvers) or '（無）'}")
         level = "warning" if a.single_maintainer else "error"
         for pb in problems:
             print(f"::{level}::{pb}" + ("（單一維護者，無法職責分離，僅警告）" if a.single_maintainer else ""))
@@ -1121,17 +1385,18 @@ def main(argv=None) -> int:
 
     static = json.loads(pathlib.Path(a.static).read_text(encoding="utf-8"))
     head = _git("rev-parse", a.head).stdout.strip() or a.head
-    record, ev, ref, reason = find_record(head, cfg, controls)
+    record, ev, ref, reason = find_record(head, cfg, controls, base=a.base or None)
     trust = []   # CI 的信任問題：紀錄或裁決由本 PR 引入，確認者必須是在目前 head 上 approve 的非作者
     if record is not None:
         changed = record_changed(a.base, head, ref)
+        who, who_problem = load_contributors(a.commits)
         cap = trust_cap(changed, record["recorded_by"].get("handle", ""), a.pr_author,
-                        [x for x in a.approvers.split(",") if x])
+                        [x for x in a.approvers.split(",") if x], who, who_problem)
         if cap and not a.base:
             cap = "無 base 可比對（非 pull_request 事件），無法確認紀錄不是本次變更引入；" + cap
         trust += [cap] if cap else []
         trust += ruling_caps(ev["findings"] if ev else [], lambda ref: record_changed(a.base, head, ref), a.pr_author,
-                             [x for x in a.approvers.split(",") if x], lambda ref: _yaml(PROJECT / ref))
+                             [x for x in a.approvers.split(",") if x], _load_ruling, who, who_problem)
     gate, llm_findings = derive_gate(static, record, ev, reason, ref, trust_problems=trust)
     md = comment_markdown(gate, ref, llm_findings)
     if a.out:

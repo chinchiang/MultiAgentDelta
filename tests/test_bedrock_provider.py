@@ -77,6 +77,12 @@ class Bedrock(unittest.TestCase):
             self.assertEqual(result['state'],'ran')
             self.assertEqual(seen['identity']['aws_session_token'],self.env['AWS_SESSION_TOKEN'])
             self.assertEqual(seen['config']['config']['retries']['max_attempts'],0)
+            self.assertNotIn('proxies',seen['config']['config'])   # 一般 provider 照環境變數走 proxy
+            # #570：列在 rotation.sensitive_data_providers 的 provider 不經 proxy（proxies={}；botocore 只有 None 才讀環境變數）
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p},'rotation':{'sensitive_data_providers':['bedrock']}}))
+            self.assertEqual(self.call()['state'],'ran')
+            self.assertEqual(seen['config']['config']['proxies'],{})
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
             with patch.object(Client,'converse',side_effect=SDKTimeout()):
                 self.assertEqual(self.call()['state'],'timeout')
             with patch.object(Client,'converse',return_value={'output':{'message':{'content':[{'text':'no JSON'}]}}}):

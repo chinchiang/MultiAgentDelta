@@ -1,0 +1,31 @@
+id: g3-sql-helper-neg-01
+gate: G3
+domain: general_vulnerabilities
+title: 同檔 helper 把 SQL 常值放進變數、值以參數帶入
+input:
+  kind: code
+  path: app/main.py
+  snippet: |
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    def find(conn, name):
+        q = "SELECT * FROM users " + "WHERE name = ?"
+        return conn.execute(q, (name,)).fetchall()
+
+    def count(conn):
+        q = f"SELECT COUNT(*) FROM users"
+        return conn.execute(q).fetchone()
+
+    @app.get("/users")
+    def users(name: str):
+        label = f"lookup {name}"
+        return {"label": label, "rows": find(get_conn(), name)}
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.sql-fstring-execute
+  policy_tier: blocking
+held_out: true
+notes: 與 g3-sql-helper-pos-01 成對：字串常值相接、沒有插值的 f-string 都不算組字串；另一個變數的 f-string（label）沒有進執行點。

@@ -12,7 +12,16 @@
   - verdict 對應：confirm = flag、refute = clear、uncertain = 未判定。多代理組全部 ran 且一致才有結論；
     不一致或有 uncertain → requires_human，保留每個意見與少數意見，不多數決（規則 6）。
     --rulings 可提供人工裁決 {"<組>/<packet_id>": "flag"|"clear"}，來源標 human。
-  - recall／precision 只以有結論的案例計算，並附 Wilson 95% 區間與分母；另列 coverage（有結論／全部）。
+  - 每組列兩套數字（#577）：
+      pre_ruling    裁決前，只算模型自己的結論。交人工的案例（分歧、uncertain）留在分母：正例交人工不算抓到，
+                    recall = TP／（TP＋FN＋交人工的正例），所以不會只在「剛好一致」的案例上計算。三組之間只比這一套（vs_single）。
+      after_ruling  裁決後（含人工裁決），只以有結論的案例計算，並列出其中幾筆結論是人下的。人工裁決只會修正有分歧的組，
+                    單模型組沒有分歧、錯誤不會被修正，所以這一套不能跨組比較。
+    human 列出交人工的案例數（已裁決／未裁決）＝人工成本的件數；時間與費用由人另外記錄，不在此補造。
+  - 新增有效發現（additional_valid_vs_single）：A 沒抓到的正例，該組由模型自己（不靠人工裁決）得到 flag 結論，
+    記給判 flag、而且不是 A 組原班（同一 provider／角色）的 agent。判了 flag 但要靠人工裁決才成立的，另列
+    flagged_but_needed_human，不計入。
+  - 各項附 Wilson 95% 區間與分母；另列 coverage（有結論／全部）。
   - 不做綜合分數；不讀模型自評信心（規則 4）。三組有任一 call 不是 ran 或有未裁決分歧 → 狀態不是 complete，不宣稱增益。
 離開碼：0 complete；2 incomplete 或 pending_human；4 參數或輸入檔錯誤。
 """
@@ -53,6 +62,38 @@ def confusion(rows: list[tuple[bool, str]]) -> dict:
             "precision": round(tp / (tp + fp), 4) if tp + fp else None, "precision_n": tp + fp, "precision_95_interval": wilson(tp, tp + fp)}
 
 
+def pre_ruling(rows: list[tuple[bool, str]]) -> dict:
+    """裁決前的數字（#577）。rows 是 (should_flag, 模型自己的結論)，結論是 flag／clear／escalated（交人工：分歧或 uncertain）。
+    交人工的案例留在分母：正例交人工不算模型抓到（也不算 FN，另列 escalated_positives）。只在有結論的案例上算召回率時，
+    一個永遠回答 confirm 的第二模型會讓多代理組的召回率變成 1.0（分歧的案例都被排除了）。"""
+    out = confusion([(t, d) for t, d in rows if d != "escalated"])
+    esc_pos = sum(1 for t, d in rows if t and d == "escalated"); esc_neg = sum(1 for t, d in rows if not t and d == "escalated")
+    n = out["TP"] + out["FN"] + esc_pos
+    out.update(escalated_positives=esc_pos, escalated_negatives=esc_neg,
+               recall=round(out["TP"] / n, 4) if n else None, recall_n=n, recall_95_interval=wilson(out["TP"], n))
+    return out
+
+
+def vs_single(arms: dict) -> dict:
+    """各多代理組相對單模型組（A）的差，只用裁決前的數字（#577）。兩組都沒有 incomplete 案例、裁決前召回率的分母相同才比；
+    否則差是 None 並寫明原因（不宣稱增益）。better_than_single：召回率較高、而且精確率沒有變差。"""
+    out, a = {}, arms.get("A")
+    for arm, v in sorted(arms.items()):
+        if arm == "A": continue
+        why = None
+        if a is None: why = "計畫沒有 A 組（單模型）"
+        elif a["outcomes"]["incomplete"] or v["outcomes"]["incomplete"]: why = "有 incomplete 的案例，兩組的分母不同"
+        elif a["pre_ruling"]["recall_n"] != v["pre_ruling"]["recall_n"] or not v["pre_ruling"]["recall_n"]: why = "兩組裁決前召回率的分母不同或為 0"
+        if why:
+            out[arm] = {"recall_delta": None, "precision_delta": None, "better_than_single": None, "note": why + "，不比較"}; continue
+        pa, pv = a["pre_ruling"], v["pre_ruling"]
+        rd = round(pv["recall"] - pa["recall"], 4)
+        pd = None if pa["precision"] is None or pv["precision"] is None else round(pv["precision"] - pa["precision"], 4)
+        out[arm] = {"recall_delta": rd, "precision_delta": pd, "better_than_single": rd > 0 and pd is not None and pd >= 0,
+                    "note": "裁決前（模型自己的結論）、分母相同；人工裁決後的數字不在此比較"}
+    return out
+
+
 def compare(plan: dict, key: dict, root: pathlib.Path, rulings: dict | None = None, plan_raw: bytes | None = None) -> dict:
     rulings, problems = rulings or {}, []
     if plan_raw is not None and hashlib.sha256(plan_raw).hexdigest() != key.get("plan_sha256"): problems.append("plan.json 與 answer-key.json 的 plan_sha256 不符")
@@ -71,7 +112,7 @@ def compare(plan: dict, key: dict, root: pathlib.Path, rulings: dict | None = No
         agents = [a["agent"] for a in plan["arms"][arm]["agents"]]
         pids = sorted({c["packet_id"] for c in calls if c["arm"] == arm and c["packet_id"] in truth})
         states = {s: 0 for s in STATES}; outcome = {"decided": 0, "incomplete": 0, "uncertain": 0, "requires_human": 0}
-        rows, disputes, unanimous, pairs, pair_agree = [], [], 0, 0, 0
+        rows, model_rows, disputes, unanimous, pairs, pair_agree, escalated, ruled = [], [], [], 0, 0, 0, 0, 0
         agent_rows = {a: [] for a in agents}
         for pid in pids:
             ops = {a: got.get((arm, pid, a), {"state": "missing", "note": "計畫缺此 call"}) for a in agents}
@@ -91,45 +132,62 @@ def compare(plan: dict, key: dict, root: pathlib.Path, rulings: dict | None = No
                     unanimous += len(set(vs)) == 1
                 if len(set(vs)) == 1 and vs[0] != "uncertain":
                     entry.update(outcome="decided", decision=vs[0], source="unanimous" if len(vs) > 1 else "single")
+                    model_rows.append((truth[pid], vs[0]))
                 else:
+                    escalated += 1; model_rows.append((truth[pid], "escalated"))   # 模型自己沒有結論：交人工（#577）
                     kind = "uncertain" if len(vs) == 1 else "requires_human"
                     counts = {v: vs.count(v) for v in set(vs)}
                     entry.update(outcome=kind, requires_human=True,
                                  minority=sorted(a for a, o in ran.items() if counts[o["verdict"]] < max(counts.values())))
                     r = rulings.get(f"{arm}/{pid}")
-                    if r in ("flag", "clear"): entry.update(outcome="decided", decision=r, source="human")
+                    if r in ("flag", "clear"): entry.update(outcome="decided", decision=r, source="human"); ruled += 1
                     else: outcome[kind] += 1; disputes.append(pid)
                 if entry["outcome"] == "decided": outcome["decided"] += 1; rows.append((truth[pid], entry["decision"]))
             per_case.setdefault(pid, {})[arm] = entry
         arms[arm] = {"label": plan["arms"][arm].get("label"), "families": plan["arms"][arm].get("families"), "packets": len(pids),
                      "call_states": states, "outcomes": outcome, "coverage": round(outcome["decided"] / len(pids), 4) if pids else None,
-                     **confusion(rows),
+                     "pre_ruling": pre_ruling(model_rows),
+                     "after_ruling": {**confusion(rows), "human_decisions": ruled,
+                                      "note": "含人工裁決，只以有結論的案例計算；人工裁決只修正有分歧的組，不能跨組比較（#577）"},
+                     "human": {"requires_human": escalated, "ruled": ruled, "unresolved": escalated - ruled},
                      "agreement": None if len(agents) < 2 else {"unanimous_rate": round(unanimous / max(1, len(pids) - outcome["incomplete"]), 4)
                                                                 if len(pids) > outcome["incomplete"] else None,
                                                                 "pairwise_rate": round(pair_agree / pairs, 4) if pairs else None, "pairs": pairs},
                      "per_agent": {x["agent"]: {"provider": x["provider"], "role": x["role"], **confusion(agent_rows[x["agent"]])} for x in plan["arms"][arm]["agents"]},
                      "unresolved": disputes}
-    # 共同漏報：三組都有結論且都判 clear 的正例；每個 agent 的新增有效發現：A 沒抓到（clear／uncertain），該 agent 判 flag 的正例
+    # 共同漏報：三組都有結論且都判 clear 的正例。
+    # 每個 agent 的新增有效發現（#577）：A 沒抓到（clear／uncertain）的正例，該組由模型自己得到 flag 結論（一致，不是人工裁決），
+    # 記給判 flag、而且不是 A 組原班（同一 provider／角色）的 agent——A 組原班再跑一次不是「新的模型帶來的發現」。
+    # 以前只要該 agent 判 flag 就算：永遠回答 confirm 的模型，A 每漏一個正例就被記一筆。
+    # 判了 flag、但該組要靠人工裁決（或還沒裁決）才有結論的，另列 needed_human，不計入。
     decided_all = [pid for pid, e in per_case.items() if set(e) == set(arms) and all(x["outcome"] == "decided" for x in e.values())]
     common_fn = sorted(pid for pid in decided_all if truth[pid] and all(x["decision"] == "clear" for x in per_case[pid].values()))
-    additional = {}
+    baseline = {(x.get("provider"), x.get("role")) for x in ((plan.get("arms") or {}).get("A") or {}).get("agents") or []}
+    same_as_single = {x["agent"] for arm, v in (plan.get("arms") or {}).items() if arm != "A" for x in v.get("agents") or []
+                      if (x.get("provider"), x.get("role")) in baseline}
+    additional, needed_human = {}, {}
     for pid, e in per_case.items():
         a = e.get("A")
         if not truth[pid] or a is None or a["outcome"] == "incomplete" or a.get("decision") == "flag": continue
         for arm, x in e.items():
             if arm == "A": continue
+            by_models = x["outcome"] == "decided" and x.get("source") != "human" and x.get("decision") == "flag"
             for ag, o in x["opinions"].items():
-                if o["verdict"] == "flag": additional.setdefault(ag, []).append(pid)
+                if o["verdict"] != "flag" or ag in same_as_single: continue
+                (additional if by_models else needed_human).setdefault(ag, []).append(pid)
     not_ran = sum(v["call_states"][s] for v in arms.values() for s in STATES if s != "ran")
     pending = sum(len(v["unresolved"]) for v in arms.values())
     if not_ran: problems.append(f"{not_ran} 次 call 不是 ran（見 call_states）")
     status = "incomplete" if problems or not arms else ("pending_human" if pending else "complete")
     case_ids = {pid: key["cases"][pid]["case_id"] for pid in per_case if pid in key.get("cases", {})}
     return {"status": status, "problems": problems, "arms": arms, "common_false_negatives": [case_ids[p] for p in common_fn],
+            "vs_single": vs_single(arms),
             "additional_valid_vs_single": {ag: sorted(case_ids[p] for p in v) for ag, v in sorted(additional.items())},
+            "flagged_but_needed_human": {ag: sorted(case_ids[p] for p in v) for ag, v in sorted(needed_human.items())},
             "cases": {case_ids.get(pid, pid): {"packet_id": pid, "should_flag": truth.get(pid), **e} for pid, e in sorted(per_case.items())},
             "dataset_sha256": key.get("dataset_sha256"), "split": key.get("split"), "data_class": plan.get("data_class"),
-            "note": "各組分開列出，不做綜合分數；不讀模型自評信心。只有三組 status=complete 且分母相同時才比較召回率；"
+            "note": "各組分開列出，不做綜合分數；不讀模型自評信心。三組之間只比裁決前（pre_ruling）的數字，見 vs_single；"
+                    "after_ruling 含人工裁決，不能跨組比較，人工成本的件數見各組的 human（#577）。只有三組 status=complete 且分母相同時才比較召回率；"
                     "合成 selftest 不是實驗結果。費用與人工確認時間另由人工紀錄，不在此補造。"}
 
 
@@ -161,22 +219,42 @@ def selftest() -> list[str]:
         raw = (root / "plan.json").read_bytes()
         rep = compare(plan, key, root, plan_raw=raw)
         if rep["status"] != "complete": fails.append(f"全部 ran 且一致應為 complete：{rep['status']} {rep['problems']}")
-        if (rep["arms"]["A"]["recall"], rep["arms"]["A"]["precision"], rep["arms"]["C"]["recall"]) != (0.5, 1.0, 1.0): fails.append(f"recall／precision：{rep['arms']}")
-        if rep["arms"]["A"]["recall_n"] != 2 or rep["arms"]["B"]["agreement"]["pairwise_rate"] != 1.0: fails.append("分母與一致率")
-        if rep["common_false_negatives"] != [] or rep["additional_valid_vs_single"] != {"C1": ["g3-cmdi-pos-01"], "C2": ["g3-cmdi-pos-01"]}:
-            fails.append(f"共同漏報／新增有效發現：{rep['common_false_negatives']} {rep['additional_valid_vs_single']}")
+        pre = lambda rep, arm: rep["arms"][arm]["pre_ruling"]       # 裁決前：模型自己的結論，交人工的案例留在分母（#577）
+        post = lambda rep, arm: rep["arms"][arm]["after_ruling"]    # 裁決後：含人工裁決，只算有結論的案例
+        if (pre(rep, "A")["recall"], pre(rep, "A")["precision"], pre(rep, "C")["recall"]) != (0.5, 1.0, 1.0): fails.append(f"recall／precision：{rep['arms']}")
+        if pre(rep, "A")["recall_n"] != 2 or rep["arms"]["B"]["agreement"]["pairwise_rate"] != 1.0: fails.append("分母與一致率")
+        if any(pre(rep, a) != {**{k: v for k, v in post(rep, a).items() if k not in ("human_decisions", "note")},
+                               "escalated_positives": 0, "escalated_negatives": 0} or post(rep, a)["human_decisions"] != 0 for a in "ABC"):
+            fails.append(f"沒有交人工的案例時，裁決前與裁決後的數字相同：{rep['arms']}")
+        # 新增有效發現只記給不是 A 組原班的 agent：C1 與 A1 是同一個 provider／角色（fixture：A=a1、C=a1＋b1）
+        if rep["common_false_negatives"] != [] or rep["additional_valid_vs_single"] != {"C2": ["g3-cmdi-pos-01"]} or rep["flagged_but_needed_human"] != {}:
+            fails.append(f"共同漏報／新增有效發現：{rep['common_false_negatives']} {rep['additional_valid_vs_single']} {rep['flagged_but_needed_human']}")
+        if (rep["vs_single"]["C"]["recall_delta"], rep["vs_single"]["C"]["better_than_single"], rep["vs_single"]["B"]["better_than_single"]) != (0.5, True, False):
+            fails.append(f"相對單模型組（裁決前）：{rep['vs_single']}")
         if "confidence" in json.dumps(rep): fails.append("報告不得帶出模型自評信心")
         # 分歧：不多數決、保留少數意見；人工裁決後才有結論
         put("C", cm, "C2", "refute")
         rep = compare(plan, key, root)
         e = rep["cases"]["g3-cmdi-pos-01"]["C"]
-        if rep["status"] != "pending_human" or e["outcome"] != "requires_human" or not e.get("requires_human") or rep["arms"]["C"]["recall_n"] != 1:
+        if rep["status"] != "pending_human" or e["outcome"] != "requires_human" or not e.get("requires_human") or post(rep, "C")["recall_n"] != 1:
             fails.append(f"分歧應 requires_human 且不計分：{rep['status']} {e}")
+        # 裁決前（#577）：分歧的正例留在分母、不算抓到；人工成本另列；判了 flag 但要靠人工的另列、不算新增有效發現
+        if (pre(rep, "C")["recall"], pre(rep, "C")["recall_n"], pre(rep, "C")["escalated_positives"]) != (0.5, 2, 1) \
+                or rep["arms"]["C"]["human"] != {"requires_human": 1, "ruled": 0, "unresolved": 1} \
+                or rep["additional_valid_vs_single"] != {} or rep["flagged_but_needed_human"] != {}:
+            fails.append(f"分歧的案例：裁決前留在分母、另列人工件數、不算新增有效發現：{rep['arms']['C']} {rep['additional_valid_vs_single']} {rep['flagged_but_needed_human']}")
         if set(e["opinions"]) != {"C1", "C2"} or e["opinions"]["C2"]["verdict"] != "clear": fails.append(f"兩個意見都要保留：{e}")
         rep = compare(plan, key, root, rulings={f"C/{cm}": "flag"})
         if rep["status"] != "complete" or rep["cases"]["g3-cmdi-pos-01"]["C"]["source"] != "human": fails.append("人工裁決後應有結論，來源 human")
+        # 人工裁決只改裁決後的數字：裁決前 C 與 A 相同（0.5），不因為人把分歧裁成 flag 而顯示優於單模型
+        if (pre(rep, "C")["recall"], post(rep, "C")["recall"], post(rep, "C")["human_decisions"]) != (0.5, 1.0, 1) \
+                or rep["arms"]["C"]["human"] != {"requires_human": 1, "ruled": 1, "unresolved": 0} \
+                or rep["vs_single"]["C"]["better_than_single"] is not False or rep["additional_valid_vs_single"] != {}:
+            fails.append(f"人工裁決不得計入裁決前的數字與新增有效發現：{rep['arms']['C']} {rep['vs_single']} {rep['additional_valid_vs_single']}")
         put("A", cm, "A1", "uncertain"); rep = compare(plan, key, root)
-        if rep["arms"]["A"]["outcomes"]["uncertain"] != 1 or rep["arms"]["A"]["FN"] != 0: fails.append("uncertain 不算 clear／FN")
+        if rep["arms"]["A"]["outcomes"]["uncertain"] != 1 or pre(rep, "A")["FN"] != 0 or post(rep, "A")["FN"] != 0 \
+                or pre(rep, "A")["escalated_positives"] != 1 or rep["arms"]["A"]["human"]["requires_human"] != 1:
+            fails.append("uncertain 不算 clear／FN，列為交人工")
         put("A", cm, "A1", "refute")
         # missing／timeout／error／refused：照實計數，不算對、不算 negative
         (root / next(x["out"] for x in plan["calls"] if (x["arm"], x["packet_id"], x["agent"]) == ("B", neg, "B2"))).unlink()
@@ -188,8 +266,11 @@ def selftest() -> list[str]:
         if rep["status"] != "incomplete" or st["B"]["missing"] != 1 or st["B"]["timeout"] != 1 or st["C"]["refused"] != 1 or st["C"]["error"] != 1 or st["A"]["error"] != 1:
             fails.append(f"狀態計數：{rep['status']} {st}")
         b = rep["arms"]["B"]
-        if b["outcomes"]["incomplete"] != 2 or b["TN"] != 0 or b["TP"] != 0 or b["recall_n"] != 1: fails.append(f"缺意見不得算 TP／TN：{b}")
-        if rep["arms"]["A"]["TP"] != 0 or rep["arms"]["A"]["recall_n"] != 1: fails.append("error 不得算對")
+        if b["outcomes"]["incomplete"] != 2 or any((x["TN"], x["TP"], x["recall_n"]) != (0, 0, 1) for x in (b["pre_ruling"], b["after_ruling"])):
+            fails.append(f"缺意見不得算 TP／TN：{b}")
+        if any((x["TP"], x["recall_n"]) != (0, 1) for x in (pre(rep, "A"), post(rep, "A"))): fails.append("error 不得算對")
+        if rep["vs_single"]["C"]["better_than_single"] is not None or "分母" not in rep["vs_single"]["C"]["note"]:
+            fails.append(f"有 incomplete 的案例時不比較：{rep['vs_single']}")
         # 竄改：審查包或計畫指紋不符 → incomplete
         (root / "packets" / f"{neg}.json").write_text("{}")
         if not any("指紋" in p for p in compare(plan, key, root, plan_raw=raw + b" ")["problems"]): fails.append("指紋不符要列為問題")
@@ -220,8 +301,14 @@ def main(argv: list[str]) -> int:
     out = a.out or a.dir / "comparison.json"
     out.write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for arm, v in rep["arms"].items():
-        print(f"{arm} {v['label']}: states={v['call_states']} outcomes={v['outcomes']} recall={v['recall']}（n={v['recall_n']}）"
-              f" precision={v['precision']}（n={v['precision_n']}）")
+        pre, post, h = v["pre_ruling"], v["after_ruling"], v["human"]
+        print(f"{arm} {v['label']}: states={v['call_states']} outcomes={v['outcomes']}\n"
+              f"    裁決前 recall={pre['recall']}（n={pre['recall_n']}） precision={pre['precision']}（n={pre['precision_n']}）"
+              f" 交人工 {h['requires_human']} 件（已裁決 {h['ruled']}、未裁決 {h['unresolved']}）\n"
+              f"    裁決後 recall={post['recall']}（n={post['recall_n']}） precision={post['precision']}（n={post['precision_n']}）"
+              f"，其中 {post['human_decisions']} 件的結論是人下的（不能跨組比較）")
+    for arm, x in rep["vs_single"].items():
+        print(f"{arm} 相對 A（裁決前）: recall {x['recall_delta']}、precision {x['precision_delta']}、優於單模型={x['better_than_single']}（{x['note']}）")
     print(f"status={rep['status']}" + "".join(f"\n  - {p}" for p in rep["problems"]) + f" → {out}")
     return 0 if rep["status"] == "complete" else 2
 
