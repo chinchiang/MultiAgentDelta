@@ -888,6 +888,9 @@ def _check_ci_invariants():
         for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
                 f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
+        for _s in _ci.g4_static_before_locked_install(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 執行 g4_static.py，但之前沒有雜湊鎖定安裝（vibesec-pip-install）；"
+                f"會用到 runner 映像內未釘選的 PyYAML（#587）"); _n_ci += 1
         for _j in _ci.sarif_jobs_without_permission(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: job {_j} 上傳 SARIF 但有效權限沒有 security-events: write（上傳會失敗）"); _n_ci += 1
         for _s in _ci.self_sarif_uploads_without_hashfiles(yaml.safe_load(_t) or {}):

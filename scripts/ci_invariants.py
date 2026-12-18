@@ -25,6 +25,7 @@
   artifact_digest_wiring(pr)              pr-gates 的 summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
   nightly_full_wiring(nightly)            nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
+  g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -159,6 +160,24 @@ def pip_install_without_setup_python(wf: dict) -> list[str]:
                 ok = ready["always"] or (ready["none"] and "if" not in st)
                 if not ok:
                     out.append(f"{name}「{st.get('name', '?')}」")
+    return out
+
+
+def g4_static_before_locked_install(wf: dict) -> list[str]:
+    """執行 g4_static.py 的步驟，同一個 job 之前要有不帶條件（或 always()）的 vibesec-pip-install（#587）。
+    g4_static.py 以 PyYAML 讀政策、設定與受驗樹的 YAML；沒有先做雜湊鎖定安裝，用到的就是 runner 映像內未釘選的那一份。
+    只看 run 裡實際的指令列（# 註解不算）。回傳「job「步驟」」清單。"""
+    always = lambda st: str(st.get("if") or "").strip() in ("always()", "${{ always() }}")
+    out = []
+    for name, job in (wf.get("jobs") or {}).items():
+        installed = False
+        for st in (job or {}).get("steps") or []:
+            if str(st.get("uses") or "") == PIP_INSTALL_ACTION and ("if" not in st or always(st)):
+                installed = True
+                continue
+            code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
+            if "g4_static.py" in code and not installed:
+                out.append(f"{name}「{st.get('name', '?')}」")
     return out
 
 
