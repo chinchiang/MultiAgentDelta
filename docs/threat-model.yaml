@@ -226,7 +226,7 @@ threats:
     category: STRIDE-T
     target: c-ci-pr
     description: PR 修改決定自己結果的判定程式（scripts/）、掃描規則與忽略清單（config/、.semgrepignore、.gitleaksignore）、政策或 mode，或改 PR 目標分支讓 _trusted/ 取到舊程式，讓自己的閘門通過（第四次審視 CI-1／2／4／5／6）。
-    mitigation: 判定程式、規則、政策與 mode 一律取自 default branch（.github/actions/vibesec-trusted，_trusted/）；PR head 只當被掃描的資料；pull_request 監聽 edited，改目標分支會重跑；工具輸出（reports/、results.sarif）先清除；CODEOWNERS 涵蓋 config/、scripts/、.github/、忽略清單與 evals/（PR #70）。殘留：workflow 檔與 composite action 本身仍取自 PR head，要靠 branch protection 的 code owner review（GitHub 設定，靜態無法驗證）。
+    mitigation: 判定程式、規則、政策與 mode 一律取自 default branch（.github/actions/vibesec-trusted，_trusted/）；PR head 只當被掃描的資料；pull_request 不監聽 edited（#368）：目標分支改變由 pr-base-changed.yml 的「目標分支一致性」check 轉紅提醒，需 close 再 reopen 或推新 commit 重跑；工具輸出（reports/、results.sarif）先清除；CODEOWNERS 涵蓋 config/、scripts/、.github/、忽略清單與 evals/（PR #70）。殘留：workflow 檔與 composite action 本身仍取自 PR head，要靠 branch protection 的 code owner review（GitHub 設定，靜態無法驗證）。
     status: open
     gate: G3
   - id: t-policy-tamper

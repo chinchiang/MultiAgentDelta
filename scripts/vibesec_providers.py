@@ -6,6 +6,7 @@
   config_problems(config)                    providers.yaml 的問題：啟用中的 provider 用範例占位網域（validate 用）
   override_tracked(root)                     覆寫檔是否被 git 追蹤（validate 用）
   may_send(config, name, data_class)         → (True, None) 或 (False, 原因)
+  model_family(config, model)                紀錄的 model 名稱屬於哪個 family（providers.yaml 的 model_families，#573）
   setting(p, name)                           provider 設定裡某個鍵的字串值（例如 api_key_env：環境變數的名稱）
 
 依序檢查三項，任一不符就不能送（原因寫明是哪一項）：
@@ -114,6 +115,24 @@ def config_problems(config: dict) -> list[str]:
             f"改由 {LOCAL_OVERRIDE} 提供實際端點（#537）"
             for name, p in (config.get("providers") or {}).items()
             if isinstance(p, dict) and p.get("enabled") is True and is_placeholder_url(p.get("base_url"))]
+
+
+def model_family(config: dict, model) -> str | None:
+    """紀錄的 model 名稱屬於哪個 family（#573）：依 config 的 model_families（family → 正規表示式清單，不分大小寫，
+    以 re.search 比對）。恰好符合一個 family 才回傳；model 不是非空字串、沒有任何樣式符合、同時符合多個 family、
+    model_families 讀不到或樣式寫錯 → None（無法核對，呼叫端不得憑 provider 的 family 標籤計入）。"""
+    import re
+    table = config.get("model_families") if isinstance(config, dict) else None
+    if not isinstance(model, str) or not model.strip() or not isinstance(table, dict):
+        return None
+    hits = set()
+    for family, patterns in table.items():
+        try:
+            if any(re.search(p, model, re.I) for p in (patterns if isinstance(patterns, list) else [])):
+                hits.add(family)
+        except (re.error, TypeError):
+            return None
+    return hits.pop() if len(hits) == 1 else None
 
 
 def setting(p: dict, name: str) -> str:

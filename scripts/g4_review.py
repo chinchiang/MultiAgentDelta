@@ -16,10 +16,13 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
 
 狀態推導（docs/05「阻擋政策」；incomplete ≠ pass，AGENTS.md #2）：
   靜態 blocking，或 LLM 審查發現屬 blocking 且經人工裁決 confirm            → fail
-  否則任一發現 requires_human 且沒有有效裁決（rulings/）、有待裁決的 blocking 發現，
+  否則任一發現 requires_human 且沒有有效裁決（rulings/；defer 過了 next_review_by 就不再有效，理由寫明已過期，#586）、有待裁決的 blocking 發現，
       或審查紀錄未獲信任（紀錄或裁決由本 PR 引入卻未經非作者 approve）                → pending
   （待裁決的 blocking 發現計入 findings_count：enforce 下阻擋判定依計數擋，直到人工裁決；GLOSSARY.md）
   否則無紀錄／紀錄過期／family < min／必要角色缺席／coverage 有 pending、untested → incomplete
+  family 只算「實際執行、provider 啟用中、紀錄的 model 符合該 family 樣式」的（counted_family，#573）：停用的 provider、
+      沒有 model 或 model 屬於別家的 provider（含 claude-code-subagent）不計入；地端／內網 provider 以 model 的 family 為準。
+      高風險發現的意見來自不足 min 個可核對的 family → 該發現交人工裁決（requires_human）
   否則                                                                         → pass
 「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/；scope: diff 的紀錄另須涵蓋本次變更
 （diff_base 與 commit 的內容有差異；有 --base 時 merge-base(base, head) ≤ diff_base ≤ base，#571）。
@@ -38,7 +41,9 @@ SCHEMA = ROOT / "schemas/g4-review.schema.json"
 REVIEWS_DIR = PROJECT / "reviews/g4"
 # 審查紀錄與其裁決之外的任何變更都讓紀錄過期（審的不是現在的程式碼）
 FRESH_PREFIXES = ("reviews/g4/", "rulings/")
-# Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）不在 providers.yaml，但 family 固定
+# Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）不在 providers.yaml。宣告的 family 是 anthropic，但這只是標籤：
+# sub-agent 是 model: inherit，Claude Code 指向相容端點時跑的是別家的模型。所以它和其他 provider 一樣，
+# 紀錄裡的 model 要符合 anthropic 的樣式才計入 family（counted_family，#573）；沒有 model → 不計入
 PROVIDER_ALIASES = {"claude-code-subagent": "anthropic"}
 # sub-agent 的內容送到 Anthropic 雲端：資料分級比照 providers.yaml 的 anthropic-cloud（SKILL.md 步驟 4）
 ALIAS_DATA_CLASSES = {"claude-code-subagent": ["public", "internal"]}
@@ -73,10 +78,41 @@ def load_cfg(root: pathlib.Path = ROOT) -> dict:
     classes = {name: list((meta or {}).get("allowed_data_classes") or []) for name, meta in pv.items()}
     classes.update(ALIAS_DATA_CLASSES)
     review = vb.get("review") or {}
+    config = vibesec_providers.load_config(root)
+    # 啟用與否取自 root 的設定（含本機覆寫檔）：CI 讀受信任樹，那裡沒有覆寫檔，內網 provider 是 enabled: false（#573）。
+    # sub-agent 不在 providers.yaml、沒有開關，視為啟用；它是否計入只看 model
+    enabled = {name: (meta or {}).get("enabled") is True for name, meta in pv.items()}
+    enabled.update({name: True for name in PROVIDER_ALIASES})
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
-            "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls()}
+            "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls(),
+            "provider_enabled": enabled, "model_families": config.get("model_families"),
+            "local_providers": sorted((config.get("rotation") or {}).get("sensitive_data_providers") or [])}
+
+
+def counted_family(cfg: dict, provider: str, model) -> tuple[str | None, str | None]:
+    """這個 provider（或它的一則意見）計入哪個 family（#573，AGENTS.md 規則 6）。回傳 (family, 說明)：
+    family 是 None → 不計入，說明是原因；family 有值而說明也有值 → 計入，但標籤與模型不同（附註）。
+    只比設定檔的 family 標籤時，同一個模型可以算成兩個 family，所以依序檢查：
+      1. provider 在設定裡是 enabled: true（停用的 provider 不該有 state: ran 的意見）；
+      2. 紀錄有 model，而且恰好符合一個 family 的樣式（config/providers.yaml 的 model_families）；
+      3. model 的 family 等於 provider 宣告的 family。不等時：地端／內網 provider（rotation.sensitive_data_providers）
+         的 family 由載入的模型決定，以 model 的 family 計入；其餘（雲端、claude-code-subagent）不計入。
+    任何一項無法確認都不計入（fail-closed）；cfg 缺這些鍵也一樣。"""
+    declared = cfg["provider_family"].get(provider)
+    if not (cfg.get("provider_enabled") or {}).get(provider, False):
+        return None, "在 config/providers.yaml 是 enabled: false（本機覆寫檔不在受信任樹）"
+    if not isinstance(model, str) or not model.strip():
+        return None, "紀錄沒有 model，無法核對 family"
+    actual = vibesec_providers.model_family({"model_families": cfg.get("model_families")}, model)
+    if actual is None:
+        return None, f"model {model!r} 不符任何一個 family 的樣式，或同時符合多個（config/providers.yaml 的 model_families）"
+    if actual == declared:
+        return actual, None
+    if provider in (cfg.get("local_providers") or ()):
+        return actual, f"宣告的 family 是 {declared}，紀錄的 model {model!r} 屬於 {actual}：地端 provider 以載入的模型為準，計為 {actual}"
+    return None, f"宣告的 family 是 {declared}，紀錄的 model {model!r} 卻屬於 {actual}"
 
 
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
@@ -89,14 +125,16 @@ def _load_ruling(ref: str) -> dict | None:
 
 # ------------------------------------------------------------------ 規則
 def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pathlib.Path | None = None,
-             ruling_loader=_load_ruling, policy_load: tuple | None = None) -> dict:
-    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n}。
+             ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None) -> dict:
+    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...]}。
     errors = 紀錄本身自相矛盾或違規（不得採用）；incomplete = 誠實的缺口（紀錄可採用，但閘門不能 pass）。
-    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。"""
+    families = 實際執行、而且可核對的 family 數（counted_family，#573）；family_notes = 哪些 provider／意見沒有計入與原因。
+    policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。
+    now：現在（預設 ruling._utcnow()）：裁決的 decided_at 不得在未來、defer 過了 next_review_by 就失效（#586）；測試注入固定值。"""
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errors = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(record), key=str)]
     if errors:
-        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0}
+        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": []}
     incomplete: list[str] = []
     # reviews/g4/<commit>.yaml（本 repo）與 reviews/g4/external/<commit>.yaml（外部專案）都以審查的 commit 命名
     if path is not None and path.parent.name in ("g4", "external") and path.stem != record["commit"]:
@@ -105,6 +143,9 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
     pf = cfg["provider_family"]
     ran: set[str] = set()
+    family_notes: list[str] = []
+    counted: dict[str, str] = {}   # state: ran 而且可核對的 provider → 計入的 family（#573）
+    uncounted: list[str] = []
     for p in record["providers"]:
         fam = pf.get(p["provider"])
         if fam is None:
@@ -116,10 +157,20 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             allowed = cfg["provider_classes"].get(p["provider"])
             if allowed is not None and record["data_class"] not in allowed:   # 規則 7：審查內容不得送到不收該分級的 provider
                 errors.append(f"provider {p['provider']} 只收 {allowed}，卻收到 data_class={record['data_class']} 的審查內容（不得外傳）")
-    families = {p["family"] for p in record["providers"] if p["state"] == "ran"}
+            if fam is not None:
+                family, why = counted_family(cfg, p["provider"], p.get("model"))
+                if family is None:
+                    uncounted.append(f"{p['provider']}（{why}）")
+                else:
+                    counted[p["provider"]] = family
+                    family_notes += [f"provider {p['provider']}：{why}"] if why else []
+    families = set(counted.values())
     if len(families) < cfg["min_families"]:
         incomplete.append(f"只有 {len(families)} 個 family 實際執行（需 ≥ {cfg['min_families']}）："
-                          + "、".join(f"{p['provider']}={p['state']}" for p in record["providers"]))
+                          + "、".join(f"{p['provider']}={p['state']}" for p in record["providers"])
+                          + ("；不計入：" + "、".join(uncounted) if uncounted else ""))
+    else:   # family 夠了也要看得到誰沒被計入（不夠時已寫在上面的缺口裡）
+        family_notes += [f"不計入 family 的 provider：{u}" for u in uncounted]
     if not str(record["recorded_by"].get("handle") or "").strip():
         incomplete.append("recorded_by.handle 未填：紀錄尚未經人確認（harness 產出時留空，由複製提交的人填寫）")
     missing_roles = [r for r in cfg["roles"] if r not in record["roles"]]
@@ -190,11 +241,24 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 errors.append(f"{fid}: 有第 {r} 輪意見但沒有第 {r - 1} 輪（交叉輪須依序進行，不能跳輪）")
         verdicts = {o["verdict"] for o in latest.values()}
         op_families = {o["family"] for o in f["opinions"]}
+        # 可核對的 family（#573）：意見的 provider 要計入，意見自己記了 model 時也要屬於同一個 family
+        op_verified = set()
+        for o in f["opinions"]:
+            family = counted.get(o["provider"])
+            if family is not None and o.get("model") and counted_family(cfg, o["provider"], o["model"])[0] != family:
+                family = None
+            if family is not None:
+                op_verified.add(family)
         divergent = len(verdicts) > 1 or "uncertain" in verdicts
         has_minority = any(o.get("minority") for o in f["opinions"])
         risk = high_risk_reason(f["rule_id"], tier, cfg.get("rule_controls"))
         few_families = risk is not None and len(op_families) < cfg["min_families"]
-        needs_human = divergent or has_minority or few_families
+        # 標籤上夠、可核對的不夠：紀錄不算違規（產生紀錄的環境可能有本機覆寫檔），但這筆發現要交人工裁決
+        few_verified = risk is not None and len(op_verified) < cfg["min_families"]
+        if few_verified and not few_families:
+            family_notes.append(f"{fid}: 高風險（{risk}）的意見只來自 {len(op_verified)} 個可核對的 family"
+                                f"（需 ≥ {cfg['min_families']}，標籤上有 {len(op_families)} 個）→ 交人工裁決")
+        needs_human = divergent or has_minority or few_families or few_verified
         ruling = None
         if f.get("ruling_ref"):
             ruling = ruling_loader(f["ruling_ref"])
@@ -210,10 +274,10 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                                   f"{record['commit'][:12]}（裁決不得沿用到另一個 commit 的審查紀錄）")
                 synthetic = {"id": fid, "rule_id": f["rule_id"],   # rule_id 由 ruling.check 核對（G5／G6 的 findings.json 也走它）
                              "review": {"requires_human": True, "opinions": f["opinions"]}}
-                for e in ruling_tool.check(ruling, synthetic):
+                for e in ruling_tool.check(ruling, synthetic, now=now):
                     errors.append(f"{fid}: 裁決 {f['ruling_ref']} 違規：{e}")
         if ruling is None:
-            if needs_human and not f["requires_human"]:
+            if (divergent or has_minority or few_families) and not f["requires_human"]:
                 errors.append(f"{fid}: 意見分歧／少數意見／family 不足，requires_human 必須為 true（不多數決）"
                               + (f"；高風險：{risk}，需 ≥ {cfg['min_families']} 個 family（只有 {len(op_families)} 個）"
                                  if few_families else ""))
@@ -222,18 +286,22 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             if GRADE[f["evidence_grade"]] > 2:
                 errors.append(f"{fid}: 只有模型意見時 evidence_grade 最高 E2（docs/09 §4）")
         # 有效狀態：裁決優先；否則照紀錄
+        expired = None
         if ruling is not None and not any(s.startswith(f"{fid}: 裁決") for s in errors):
             dec = ruling["decision"]
             status = {"confirm": "confirmed", "refute": "refuted", "defer": "pending"}[dec]
             req_human = dec == "defer"
+            # 過期的 defer（#586）：狀態和有效的 defer 一樣是 pending＋requires_human，但它不再是有效的延後，理由要寫出來。
+            # 不列為紀錄違規：紀錄一旦作廢，這筆待裁決的 blocking 發現就從 findings_count 消失（變寬）
+            expired = ruling_tool.defer_expired(ruling, now)
         else:
             status, req_human = f["validation_status"], f["requires_human"] or needs_human
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
-                              "high_risk": risk})
+                              "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
-            "families": len(families)}
+            "families": len(families), "family_notes": family_notes}
 
 
 # ------------------------------------------------------------------ git
@@ -373,8 +441,12 @@ def derive_gate(static: dict, record: dict | None, ev: dict | None, fresh_reason
             notes.append("LLM 審查發現經人工裁決 confirm 的 blocking：" + "、".join(confirmed_blocking))
         if human_pending:
             awaiting.append("rulings/：" + "、".join(human_pending))
+        for f in ev["findings"]:
+            if f.get("ruling_expired"):
+                awaiting.append(f"{f['id']} 的裁決 {f['ruling_ref']}：{f['ruling_expired']}")
         gaps = ev.get("coverage_gaps") or []
         notes.append(f"審查紀錄 {record_ref}（{ev['families']} family）")
+        notes.extend(ev.get("family_notes") or [])   # 哪些 provider／意見沒有計入 family 與原因（#573）
     coverage = _merge_coverage(static_cov + record_cov)
     # 紀錄 coverage 的缺口：untested 由 coverage 表達（判定看得到），pending 是「待併入」、判定看不到 → 仍以未完成原因傳入
     # （#213 決定 1：否則紀錄 pending 會讓 G4 從 incomplete 變 pass）。合併後不是 untested 的（例如被靜態的 fail 蓋過）也照舊傳入
@@ -623,6 +695,17 @@ def _static() -> dict:
 
 
 def selftest() -> list[str]:
+    """裁決的時間檢查（#586）讀 ruling._utcnow()：selftest 期間固定為 2026-12-01，不依賴真實時鐘。"""
+    import datetime
+    real_now = ruling_tool._utcnow
+    ruling_tool._utcnow = lambda: datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    try:
+        return _selftest()
+    finally:
+        ruling_tool._utcnow = real_now
+
+
+def _selftest() -> list[str]:
     fails: list[str] = []
     cfg = load_cfg(); controls = known_controls()
     gate_schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")),
@@ -1156,6 +1239,7 @@ def main(argv=None) -> int:
         ev = evaluate(_yaml(p), cfg, controls, p)
         for e in ev["errors"]: print(f"違規：{e}")
         for i in ev["incomplete"]: print(f"缺口：{i}（紀錄可採用，但閘門不能 pass）")
+        for n in ev["family_notes"]: print(f"family：{n}")
         for f in ev["findings"]:
             if f["high_risk"]:
                 print(f"高風險：{f['id']}（{f['high_risk']}；需 ≥ {cfg['min_families']} 個 family）")

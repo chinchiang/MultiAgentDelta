@@ -15,7 +15,7 @@ prompt_versions:
 providers:
   - provider: claude-code-subagent     # Claude Code 內的 reviewer sub-agent（SKILL.md 步驟 2）
     family: anthropic
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-5           # 實際的模型名稱；要符合 providers.yaml model_families 的樣式才計入 family（#573）
     state: ran
   - provider: openai-cloud             # 第二個 family（高風險控制必需，docs/09 §5）
     family: openai

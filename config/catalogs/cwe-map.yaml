@@ -254,8 +254,8 @@ rules:
     gate: G4
     policy_tier: advisory
   vibesec.g4.single-middleware-authz:
-    cwe: CWE-287
-    alt_cwe: [CWE-863]
+    cwe: CWE-863   # 授權繞過（CVE-2025-29927 模式）；認證（CWE-287）只是次要對應（#585）
+    alt_cwe: [CWE-287]
     title: "授權只在單一 middleware 判斷，服務層與資料層無第二道檢查（CVE-2025-29927 模式）"
     control_ids: [ASVS5-V8.3, MAESTRO-L6]
     gate: G4
@@ -441,7 +441,7 @@ rules:
   vibesec.g3.missing-csp:
     cwe: CWE-693
     title: "缺少 Content-Security-Policy 標頭（XSS 縱深防禦缺口；非程式缺陷）"
-    control_ids: [ASVS5-V3.2]
+    control_ids: [ASVS5-V3.3]   # 瀏覽器安全標頭（CSP）；V3.2 是 Cookie 設定（#585）
     gate: G3
     policy_tier: advisory
     implemented_by: [zap:10038]

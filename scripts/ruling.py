@@ -12,7 +12,10 @@
   - 模型共識不是依據：confirm 必須有 reproduced／manual_review，且附至少一筆非 model_review 的證據。
   - 每一則 minority 意見都必須逐一回應；意見本身不刪除、不覆寫。
   - 只決定 validation_status / evidence_grade / requires_human；不改嚴重度、CVSS、policy_tier、priority。
-  - defer 必須附 next_review_by，且維持 pending + requires_human（不是通過）。
+  - defer 必須附 next_review_by，且維持 pending + requires_human（不是通過）。next_review_by 早於今天（UTC）的 defer 已過期：
+    check／apply 拒絕（退出碼 1），發現回到「待人工裁決」，要重新裁決（defer_expired，#586）。
+  - decided_at 不得晚於現在（#586）。
+  - human_note 不單獨構成 confirm／refute 的硬證據（#586）：至少要有一筆 tool_output／http_exchange／code_excerpt／trace／advisory。
   - 裁決綁定 rule_id 與受審 commit：finding_id 相同但 rule_id 不同、或發現記錄的 commit（location.commit）不同的發現不適用（G4 審查紀錄的 commit 由 g4_review 核對，#572）。
 退出碼：0 通過；1 違反規則；2 工具缺席（缺 PyYAML／jsonschema）→ 無法驗證，不放行。
 """
@@ -22,7 +25,10 @@ import argparse, copy, datetime, json, pathlib, re, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "schemas/human-ruling.schema.json"
 BOT_WORDS = re.compile(r"(claude|anthropic|openai|gpt|glm|deepseek|gemini|(?<![a-z])(llm|ai|bot|agent)(?![a-z]))", re.I)
-HARD_EVIDENCE = {"tool_output", "http_exchange", "code_excerpt", "trace", "human_note", "advisory"}
+# 可以單獨支持 confirm／refute 的證據。human_note 不在內（#586）：它只是裁決者自己寫的一段話，ref 填什麼都行，
+# 單靠它就等於沒有可重放、可核對的證據。human_note 仍可附在裁決裡補充說明。哪些人的說明可以當依據由人類決定（#504）
+HARD_EVIDENCE = {"tool_output", "http_exchange", "code_excerpt", "trace", "advisory"}
+NO_HARD_EVIDENCE = "（human_note 不單獨算數：要有 tool_output／http_exchange／code_excerpt／trace／advisory，#586）"
 
 try:
     import yaml
@@ -45,8 +51,43 @@ def minority_of(finding: dict) -> list[tuple[str, str]]:
     return sorted({(o["role"], o["provider"]) for o in ops if o.get("minority")})
 
 
-def check(ruling: dict, finding: dict | None) -> list[str]:
-    """回傳違反規則的清單；空 = 通過。"""
+def _utcnow() -> datetime.datetime:
+    """現在（UTC）。時間相依的檢查都收 now 參數；沒傳才讀這裡，測試用 now 或替換本函式，不依賴真實時鐘。"""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _instant(value) -> datetime.datetime | None:
+    """ISO 8601 時間字串 → 有時區的 datetime（沒寫時區視為 UTC）；讀不懂 → None。"""
+    try:
+        t = datetime.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def defer_expired(ruling: dict, now: datetime.datetime | None = None) -> str | None:
+    """defer 是否已過期（#586）：next_review_by 早於今天（UTC 日期）→ 回傳理由；還沒到、或不是 defer → None。
+    過期的 defer 不再是有效的延後：發現回到「待人工裁決」，要重新裁決（confirm／refute，或附新複查日的 defer）。
+    以前 next_review_by 沒有人檢查，`next_review_by: 2020-01-01` 的 defer 永久有效。
+    defer 的 next_review_by 讀不懂 → 視為已過期（fail-closed）。當天仍有效。"""
+    if ruling.get("decision") != "defer":
+        return None
+    today = (now or _utcnow()).astimezone(datetime.timezone.utc).date()
+    raw = ruling.get("next_review_by")
+    try:
+        due = datetime.date.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError:
+        due = None
+    if due is None:
+        return f"defer 的 next_review_by（{raw!r}）不是日期，視為已過期：需重新裁決"
+    if due < today:
+        return f"defer 已過期（next_review_by {due.isoformat()} 早於今天 {today.isoformat()}）：需重新裁決"
+    return None
+
+
+def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = None) -> list[str]:
+    """回傳違反規則的清單；空 = 通過。now：現在（預設 _utcnow()），用來擋未來的 decided_at。
+    defer 是否過期不在這裡（它不是裁決寫錯，而是時間到了）：見 defer_expired，check／apply 子指令兩者都檢查。"""
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errs = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(ruling), key=str)]
     if errs:
@@ -54,17 +95,22 @@ def check(ruling: dict, finding: dict | None) -> list[str]:
     dec, basis = ruling["decision"], ruling["basis"]
     if BOT_WORDS.search(ruling["decided_by"]["handle"]) or BOT_WORDS.search(ruling["decided_by"]["role"]):
         errs.append("decided_by 看起來是模型或 bot；裁決必須由人做出")
+    decided, current = _instant(ruling["decided_at"]), now or _utcnow()
+    if decided is None:
+        errs.append(f"decided_at（{ruling['decided_at']}）無法解析為時間")
+    elif decided > current:   # 以前 2099 年的 decided_at 也被接受（#586）
+        errs.append(f"decided_at（{ruling['decided_at']}）在未來（現在 {current.astimezone(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}）：裁決時間不得晚於現在")
     hard = [e for e in ruling.get("evidence_refs") or [] if e["kind"] in HARD_EVIDENCE]
     if dec == "confirm":
         if basis not in ("reproduced", "manual_review"):
             errs.append("confirm 的 basis 必須是 reproduced 或 manual_review（模型共識不是依據）")
         if not hard:
-            errs.append("confirm 必須附至少一筆非 model_review 的 evidence_refs")
+            errs.append("confirm 必須附至少一筆非 model_review 的 evidence_refs" + NO_HARD_EVIDENCE)
     elif dec == "refute":
         if basis == "insufficient_evidence":
             errs.append("證據不足應 defer，不應 refute")
         if basis in ("reproduced", "manual_review") and not hard:
-            errs.append("refute 以 reproduced／manual_review 為依據時，必須附 evidence_refs")
+            errs.append("refute 以 reproduced／manual_review 為依據時，必須附 evidence_refs" + NO_HARD_EVIDENCE)
     else:  # defer
         if basis != "insufficient_evidence":
             errs.append("defer 的 basis 必須是 insufficient_evidence")
@@ -141,7 +187,7 @@ def request_comment(finding: dict) -> str:
 3. 本機檢查：`python3 scripts/ruling.py check rulings/{finding['id']}.yaml --findings reports/findings.json`
 4. 開 PR 讓另一位人員審查；合併後由 harness 執行 `apply` 寫回 findings.json。
 
-不能 confirm 的情況：只有模型意見、沒有重現或人工核對。證據不足請選 `defer` 並填 `next_review_by`。
+不能 confirm 的情況：只有模型意見、沒有重現或人工核對；證據只有 `human_note`（要有可重放或可核對的證據）。證據不足請選 `defer` 並填 `next_review_by`（過了這一天 defer 失效，要重新裁決）。
 """
 
 
@@ -162,7 +208,8 @@ def selftest() -> list[str]:
     """回傳自我測試失敗清單（空 = 通過）。涵蓋：正例通過、各條規則會擋、apply 不碰不該碰的欄位。"""
     fails: list[str] = []
     finding, ruling = _synthetic()
-    errs = check(ruling, finding)
+    now = datetime.datetime(2026, 10, 10, tzinfo=datetime.timezone.utc)   # 固定的「現在」：selftest 不依賴真實時鐘（#586）
+    errs = check(ruling, finding, now=now)
     if errs:
         fails.append(f"範例裁決應通過：{errs}")
     out = apply(ruling, finding, "rulings/x.yaml")
@@ -176,7 +223,7 @@ def selftest() -> list[str]:
 
     def bad(label, mutate, expect):
         f, r = _synthetic(); mutate(f, r)
-        if not any(expect in e for e in check(r, f)):
+        if not any(expect in e for e in check(r, f, now=now)):
             fails.append(f"應被擋下但沒有：{label}")
     bad("模型身分裁決", lambda f, r: r["decided_by"].update(handle="claude-reviewer"), "人做出")
     bad("只有 model 共識", lambda f, r: r.update(evidence_refs=[]), "非 model_review")
@@ -190,9 +237,17 @@ def selftest() -> list[str]:
     bad("裁決缺 rule_id（#572）", lambda f, r: r.pop("rule_id"), "schema")
     bad("裁決缺 commit（#572）", lambda f, r: r.pop("commit"), "schema")
     bad("非 requires_human 的 finding", lambda f, r: f["review"].update(requires_human=False), "無需")
+    bad("decided_at 在未來（#586）", lambda f, r: r.update(decided_at="2099-01-01T00:00:00Z"), "未來")
+    bad("confirm 只有 human_note（#586）", lambda f, r: r.update(evidence_refs=[{"kind": "human_note", "ref": "x"}]), "human_note")
+    bad("refute（manual_review）只有 human_note（#586）",
+        lambda f, r: r.update(decision="refute", basis="manual_review", evidence_refs=[{"kind": "human_note", "ref": "x"}]), "human_note")
     f, r = _synthetic(); r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01", evidence_refs=[])
-    if check(r, f):
-        fails.append(f"合法的 defer 應通過：{check(r, f)}")
+    if defer_expired(r, now=now) is not None or defer_expired(dict(r, next_review_by="2026-10-10"), now=now) is not None:
+        fails.append("複查日還沒過（含當天）的 defer 不算過期")
+    if "已過期" not in (defer_expired(dict(r, next_review_by="2026-10-09"), now=now) or ""):
+        fails.append("next_review_by 早於今天的 defer 應判為已過期（#586）")
+    if check(r, f, now=now):
+        fails.append(f"合法的 defer 應通過：{check(r, f, now=now)}")
     else:
         d = apply(r, f, "rulings/x.yaml")
         if (d["validation_status"], d["review"]["requires_human"], d["evidence_grade"]) != ("pending", True, "E2"):
@@ -229,6 +284,9 @@ def main(argv=None) -> int:
     ruling = load_ruling(rp)
     finding = find_finding(doc, ruling.get("finding_id", ""))
     errs = check(ruling, finding)
+    expired = defer_expired(ruling) if not errs else None   # 過期的 defer 不寫回 findings.json：發現維持待人工裁決
+    if expired:
+        errs.append(expired)
     if errs:
         print("\n".join(f"違反：{e}" for e in errs), file=sys.stderr); return 1
     if a.cmd == "check":

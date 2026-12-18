@@ -58,19 +58,26 @@ python3 scripts/compare_reviews.py --dir reports/comparison/run-01 [--rulings ru
 `compare_reviews.py` 的設計：
 
 - 每次 call 的 state 照實計數（ran／missing／timeout／error／refused）；輸出檔不存在 = missing，與計畫的 provider／role／data_class 不符 = error。任一 agent 沒有 ran → 該組該案例 `incomplete`，**不算對、也不算 clear**。
-- `confirm` = flag、`refute` = clear、`uncertain` = 未判定。多代理組只有全部一致才有結論；分歧保留全部意見與少數意見、標 `requires_human`，**不多數決**，人工裁決後才計分（來源標 `human`）。
-- 各組分開列出 TP／FP／FN／TN、召回率與精確率（附分母與 Wilson 95% 區間）、coverage、一致率、每個 agent 的個別結果、共同漏報、相對 A 組的新增有效發現。**不做綜合分數，不讀模型自評信心**（規則 4）。任一 call 不是 ran → `incomplete`；有未裁決分歧 → `pending_human`；兩者都不是 complete（離開碼 2）。
+- `confirm` = flag、`refute` = clear、`uncertain` = 未判定。多代理組只有全部一致才有結論；分歧保留全部意見與少數意見、標 `requires_human`，**不多數決**，人工裁決後才有結論（來源標 `human`）。
+- **裁決前與裁決後分開列（#577）**。人工裁決只會套用在分歧上：單模型組沒有分歧，錯誤永遠不會被修正；多代理組的分歧則由人修正。把兩者混在一起，第二個模型就算永遠回答 `confirm` 也能讓多代理組的召回率變成 1.00。所以每組列兩套數字：
+  - `pre_ruling`（裁決前）：只算模型自己的結論。交人工的案例（分歧、`uncertain`）**留在分母**：正例交人工不算抓到，召回率 = TP ÷（TP＋FN＋交人工的正例），另列 `escalated_positives`／`escalated_negatives`。**三組之間只比這一套**：`vs_single` 列出各多代理組相對 A 組的召回率差、精確率差與 `better_than_single`（召回率較高而且精確率沒有變差）；任一組有 `incomplete` 的案例或分母不同就不比較。
+  - `after_ruling`（裁決後）：含人工裁決，只以有結論的案例計算，並列出其中幾筆結論是人下的（`human_decisions`）。這一套**不能跨組比較**。
+  - `human`：交人工的案例數 `requires_human`，以及其中已裁決（`ruled`）、未裁決（`unresolved`）各幾件。這是人工成本的件數；時間與費用由人另外記錄，不得補造。
+- **新增有效發現**（`additional_valid_vs_single`）：A 組沒抓到的正例，該組由模型自己（一致，不靠人工裁決）得到 flag 結論，記給判 flag、而且不是 A 組原班（同一 provider／角色）的 agent——A 組原班再跑一次不是新的模型帶來的發現。判了 flag、但該組要靠人工裁決（或還沒裁決）才有結論的，另列 `flagged_but_needed_human`，不計入。
+- 各組另列 TP／FP／FN／TN、精確率（附分母與 Wilson 95% 區間）、coverage、一致率、每個 agent 的個別結果、共同漏報。**不做綜合分數，不讀模型自評信心**（規則 4）。任一 call 不是 ran → `incomplete`；有未裁決分歧 → `pending_human`；兩者都不是 complete（離開碼 2）。
+- 回歸測試 `tests/test_compare_reviews_fairness.py` 是一個模擬（不是實驗結果）：模型 X 準確率 60%，第二個「模型」永遠回答 `confirm`。有完整裁決或沒有裁決時，C 組裁決前的召回率與精確率都和 A 組相同，常數模型沒有新增有效發現。
 
 注意事項：
 
 - **成本**：預設每個審查包 × (1 + 2 + 2) = **5 次 call**（A 1 次、B 2 次、C 2 次），總數是 `count` 的可盲測數 × 5，`prepare` 也會印出實際的 call 數；`rotation.budget.max_calls_per_run`（400）以一次 harness 執行為單位，此實驗應另行核准預算。費用與人工確認時間不在模型輸出中，需人工另行記錄，不得補造。
 - **來源標記**（#329、ADR 0004）：`prepare_comparison.py` 以指紋金鑰（`VIBESEC_FINGERPRINT_KEY` 或 `~/.config/vibesec/fingerprint-key`；拿不到就不產生任何檔案，不自動建立）對每份審查包封上 `kind: eval-fixture` 的來源標記。合成案例刻意不遮罩（G2 案例的假祕密正是要讓模型找的）。`review_provider.py` 只送出標記有效的審查包；**#329 之前準備的 run 沒有標記，要重新 prepare**。準備之後改過的審查包也會被拒送。
 - **資料分級**：評測案例是本 repo 的合成 fixture，預設 `internal`；境外雲端 `glm-cloud`、`deepseek-cloud` 只收 public，放進 internal 計畫會被拒絕。改用 confidential／pii 時三組都只能用地端／內網 provider（intranet-glm、intranet-deepseek、lmstudio-local、onprem_vllm）；內網 provider 要先在 config/providers.local.yaml 提供端點並啟用（docs/09 §1）。
-- **可比較性**：`anthropic-bedrock` 不接受 temperature，同一 prompt 的輸出可能不同；內網端點連不到會是 error。只有三組都 complete 且分母相同時才比較召回率；可盲測的案例只有數十個，區間很寬，不能當作普遍結論。
+- **可比較性**：`anthropic-bedrock` 不接受 temperature，同一 prompt 的輸出可能不同；內網端點連不到會是 error。只有三組都 complete 且分母相同時才比較召回率，而且比的是裁決前的數字（`vs_single`）；可盲測的案例只有數十個，區間很寬，不能當作普遍結論。
 
 ## 四、驗收門檻
 
 - 保留集（held-out）**高風險召回率不低於最佳單模型**；整體召回率目標 **+10 個百分點**；最終發現**精確率 ≥ 80%**。附樣本數與不確定性，不宣稱小樣本能證明全面安全。
+  - 與單模型的召回率比較以**裁決前**的數字為準（`compare_reviews.py` 的 `pre_ruling`、`vs_single`，#577）：人工裁決修正的是分歧，那是人的工作，不是第二個模型的增益。裁決後的數字與交人工的件數（人工成本）另外報告。
 - 每件正式發現都有可追溯證據；有 CVSS 的案件都有完整向量且計算可重現（CVSS 計算器尚未實作，見 docs/10）。
 - **XSS 與 CSP 分別測試**；授權包含跨角色與跨租戶；供應鏈包含套件、建置與發布三層。
 - API 失敗、工具逾時、缺帳號／文件、環境無法啟動時標示 `incomplete`，**不產生「通過」**。
