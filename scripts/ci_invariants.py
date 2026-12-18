@@ -22,6 +22,7 @@
   g6_promptfoo_wiring(staging)            G6 promptfoo 只讀依受測服務宣告產生的設定，g6_gate 帶略過清單（#320）
   artifact_dirs_not_cleaned(wf)           下載 artifact 的目錄要先以 rm -rf 清除（受驗樹提交的檔案不得留下來，#534）
   semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
+  lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -656,6 +657,56 @@ def artifact_apply_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+LOCKFILE_CHECK_CALL = "python3 -I scripts/lockfile_check.py check"
+_CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
+
+
+def lockfile_check_wiring(pr_gates: dict) -> list[str]:
+    """PR 改了雜湊鎖定檔時，PR 版要實際以 --require-hashes 裝一次（#578）：閘門 job 只安裝 default branch 的版本，雜湊不符
+    或裝不起來的鎖定檔要到合併後才壞。pr-gates.yml 恰有一個 job 以 `python3 -I scripts/lockfile_check.py check` 執行檢查，而且：
+      - job 的 permissions 是空的（{}）：安裝與冒煙測試執行的是 PR 指定的套件，不能拿到任何權限；
+      - job 內（含 env、with、if）不引用 secrets 或 github.token；checkout 都是 persist-credentials: false；
+      - job 沒有 if、job 與每個步驟都沒有 continue-on-error（失敗、略過都不能變成綠燈）；檢查步驟沒有 if；
+      - 檢查步驟的每個呼叫都帶 --changed-files 或 --all；
+      - 不用 vibesec-pip-install（那是把套件裝進 job 的 python；這裡只裝進暫存 venv）。"""
+    jobs = pr_gates.get("jobs") or {}
+    found = [(name, job) for name, job in jobs.items()
+             if any(_runs_prefix(_code_lines(st), LOCKFILE_CHECK_CALL) for st in ((job or {}).get("steps") or []))]
+    if len(found) != 1:
+        return [f"pr-gates.yml 應恰有一個 job 以 `{LOCKFILE_CHECK_CALL}` 檢查 PR 版的鎖定檔（得到 {len(found)} 個）"]
+    name, job = found[0]
+    out = []
+    if job.get("permissions") != {}:
+        out.append(f"{name}：permissions 必須是 {{}}（得到 {job.get('permissions')!r}）：這個 job 執行 PR 指定的套件")
+    if "if" in job:
+        out.append(f"{name}：job 有 if，可能被略過（略過的檢查在 PR 上不是失敗）")
+    if job.get("continue-on-error"):
+        out.append(f"{name}：job 有 continue-on-error：鎖定檔裝不起來時檢查不會失敗")
+    if _CREDENTIAL_EXPR.search(str(job)):
+        out.append(f"{name}：引用了 secrets 或 github.token（這個 job 不得持有任何憑證）")
+    for st in job.get("steps") or []:
+        label = f"{name}「{st.get('name') or st.get('uses') or '?'}」"
+        uses = str(st.get("uses") or "")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error：失敗不會讓檢查失敗")
+        if uses.startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+            out.append(f"{label}沒有 persist-credentials: false")
+        if uses.startswith(PIP_INSTALL_ACTION):
+            out.append(f"{label}用了 vibesec-pip-install：PR 版的鎖定檔只能裝進 lockfile_check.py 的暫存 venv")
+        code = _code_lines(st)
+        calls = [ln.strip() for ln in code.splitlines() if "lockfile_check.py" in ln]
+        if not calls:
+            continue
+        if "if" in st:
+            out.append(f"{label}有 if，可能被略過")
+        for ln in calls:
+            if not ln.startswith(LOCKFILE_CHECK_CALL):
+                out.append(f"{label}沒有以 `{LOCKFILE_CHECK_CALL}` 執行：{ln[:80]}")
+            elif not re.search(r"(?<![\w-])--(?:changed-files|all)(?![\w-])", ln):
+                out.append(f"{label}的呼叫沒有 --changed-files 或 --all：{ln[:80]}")
+    return out
+
+
 SEMGREP_BASELINE_ENVS = ("SEMGREP_BASELINE_COMMIT", "SEMGREP_BASELINE_REF")
 
 
@@ -910,6 +961,7 @@ def selftest() -> list[str]:
     SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
     PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
+    fails += _lockfile_check_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -1477,6 +1529,59 @@ def selftest() -> list[str]:
         elif isinstance(want_bad, str) and not any(want_bad in m for m in got):
             fails.append(f"g6_promptfoo_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
     return fails
+
+
+
+def _wiring_cases(label: str, check, cases) -> list[str]:
+    """(說明, workflow, 預期) 逐一比對：預期 False = 不應回報；字串 = 應回報含該字串的問題。例外也記成 FAIL，不讓 selftest 崩潰。"""
+    fails = []
+    for what, wf, want in cases:
+        try:
+            got = check(wf)
+        except Exception as e:
+            fails.append(f"{label}「{what}」拋出 {type(e).__name__}：{e}")
+            continue
+        if want is False and got:
+            fails.append(f"{label}「{what}」應通過（得到 {got}）")
+        elif want is not False and not any(want in m for m in got):
+            fails.append(f"{label}「{what}」應回報含「{want}」的問題（得到 {got}）")
+    return fails
+
+
+def _lockfile_check_selftest() -> list[str]:
+    def wf(mut=None):
+        job = {"permissions": {}, "steps": [
+            {"uses": "actions/checkout@" + "0" * 40, "with": {"fetch-depth": 0, "persist-credentials": False}},
+            {"uses": SETUP_PYTHON_ACTION + "0" * 40},
+            {"name": "偵測", "id": "diff", "env": {"BASE_REF": "${{ github.base_ref }}"}, "run": "git diff > x\n"},
+            {"name": "檢查", "env": {"CHECK_ALL": "${{ steps.diff.outputs.all }}"},
+             "run": f'if [ "$CHECK_ALL" = false ]; then\n  {LOCKFILE_CHECK_CALL} --changed-files c.txt --workdir w\nelse\n'
+                    f"  {LOCKFILE_CHECK_CALL} --all --workdir w\nfi\n"}]}
+        doc = {"jobs": {"lockfile-check": job, "other": {"steps": [{"run": "echo hi"}]}}}
+        if mut:
+            mut(doc, job)
+        return doc
+    step = lambda j, i: j["steps"][i]
+    return _wiring_cases("lockfile_check_wiring", lockfile_check_wiring, [
+        ("接好的 job", wf(), False),
+        ("沒有這個 job", wf(lambda d, j: d["jobs"].pop("lockfile-check")), "應恰有一個 job"),
+        ("permissions: contents: read", wf(lambda d, j: j.update(permissions={"contents": "read"})), "permissions 必須是 {}"),
+        ("沒有宣告 permissions（繼承 workflow 層級）", wf(lambda d, j: j.pop("permissions")), "permissions 必須是 {}"),
+        ("job 有 if", wf(lambda d, j: j.update({"if": "github.event_name == 'pull_request'"})), "job 有 if"),
+        ("job 有 continue-on-error", wf(lambda d, j: j.update({"continue-on-error": True})), "job 有 continue-on-error"),
+        ("檢查步驟有 continue-on-error", wf(lambda d, j: step(j, 3).update({"continue-on-error": True})), "有 continue-on-error"),
+        ("檢查步驟有 if", wf(lambda d, j: step(j, 3).update({"if": "steps.diff.outputs.all == 'false'"})), "有 if，可能被略過"),
+        ("引用 secrets", wf(lambda d, j: step(j, 3)["env"].update(T="${{ secrets.X }}")), "secrets 或 github.token"),
+        ("引用 github.token", wf(lambda d, j: step(j, 3)["env"].update(T="${{ github.token }}")), "secrets 或 github.token"),
+        ("checkout 留下憑證", wf(lambda d, j: step(j, 0)["with"].pop("persist-credentials")), "persist-credentials: false"),
+        ("用 vibesec-pip-install", wf(lambda d, j: j["steps"].insert(2, {"uses": PIP_INSTALL_ACTION})), "vibesec-pip-install"),
+        ("沒帶 -I", wf(lambda d, j: step(j, 3).update(run="python3 scripts/lockfile_check.py check --all --workdir w\n")),
+         "應恰有一個 job"),
+        ("另一個呼叫沒帶 -I", wf(lambda d, j: step(j, 3).update(
+            run=step(j, 3)["run"] + "python3 scripts/lockfile_check.py check --all --workdir w\n")), "沒有以"),
+        ("沒有 --changed-files／--all", wf(lambda d, j: step(j, 3).update(run=f"{LOCKFILE_CHECK_CALL} --workdir w\n")),
+         "沒有 --changed-files 或 --all"),
+    ])
 
 
 if __name__ == "__main__":

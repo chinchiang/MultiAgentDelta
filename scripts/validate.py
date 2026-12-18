@@ -970,6 +970,9 @@ def _check_ci_invariants():
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
         for _m in _ci.artifact_apply_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
+        # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
+        for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1

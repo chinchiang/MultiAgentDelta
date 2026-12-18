@@ -771,6 +771,57 @@ jobs:
           cp _trusted/.github/scripts/nightly-issue.test.js _trusted/.github/scripts/staging-issue.test.js "$T/"
           node --test "$T/nightly-issue.test.js" "$T/staging-issue.test.js"
 
+  # 鎖定檔安裝檢查（#578）：閘門 job 一律安裝 default branch（_trusted/）的鎖定檔，所以 PR 改了 requirements-*.txt
+  # （例如 Dependabot 的升版）時，PR CI 驗的仍是舊版本；雜湊不符或裝不起來的鎖定檔要到合併後才壞。這個 job 把 PR 版的
+  # 鎖定檔以 --require-hashes 裝進暫存的 venv 並跑冒煙測試（scripts/lockfile_check.py）；沒有變更鎖定檔時直接結束。
+  # 安裝與冒煙測試執行的是 PR 指定的套件，所以這個 job 沒有任何權限與 secret（permissions: {}；公開 repo 不需要權限就能
+  # checkout），不上傳 artifact、不列入 summary 的 needs，也不改閘門 job 安裝的版本。執行的是 PR 版的 lockfile_check.py：
+  # 它只在這個無權限的 job 裡把 PR 的套件裝起來，沒有判定任何閘門。scripts/ci_invariants.py lockfile_check_wiring 把關。
+  # 不是 G1–G4 閘門：任何失敗都讓這個檢查失敗，不使用 continue-on-error，也不納入 shadow 模式的豁免。
+  lockfile-check:
+    name: 鎖定檔安裝檢查（PR 版本，--require-hashes）
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # 與鎖定檔產生時的 --python-version 3.11 一致（環境標記依此解析）
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      # 取法與 G1 的「偵測變更的 manifest 檔」相同（-z、兩個 git diff 都失敗時步驟失敗，不變成空清單）。
+      # 手動觸發沒有 base_ref：不比對，下一步以 --all 檢查全部鎖定檔。
+      - name: 偵測變更的檔案
+        id: lock-diff
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -z "${BASE_REF}" ]; then echo "all=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git fetch origin "${BASE_REF}" 2>/dev/null || true
+          git diff --name-only -z "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/lock-changed.z" 2>/dev/null \
+            || git diff --name-only -z HEAD~1...HEAD > "$RUNNER_TEMP/lock-changed.z"
+          tr '\0' '\n' < "$RUNNER_TEMP/lock-changed.z" > "$RUNNER_TEMP/lock-changed.txt"
+          echo "all=false" >> "$GITHUB_OUTPUT"
+
+      # 退出碼 1：有鎖定檔裝不起來（雜湊不符、缺雜湊、相依不滿足、冒煙測試失敗）；2：無法判定。兩者都讓檢查失敗。
+      - name: 以 --require-hashes 安裝 PR 版的鎖定檔並跑冒煙測試（scripts/lockfile_check.py）
+        shell: bash
+        env:
+          CHECK_ALL: ${{ steps.lock-diff.outputs.all }}
+        run: |
+          if [ "$CHECK_ALL" = "false" ]; then
+            python3 -I scripts/lockfile_check.py check --changed-files "$RUNNER_TEMP/lock-changed.txt" --workdir "$RUNNER_TEMP/lockfile-venvs"
+          else
+            python3 -I scripts/lockfile_check.py check --all --workdir "$RUNNER_TEMP/lockfile-venvs"
+          fi
+
   summary:
     name: VibeSec Summary
     needs: [g1-supply-chain, g2-secrets, g3-sast-iac, g3-iac, g4-access-control]
