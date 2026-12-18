@@ -192,7 +192,10 @@ def finalize(gate):
             for c in cov if c["state"] == "pending"]
     have = {c["control_id"] for c in cov}
     absent = "缺席（應由後續步驟併入）" if g.get("gate") in MERGED_LATER else "缺席（閘門結果沒有這個必要控制）"
-    pend += [f"{cid} {absent}、視同未實測" for cid in REQUIRED_CONTROLS.get(g.get("gate"), ()) if cid not in have]
+    # 必要控制缺席不適用於自報 not_applicable 的閘門（例如停用的閘門沒有 coverage，#583）；它的待併入、未實測控制與
+    # 沒跑完的工具仍照算（#567）
+    if base != "not_applicable":
+        pend += [f"{cid} {absent}、視同未實測" for cid in REQUIRED_CONTROLS.get(g.get("gate"), ()) if cid not in have]
     # 不採信自報的 status（#491）：自報 pass／pending，卻有未實測的控制、或有工具沒有跑完（missing／error／timeout；
     # G4 的審查 provider 也一樣）→ 至少 incomplete。已是 incomplete／fail 的閘門狀態不變，理由維持閘門自己寫的
     unfinished = False
