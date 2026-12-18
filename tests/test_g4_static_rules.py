@@ -472,3 +472,32 @@ class SemgrepRlsIgnoresLineComments(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EveryAgentCodeExtensionIsScanned(unittest.TestCase):
+    """#602：allow-list 與 HITL 檢查以前只掃 .py／.ts／.js。在 agent.mjs、agent.tsx 等註冊高危工具時沒有發現、
+    也沒有 agent 訊號（#575 的 fail-closed 看不到），控制記 pass。範圍要與 MCP_EXTS 一致並含 .jsx／.mts／.cts。"""
+
+    EXTS = (".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx")
+
+    def test_a_dangerous_tool_is_reported_in_every_js_flavour(self):
+        for ext in self.EXTS:
+            with self.subTest(ext):
+                rel = "server/index" + ext
+                hits, cov = scan({rel: mcp_ts(DELETE)})
+                self.assertIn((OVEREXPOSED, rel), hits)
+                self.assertEqual(cov[ALLOWLIST]["state"], "fail")
+
+    def test_a_high_impact_tool_without_approval_is_reported_in_every_js_flavour(self):
+        for ext in self.EXTS:
+            with self.subTest(ext):
+                rel = "server/index" + ext
+                hits, cov = scan({rel: mcp_ts("refund_order")})
+                self.assertEqual(hits, [(NO_HITL, rel)])
+                self.assertEqual(cov[HITL]["state"], "fail")
+
+    def test_the_scanned_extensions_cover_the_mcp_extensions(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import agent_signals
+        code = {e for e in agent_signals.MCP_EXTS if e not in (".json", ".yaml", ".yml", ".toml")}
+        self.assertLessEqual(code, set(agent_signals.AGENT_CODE_EXTS))

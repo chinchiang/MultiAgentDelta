@@ -118,9 +118,21 @@ def counted_family(cfg: dict, provider: str, model) -> tuple[str | None, str | N
 known_controls = gate_result.known_controls   # config/catalogs/ 內的控制 ID；讀取程式搬到 gate_result（#185）
 
 
+def symlink_in(root: pathlib.Path, rel: str) -> str | None:
+    """rel（相對 root）路徑上第一個是 symlink 的元件；沒有 → None。
+    審查紀錄與裁決不經 symlink 讀取（#601）：連結的目標可以放在 CODEOWNERS 沒涵蓋、也不在「本 PR 修改」判斷範圍的路徑，
+    改目標就等於改紀錄。本 repo 其他讀取受驗內容的地方同樣不跟隨 symlink（g4_mcp、g0_threat_model、g4_access）。"""
+    cur = root
+    for part in pathlib.PurePosixPath(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur.relative_to(root).as_posix()
+    return None
+
+
 def _load_ruling(ref: str) -> dict | None:
     p = PROJECT / ref
-    return _yaml(p) if p.is_file() else None
+    return _yaml(p) if p.is_file() and not symlink_in(PROJECT, ref) else None
 
 
 # ------------------------------------------------------------------ 規則
@@ -640,6 +652,9 @@ def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | N
     best = None; notes: list[str] = []
     for p in sorted(REVIEWS_DIR.glob("*.yaml")):
         rel = str(p.relative_to(PROJECT))
+        link = symlink_in(PROJECT, rel)
+        if link:
+            notes.append(f"{rel}：{link} 是 symlink，審查紀錄不經連結讀取"); continue
         try:
             rec = _yaml(p)
         except yaml.YAMLError as e:
@@ -1251,13 +1266,17 @@ def main(argv=None) -> int:
         return 1 if ev["errors"] else 0
 
     if a.cmd == "external-trust":
-        r = _git("diff", "--name-only", "--diff-filter=AMR", f"{a.base}...{a.head}", "--", "reviews/g4/external/*.yaml")
+        # T（typechange）：一般檔換成 symlink 也是修改（#601）；以前漏掉 T，換成連結的紀錄被當成「沒有變更」
+        r = _git("diff", "--name-only", "--diff-filter=AMRT", f"{a.base}...{a.head}", "--", "reviews/g4/external/*.yaml")
         if r.returncode != 0:   # 無法判斷本 PR 動了哪些紀錄 → 不放行（fail closed）
             print(f"::error::無法取得 {a.base[:12]}...{a.head[:12]} 的變更清單：{r.stderr.strip()[-200:]}")
             return 1
         refs = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        links = {ref: link for ref in refs if (link := symlink_in(PROJECT, ref))}
         records: dict[str, dict | None] = {}
         for ref in refs:
+            if ref in links:
+                continue
             try:
                 records[ref] = _yaml(PROJECT / ref)
             except Exception:
@@ -1267,7 +1286,8 @@ def main(argv=None) -> int:
         except (OSError, json.JSONDecodeError):
             reviews = []   # 取不到 review → 沒有核准者 → 紀錄不可信（fail closed）
         approvers = approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head)
-        problems = external_trust(records, a.pr_author, approvers, cfg, controls)
+        problems = [f"{ref}：{links[ref]} 是 symlink，外部紀錄不經連結讀取" for ref in sorted(links)]
+        problems += external_trust(records, a.pr_author, approvers, cfg, controls)
         print(f"本 PR 新增／修改的外部 G4 紀錄 {len(refs)} 份；head {a.head[:12]} 上的非作者核准者：{', '.join(approvers) or '（無）'}")
         level = "warning" if a.single_maintainer else "error"
         for pb in problems:

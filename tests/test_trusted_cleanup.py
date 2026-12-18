@@ -77,6 +77,26 @@ class TrustedCleanup(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.repo / "trivy.yaml"), "根目錄 symlink 形式的 trivy.yaml 清理後仍在")
         self.assertFalse(os.path.lexists(self.repo / ".checkov.yml"), "根目錄 symlink 形式的 .checkov.yml 清理後仍在")
 
+    def test_grype_and_syft_configs_are_removed(self):
+        """#599：grype／syft 自動載入工作目錄的 .grype.y(a)ml、.grype/config.y(a)ml（syft 同理；以 grype 0.104.0、
+        syft 1.38.0 的 `config --load` 實測）。G1 在 PR head 工作目錄執行 grype，ignore 規則會把 KEV 命中移到
+        ignoredMatches，g1_kev 看不到也不會記 incomplete。"""
+        (self.repo / ".grype.yaml").write_text("ignore:\n  - vulnerability: CVE-2099-0001\n", encoding="utf-8")
+        (self.repo / ".grype").mkdir()
+        (self.repo / ".grype/config.yml").write_text("ignore: []\n", encoding="utf-8")
+        os.symlink("meta/list.txt", self.repo / ".grype.yml")
+        (self.repo / ".syft.yml").write_text("exclude: ['./**']\n", encoding="utf-8")
+        (self.repo / ".syft").mkdir()
+        os.symlink("../meta/list.txt", self.repo / ".syft/config.yaml")
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub/.syft.yaml").write_text("exclude: ['./**']\n", encoding="utf-8")
+        self.commit()
+        p = run_cleanup(self.repo)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for rel in (".grype.yaml", ".grype.yml", ".grype/config.yml", ".syft.yml", ".syft/config.yaml", "sub/.syft.yaml"):
+            self.assertFalse(os.path.lexists(self.repo / rel), f"受測方的 {rel} 清理後仍在")
+        self.assertEqual((self.repo / "meta/list.txt").read_text(encoding="utf-8"), "*\n", "清理不得改到連結指向的檔案")
+
     def test_a_tool_config_under_a_directory_with_a_newline_in_its_name_is_removed(self):
         odd = self.repo / "src\nx"
         try:

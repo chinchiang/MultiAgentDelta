@@ -269,7 +269,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import MCP_CTX, MCP_SKIP, TOOL_CTX, tool_names as _tool_names
+    from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_SKIP, TOOL_CTX, tool_names as _tool_names
     # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
     # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
     # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
@@ -289,7 +289,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #    以前只要檔案出現 tool 字樣、且任一處提到 delete_user／execute_sql／drop_table 就報：分類工具名稱的正則、
     #    文件字串、測試資料都會誤報（例如 scripts/llm_observations.py 第 23 行判定高影響工具用的 HIGH_IMPACT，L3 下為 blocking）。
     DANGEROUS = re.compile(r'(delete_user|execute_sql|drop_table)', re.I)
-    for p in _files(".py", ".ts", ".js"):
+    for p in _files(*AGENT_CODE_EXTS):
         if _skip(p): continue
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
         names = _registered(p, body, "VS-G4-AGENT-TOOL-ALLOWLIST") if body is not None else None
@@ -308,7 +308,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                          r'deploy|release|publish|send_(?:email|mail|sms|message)|grant|revoke|set_role)', re.I)
     HITL_SIGNAL = re.compile(r'confirm|approv|human[_ -]?in[_ -]?the[_ -]?loop|\bhitl\b|interrupt\(|ask_user|'
                              r'require_?(?:human|review)|needs_?review|permission_mode|人工(?:確認|核准)', re.I)
-    HITL_FILES = (_files(".py", ".ts", ".js")
+    HITL_FILES = (_files(*AGENT_CODE_EXTS)
                   + [f for f in _files(".yml", ".yaml", ".json")
                      if not f.startswith(".github/")])   # workflow 的 deploy／release job 不是 Agent 工具
     HITL_FILES = [f for f in HITL_FILES if not f.startswith("evals/cases/")]   # 評測 fixture（同 .semgrepignore 的 evals/）

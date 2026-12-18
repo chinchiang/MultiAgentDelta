@@ -755,7 +755,8 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           # --no-renames：預設偵測改名，「rulings/A 改名成 rulings/<目標發現>.yaml 再改內容」會顯示成 R、被 AM 濾掉（第二輪審查 M4）
-          git diff --name-only --no-renames --diff-filter=ACMR "$BASE_SHA" HEAD -- 'rulings/*.yaml' > "$RUNNER_TEMP/rulings.txt"
+          # T：一般檔換成 symlink 是 typechange，也算本 PR 修改（#601；讀取端另外拒絕 symlink 形式的裁決）
+          git diff --name-only --no-renames --diff-filter=ACMRT "$BASE_SHA" HEAD -- 'rulings/*.yaml' > "$RUNNER_TEMP/rulings.txt"
           python3 -I - "$RUNNER_TEMP/rulings.txt" <<'PY'
           import os, sys, yaml
           author = os.environ["PR_AUTHOR"].strip().lower()

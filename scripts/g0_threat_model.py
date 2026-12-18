@@ -36,7 +36,7 @@ from g0_trifecta import leg_cut_config_problem, policy_notes, trifecta_findings 
 from vibesec_policy import load_policy  # noqa: E402  tier 的唯一來源
 from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#181）
-from agent_signals import MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
+from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
 from g1_manifests import classify, parse_manifest  # noqa: E402  G1 的清單判定與解析（只認 npm／PyPI）
 
 CONTROLS = ["VS-G0-LETHAL-TRIFECTA", "VS-G0-RISK-TIER"]
@@ -69,7 +69,7 @@ COVERAGE_RULES = ("vibesec.g0.threat-gate-disabled", "vibesec.g0.maestro-missing
 
 # ---------------------------------------------------------------- agent 訊號（#380）
 # 受驗樹中顯示系統含有 agent 或 LLM 的證據（GLOSSARY「agent 訊號」），與威脅模型的自述比對。三類：
-#   tool：agent 工具註冊（agent_signals 的 TOOL_CTX＋tool_names；範圍同 g4_static 的 allow-list lint：.py／.ts／.js）
+#   tool：agent 工具註冊（agent_signals 的 TOOL_CTX＋tool_names；範圍同 g4_static 的 allow-list lint：AGENT_CODE_EXTS，#602）
 #   sdk ：相依清單裡的 LLM SDK（config/g0/llm-sdk-packages.yaml；清單經 g1_manifests 解析，只認 npm／PyPI）
 #   mcp ：MCP 程式碼或設定（agent_signals 的 MCP_CTX；範圍同 g4_mcp：MCP_EXTS、略過 MCP_SKIP）
 # 開發用的 agent 設定（Claude Code、Cursor、VS Code 的設定與 .mcp.json；AGENTS.md 等 markdown 本來就不掃）描述的是
@@ -78,7 +78,7 @@ MISMATCH_RULE = "vibesec.g0.model-tree-mismatch"
 SDK_LIST = ROOT / "config/g0/llm-sdk-packages.yaml"   # 一律從工具樹讀（受驗樹不能改自己的名單）
 MODEL_AGENT_KINDS = ("llm", "agent", "mcp_server", "tool")   # 模型宣告了這些元件 → 視為已自述含 agent／LLM
 # tool 也算：它是使用者處理誤報（例如測試 fixture 的 @tool）的確認方式（#380 brief 第 5 點）；但只有宣告 agents，三要素才會評估
-TOOL_EXTS = (".py", ".ts", ".js")
+TOOL_EXTS = AGENT_CODE_EXTS
 SIGNAL_SKIP = (".git/", "_trusted/")                   # 同 g4_static 的 _skip；node_modules/ 任一層都略過
 DEV_AGENT_CONFIG = (".claude/", ".cursor/", ".vscode/")
 DEV_AGENT_FILES = (".mcp.json",)

@@ -21,6 +21,9 @@ TOOL_CTX = re.compile(r'@(?:\w+\.)?(?:function_)?tool\b|register_?tool|\btools\s
 # MCP 程式碼或設定的判定範圍與樣式（自 g4_mcp.py 原樣搬出，#379）：mcp SDK 的 import 行、@modelcontextprotocol/ 套件、
 # mcpServers 設定鍵。樣式刻意只認 import 行與設定鍵這類結構：本檔的 regex 原文不會讓本 repo 命中自己。
 MCP_EXTS = (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml")
+# 註冊 Agent 工具的程式碼（g4_static 的 allow-list 與 HITL 檢查）：至少涵蓋 MCP_EXTS 的程式碼副檔名（#602）。
+# 以前只掃 .py／.ts／.js：在 agent.mjs、agent.tsx 註冊的高危工具沒有發現也沒有 agent 訊號，控制記 pass。
+AGENT_CODE_EXTS = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 MCP_SKIP = (".git/", "node_modules/", ".github/", "evals/cases/", "_trusted/", "reports/")
 MCP_CTX = re.compile(r'^[ \t]*(?:from|import)\s+(?:fast)?mcp\b|["\']@modelcontextprotocol/|["\']mcpServers["\']\s*:|^[ \t]*mcpServers\s*:', re.M)
 
