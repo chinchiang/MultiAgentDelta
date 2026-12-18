@@ -953,6 +953,9 @@ def _check_ci_invariants():
     else:
         for _m in _ci.artifact_download_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}, _ci.ARTIFACT_GUARD_LOCAL):
             err(f".github/workflows/nightly-full.yml：{_m}（#478）"); _n_ci += 1
+        # nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
+        for _m in _ci.nightly_full_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}):
+            err(f".github/workflows/nightly-full.yml：{_m}（#582）"); _n_ci += 1
     # pr-gates.yml 缺席時，下面以它為對象的不變式（判定、G4 靜態檢查、本機 gitleaks 旗標）全部無從檢查：不得靜默略過（#366）
     if "pr-gates.yml" not in _wf:
         err(".github/workflows/pr-gates.yml 不存在：無法檢查判定、G4 靜態檢查與本機 gitleaks 旗標的 CI 不變式"); _n_ci += 1

@@ -23,6 +23,7 @@
   artifact_dirs_not_cleaned(wf)           下載 artifact 的目錄要先以 rm -rf 清除（受驗樹提交的檔案不得留下來，#534）
   semgrep_baseline_env(wf)                semgrep 的 baseline 不得以 SEMGREP_BASELINE_COMMIT／_REF 環境變數設定，只經有保護的 --baseline-commit（#480）
   artifact_digest_wiring(pr)              pr-gates 的 summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
+  nightly_full_wiring(nightly)            nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
 
   python3 scripts/ci_invariants.py selftest
@@ -723,6 +724,96 @@ def artifact_digest_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
+SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@")   # nightly 裡 continue-on-error 的第三方掃描
+REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
+NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
+NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
+NIGHTLY_G3_TOOLS = ("semgrep", "checkov", "trivy")
+_STEP_OUTCOME = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}$")
+
+
+def _joined(code: str) -> str:
+    """shell 續行（行尾的 \\）接成一行，方便檢查同一個指令的旗標。"""
+    return re.sub(r"\\\n\s*", " ", code)
+
+
+def nightly_full_wiring(nightly: dict) -> list[str]:
+    """nightly 是 main 唯一的全量掃描，「任一 job 失敗 → 開 issue」要成立（#582）：
+      1. 第三方掃描步驟（Trivy、Checkov）若是 continue-on-error，失敗是看不見的：它要有 id，同一個 job 後面要有一個
+         if 含 always()、沒有 continue-on-error 的步驟，以 `python3 -I scripts/sarif_notifications.py require` 檢查，而且該步驟的
+         env 有 `${{ steps.<id>.outcome }}`（步驟失敗 → require 退出碼 2 → job 轉紅）。
+      2. G3、G4 全量經 gate_verdict 判定：各恰有一個步驟以 `python3 scripts/gate_verdict.py enforce` 帶 `--gate G<N>=`，
+         同一個指令有 `--trusted-root .` 與 `--mode enforce`（以 enforce 的規則判定；只在 shadow 判定就永遠不轉紅）；步驟與 job
+         都沒有 continue-on-error，步驟的 if 含 always()；腳本最後以 `exit "$rc"` 把判定的退出碼交出去。
+         G3 的 job 要以 sarif_gate.py --gate G3 --scope full 帶齊 semgrep、checkov、trivy；G4 的 job 要執行 g4_static.py。
+      3. 沒有 job 層級的 continue-on-error；notify 的 needs 涵蓋 workflow 的每個其他 job，if 含 always()。"""
+    jobs = nightly.get("jobs") or {}
+    out = []
+    for name, job in jobs.items():
+        steps = (job or {}).get("steps") or []
+        if (job or {}).get("continue-on-error"):
+            out.append(f"{name}：job 有 continue-on-error，失敗不會讓 nightly 轉紅")
+        for i, st in enumerate(steps):
+            if not str(st.get("uses") or "").startswith(SCAN_ACTIONS) or not st.get("continue-on-error"):
+                continue
+            label = f"{name}「{st.get('name', '?')}」"
+            sid = st.get("id")
+            checked = sid and any(
+                _runs_prefix(_code_lines(later), REQUIRE_CALL) and not later.get("continue-on-error")
+                and _ALWAYS.search(str(later.get("if") or ""))
+                and any((m := _STEP_OUTCOME.match(str(v).strip())) and m.group(1) == sid
+                        for v in (later.get("env") if isinstance(later.get("env"), dict) else {}).values())
+                for later in steps[i + 1:])
+            if not checked:
+                out.append(f"{label}是 continue-on-error，卻沒有後續步驟（if: always()、沒有 continue-on-error）以 `{REQUIRE_CALL}` "
+                           f"檢查它的 outcome：掃描失敗時 nightly 不會轉紅")
+    for gate, producer in NIGHTLY_GATES.items():
+        hits = [(name, job, st) for name, job in jobs.items() for st in ((job or {}).get("steps") or [])
+                if re.search(rf"{re.escape(NIGHTLY_VERDICT_CALL)}\b[^\n]*--gate {gate}=", _joined(_code_lines(st)))]
+        if len(hits) != 1:
+            out.append(f"nightly 應恰有一個步驟以 `{NIGHTLY_VERDICT_CALL}` 判定 {gate} 全量（得到 {len(hits)} 個）")
+            continue
+        name, job, st = hits[0]
+        label, code = f"{name}「{st.get('name', '?')}」", _joined(_code_lines(st))
+        call = next(ln for ln in code.splitlines() if NIGHTLY_VERDICT_CALL in ln and f"--gate {gate}=" in ln)
+        if not call.strip().startswith(NIGHTLY_VERDICT_CALL):
+            out.append(f"{label}沒有以 `{NIGHTLY_VERDICT_CALL}` 開頭執行判定")
+        if not re.search(r"--trusted-root \.(?:\s|$)", call):
+            out.append(f"{label}的判定沒有 --trusted-root .（政策要取自 main 自己的 checkout）")
+        if not re.search(r"--mode enforce(?:\s|$)", call):
+            out.append(f"{label}的判定沒有 --mode enforce：shadow 下有 blocking 發現也不會轉紅")
+        if "--report-only" in call:
+            out.append(f"{label}的判定帶 --report-only：永遠不會轉紅")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error：有 blocking 發現時 nightly 不會轉紅")
+        if not _ALWAYS.search(str(st.get("if") or "")):
+            out.append(f"{label}的 if 沒有 always()：前面的步驟失敗時就不判定")
+        if not re.search(r'^\s*exit "\$rc"\s*$', _code_lines(st), re.M):
+            out.append(f'{label}沒有以 exit "$rc" 把判定的退出碼交出去')
+        job_code = "\n".join(_joined(_code_lines(x)) for x in (job or {}).get("steps") or [])
+        made = [ln for ln in job_code.splitlines() if ln.strip().startswith(producer)]
+        if not made:
+            out.append(f"{name}：沒有以 `{producer}` 產生 {gate} 的閘門結果")
+        elif gate == "G3":
+            if not all(re.search(r"--scope full(?:\s|$)", ln) for ln in made):
+                out.append(f"{name}：sarif_gate.py 沒有 --scope full（nightly 是全量）")
+            for tool in NIGHTLY_G3_TOOLS:
+                if not all(re.search(rf'--tool "?{tool}=', ln) for ln in made):
+                    out.append(f"{name}：sarif_gate.py 沒有 --tool {tool}=…（G3 全量要帶齊 {'、'.join(NIGHTLY_G3_TOOLS)}）")
+    notify = jobs.get("notify")
+    if not isinstance(notify, dict):
+        out.append("nightly 沒有 notify job：任一 job 失敗時不會開追蹤 issue")
+    else:
+        needs = notify.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else list(needs)
+        missing = [n for n in jobs if n != "notify" and n not in needs]
+        if missing:
+            out.append(f"notify 的 needs 沒有涵蓋 {'、'.join(missing)}：這些 job 失敗時不會開追蹤 issue")
+        if not _ALWAYS.search(str(notify.get("if") or "")):
+            out.append("notify 的 if 沒有 always()：有 job 失敗時 notify 會被略過")
+    return out
+
+
 LOCKFILE_CHECK_CALL = "python3 -I scripts/lockfile_check.py check"
 _CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
 
@@ -1029,6 +1120,7 @@ def selftest() -> list[str]:
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     fails += _lockfile_check_selftest()
     fails += _artifact_digest_selftest()
+    fails += _nightly_full_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -1697,6 +1789,71 @@ def _artifact_digest_selftest() -> list[str]:
          "清空了 --expect-digest 的陣列"),
         ("判斷結束後又清空一次", wf(lambda d, p: p.update(run=p["run"].replace("fi\n", "fi\nEXPECT=()\n", 1))),
          "清空了 --expect-digest 的陣列"),
+    ])
+
+
+
+def _nightly_full_selftest() -> list[str]:
+    verdict = lambda gate, label: {"name": f"{label} 判定", "if": "always()", "shell": "bash", "run": (
+        "rc=0\n"
+        f"{NIGHTLY_VERDICT_CALL} --trusted-root . --mode enforce --title t \\\n"
+        f"  --gate {gate}=reports/x.json --json-out v.json || rc=$?\n"
+        'exit "$rc"\n')}
+
+    def wf(mut=None):
+        doc = {"jobs": {
+            "g1-full": {"steps": [
+                {"name": "Trivy 全庫", "id": "trivy-full", "continue-on-error": True, "uses": SCAN_ACTIONS[0] + "0" * 40},
+                {"name": "KEV", "run": "python3 scripts/g1_kev.py"},
+                {"name": "Trivy 檢查", "if": "always()", "env": {"TRIVY_OUTCOME": "${{ steps.trivy-full.outcome }}"},
+                 "run": f'{REQUIRE_CALL} --tool trivy=reports/trivy-full.sarif --outcome "trivy=$TRIVY_OUTCOME"\n'}]},
+            "g3-full": {"needs": ["g1-full"], "if": "always()", "steps": [
+                {**verdict("G3", "G3"), "run": (
+                    'python3 scripts/sarif_gate.py --gate G3 --tool "semgrep=$S" --tool "checkov=$C" --tool "trivy=$T" \\\n'
+                    "  --scope full --out reports/x.json\n") + verdict("G3", "G3")["run"]}]},
+            "g4-static-full": {"steps": [
+                {"name": "G4 靜態", "run": 'python3 -I scripts/g4_static.py --target . --out reports --commit "$C"\n'},
+                verdict("G4", "G4")]},
+            "notify": {"needs": ["g1-full", "g3-full", "g4-static-full"], "if": "always() && github.ref == 'refs/heads/main'",
+                       "steps": [{"run": "echo"}]}}}
+        if mut:
+            mut(doc["jobs"])
+        return doc
+    g1 = lambda j, i: j["g1-full"]["steps"][i]
+    g3 = lambda j: j["g3-full"]["steps"][0]
+    g4 = lambda j: j["g4-static-full"]["steps"][1]
+    sub = lambda st, a, b: st.update(run=st["run"].replace(a, b))
+    return _wiring_cases("nightly_full_wiring", nightly_full_wiring, [
+        ("接好的 nightly", wf(), False),
+        ("掃描步驟不是 continue-on-error 就不必另外檢查", wf(lambda j: (g1(j, 0).pop("continue-on-error"), j["g1-full"]["steps"].pop(2))), False),
+        ("Trivy 沒有檢查步驟", wf(lambda j: j["g1-full"]["steps"].pop(2)), "卻沒有後續步驟"),
+        ("Trivy 沒有 id", wf(lambda j: g1(j, 0).pop("id")), "卻沒有後續步驟"),
+        ("檢查步驟沒有傳入 outcome", wf(lambda j: g1(j, 2).pop("env")), "卻沒有後續步驟"),
+        ("檢查步驟傳入別的步驟的 outcome", wf(lambda j: g1(j, 2).update(env={"TRIVY_OUTCOME": "${{ steps.other.outcome }}"})),
+         "卻沒有後續步驟"),
+        ("檢查步驟沒有 always()", wf(lambda j: g1(j, 2).pop("if")), "卻沒有後續步驟"),
+        ("檢查步驟有 continue-on-error", wf(lambda j: g1(j, 2).update({"continue-on-error": True})), "卻沒有後續步驟"),
+        ("檢查步驟在掃描之前", wf(lambda j: j["g1-full"]["steps"].insert(0, j["g1-full"]["steps"].pop(2))), "卻沒有後續步驟"),
+        ("檢查步驟不是 require", wf(lambda j: g1(j, 2).update(run="test -f reports/trivy-full.sarif || true\n")), "卻沒有後續步驟"),
+        ("Checkov 也要檢查", wf(lambda j: j["g1-full"]["steps"].insert(0, {
+            "name": "Checkov", "id": "checkov", "continue-on-error": True, "uses": SCAN_ACTIONS[1] + "0" * 40})), "「Checkov」是 continue-on-error"),
+        ("沒有 G3 判定", wf(lambda j: sub(g3(j), "--gate G3=", "--gate G2=")), "判定 G3 全量（得到 0 個）"),
+        ("沒有 G4 判定", wf(lambda j: j["g4-static-full"]["steps"].pop()), "判定 G4 全量（得到 0 個）"),
+        ("G3 判定沒有 --mode enforce", wf(lambda j: sub(g3(j), " --mode enforce", "")), "沒有 --mode enforce"),
+        ("G4 判定是 --mode shadow", wf(lambda j: sub(g4(j), "--mode enforce", "--mode shadow")), "沒有 --mode enforce"),
+        ("判定帶 --report-only", wf(lambda j: sub(g4(j), "--title t", "--report-only nightly")), "--report-only"),
+        ("判定取別處的政策", wf(lambda j: sub(g4(j), "--trusted-root .", "--trusted-root _other")), "沒有 --trusted-root ."),
+        ("判定步驟有 continue-on-error", wf(lambda j: g3(j).update({"continue-on-error": True})), "有 continue-on-error"),
+        ("判定步驟沒有 always()", wf(lambda j: g4(j).pop("if")), "if 沒有 always()"),
+        ("判定的退出碼被吞掉", wf(lambda j: sub(g3(j), 'exit "$rc"', "exit 0")), '沒有以 exit "$rc"'),
+        ("判定以 || true 執行", wf(lambda j: sub(g4(j), NIGHTLY_VERDICT_CALL, "true || " + NIGHTLY_VERDICT_CALL)), "開頭執行判定"),
+        ("G3 不是 --scope full", wf(lambda j: sub(g3(j), "--scope full", "--scope diff")), "沒有 --scope full"),
+        ("G3 少了 checkov", wf(lambda j: sub(g3(j), ' --tool "checkov=$C"', "")), "沒有 --tool checkov="),
+        ("G4 沒有執行 g4_static.py", wf(lambda j: j["g4-static-full"]["steps"].pop(0)), "產生 G4 的閘門結果"),
+        ("job 有 continue-on-error", wf(lambda j: j["g3-full"].update({"continue-on-error": True})), "job 有 continue-on-error"),
+        ("notify 的 needs 少一個 job", wf(lambda j: j["notify"]["needs"].remove("g4-static-full")), "沒有涵蓋 g4-static-full"),
+        ("notify 沒有 always()", wf(lambda j: j["notify"].update({"if": "github.ref == 'refs/heads/main'"})), "notify 的 if 沒有 always()"),
+        ("沒有 notify", wf(lambda j: j.pop("notify")), "沒有 notify job"),
     ])
 
 

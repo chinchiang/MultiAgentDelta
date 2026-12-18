@@ -15,6 +15,9 @@ const JOB_LABELS = {
   'g1-full': 'G1 全量供應鏈',
   'g1-attest': 'G1 SBOM 來源證明（簽發 + 驗證）',
   'g2-history': 'G2 全歷史祕密掃描（gitleaks git）',
+  'g3-iac-full': 'G3 IaC 全量（Checkov / Trivy config）',
+  'g3-full': 'G3 全量判定（Semgrep + IaC）',
+  'g4-static-full': 'G4 靜態檢查全量',
   evals: '評測（run_evals.py，對照 baseline）',
 };
 

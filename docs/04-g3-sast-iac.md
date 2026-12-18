@@ -19,7 +19,7 @@
 | 時機 | 範圍 | 工具 | 時間目標 |
 |---|---|---|---|
 | 每次 PR（`diff_aware: true`） | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
-| 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量（夜間 workflow 目前沒有獨立 Checkov job） | 不限 |
+| 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量、Checkov 與 Trivy config（`g3-iac-full`），三者的 SARIF 由 `g3-full` 經 `sarif_gate.py --scope full` 與 `gate_verdict.py` 以 enforce 的規則判定：有 blocking 發現或 SARIF 缺席 → job 轉紅並開追蹤 issue（#582） | 不限 |
 | PR、push 到 main、每週排程（Code scanning default setup） | 全 repo | CodeQL（跨檔跨函式；語言 python、actions，query suite default；repo 設定，不在任何 workflow 檔） | 不限 |
 | 手動 | 指定目錄 | 同上 | — |
 

@@ -2,6 +2,11 @@
 """VibeSec：從 SARIF 取出讓工具「沒有跑完」的執行通知（toolExecutionNotifications，#456）。只用標準函式庫。
 
   python3 -I scripts/sarif_notifications.py list --tool semgrep=reports/semgrep-full.sarif
+  python3 -I scripts/sarif_notifications.py require --tool trivy=reports/trivy-full.sarif --outcome trivy=<步驟的 outcome>
+      nightly 的第三方掃描步驟是 continue-on-error（後面的步驟照樣執行），所以另有一步確認它真的跑完（#582）：
+      每個 --tool 都要有 --outcome 而且是 success、SARIF 讀得到（load）、每個 run 都有 results（SARIF 2.1.0 §3.14.23：
+      results 缺席代表分析沒有完成）。任一項不成立 → 印 `::error::<工具>：<原因> → incomplete`、退出碼 2（incomplete ≠ pass）。
+      只看「有沒有跑完」，不看發現，也不看執行通知（通知由 list 與 sarif_gate 處理）。
 
 哪些算（fail-closed，AGENTS.md 規則 2）：warning 以上的通知一律算，不分種類；SARIF 沒寫 level 時預設是 warning。
 note 以下不算。格式錯誤的通知也算，記成「其他通知」。semgrep 的通知種類有：工具剖析失敗（Internal matching error、
@@ -10,7 +15,7 @@ Syntax error、Other syntax error）與規則逾時（Timeout）；以後出現�
   工具通知清單<TAB><工具><TAB><則數，或「無法讀取（原因）」>
   工具通知<TAB><工具><TAB><level><TAB><種類><TAB><規則><TAB><檔案>
 規則照訊息原樣記錄（含 runner 的暫存路徑前綴）；檔案只取路徑、不取行號。取不到的欄位留空。
-退出碼：0 全部讀得到；2 任一 SARIF 讀不到（無法判定）。
+退出碼（list 與 require 相同）：0 全部讀得到（require：都跑完）；2 任一 SARIF 讀不到或工具沒有跑完（無法判定）。
 sarif_gate.py 以同一份函式判定 G2／G3；nightly 的 semgrep 容器沒有 PyYAML，所以本模組不依賴它。
 """
 from __future__ import annotations
@@ -142,13 +147,42 @@ def list_lines(tool: str, path: pathlib.Path) -> tuple[list[str], bool]:
             + [f"{LIST_ITEM}\t{tool}\t" + "\t".join(clean(v) for v in (n.level, n.kind, n.rule, n.file)) for n in notes]), True
 
 
+def completion_problem(path: pathlib.Path, outcome: str | None) -> str | None:
+    """一個工具有沒有跑完 → None（跑完）或原因。outcome 是 workflow 步驟的 outcome（success／failure／cancelled／skipped）；
+    None 或空字串代表不知道（沒有傳入，或步驟根本沒有執行到），不能當成成功。"""
+    if outcome != "success":
+        return f"步驟的結果是 {outcome or '不明（沒有傳入 outcome）'}，不是 success"
+    doc, problem = load(path)
+    if doc is None:
+        return problem
+    if any(run.get("results") is None for run in doc["runs"]):
+        return f"{pathlib.Path(path).name} 有 run 缺 results（分析未完成）"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    """list --tool <name>=<sarif> …：印出各工具的清單。全部讀得到 → 0；任一讀不到 → 2（無法判定）。"""
+    """list --tool <name>=<sarif> …：印出各工具的清單。全部讀得到 → 0；任一讀不到 → 2（無法判定）。
+    require --tool <name>=<sarif> … --outcome <name>=<outcome> …：每個工具都跑完 → 0；否則 2。"""
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
     lp = sub.add_parser("list", allow_abbrev=False)
     lp.add_argument("--tool", action="append", required=True, help="<name>=<sarif path>")
+    rp = sub.add_parser("require", allow_abbrev=False)
+    rp.add_argument("--tool", action="append", required=True, help="<name>=<sarif path>")
+    rp.add_argument("--outcome", action="append", default=[], help="<name>=<步驟的 outcome>")
     a = ap.parse_args(argv)
+    if a.cmd == "require":
+        outcomes = dict(spec.partition("=")[::2] for spec in a.outcome)
+        bad = 0
+        for spec in a.tool:
+            name, _, path = spec.partition("=")
+            problem = completion_problem(pathlib.Path(path), outcomes.get(name))
+            if problem:
+                bad += 1
+                print(f"::error::{name}：{' '.join(problem.split())} → incomplete（incomplete ≠ pass）")
+            else:
+                print(f"{name}：已跑完（{pathlib.Path(path).name} 可讀）")
+        return 2 if bad else 0
     ok = True
     for spec in a.tool:
         name, _, path = spec.partition("=")
