@@ -2,6 +2,7 @@
 
 lockfile-check job 以前直接執行 PR 版的 scripts/lockfile_check.py：PR 同時改壞鎖定檔與這支腳本（讓它不檢查或直接回 0）
 就能讓檢查變綠。現在檢查步驟先以 git show 把 default branch 的版本蓋到工作區同一路徑；被安裝的鎖定檔仍是 PR 版。
+路徑經步驟的 env（LOCKFILE_DRIVER）傳入，default branch 版的 ci_invariants 也認得這個步驟（PR CI 以它驗受驗樹）。
 """
 import pathlib
 import subprocess
@@ -32,9 +33,10 @@ class LockfileCheckRunsTheDefaultBranchDriver(unittest.TestCase):
 
     def test_the_trusted_copy_comes_before_every_call(self):
         run = check_step(load())["run"]
-        lines = [ln.strip() for ln in run.splitlines() if "lockfile_check.py" in ln]
+        lines = [ln.strip() for ln in run.splitlines() if "lockfile_check.py" in ln or "LOCKFILE_DRIVER" in ln]
         self.assertEqual(lines[0], ci_invariants.LOCKFILE_TRUSTED_FETCH)
         self.assertEqual(check_step(load())["env"]["DEFAULT_BRANCH"], ci_invariants.DEFAULT_BRANCH_EXPR)
+        self.assertEqual(check_step(load())["env"]["LOCKFILE_DRIVER"], "scripts/lockfile_check.py")
 
     def test_dropping_the_trusted_copy_is_caught(self):
         wf = load()
@@ -63,11 +65,12 @@ class LockfileCheckRunsTheDefaultBranchDriver(unittest.TestCase):
             (work / "scripts" / "lockfile_check.py").write_text("import sys; sys.exit(0)  # PR 改的\n")
             subprocess.run(git + ["-C", str(work), "commit", "-qam", "pr"], check=True)
             cmd = ci_invariants.LOCKFILE_TRUSTED_FETCH
-            ok = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], cwd=work, env={"DEFAULT_BRANCH": "main", "PATH": "/usr/bin:/bin"})
+            env = {"LOCKFILE_DRIVER": check_step(load())["env"]["LOCKFILE_DRIVER"], "PATH": "/usr/bin:/bin"}
+            ok = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], cwd=work, env={**env, "DEFAULT_BRANCH": "main"})
             self.assertEqual(ok.returncode, 0)
             self.assertEqual((work / "scripts" / "lockfile_check.py").read_text(), "TRUSTED\n")
             bad = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd + "\necho reached"], cwd=work, capture_output=True, text=True,
-                                 env={"DEFAULT_BRANCH": "no-such-branch", "PATH": "/usr/bin:/bin"})
+                                 env={**env, "DEFAULT_BRANCH": "no-such-branch"})
             self.assertNotEqual(bad.returncode, 0)
             self.assertNotIn("reached", bad.stdout)
 
