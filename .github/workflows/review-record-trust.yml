@@ -1,5 +1,6 @@
 # 外部專案的 G4 審查紀錄（reviews/g4/external/*.yaml）不能自證（AGENTS.md 規則 6：職責分離）。
 # 本 PR 新增或修改的外部紀錄，recorded_by 必須是「在目前 head SHA 上 approve、且不是 PR 作者、有 repo 寫入關係」的人。
+# 外部紀錄（含本 PR 沒動到的）引用的裁決若由本 PR 新增或修改，decided_by 也適用同一條規則（#600）。
 # 本 repo 自己的紀錄（reviews/g4/<commit>.yaml）由 pr-gates.yml 的 G4 job 檢查；外部紀錄不進 G4 job 的閘門推導，
 # 所以在這裡單獨檢查。判定程式取自 default branch（_trusted/），PR head 只當資料讀取。
 # 另外監聽 review 事件：有人 approve、request changes 或 dismiss 時重新判定，不必重跑整組閘門。
@@ -65,6 +66,12 @@ jobs:
               commit_id: r.commit_id, author_association: r.author_association}));
             fs.writeFileSync(`${process.env.RUNNER_TEMP}/reviews.json`, JSON.stringify(keep));
             core.info(`${keep.length} 筆 review`);
+            // PR 內 commit 的作者與提交者（#603）：他們的 approve 不算數，也不能當 recorded_by／decided_by。
+            // 查詢失敗 → 沒有這個檔 → external-trust 無法確認，本 PR 動到的外部紀錄與裁決不被信任（fail closed）
+            const commits = await github.paginate(github.rest.pulls.listCommits,
+              {owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100});
+            fs.writeFileSync(`${process.env.RUNNER_TEMP}/pr-commits.json`, JSON.stringify(commits.map(c => ({
+              author: c.author ? {login: c.author.login} : null, committer: c.committer ? {login: c.committer.login} : null}))));
 
       - name: 檢查本 PR 新增／修改的外部紀錄
         env:
@@ -89,6 +96,15 @@ jobs:
           test -f "$RUNNER_TEMP/reviews.json" || : > "$RUNNER_TEMP/reviews.json"
           FLAG=""
           [ "$(echo "${SINGLE_MAINTAINER:-}" | tr '[:upper:]' '[:lower:]')" = "true" ] && FLAG="--single-maintainer"
+          # 引入 --commits 的 PR 本身（#603）：default branch 的判定程式還不認得這個參數，傳了會 exit 2。
+          # 受信任的程式支援才傳；不支援時沿用舊規則（只排除 PR 開啟者）並明確警告。合併後即不再發生。
+          COMMITS_ARG=()
+          # 先存成變數再比對：pipefail 下「--help | grep -q」可能因 SIGPIPE 被判成不支援
+          HELP=$(python3 _trusted/scripts/g4_review.py external-trust --help 2>/dev/null || true)
+          case "$HELP" in
+            *--commits*) COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json") ;;
+            *) echo "::warning::default branch 的 g4_review.py external-trust 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）" ;;
+          esac
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py external-trust \
             --base "$BASE_SHA" --head "$HEAD_SHA" --pr-author "$PR_AUTHOR" \
-            --reviews "$RUNNER_TEMP/reviews.json" $FLAG
+            --reviews "$RUNNER_TEMP/reviews.json" "${COMMITS_ARG[@]}" $FLAG

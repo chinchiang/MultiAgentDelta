@@ -608,6 +608,12 @@ jobs:
               .map(([login]) => login);
             core.info(`head ${pr.head.sha} 上的非作者 approve：${ok.join(', ') || '（無）'}`);
             core.setOutput('approvers', ok.join(','));
+            // PR 內 commit 的作者與提交者（#603）：他們的 approve 不算數，也不能當 recorded_by／decided_by。
+            // 查詢失敗 → 沒有這個檔 → g4_review.py 無法確認，本 PR 動到的紀錄與裁決不被信任（fail closed）
+            const commits = await github.paginate(github.rest.pulls.listCommits,
+              {owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100});
+            require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/pr-commits.json`, JSON.stringify(commits.map(c => ({
+              author: c.author ? {login: c.author.login} : null, committer: c.committer ? {login: c.committer.login} : null}))));
 
       - name: G4 LLM 審查紀錄（reviews/g4/）→ 閘門狀態
         if: always()
@@ -619,8 +625,17 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           APPROVERS: ${{ steps.approvals.outputs.approvers }}
         run: |
+          # 引入 --commits 的 PR 本身（#603）：default branch 的判定程式還不認得這個參數，傳了會 exit 2。
+          # 受信任的程式支援才傳；不支援時沿用舊規則（只排除 PR 開啟者）並明確警告。合併後即不再發生。
+          COMMITS_ARG=()
+          # 先存成變數再比對：pipefail 下「--help | grep -q」可能因 SIGPIPE 被判成不支援
+          HELP=$(python3 _trusted/scripts/g4_review.py gate --help 2>/dev/null || true)
+          case "$HELP" in
+            *--commits*) COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json") ;;
+            *) echo "::warning::default branch 的 g4_review.py gate 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）" ;;
+          esac
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py gate --static reports/g4-gate.json --head "$HEAD_SHA" \
-            --base "$BASE_SHA" --pr-author "$PR_AUTHOR" --approvers "$APPROVERS" \
+            --base "$BASE_SHA" --pr-author "$PR_AUTHOR" --approvers "$APPROVERS" "${COMMITS_ARG[@]}" \
             --out reports/g4-gate.json --comment reports/g4-comment.md \
             --findings-out reports/g4-llm-findings.json   # 退出碼依受信任政策的 mode（ADR 0002）
 
