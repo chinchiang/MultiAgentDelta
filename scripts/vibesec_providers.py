@@ -143,6 +143,18 @@ def may_send(config: dict, name: str, data_class: str | None) -> tuple[bool, str
     return True, None
 
 
+def connects_directly(config: dict, name: str) -> bool:
+    """送往 provider name 的請求是否不經環境變數（http_proxy／https_proxy）指定的 proxy（#570，AGENTS.md 規則 7）。
+    兩種情況直連：rotation.sensitive_data_providers 列出的 provider（能收 confidential／pii，內容不得經過第三方），
+    以及 base_url 是純 HTTP 的端點（經 proxy 時審查包與金鑰是明文）。其餘（HTTPS 的雲端 provider）照常使用環境的 proxy。
+    查不到 provider 設定 → 直連：寧可連不上，也不把內容交給 proxy。"""
+    p = (config.get("providers") or {}).get(name)
+    if not isinstance(p, dict):
+        return True
+    sensitive = set((config.get("rotation") or {}).get("sensitive_data_providers") or [])
+    return name in sensitive or urllib.parse.urlsplit(str(p.get("base_url") or "")).scheme.lower() == "http"
+
+
 def selftest() -> list[str]:
     fails: list[str] = []
     cloud = {"enabled": True, "allowed_data_classes": ["public", "internal"]}

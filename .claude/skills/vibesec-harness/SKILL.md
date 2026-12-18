@@ -44,7 +44,7 @@ for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OP
 ### G1 供應鏈（必須最先；通過前不得執行任何安裝指令）
 
 ```bash
-# 四層快篩（存在性／相似度／安裝 hook／冷卻期）：只給 --target 時全量掃描目標專案追蹤中的 manifest 與 agent 規則檔；
+# 四層快篩（存在性／相似度／安裝 hook／冷卻期）：只給 --target 時全量掃描目標專案追蹤中（含未追蹤、未被 .gitignore 排除，#568）的 manifest 與 agent 規則檔；
 # diff-aware 時改給 --changed-files <清單> --base <base>（路徑相對目標專案）。exit 1 = blocking、2 = incomplete
 python3 scripts/g1_slopcheck.py --target "$TARGET" \
   --sarif reports/raw/G1/slopcheck.sarif --gate reports/raw/G1/slopcheck-gate.json > reports/raw/G1/slopcheck.json
@@ -85,12 +85,12 @@ python3 scripts/g2_secrets.py --target "$TARGET" --out-dir reports/raw/G2 --gate
 python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/raw/G3 --gate reports/gates/G3.json
 ```
 
-`# nosemgrep` 一律不採信（`--disable-nosem`，本 repo 也一樣，與 CI 一致）；例外只能經阻擋政策核准。外部專案：checkov 掃目標追蹤中檔案的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
+`# nosemgrep` 一律不採信（`--disable-nosem`，本 repo 也一樣，與 CI 一致）；例外只能經阻擋政策核准。外部專案：checkov 掃目標追蹤中檔案（含未追蹤、未被 .gitignore 排除，#568）的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
 
 ### G4 架構與存取控制
 
 ```bash
-# 與 CI 同一支 scripts/g4_static.py（rules_file_unicode、supabase_rls、agent_tool_allowlist、single_middleware_authz、mcp_resource_indicator），在目標追蹤中檔案的副本上執行
+# 與 CI 同一支 scripts/g4_static.py（rules_file_unicode、supabase_rls、agent_tool_allowlist、single_middleware_authz、mcp_resource_indicator），在目標追蹤中檔案（含未追蹤、未被 .gitignore 排除，#568）的副本上執行
 # + VS-G4-LLM-REVIEW：本 repo 照 CI 讀 reviews/g4；外部專案讀本 repo 的 reviews/g4/external/<目標 HEAD>.yaml（見下）。exit 1 = blocking、2 = incomplete／pending
 python3 scripts/g4_access.py --target "$TARGET" --out-dir reports/raw/G4 --gate reports/gates/G4.json
 ```

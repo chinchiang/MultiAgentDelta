@@ -903,6 +903,8 @@ def _check_ci_invariants():
     if _action.is_file():
         for _p in _ci.action_mode_reader_problems(yaml.safe_load(_action.read_text(encoding="utf-8")) or {}):
             err(f".github/actions/vibesec-trusted/action.yml: {_p}"); _n_ci += 1
+        for _p in _ci.action_cleanup_problems(yaml.safe_load(_action.read_text(encoding="utf-8")) or {}):
+            err(f".github/actions/vibesec-trusted/action.yml: {_p}（#569）"); _n_ci += 1
     else:
         err("缺 .github/actions/vibesec-trusted/action.yml：無法確認受信任設定 action 讀 mode 的方式"); _n_ci += 1
     for _f in sorted(set(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.js"), recursive=True))):

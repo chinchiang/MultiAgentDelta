@@ -4,7 +4,7 @@
 
 - harness、模型與 bot 不得寫入此目錄；`recorded_by.handle` 填複製提交的人（harness 產出時留空；空白的紀錄不會被採信）。
 - **不能自證**：紀錄由某個 PR 新增或修改時，需要非 PR 作者在該 PR 目前的 head 上 approve，且 `recorded_by` 不是 PR 作者，G4 才可能是 `pass`；否則最高 `pending`。
-- CI 的 G4 job（`scripts/g4_review.py gate`）只採用對 PR head **有效**的紀錄：紀錄的 `commit` 是 head 的祖先，且其後只動過 `reviews/g4/`、`rulings/`。再改程式碼就要重跑審查。
+- CI 的 G4 job（`scripts/g4_review.py gate`）只採用對 PR head **有效**的紀錄：紀錄的 `commit` 是 head 的祖先，且其後只動過 `reviews/g4/`、`rulings/`。再改程式碼就要重跑審查。`scope: diff` 的紀錄另須涵蓋整個 PR（#571）：`diff_base` 與 `commit` 的內容要有差異（空的 diff 不算審過），而且 `diff_base` 要落在目標分支上、不早於 PR 與目標分支的 merge-base（merge-base ≤ `diff_base` ≤ 目標分支）。比 merge-base 早也不採用：變更若把目標分支之後修掉的內容改回去，`diff_base..commit` 的 diff 看不到；只審其中幾個 commit 的紀錄不採用。
 - 紀錄只陳述審查發生了什麼：意見全部保留、不多數決、分歧 → `requires_human: true`（結論只來自 `rulings/` 的人工裁決）。違規的紀錄讓 `validate.py` 失敗。
 - 提交前先跑：`python3 scripts/g4_review.py check reviews/g4/<commit>.yaml`
 - 狀態推導規則見 `docs/05-g4-access-control-agent-review.md`「阻擋政策」。

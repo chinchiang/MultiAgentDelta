@@ -65,17 +65,26 @@ def strip_confidence(x):
 
 
 # 只裝 HTTP／HTTPS（與代理）handler：不支援 file:// 等其他 scheme，即使 providers.yaml 的 base_url 被改壞也讀不到本機檔案
-_OPENER = urllib.request.OpenerDirector()
-for _h in (urllib.request.ProxyHandler(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
-           urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
-    _OPENER.add_handler(_h)
+def _opener(*first) -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for h in (*first, urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+              urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(h)
+    return opener
 
 
-def _post(url: str, headers: dict, body: dict, timeout: float) -> dict:
+_OPENER = _opener(urllib.request.ProxyHandler())   # 環境變數指定的 proxy（http_proxy／https_proxy）
+# 直連（#570，規則 7）：不裝 ProxyHandler。能收 confidential／pii 的 provider 與純 HTTP 端點用它，審查包與金鑰不交給 proxy；
+# 哪些 provider 直連由 vibesec_providers.connects_directly 決定
+_DIRECT_OPENER = _opener()
+DIRECT = "_connects_directly"   # _call 寫進 provider 設定的內部鍵；providers.yaml 裡的同名鍵不採用
+
+
+def _post(url: str, headers: dict, body: dict, timeout: float, direct: bool = False) -> dict:
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"base_url 必須是 http(s)：{url!r}")
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **headers})
-    with _OPENER.open(req, timeout=timeout) as r:
+    with (_DIRECT_OPENER if direct else _OPENER).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
@@ -89,7 +98,7 @@ def _openai(p: dict, key: str, system: str, user: str) -> tuple[dict, str | None
     url = p["base_url"].rstrip("/") + "/chat/completions"
     for _ in range(3):
         try:
-            d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120))
+            d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
             break
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:500]
@@ -115,7 +124,7 @@ def _anthropic(p: dict, key: str, system: str, user: str) -> tuple[dict, str | N
     body = {"model": p["model"], "system": system, "max_tokens": p.get("max_tokens", 4096),
             "temperature": p.get("temperature", 0), "messages": [{"role": "user", "content": user + "\n\n只回傳 JSON。"}]}
     d = _post(p["base_url"].rstrip("/") + "/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"},
-              body, p.get("timeout_seconds", 120))
+              body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
     if d.get('stop_reason') not in (None, 'end_turn', 'stop_sequence'):
         raise RuntimeError('Anthropic response incomplete / 回應未完成: ' + str(d['stop_reason'])[:100])
     text = "".join(b.get("text", "") for b in d.get("content") or [] if b.get("type") == "text")
@@ -144,8 +153,10 @@ def _bedrock(p, key, system, user, env, profile=""):
         else:
             session = boto3.Session(aws_access_key_id=key, aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
                                     aws_session_token=env.get("AWS_SESSION_TOKEN"), region_name=region)
+        # 直連的 provider（#570）：proxies={} 讓 botocore 不讀環境變數的 proxy（None 才會去讀）
+        direct = {"proxies": {}} if p.get(DIRECT) else {}
         client = session.client("bedrock-runtime", config=Config(connect_timeout=15,
-                                read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}))
+                                read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}, **direct))
         inference = {"maxTokens": p.get("max_tokens", 4096), "temperature": p.get("temperature", 0)}
         if inference["temperature"] is None:   # providers.yaml 明寫 temperature: null → 不送（部分新模型已不接受此參數）
             del inference["temperature"]
@@ -262,9 +273,11 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     out = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
            "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None}
     # enabled、allowed_data_classes、confidential／pii 只走 sensitive_data_providers：判斷在 vibesec_providers.may_send（#356）
-    allowed, why = vibesec_providers.may_send(vibesec_providers.load_config(root), provider, data_class)
+    config = vibesec_providers.load_config(root)
+    allowed, why = vibesec_providers.may_send(config, provider, data_class)
     if not allowed:
         return {**out, "state": "refused", "note": why}
+    p = {**p, DIRECT: vibesec_providers.connects_directly(config, provider)}   # 一律由這裡決定，蓋掉設定檔裡的同名鍵（#570）
     env_var_name = vibesec_providers.setting(p, "api_key_env")   # 環境變數的名稱，不是金鑰值
     key = env.get(env_var_name, "")
     profile = ""

@@ -11,6 +11,7 @@
   pip_install_without_setup_python(wf)    用 vibesec-pip-install 的 job，之前要有一定會執行的 actions/setup-python（#533）
   self_sarif_uploads_without_hashfiles(wf)  上傳自產 SARIF 的步驟須以 hashFiles(<該檔>) 為條件（閘門沒有判定任何發現時不寫 SARIF）
   action_mode_reader_problems(action)      受信任設定 action 以受信任樹的 vibesec_mode 讀 mode，不內嵌自己的 regex（ADR 0002）；不輸出 mode（#220）
+  action_cleanup_problems(action)          受信任設定 action 清理受測方工具設定：symlink 也刪、路徑以 NUL 分隔、根目錄忽略清單先刪再複製（#569）
   gate_mode_channels(wf)                  workflow 不得以 --mode／VIBESEC_MODE 把 mode 傳給閘門腳本（mode 只取自受信任政策，ADR 0002）
   step_mode_decisions(wf)                 workflow 步驟不得讀 mode 自己判定；判定只在 gate_verdict（#209、GLOSSARY「阻擋判定」）
   g5_probes_wiring(staging)               staging-blackbox.yml 的 G5 api-probes 步驟固定執行 _trusted/scripts/g5_api_probes.py、無路徑覆寫變數與 inline 判定（#292）
@@ -830,6 +831,35 @@ def action_mode_reader_problems(action: dict) -> list[str]:
     return out
 
 
+CLEANUP_STEP_NAME = "套用受信任的忽略清單並清掉工具輸出"
+
+
+def action_cleanup_problems(action: dict) -> list[str]:
+    """受信任設定 action 清理受測方工具設定的步驟（#569）。這個步驟是「子目錄的 .semgrepignore／trivy.yaml／.checkov.yaml
+    不採信」唯一的控制；以前只找一般檔、路徑以換行分隔、根目錄忽略清單直接 cp 覆寫，PR 用 symlink 或名稱含換行的目錄
+    就能把設定留下來。行為由 tests/test_trusted_cleanup.py 實際執行步驟驗證；這裡從受信任樹確認寫法沒有被改回去。"""
+    steps = [st for st in ((action.get("runs") or {}).get("steps") or []) if st.get("name") == CLEANUP_STEP_NAME]
+    if len(steps) != 1:
+        return [f"受信任設定 action 應恰有一個「{CLEANUP_STEP_NAME}」步驟（得到 {len(steps)} 個）"]
+    code = "\n".join(ln for ln in str(steps[0].get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
+    code, out = re.sub(r"\\\n\s*", " ", code), []
+    finds = list(re.finditer(r"^\s*find\b.*$", code, re.M))
+    if len(finds) != 1:
+        return [f"「{CLEANUP_STEP_NAME}」步驟應恰有一個 find（得到 {len(finds)} 個）"]
+    find, rest = finds[0].group(0), code[finds[0].end():]
+    body = rest[:m.start()] if (m := re.search(r"^\s*done\b", rest, re.M)) else rest   # find … | while … do 的迴圈本體
+    if not re.search(r"\\\(\s*-type f\s+-o\s+-type l\s*\\\)", find):
+        out.append(f"「{CLEANUP_STEP_NAME}」的 find 沒有同時找一般檔與 symlink（\\( -type f -o -type l \\)）")
+    if "-print0" not in find or not re.search(r"read\s+-r\s+-d\s+''", find):
+        out.append(f"「{CLEANUP_STEP_NAME}」的 find 沒有以 NUL 分隔路徑（-print0 與 read -r -d ''）")
+    if re.search(r"""\becho\b[^\n;]*\$\{?f\b|\bprintf\s+(["'])(?:(?!\1).)*\$\{?f\b""", body):   # printf 的格式字串裡不得有 $f
+        out.append(f"「{CLEANUP_STEP_NAME}」逐字印出受測方可控的路徑（用 printf %q）")
+    for m in re.finditer(r"\bcp\s+([^\s;]+)\s+([^\s;]+)", code):
+        if not re.search(r"rm -f -- " + re.escape(m.group(2)) + r"\s*;\s*$", code[:m.start()]):
+            out.append(f"「{CLEANUP_STEP_NAME}」複製到 {m.group(2)} 之前沒有先刪除（目的地是 symlink 時 cp 會寫到連結指向的檔）")
+    return out
+
+
 def gate_mode_channels(wf: dict) -> list[str]:
     """呼叫閘門腳本的步驟不得以 --mode 或 VIBESEC_MODE 傳 mode（#203、ADR 0002：mode 只取自受信任政策）。
     阻擋判定（gate_verdict）的 --mode 可以升級，不檢查；所有步驟讀 mode 與否另由 step_mode_decisions 檢查（兩者重疊時會各報一次）。
@@ -1095,6 +1125,30 @@ def selftest() -> list[str]:
             got = None, f"例外 {type(e).__name__}：{e}"
         if isinstance(got, tuple) or len(got) != want:
             fails.append(f"action_mode_reader_problems「{label}」應回報 {want} 項（得到 {got}）")
+    # 受信任設定 action 的清理步驟（#569）：symlink、NUL 分隔、先刪再複製
+    good_clean = ('for f in .semgrepignore; do\n'
+                  '  if [ -f "_trusted/$f" ]; then rm -f -- "$f"; cp "_trusted/$f" "$f"; echo "套用 _trusted/$f"\n  fi\ndone\n'
+                  "# find . -type f 的舊寫法只出現在註解\n"
+                  "find . \\( -path ./_trusted -o -path ./.git \\) -prune -o \\( -type f -o -type l \\) \\\n"
+                  "  \\( -name .semgrepignore \\) \\\n"
+                  "  -print0 | while IFS= read -r -d '' f; do\n"
+                  "    rm -f -- \"$f\"; printf '::warning::移除 %q\\n' \"$f\"\n  done\n")
+    clean = lambda run: {"runs": {"steps": [{"name": CLEANUP_STEP_NAME, "run": run}]}}
+    for label, a, want in [
+        ("現行寫法", clean(good_clean), 0),
+        ("只找一般檔（舊版）", clean(good_clean.replace("\\( -type f -o -type l \\)", "-type f")), 1),
+        ("以換行分隔（舊版）", clean(good_clean.replace("-print0 | while IFS= read -r -d '' f", "-print | while IFS= read -r f")), 1),
+        ("逐字印出路徑", clean(good_clean.replace("printf '::warning::移除 %q\\n' \"$f\"", 'echo "::warning::移除 $f"')), 1),
+        ("複製前沒有先刪（舊版）", clean(good_clean.replace('rm -f -- "$f"; cp', "cp")), 1),
+        ("步驟缺席", {"runs": {"steps": []}}, 1),
+        ("沒有 find", clean("rm -rf reports\n"), 1),
+    ]:
+        try:
+            got = action_cleanup_problems(a)
+        except Exception as e:
+            got = None, f"例外 {type(e).__name__}：{e}"
+        if isinstance(got, tuple) or len(got) != want:
+            fails.append(f"action_cleanup_problems「{label}」應回報 {want} 項（得到 {got}）")
     # 閘門腳本不得經 --mode／VIBESEC_MODE 收到 mode；阻擋判定（gate_verdict）的 --mode 與不呼叫閘門腳本的步驟不檢查
     step = lambda run, env=None: {"name": "s", "run": run, **({"env": env} if env else {})}
     for label, steps, want in [

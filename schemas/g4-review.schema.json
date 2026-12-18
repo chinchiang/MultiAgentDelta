@@ -10,7 +10,7 @@
     "review_version": { "const": 1 },
     "gate": { "const": "G4" },
     "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "審查時被測專案的 HEAD（完整 40 碼）。CI 只接受「此 commit 之後只動過 reviews/g4/ 與 rulings/」的 PR head" },
-    "diff_base": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,40}$" },
+    "diff_base": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,40}$", "description": "scope: diff 的審查範圍起點（審的是 diff_base..commit）。必須是 commit SHA（不接受 tag／分支名）、與 commit 的內容有差異；有 PR base 時須在目標分支上且不早於 merge-base（merge-base ≤ diff_base ≤ base）；否則紀錄不採用（#571）" },
     "scope": { "type": "string", "enum": ["diff", "full"] },
     "data_class": { "type": "string", "enum": ["public", "internal", "confidential", "pii"], "description": "送審內容的資料分級（審查包的 data_class）。每個 state: ran 的 provider 的 allowed_data_classes 都必須包含它（AGENTS.md 規則 7）" },
     "reviewed_at": { "type": "string", "format": "date-time" },

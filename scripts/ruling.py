@@ -13,6 +13,7 @@
   - 每一則 minority 意見都必須逐一回應；意見本身不刪除、不覆寫。
   - 只決定 validation_status / evidence_grade / requires_human；不改嚴重度、CVSS、policy_tier、priority。
   - defer 必須附 next_review_by，且維持 pending + requires_human（不是通過）。
+  - 裁決綁定 rule_id 與受審 commit：finding_id 相同但 rule_id 不同、或發現記錄的 commit（location.commit）不同的發現不適用（G4 審查紀錄的 commit 由 g4_review 核對，#572）。
 退出碼：0 通過；1 違反規則；2 工具缺席（缺 PyYAML／jsonschema）→ 無法驗證，不放行。
 """
 from __future__ import annotations
@@ -74,6 +75,12 @@ def check(ruling: dict, finding: dict | None) -> list[str]:
     if finding is None:
         errs.append(f"findings.json 找不到 {ruling['finding_id']}")
         return errs
+    # 裁決綁定規則（#572）：只比 finding_id 時，另一筆發現沿用同一個 ID 就能套用這份裁決
+    if finding.get("rule_id") != ruling["rule_id"]:
+        errs.append(f"裁決的 rule_id 是 {ruling['rule_id']}，發現的是 {finding.get('rule_id')}：裁決不得沿用到另一筆發現")
+    seen_at = (finding.get("location") or {}).get("commit")   # 發現有記錄它所在的 commit 時，裁決必須是同一個
+    if seen_at and seen_at != ruling["commit"]:
+        errs.append(f"裁決的 commit 是 {ruling['commit'][:12]}，發現的是 {str(seen_at)[:12]}：裁決不得沿用到另一個 commit 的發現")
     if not (finding.get("review") or {}).get("requires_human"):
         errs.append("此 finding 的 review.requires_human 不是 true，無需（也不得）裁決")
     need = set(minority_of(finding))
@@ -130,7 +137,7 @@ def request_comment(finding: dict) -> str:
 
 **裁決者請做的事**
 1. 重放或人工核對證據；模型意見只是線索，不是依據。
-2. 複製 `docs/templates/human-ruling.example.yaml` 為 `rulings/{finding['id']}.yaml`，填 decision、basis、evidence_refs、rationale，並逐一回應上面的少數意見。
+2. 複製 `docs/templates/human-ruling.example.yaml` 為 `rulings/{finding['id']}.yaml`，填 rule_id（`{finding.get('rule_id')}`）、commit（受審 commit 的完整 40 碼）、decision、basis、evidence_refs、rationale，並逐一回應上面的少數意見。
 3. 本機檢查：`python3 scripts/ruling.py check rulings/{finding['id']}.yaml --findings reports/findings.json`
 4. 開 PR 讓另一位人員審查；合併後由 harness 執行 `apply` 寫回 findings.json。
 
@@ -146,6 +153,7 @@ def _synthetic() -> tuple[dict, dict]:
                    {"role": "identity-authz", "provider": "anthropic-cloud", "family": "anthropic", "round": 3, "verdict": "confirm"},
                    {"role": "identity-authz", "provider": "openai-cloud", "family": "openai", "round": 3, "verdict": "refute", "minority": True}]}}
     ruling = yaml.safe_load((ROOT / "docs/templates/human-ruling.example.yaml").read_text(encoding="utf-8"))
+    ruling["rule_id"] = finding["rule_id"]   # 範例裁決的是 G5 的發現；這裡的合成發現是 G4
     ruling["minority_acknowledged"][0].update(role="identity-authz")
     return finding, ruling
 
@@ -176,6 +184,11 @@ def selftest() -> list[str]:
     bad("漏回應少數意見", lambda f, r: r.update(minority_acknowledged=[]), "少數意見未回應")
     bad("defer 沒有複查日", lambda f, r: r.update(decision="defer", basis="insufficient_evidence", next_review_by=None), "next_review_by")
     bad("refute 證據不足", lambda f, r: r.update(decision="refute", basis="insufficient_evidence"), "應 defer")
+    bad("裁決沿用到另一條規則的發現（#572）", lambda f, r: f.update(rule_id="vibesec.g4.agent-tool-overexposure"), "不得沿用")
+    bad("發現沒有 rule_id 時裁決不適用（#572）", lambda f, r: f.pop("rule_id"), "不得沿用")
+    bad("裁決沿用到另一個 commit 的發現（#572）", lambda f, r: f.update(location={"commit": "b" * 40}), "另一個 commit")
+    bad("裁決缺 rule_id（#572）", lambda f, r: r.pop("rule_id"), "schema")
+    bad("裁決缺 commit（#572）", lambda f, r: r.pop("commit"), "schema")
     bad("非 requires_human 的 finding", lambda f, r: f["review"].update(requires_human=False), "無需")
     f, r = _synthetic(); r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01", evidence_refs=[])
     if check(r, f):
