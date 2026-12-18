@@ -16,7 +16,7 @@ from gitrepo import TempRepo, clean_environ, git
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ACTION = ROOT / ".github/actions/vibesec-trusted/action.yml"
 STEP_NAME = "套用受信任的忽略清單並清掉工具輸出"
-TRUSTED_IGNORE = "trusted-only/\n"
+DEFAULT_BRANCH_IGNORE = "trusted-only/\n"   # default branch 版 .semgrepignore 的內容（測試用的忽略清單，不是機密）
 
 
 def cleanup_script() -> str:
@@ -45,7 +45,7 @@ class TrustedCleanup(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "fixture")
         (self.repo / "_trusted").mkdir()
-        (self.repo / "_trusted/.semgrepignore").write_text(TRUSTED_IGNORE, encoding="utf-8")
+        (self.repo / "_trusted/.semgrepignore").write_text(DEFAULT_BRANCH_IGNORE, encoding="utf-8")
 
     def test_a_plain_nested_tool_config_is_removed(self):
         (self.repo / "src").mkdir()
@@ -110,7 +110,7 @@ class TrustedCleanup(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         root_ignore = self.repo / ".semgrepignore"
         self.assertFalse(root_ignore.is_symlink(), "根目錄的 .semgrepignore 仍是 symlink")
-        self.assertEqual(root_ignore.read_text(encoding="utf-8"), TRUSTED_IGNORE)
+        self.assertEqual(root_ignore.read_text(encoding="utf-8"), DEFAULT_BRANCH_IGNORE)
         self.assertEqual((self.repo / "meta/list.txt").read_text(encoding="utf-8"), "*\n", "受信任版本被寫進連結指向的檔案")
         self.assertFalse(os.path.lexists(self.repo / ".trivyignore"), "default branch 沒有的 .trivyignore（斷掉的連結）仍在")
 
