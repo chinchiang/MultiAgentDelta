@@ -96,6 +96,15 @@ jobs:
           test -f "$RUNNER_TEMP/reviews.json" || : > "$RUNNER_TEMP/reviews.json"
           FLAG=""
           [ "$(echo "${SINGLE_MAINTAINER:-}" | tr '[:upper:]' '[:lower:]')" = "true" ] && FLAG="--single-maintainer"
+          # 引入 --commits 的 PR 本身（#603）：default branch 的判定程式還不認得這個參數，傳了會 exit 2。
+          # 受信任的程式支援才傳；不支援時沿用舊規則（只排除 PR 開啟者）並明確警告。合併後即不再發生。
+          COMMITS_ARG=()
+          # 先存成變數再比對：pipefail 下「--help | grep -q」可能因 SIGPIPE 被判成不支援
+          HELP=$(python3 _trusted/scripts/g4_review.py external-trust --help 2>/dev/null || true)
+          case "$HELP" in
+            *--commits*) COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json") ;;
+            *) echo "::warning::default branch 的 g4_review.py external-trust 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）" ;;
+          esac
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py external-trust \
             --base "$BASE_SHA" --head "$HEAD_SHA" --pr-author "$PR_AUTHOR" \
-            --reviews "$RUNNER_TEMP/reviews.json" --commits "$RUNNER_TEMP/pr-commits.json" $FLAG
+            --reviews "$RUNNER_TEMP/reviews.json" "${COMMITS_ARG[@]}" $FLAG

@@ -122,14 +122,15 @@ class ExternalTrustCli(unittest.TestCase):
 
 class WorkflowsPassTheCommitList(unittest.TestCase):
     def test_both_callers_pass_commits(self):
-        for wf, sub in ((".github/workflows/pr-gates.yml", "_trusted/scripts/g4_review.py gate "),
+        for wf, sub in ((".github/workflows/pr-gates.yml", "_trusted/scripts/g4_review.py gate --static"),
                         (".github/workflows/review-record-trust.yml", "_trusted/scripts/g4_review.py external-trust \\")):
             text = (ROOT / wf).read_text(encoding="utf-8")
             with self.subTest(wf):
                 self.assertIn("listCommits", text)
                 self.assertEqual(text.count(sub), 1, f"{wf} 應恰有一處 {sub}")
                 call = text[text.index(sub):text.index(sub) + 400]
-                self.assertIn("--commits", call, f"{wf} 呼叫 {sub} 時沒有傳 --commits")
+                self.assertIn('"${COMMITS_ARG[@]}"', call, f"{wf} 呼叫 {sub} 時沒有傳 --commits")
+                self.assertIn('COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json")', text)
 
 
 if __name__ == "__main__":
