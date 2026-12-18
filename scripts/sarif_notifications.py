@@ -122,6 +122,14 @@ def summarize(notes: list[Notification], *, excerpt: int = 80) -> str:
 
 
 LIST_HEADER, LIST_ITEM = "工具通知清單", "工具通知"   # 清單的表頭與每則的第一欄
+# 規則 ID 帶著 semgrep 設定檔的目錄前綴，每次執行不同：registry 規則集是 runner 的暫存路徑（__w._temp.semgrep-rules.…），
+# 自訂規則是 _trusted/config/semgrep/… 或 config/semgrep/…。比對前去掉（compare_ci 有同一條式子，見它的說明）
+RULE_PREFIX = re.compile(r"^(?:.*semgrep-rules\.|(?:.*\.)?config\.semgrep\.)")
+
+
+def normalize_rule(rule: str) -> str:
+    """通知的規則 ID 去掉執行環境的目錄前綴，跨次執行可比對。"""
+    return RULE_PREFIX.sub("", rule)
 
 
 def load(path: pathlib.Path) -> tuple[dict | None, str | None]:

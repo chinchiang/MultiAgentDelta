@@ -625,6 +625,8 @@ jobs:
   # scripts/gate_verdict.py 以 enforce 的規則判定：有 blocking 發現 → exit 1；任一份 SARIF 缺席（上游 job 失敗、artifact
   # 同名多份或下載失敗）→ exit 2。G3 因工具執行通知而 incomplete（semgrep 剖析不了部分含中文的 YAML，#457、#461）時，
   # 狀態照實寫成 incomplete，但 G3 不在政策的 incomplete_gate_is_blocking_in_enforce，所以不轉紅（和 PR 的判定一致）。
+  # 未完成的原因另和 config/nightly/expected-incomplete.yaml 比對（#597）：清單外的原因（新的剖析失敗檔案、規則逾時、
+  # 工具自報失敗）→ 轉紅並由 notify 開 issue。
   # semgrep 容器沒有 PyYAML／jsonschema，所以判定不在 semgrep-full 裡做。
   g3-full:
     name: G3 全量判定（Semgrep + IaC → gate_verdict）
@@ -728,6 +730,18 @@ jobs:
           if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
           exit "$rc"
 
+      # 預期外的未完成原因（#597）：退出碼 1 有清單外的原因、2 無法比對（清單或閘門結果讀不到），兩者都讓 job 轉紅
+      - name: G3 全量的未完成原因比對（scripts/nightly_expected.py）
+        if: always()
+        shell: bash
+        run: |
+          A=_artifacts
+          python3 -I scripts/nightly_expected.py check --expected config/nightly/expected-incomplete.yaml \
+            --gate reports/g3-full-gate.json \
+            --sarif "semgrep=$A/vibesec-nightly-semgrep/semgrep-full.sarif" \
+            --sarif "checkov=$A/vibesec-nightly-g3-iac/results_sarif.sarif" \
+            --sarif "trivy=$A/vibesec-nightly-g3-iac/trivy-config.sarif"
+
       - name: Upload G3 全量判定 artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -740,6 +754,8 @@ jobs:
   # 這裡每晚對 main 跑一次，再由 scripts/gate_verdict.py 以 enforce 的規則判定：有 blocking 發現 → 轉紅。
   # LLM 審查不在 CI 執行，所以 G4 的狀態固定是 incomplete（VS-G4-LLM-REVIEW 未實測）；G4 不在政策的
   # incomplete_gate_is_blocking_in_enforce，不因此轉紅。g4_static.py 本身失敗（非 0）或沒有寫出 gate JSON → 轉紅。
+  # 靜態控制變成 untested／pending（#575 這類）會被 LLM 審查的 incomplete 蓋住：另和 config/nightly/expected-incomplete.yaml
+  # 比對（#597），清單外的原因 → 轉紅並由 notify 開 issue。
   g4-static-full:
     name: G4 靜態檢查全量（g4_static.py → gate_verdict）
     runs-on: ubuntu-latest
@@ -789,6 +805,12 @@ jobs:
           esac
           if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
           exit "$rc"
+
+      # 預期外的未完成原因（#597）：退出碼 1 有清單外的原因、2 無法比對，兩者都讓 job 轉紅
+      - name: G4 靜態的未完成原因比對（scripts/nightly_expected.py）
+        if: always()
+        run: |
+          python3 -I scripts/nightly_expected.py check --expected config/nightly/expected-incomplete.yaml --gate reports/g4-gate.json
 
       - name: Upload G4 static SARIF
         if: always() && hashFiles('reports/g4-static.sarif') != ''

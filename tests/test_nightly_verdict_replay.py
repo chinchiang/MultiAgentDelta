@@ -212,3 +212,109 @@ class ThirdPartyScanCompletion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+EXPECTED = ROOT / "config" / "nightly" / "expected-incomplete.yaml"
+
+
+def parse_failure(rule: str, path: str, kind: str = "Internal matching error") -> dict:
+    """semgrep 實際的工具剖析失敗訊息格式（sarif_notifications 的兩種寫法）；規則帶 runner 的暫存路徑前綴。"""
+    full = f"__w._temp.semgrep-rules.{rule}"
+    if kind == "Internal matching error":
+        text = f"Internal matching error when running {full} on {path}:\n An error occurred"
+    elif rule:
+        text = f"Syntax error at line {path}:12:\n When parsing a snippet as Bash in rule '{full}'"
+    else:
+        text = f"Other syntax error at line {path}:1:\n Invalid_argument"
+    return {"level": "warning", "message": {"text": text}}
+
+
+def known_parse_failures() -> list[dict]:
+    """清單上每一筆都以 nightly 實際會出現的格式產生一則通知（有規則的交替用兩種種類）。"""
+    doc = yaml.safe_load(EXPECTED.read_text(encoding="utf-8"))
+    out = []
+    for i, e in enumerate(doc["tool_notifications"]):
+        kind = "Other syntax error" if not e["rule"] else ("Internal matching error", "Syntax error")[i % 2]
+        out.append(parse_failure(e["rule"], e["file"], kind))
+    return out
+
+
+@unittest.skipIf(os.name == "nt", "重放需要 POSIX 的 bash")
+class G3FullUnexpectedIncomplete(unittest.TestCase):
+    """驗收（#597）：G3 全量因清單內的工具剖析失敗而 incomplete → 不轉紅；新的原因 → 轉紅。"""
+    STEP = ("g3-full", "G3 全量的未完成原因比對")
+
+    def run_both(self, semgrep_notes, **extra):
+        files = {**G3FullVerdict.CLEAN, SEMGREP: sarif("Semgrep OSS", notifications=semgrep_notes), **extra}
+        ws = Workspace(self, files)
+        rc, out = ws.run(step(*G3FullVerdict.STEP))
+        self.assertEqual(rc, 0, out)   # gate_verdict：G3 incomplete 不轉紅（#582 的行為不變）
+        return ws.run(step(*self.STEP)) + (ws,)
+
+    def test_known_parse_failures_stay_green(self):
+        rc, out, ws = self.run_both(known_parse_failures())
+        self.assertEqual(ws.json("reports/g3-full-gate.json")["status"], "incomplete")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("::error::", out)
+
+    def test_a_new_file_that_fails_to_parse_turns_the_job_red(self):
+        rc, out, _ = self.run_both(known_parse_failures() + [parse_failure("", "config/new-file.yaml", "Other syntax error")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("config/new-file.yaml", out)
+
+    def test_a_rule_timeout_on_a_known_file_turns_the_job_red(self):
+        timeout = {"level": "warning", "message": {"text": "Timeout when running config.semgrep.vibesec.r on docs/threat-model.yaml:\n x"}}
+        rc, out, _ = self.run_both(known_parse_failures() + [timeout])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Timeout", out)
+
+    def test_a_checkov_self_reported_failure_turns_the_job_red(self):
+        bad = sarif("checkov")
+        bad["runs"][0]["invocations"][0] = {"executionSuccessful": False}
+        rc, out, _ = self.run_both(known_parse_failures(), **{CHECKOV: bad})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("checkov", out)
+
+    def test_a_missing_gate_file_cannot_be_judged(self):
+        ws = Workspace(self, {})
+        rc, out = ws.run(step(*self.STEP))
+        self.assertEqual(rc, 2, out)
+
+    def test_a_vanished_known_failure_is_a_notice_not_red(self):
+        rc, out, _ = self.run_both(known_parse_failures()[1:])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("::notice::", out)
+
+
+@unittest.skipIf(os.name == "nt", "重放需要 POSIX 的 bash")
+class G4StaticUnexpectedIncomplete(unittest.TestCase):
+    """驗收（#597）：G4 靜態控制變成 untested（#575 這類）不再被 LLM 審查的 incomplete 蓋住。"""
+    STEP = ("g4-static-full", "G4 靜態的未完成原因比對")
+
+    def test_the_real_static_check_output_is_expected(self):
+        ws = Workspace(self, {})
+        rc, out = ws.run(step("g4-static-full", "G4 靜態檢查"), {"github.sha": "0" * 40})
+        self.assertEqual(rc, 0, out)
+        rc, out = ws.run(step(*self.STEP))
+        self.assertEqual(rc, 0, out)
+
+    def test_an_untested_static_control_turns_the_job_red(self):
+        gate = G4StaticVerdict.gate(None)
+        gate["coverage"].append({"control_id": "VS-G4-AGENT-TOOL-ALLOWLIST", "state": "untested",
+                                 "reason": "有 agent 訊號卻認不出工具註冊"})
+        ws = Workspace(self, {"reports/g4-gate.json": gate})
+        rc, out = ws.run(step(*G4StaticVerdict.STEP))
+        self.assertEqual(rc, 0, out)   # gate_verdict 不轉紅：這正是 #597 的缺口
+        rc, out = ws.run(step(*self.STEP))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("VS-G4-AGENT-TOOL-ALLOWLIST", out)
+
+    def test_only_the_llm_review_pending_stays_green(self):
+        ws = Workspace(self, {"reports/g4-gate.json": G4StaticVerdict.gate(None)})
+        rc, out = ws.run(step(*self.STEP))
+        self.assertEqual(rc, 0, out)
+
+    def test_a_missing_gate_file_cannot_be_judged(self):
+        ws = Workspace(self, {})
+        rc, out = ws.run(step(*self.STEP))
+        self.assertEqual(rc, 2, out)

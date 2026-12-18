@@ -748,6 +748,7 @@ REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
 NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
 NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
 NIGHTLY_G3_TOOLS = ("semgrep", "checkov", "trivy")
+NIGHTLY_EXPECTED_CALL = "python3 -I scripts/nightly_expected.py check --expected config/nightly/expected-incomplete.yaml"
 _STEP_OUTCOME = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outcome\s*\}\}$")
 
 
@@ -765,7 +766,10 @@ def nightly_full_wiring(nightly: dict) -> list[str]:
          同一個指令有 `--trusted-root .` 與 `--mode enforce`（以 enforce 的規則判定；只在 shadow 判定就永遠不轉紅）；步驟與 job
          都沒有 continue-on-error，步驟的 if 含 always()；腳本最後以 `exit "$rc"` 把判定的退出碼交出去。
          G3 的 job 要以 sarif_gate.py --gate G3 --scope full 帶齊 semgrep、checkov、trivy；G4 的 job 要執行 g4_static.py。
-      3. 沒有 job 層級的 continue-on-error；notify 的 needs 涵蓋 workflow 的每個其他 job，if 含 always()。"""
+      3. 沒有 job 層級的 continue-on-error；notify 的 needs 涵蓋 workflow 的每個其他 job，if 含 always()。
+      4. G3、G4 不在政策的 incomplete 也擋清單，新的未完成原因會被預期內的 incomplete 蓋住（#597）：判定步驟所在的 job
+         另有一個步驟以 `NIGHTLY_EXPECTED_CALL` 比對同一份閘門結果（`--gate <判定用的同一個路徑>`），if 含 always()、沒有
+         continue-on-error；G3 另要帶齊 semgrep、checkov、trivy 的 --sarif。"""
     jobs = nightly.get("jobs") or {}
     out = []
     for name, job in jobs.items():
@@ -809,6 +813,24 @@ def nightly_full_wiring(nightly: dict) -> list[str]:
             out.append(f"{label}的 if 沒有 always()：前面的步驟失敗時就不判定")
         if not re.search(r'^\s*exit "\$rc"\s*$', _code_lines(st), re.M):
             out.append(f'{label}沒有以 exit "$rc" 把判定的退出碼交出去')
+        gate_file = re.search(rf"--gate {gate}=(\S+)", call)
+        exp = [(x, ln) for x in (job or {}).get("steps") or [] for ln in _joined(_code_lines(x)).splitlines()
+               if ln.strip().startswith(NIGHTLY_EXPECTED_CALL)]
+        if not exp:
+            out.append(f"{name}：沒有以 `{NIGHTLY_EXPECTED_CALL}` 比對 {gate} 的未完成原因：新的 untested／incomplete 原因"
+                       "會被預期內的 incomplete 蓋住（#597）")
+        for x, ln in exp:
+            xl = f"{name}「{x.get('name', '?')}」"
+            if not gate_file or not re.search(rf"--gate {re.escape(gate_file.group(1))}(?:\s|$)", ln):
+                out.append(f"{xl}比對的閘門結果和判定用的不是同一份（應為 --gate {gate_file.group(1) if gate_file else '?'}）")
+            if x.get("continue-on-error"):
+                out.append(f"{xl}有 continue-on-error：預期外的未完成原因不會讓 nightly 轉紅")
+            if not _ALWAYS.search(str(x.get("if") or "")):
+                out.append(f"{xl}的 if 沒有 always()：判定步驟轉紅時就不比對")
+            if gate == "G3":
+                for tool in NIGHTLY_G3_TOOLS:
+                    if not re.search(rf'--sarif "?{tool}=', ln):
+                        out.append(f"{xl}沒有 --sarif {tool}=…：該工具沒跑完時一律算預期外，但它的工具通知無法和清單比對")
         job_code = "\n".join(_joined(_code_lines(x)) for x in (job or {}).get("steps") or [])
         made = [ln for ln in job_code.splitlines() if ln.strip().startswith(producer)]
         if not made:
@@ -1852,10 +1874,14 @@ def _nightly_full_selftest() -> list[str]:
             "g3-full": {"needs": ["g1-full"], "if": "always()", "steps": [
                 {**verdict("G3", "G3"), "run": (
                     'python3 scripts/sarif_gate.py --gate G3 --tool "semgrep=$S" --tool "checkov=$C" --tool "trivy=$T" \\\n'
-                    "  --scope full --out reports/x.json\n") + verdict("G3", "G3")["run"]}]},
+                    "  --scope full --out reports/x.json\n") + verdict("G3", "G3")["run"]},
+                {"name": "G3 比對", "if": "always()", "run": (
+                    f"{NIGHTLY_EXPECTED_CALL} \\\n  --gate reports/x.json \\\n"
+                    '  --sarif "semgrep=$S" --sarif "checkov=$C" --sarif "trivy=$T"\n')}]},
             "g4-static-full": {"steps": [
                 {"name": "G4 靜態", "run": 'python3 -I scripts/g4_static.py --target . --out reports --commit "$C"\n'},
-                verdict("G4", "G4")]},
+                verdict("G4", "G4"),
+                {"name": "G4 比對", "if": "always()", "run": f"{NIGHTLY_EXPECTED_CALL} --gate reports/x.json\n"}]},
             "notify": {"needs": ["g1-full", "g3-full", "g4-static-full"], "if": "always() && github.ref == 'refs/heads/main'",
                        "steps": [{"run": "echo"}]}}}
         if mut:
@@ -1880,7 +1906,7 @@ def _nightly_full_selftest() -> list[str]:
         ("Checkov 也要檢查", wf(lambda j: j["g1-full"]["steps"].insert(0, {
             "name": "Checkov", "id": "checkov", "continue-on-error": True, "uses": SCAN_ACTIONS[1] + "0" * 40})), "「Checkov」是 continue-on-error"),
         ("沒有 G3 判定", wf(lambda j: sub(g3(j), "--gate G3=", "--gate G2=")), "判定 G3 全量（得到 0 個）"),
-        ("沒有 G4 判定", wf(lambda j: j["g4-static-full"]["steps"].pop()), "判定 G4 全量（得到 0 個）"),
+        ("沒有 G4 判定", wf(lambda j: j["g4-static-full"]["steps"].pop(1)), "判定 G4 全量（得到 0 個）"),
         ("G3 判定沒有 --mode enforce", wf(lambda j: sub(g3(j), " --mode enforce", "")), "沒有 --mode enforce"),
         ("G4 判定是 --mode shadow", wf(lambda j: sub(g4(j), "--mode enforce", "--mode shadow")), "沒有 --mode enforce"),
         ("判定帶 --report-only", wf(lambda j: sub(g4(j), "--title t", "--report-only nightly")), "--report-only"),
@@ -1896,6 +1922,16 @@ def _nightly_full_selftest() -> list[str]:
         ("notify 的 needs 少一個 job", wf(lambda j: j["notify"]["needs"].remove("g4-static-full")), "沒有涵蓋 g4-static-full"),
         ("notify 沒有 always()", wf(lambda j: j["notify"].update({"if": "github.ref == 'refs/heads/main'"})), "notify 的 if 沒有 always()"),
         ("沒有 notify", wf(lambda j: j.pop("notify")), "沒有 notify job"),
+        ("G4 沒有比對未完成原因（#597）", wf(lambda j: j["g4-static-full"]["steps"].pop()), "比對 G4 的未完成原因"),
+        ("G3 沒有比對未完成原因（#597）", wf(lambda j: j["g3-full"]["steps"].pop()), "比對 G3 的未完成原因"),
+        ("比對的是別份閘門結果", wf(lambda j: sub(j["g4-static-full"]["steps"][2], "reports/x.json", "reports/other.json")),
+         "不是同一份"),
+        ("比對步驟有 continue-on-error", wf(lambda j: j["g3-full"]["steps"][1].update({"continue-on-error": True})),
+         "預期外的未完成原因不會讓 nightly 轉紅"),
+        ("比對步驟沒有 always()", wf(lambda j: j["g4-static-full"]["steps"][2].pop("if")), "判定步驟轉紅時就不比對"),
+        ("G3 比對少了 trivy 的 SARIF", wf(lambda j: sub(j["g3-full"]["steps"][1], ' --sarif "trivy=$T"', "")), "沒有 --sarif trivy="),
+        ("比對以 || true 執行", wf(lambda j: sub(j["g4-static-full"]["steps"][2], NIGHTLY_EXPECTED_CALL, "true || " + NIGHTLY_EXPECTED_CALL)),
+         "比對 G4 的未完成原因"),
     ])
 
 
