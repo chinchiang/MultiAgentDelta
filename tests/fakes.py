@@ -117,8 +117,9 @@ class FakeGit:
     files 是 {(ref, 路徑): 內容}。沒有腳本的 show 回 None（與真的 git「檔案不存在」同形）。
     shown 依序記錄每次 show 的 (ref, 路徑)，測試用來確認路徑是相對目標專案的。"""
 
-    def __init__(self, staged=(), tracked=None, files=None):
+    def __init__(self, staged=(), tracked=None, files=None, untracked=()):
         self._staged, self._tracked, self._files = staged, tracked, dict(files or {})
+        self._untracked = untracked   # 未追蹤、未被忽略的檔（None＝git 說不出來）
         self.shown = []
 
     def staged(self):
@@ -126,6 +127,9 @@ class FakeGit:
 
     def tracked_files(self):
         return None if self._tracked is None else list(self._tracked)
+
+    def untracked_files(self):
+        return None if self._untracked is None or self._tracked is None else list(self._untracked)
 
     def show(self, ref, path):
         self.shown.append((ref, path))

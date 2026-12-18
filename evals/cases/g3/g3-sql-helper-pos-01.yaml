@@ -1,0 +1,26 @@
+id: g3-sql-helper-pos-01
+gate: G3
+domain: general_vulnerabilities
+title: 同檔 helper 先以 f-string 組 SQL 再 execute（由 route 呼叫）
+input:
+  kind: code
+  path: app/main.py
+  snippet: |
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    def find(conn, name):
+        q = f"SELECT * FROM users WHERE name = '{name}'"
+        return conn.execute(q).fetchall()
+
+    @app.get("/users")
+    def users(name: str):
+        return find(get_conn(), name)
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.sql-fstring-execute
+  policy_tier: blocking
+held_out: false
+notes: #581：OSS semgrep 的污點分析不跨函式，route 參數到 helper 的 execute 這條路徑 sql-string-concat 看不到；改由 sql-fstring-execute 以「同一個變數：組字串 → 執行點」命中。

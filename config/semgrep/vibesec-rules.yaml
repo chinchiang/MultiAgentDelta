@@ -161,7 +161,7 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      [G3] SQL 執行點直接使用 f-string / % / .format / + 組字串，這正是 AI 生成程式碼最常見的注入型態。
+      [G3] SQL 執行點使用以 f-string / % / .format / + 組出的字串（當場組，或先組進變數再執行），這正是 AI 生成程式碼最常見的注入型態。
       即使變數目前看似安全，仍必須改為參數化查詢。
     metadata:
       cwe: "CWE-89"
@@ -170,28 +170,72 @@ rules:
       gate: G3
       vibesec_rule_id: vibesec.g3.sql-fstring-execute
       category: security
-    patterns:
-      - pattern-either:
-          - pattern: $CUR.execute(f"...", ...)
-          - pattern: $CUR.execute("..." % ..., ...)
-          - pattern: $CUR.execute("...".format(...), ...)
-          - pattern: $CUR.execute("..." + ..., ...)
-          - pattern: $CUR.execute(... + "...", ...)
-          - pattern: $CUR.executemany(f"...", ...)
-          - pattern: $CUR.executemany("..." % ..., ...)
-          - pattern: $CUR.executemany("...".format(...), ...)
-          - pattern: $CUR.executemany("..." + ..., ...)
-          - pattern: text(f"...")
-          - pattern: text("..." % ...)
-          - pattern: text("...".format(...))
-          - pattern: text("..." + ...)
-          - pattern: $DB.raw(f"...", ...)
-          - pattern: $DB.raw("..." % ..., ...)
-          - pattern: $DB.raw("...".format(...), ...)
-          - pattern: $DB.raw("..." + ..., ...)
-      - metavariable-regex:
-          metavariable: $CUR
-          regex: ^(?!re$|regex$|logger$|log$|logging$).*$
+    pattern-either:
+      # 執行點當場組字串。$CUR 排除 re／logger 這類同名方法
+      - patterns:
+          - pattern-either:
+              - pattern: $CUR.execute(f"...", ...)
+              - pattern: $CUR.execute("..." % ..., ...)
+              - pattern: $CUR.execute("...".format(...), ...)
+              - pattern: $CUR.execute("..." + ..., ...)
+              - pattern: $CUR.execute(... + "...", ...)
+              - pattern: $CUR.executemany(f"...", ...)
+              - pattern: $CUR.executemany("..." % ..., ...)
+              - pattern: $CUR.executemany("...".format(...), ...)
+              - pattern: $CUR.executemany("..." + ..., ...)
+          - metavariable-regex:
+              metavariable: $CUR
+              regex: ^(?!re$|regex$|logger$|log$|logging$).*$
+      # 這八條以前與上面共用同一個 $CUR 的 metavariable-regex，但樣式裡沒有 $CUR：semgrep 對沒綁定的 metavariable 判定為不符，
+      # 所以從來沒有命中過（#581 以 semgrep 1.179.0 實測）。獨立成一組後才真的生效
+      - pattern: text(f"...")
+      - pattern: text("..." % ...)
+      - pattern: text("...".format(...))
+      - pattern: text("..." + ...)
+      - pattern: $DB.raw(f"...", ...)
+      - pattern: $DB.raw("..." % ..., ...)
+      - pattern: $DB.raw("...".format(...), ...)
+      - pattern: $DB.raw("..." + ..., ...)
+      # 先在同一個函式（或同一層區塊）把 SQL 組進變數、再交給執行點（#581）：q = f"…{name}…"; conn.execute(q)。
+      # 典型是由 route 呼叫的同檔 helper：OSS semgrep 的污點分析不跨函式，sql-string-concat 看不到 helper 的參數來自 HTTP；
+      # 這裡不追來源，只看「同一個變數：組字串 → 執行點」。f"…" 必須真的有 {…} 插值，兩個字串常值相接不算
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $Q = f"...{$X}..."
+                  ...
+              - pattern-inside: |
+                  $Q = "..." % ...
+                  ...
+              - pattern-inside: |
+                  $Q = "...".format(...)
+                  ...
+              - pattern-inside: |
+                  $Q = "..." + ...
+                  ...
+              - pattern-inside: |
+                  $Q = ... + "..."
+                  ...
+              - pattern-inside: |
+                  $Q += ...
+                  ...
+          - pattern-not-inside: |
+              $Q = "..." + "..."
+              ...
+          - pattern-not-inside: |
+              $Q += "..."
+              ...
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: $CUR.execute($Q, ...)
+                      - pattern: $CUR.executemany($Q, ...)
+                      - pattern: $CUR.executescript($Q)
+                  - metavariable-regex:
+                      metavariable: $CUR
+                      regex: ^(?!re$|regex$|logger$|log$|logging$).*$
+              - pattern: text($Q)
+              - pattern: $DB.raw($Q, ...)
 
   # ===========================================================================
   # G3 — Command Injection（taint，Python）
@@ -201,7 +245,7 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      [G3] 不可信資料流入 shell 指令執行（subprocess shell=True / os.system / os.popen）。
+      [G3] 不可信資料流入 shell 指令執行（subprocess shell=True / os.system / os.popen / asyncio.create_subprocess_shell）。
       請改為 subprocess.run([...], shell=False) 傳陣列參數，並以 allow-list 驗證。
     metadata:
       cwe: "CWE-78"
@@ -250,7 +294,146 @@ rules:
               - pattern: os.system($CMD)
               - pattern: os.popen($CMD, ...)
               - pattern: commands.getoutput($CMD)
+              # 一定經過 shell 的 asyncio API（#581）
+              - pattern: asyncio.create_subprocess_shell($CMD, ...)
+              - pattern: asyncio.subprocess.create_subprocess_shell($CMD, ...)
           - focus-metavariable: $CMD
+
+  # ===========================================================================
+  # G3 — Command Injection：參數陣列裡自己叫 shell（taint，Python，#581）
+  # subprocess.run(["sh", "-c", "ping " + host])：沒有 shell=True，但 -c 後面那一段仍由 shell 解讀。
+  # 沒有併進 vibesec.g3.command-injection：那條規則的來源含 $AGENT.run(...)，subprocess.run(...) 本身也符合，
+  # semgrep 會把整個呼叫（含裡面的每個參數）當成受污染，結果是任何 subprocess.run(<非常值>, shell=True) 都命中、
+  # 淨化函式也無效（semgrep 1.179.0 實測）。sh -c 的 sink 放進去會連帶把所有 subprocess.run(["bash", "-c", 變數]) 判成
+  # blocking，例如 scripts/run_evals.py 以設定檔裡的指令呼叫 bash -c。這裡用排除 subprocess 的來源清單，只在真的有污點流入時命中。
+  # ===========================================================================
+  - id: vibesec.g3.command-injection-shell-argv
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: >-
+      [G3] 不可信資料（HTTP 參數或 LLM 輸出）流入 ["sh", "-c", …] 的指令字串：雖然沒有 shell=True，-c 後面的字串仍由 shell 解讀。
+      請直接以參數陣列呼叫程式（["ping", "-c", "1", host]）；一定要經 shell 時，指令用常值、資料以位置參數（"$1"）傳入。
+    metadata:
+      cwe: "CWE-78"
+      control_ids: ["ASVS5-V1.2"]
+      # 預設建議；blocking-policy.yaml 未列本規則，實際走 default_tier。要改 tier 由人類在獨立 PR 決定（AGENTS.md 規則 1）
+      policy_tier: advisory
+      gate: G3
+      vibesec_rule_id: vibesec.g3.command-injection-shell-argv
+      owasp_llm: ["LLM05:2025"]
+      category: security
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+      - pattern: request.form[...]
+      - pattern: request.json
+      - pattern: request.get_json(...)
+      - pattern: request.GET.get(...)
+      - pattern: request.POST.get(...)
+      - patterns:
+          - pattern-inside: |
+              @$APP.$METHOD(...)
+              def $FUNC(..., $PARAM, ...):
+                ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(get|post|put|patch|delete|route|api_route|websocket)$
+          - focus-metavariable: $PARAM
+          - pattern: $PARAM
+      - pattern: $RESP.choices[$I].message.content
+      - pattern: $MSG.content[$I].text
+      - pattern: $CLIENT.chat.completions.create(...)
+      - pattern: $CLIENT.messages.create(...)
+      - pattern: completion(...)
+      - pattern: $LLM.invoke(...)
+      # agent.run(...) 的回傳值是 LLM 輸出；subprocess.run(...) 也是這個形狀，要排除（見 command-injection-shell-argv 的說明）
+      - patterns:
+          - pattern: $AGENT.run(...)
+          - metavariable-regex:
+              metavariable: $AGENT
+              regex: ^(?!subprocess$|asyncio$).*$
+      - pattern: $TOOL_CALL.function.arguments
+      - pattern: $TOOL_CALL.input
+    pattern-sanitizers:
+      - pattern: shlex.quote(...)
+      - pattern: int(...)
+    pattern-sinks:
+      # 只看 -c 的指令字串；之後的位置參數（["sh", "-c", 'ping "$1"', "sh", host]）是資料，不算
+      - patterns:
+          - pattern-either:
+              - pattern: subprocess.$F([$SH, "-c", $CMD, ...], ...)
+              - pattern: subprocess.$F([$SH, $OPT, "-c", $CMD, ...], ...)
+              - pattern: asyncio.create_subprocess_exec($SH, "-c", $CMD, ...)
+              - pattern: os.$EXEC($SH, [$ARG0, "-c", $CMD, ...], ...)
+          - metavariable-regex:
+              metavariable: $SH
+              regex: ^["'](?:/(?:usr/)?(?:local/)?bin/)?(?:ba|z|da|k)?sh["']$
+          - focus-metavariable: $CMD
+
+  # ===========================================================================
+  # G3 — Code Injection：不可信資料進 eval / exec（taint，Python，#581）
+  # ===========================================================================
+  - id: vibesec.g3.code-injection
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: >-
+      [G3] 不可信資料（HTTP 參數或 LLM 輸出）流入 eval() / exec()：等於讓對方在行程內執行任意 Python 程式。
+      只需要解析常值時請改用 ast.literal_eval() 或 json.loads()；需要運算式時以白名單解析器處理，不要執行字串。
+    metadata:
+      cwe: "CWE-94"
+      control_ids: ["ASVS5-V1.3"]
+      # 預設建議；blocking-policy.yaml 未列本規則，實際走 default_tier。要改 tier 由人類在獨立 PR 決定（AGENTS.md 規則 1）
+      policy_tier: advisory
+      gate: G3
+      vibesec_rule_id: vibesec.g3.code-injection
+      owasp_llm: ["LLM05:2025"]
+      category: security
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+      - pattern: request.form[...]
+      - pattern: request.json
+      - pattern: request.get_json(...)
+      - pattern: request.GET.get(...)
+      - pattern: request.POST.get(...)
+      - patterns:
+          - pattern-inside: |
+              @$APP.$METHOD(...)
+              def $FUNC(..., $PARAM, ...):
+                ...
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(get|post|put|patch|delete|route|api_route|websocket)$
+          - focus-metavariable: $PARAM
+          - pattern: $PARAM
+      - pattern: $RESP.choices[$I].message.content
+      - pattern: $MSG.content[$I].text
+      - pattern: $CLIENT.chat.completions.create(...)
+      - pattern: $CLIENT.messages.create(...)
+      - pattern: completion(...)
+      - pattern: $LLM.invoke(...)
+      # agent.run(...) 的回傳值是 LLM 輸出；subprocess.run(...) 也是這個形狀，要排除（見 command-injection-shell-argv 的說明）
+      - patterns:
+          - pattern: $AGENT.run(...)
+          - metavariable-regex:
+              metavariable: $AGENT
+              regex: ^(?!subprocess$|asyncio$).*$
+      - pattern: $TOOL_CALL.function.arguments
+      - pattern: $TOOL_CALL.input
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: ast.literal_eval(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: eval($CODE, ...)
+              - pattern: exec($CODE, ...)
+          - focus-metavariable: $CODE
 
   - id: vibesec.g3.command-injection-js
     mode: taint
@@ -435,12 +618,28 @@ rules:
       - pattern: 'jwt.decode($T, ..., options={..., "verify_signature": False, ...})'
       - pattern: 'jose.jwt.decode($T, ..., options={..., "verify_signature": False, ...}, ...)'
       - pattern: jwt.get_unverified_claims($T)
+      # options 先放進變數再傳入（#581）：opts = {"verify_signature": False}; jwt.decode(tok, key, options=opts)。
+      # 只認同一個檔案裡、呼叫之前看得到的指派（同函式或模組層）；從參數、別的檔案、函式回傳值來的 options 看不到
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $OPTS = {..., "verify_signature": False, ...}
+                  ...
+              - pattern-inside: |
+                  $OPTS = dict(..., verify_signature=False, ...)
+                  ...
+              - pattern-inside: |
+                  $OPTS["verify_signature"] = False
+                  ...
+          - pattern-either:
+              - pattern: jwt.decode($T, ..., options=$OPTS, ...)
+              - pattern: jose.jwt.decode($T, ..., options=$OPTS, ...)
 
   - id: vibesec.g3.jwt-alg-none-js
     languages: [javascript, typescript]
     severity: ERROR
     message: >-
-      [G3] jsonwebtoken.verify 允許 "none" 演算法，或以 jwt.decode()（不驗簽）結果做授權判斷。
+      [G3] jsonwebtoken.verify 允許 "none" 演算法，或以 jwt.decode() / jwtDecode()（不驗簽）結果的欄位做判斷（檢查 exp 等時間與簽發資訊除外）。
       請使用 jwt.verify(token, key, { algorithms: ["RS256"] })。
     metadata:
       cwe: "CWE-347"
@@ -453,14 +652,38 @@ rules:
     pattern-either:
       - pattern: '$JWT.verify($T, $K, {..., algorithms: [..., "none", ...], ...}, ...)'
       - pattern: '$JWT.verify($T, $K, {..., algorithms: [..., "none", ...], ...})'
+      # 不驗簽的解碼結果拿來做授權判斷（#581）。解碼函式：jsonwebtoken 的 jwt.decode、jwt-decode 的 jwtDecode／jwt_decode、
+      # jose 的 decodeJwt。if 條件讀到解碼結果的欄位就命中，只排除時間與簽發資訊
+      # （exp、iat、nbf、iss、aud、jti、typ、alg、kid）：if (payload.exp) 這種前端檢查過期的標準寫法以前被當成 blocking；
+      # 而 const user = jwtDecode(…); if (user.role === 'admin') 因為不是 $JWT.decode 的形式反而沒命中
       - patterns:
-          - pattern-inside: |
-              $USER = $JWT.decode($T, ...);
-              ...
           - pattern-either:
-              - pattern: if ($USER.$ROLE == "admin") { ... }
-              - pattern: if ($USER.$ROLE === "admin") { ... }
-              - pattern: if ($USER.$FLAG) { ... }
+              - pattern-inside: |
+                  $USER = $JWT.decode($T, ...);
+                  ...
+              - patterns:
+                  - pattern-either:
+                      - pattern-inside: |
+                          $USER = $DECODE($T, ...);
+                          ...
+                      - pattern-inside: |
+                          $USER = $DECODE<$TYPE>($T, ...);
+                          ...
+                  - metavariable-regex:
+                      metavariable: $DECODE
+                      regex: ^(jwtDecode|jwt_decode|decodeJwt)$
+          - pattern-either:
+              - pattern: if ($USER.$ROLE == "admin") ...
+              - pattern: if ($USER.$ROLE === "admin") ...
+              - patterns:
+                  - pattern-either:
+                      - pattern: if (<... $USER.$FIELD ...>) ...
+                      - pattern: if (<... $USER?.$FIELD ...>) ...
+                  - metavariable-regex:
+                      metavariable: $FIELD
+                      # 排除清單，不是授權欄位的白名單：只有時間與簽發資訊（前端檢查過期的標準寫法）不算，
+                      # 其餘欄位（role、isOwner、tenant、email_verified…）的判斷都是拿未驗簽的內容做決定
+                      regex: ^(?!(?:exp|iat|nbf|iss|aud|jti|typ|alg|kid)$).+$
 
   - id: vibesec.g3.jwt-alg-confusion
     languages: [python]
@@ -606,7 +829,9 @@ rules:
         - "**/*.sql"
         - "**/migrations/**"
         - "**/supabase/**"
-    pattern-regex: (?i)alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?("?[\w.]+"?)\s+disable\s+row\s+level\s+security
+    # 整行是 -- 註解的不算（#588）。只看行首：行中出現 -- 不排除，`select $$ -- $$; alter table … disable …` 裡的 -- 在字串內，
+    # 後面的敘述照常執行。/* */ 區塊註解在正則層無法處理（照報），由 G4 靜態檢查的 sql_code 涵蓋。
+    pattern-regex: (?im)(?:^(?![ \t]*--)|;)[^\n]*?alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?("?[\w.]+"?)\s+disable\s+row\s+level\s+security
 
   - id: vibesec.g4.supabase-table-without-rls
     languages: [generic]
@@ -622,12 +847,18 @@ rules:
       vibesec_rule_id: vibesec.g4.supabase-rls-disabled
       category: security
       technology: [supabase, postgres]
+    # 只看 supabase/ 目錄下的 migration（#574）：以前連 **/migrations/**/*.sql 都看，Prisma、Flyway、Knex、Django 的建表
+    # migration 每張表都命中（L3 下 G3 fail）。semgrep 規則一次只看一個檔，無法判斷「這個專案用不用 Supabase」；
+    # migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查（scripts/g4_static.py）涵蓋：它會看整棵樹的 Supabase 訊號
+    # （supabase/config.toml、相依清單、程式 import、SQL 中的 auth.uid() 等）。
     paths:
       include:
         - "**/supabase/migrations/**"
-        - "**/migrations/**/*.sql"
-    # 建表後（同檔任何位置）找不到 `alter table [public.]<TABLE> enable row level security` 才命中
-    pattern-regex: (?is)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?(?P<TABLE>\w+)"?\s*\((?!.*alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:public\.)?"?(?P=TABLE)"?\s+enable\s+row\s+level\s+security)
+    # 建表後（同檔任何位置）找不到 `alter table [public.]<TABLE> enable row level security` 才命中。
+    # 註解不算（#588），兩邊的寬嚴不同：建表只排除整行是 -- 註解的（行中的 -- 可能在字串內，不能把後面的建表藏起來）；
+    # enable 敘述所在的那一行，行首到敘述之間不得有 --（`-- alter table notes enable row level security` 以前被當成已啟用）。
+    # /* */ 區塊註解在正則層無法處理，由 G4 靜態檢查的 sql_code 涵蓋。
+    pattern-regex: (?ism)(?:^(?![ \t]*--)|;)[^\n]*?create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?(?P<TABLE>\w+)"?\s*\((?!(?:[^\n]*\n)*?(?:(?!--)[^\n])*?alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:public\.)?"?(?P=TABLE)"?\s+enable\s+row\s+level\s+security)
 
   # ===========================================================================
   # G4 — Agent 工具過度暴露（pattern，Python + JS）
@@ -672,6 +903,9 @@ rules:
           - pattern: tools=[..., $NAME, ...]
           - pattern: 'tools=[..., {..., "name": $NAME, ...}, ...]'
           - pattern: 'tools=[..., {..., "function": {..., "name": $NAME, ...}, ...}, ...]'
+          # Anthropic Messages API 的工具定義 dict（#575）：常先放進模組層級的 TOOLS 清單，再以 tools=TOOLS 傳入，
+          # 所以不靠 tools=[…] 的脈絡，改認「同一個 dict 有 name 與 input_schema」（semgrep 比對 dict 不看鍵的順序）
+          - pattern: '{..., "name": $NAME, ..., "input_schema": $SCHEMA, ...}'
           - pattern: Tool(name=$NAME, ...)
           - pattern: StructuredTool.from_function(..., name=$NAME, ...)
       - metavariable-regex:
@@ -700,6 +934,7 @@ rules:
           - pattern: 'tools: [..., {..., name: $NAME, ...}, ...]'
           - pattern: 'tools: [..., {..., function: {..., name: $NAME, ...}, ...}, ...]'
           - pattern: 'tools: {..., $NAME: ..., ...}'
+          - pattern: '{..., name: $NAME, ..., input_schema: $SCHEMA, ...}'   # Anthropic 的工具定義物件（#575）
           - pattern: 'new DynamicTool({..., name: $NAME, ...})'
           - pattern: 'new DynamicStructuredTool({..., name: $NAME, ...})'
       - metavariable-regex:

@@ -158,7 +158,7 @@
 
 ## 7. SARIF 2.1.0 對映
 
-`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；G2 的 run 移除所有 `snippet` 與 `contextRegion`，`results` 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
+`reports/vibesec.sarif` 由報告彙整（`scripts/build_reports.py`，#318）產生：把各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記下閘門；所有 run 都移除 `snippet` 與 `contextRegion`（`artifactLocation` 與行列保留），因為非祕密規則框到的片段也可能碰巧含金鑰；祕密類 result 內所有 `message` 改成「`<ruleId>`（原文已移除，AGENTS.md 規則 7）」，因為工具訊息也可能帶祕密原文。祕密類以結果為單位判斷（#536）：G2 的 run 的每一筆，以及其他 run 中、經 `scripts/sarif_gate.py` 的 `map_rule`（與 `findings.json` 同一套對應）對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的那一筆，例如 G3 的 semgrep 發出的 `vibesec.g2.hardcoded-llm-key`（`semgrep ci` 1.179 未登入時，`region.snippet` 帶比對到的原文）。工具 SARIF 無法通過 `scripts/sarif_gate.py` 的讀取檢查時不串接，該閘門記 incomplete。所以 `vibesec.sarif` 不含 vibesec 自有的欄位（tier、證據等級、驗證狀態等），這些只在 `findings.json`。
 
 下表是「從 Finding 產生 SARIF」的對映規格（只匯出 `location.kind ∈ {code, dependency, config}` 的發現、每個工具一個 `run`）。報告彙整目前不用它，也沒有程式產生這些欄位。
 
@@ -239,9 +239,9 @@ coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 - **`fail` 只代表有 blocking 發現**：只有 advisory 發現時為 `pass`，advisory 照實計入 `findings_count` 與 `coverage`（控制可為 `fail`）；是否阻擋只看政策 tier。
 - **`incomplete` 優先於 `pending`**：證據不完整比「證據完整、待人判斷」更不確定。
 - **子結果併入**（例如 G1 的 SBOM、KEV）：依 `fail > incomplete > pending > pass > not_applicable` 取較嚴者，只升不降。
-- **最終判定**：消費閘門結果前，`coverage` 仍為 `pending`（待併入）的控制視同 `untested`，閘門至少為 `incomplete`。閘門自報的 `status` 不直接採信：`coverage` 有 `untested`、或 `tools` 有 `missing`／`error`／`timeout`，閘門至少為 `incomplete`（#491）。
+- **最終判定**：消費閘門結果前，`coverage` 仍為 `pending`（待併入）的控制視同 `untested`，閘門至少為 `incomplete`。閘門自報的 `status` 不直接採信：`coverage` 有 `untested`、或 `tools` 有 `missing`／`error`／`timeout`，閘門至少為 `incomplete`（#491）；`status_reason` 寫了什麼不影響這項判定。必要控制缺席也視同 `untested`（#583）：G1 是由後續步驟併入的 `VS-G1-SBOM`、`ASVS5-V15.2`，G2、G3 是 `sarif_gate.py` 推導的控制（`gate_verdict.REQUIRED_CONTROLS`）。
 - 閘門程式不輸出 `untested` 這個閘門狀態；舊資料中的 `untested` 視為 `incomplete`。
-- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門 `incomplete`、`pending` 或缺席，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。
+- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門 `incomplete`、`pending` 或缺席，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。`--gate` 的閘門 ID 不分大小寫，不是 `G0`–`G6` 或重複 → 用法錯誤（exit 2）；`gate_verdict.py` 未預期的例外也是 exit 2（無法判定），不使用代表「有 blocking 發現」的 1（#583）。
 
 ## 10. 重測規則
 

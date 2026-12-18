@@ -59,7 +59,7 @@ flowchart TB
   subgraph GHA["GitHub Actions"]
     PRG["pr-gates.yml（每個 PR，diff-aware）<br/>G1 → G2 → G3 SAST ∥ G3 IaC；G4 接在 G3 SAST 之後<br/>＋ repo-validate（validate.py）＋ summary 彙整"]
     RRT["review-record-trust.yml<br/>外部 G4 紀錄不得自證"]
-    NF["nightly-full.yml（每日）<br/>Semgrep 全量 · G2 全 Git 歷史（gitleaks）<br/>G1 全量：SBOM/Grype/Trivy/KEV/維護度/provenance<br/>evals（run_evals.py vs baseline）"]
+    NF["nightly-full.yml（每日）<br/>Semgrep 全量 · G2 全 Git 歷史（gitleaks）<br/>G1 全量：SBOM/Grype/Trivy/KEV/維護度/provenance<br/>G3 IaC 全量與 G3 全量判定 · G4 靜態檢查全量<br/>evals（run_evals.py vs baseline）"]
     SB["staging-blackbox.yml（每週）<br/>G5：ZAP + api-probes（雙帳號 BOLA、JWT、SSRF…）<br/>G6：promptfoo eval/redteam + garak + 成本探針 → g6_gate"]
   end
 
@@ -139,7 +139,7 @@ flowchart LR
 | `docs/12-pilot-and-evaluation.md` | 四週試點、固定評測案例（數量見 `evals/README.md`）、三組比較、驗收門檻 |
 | `docs/13-roadmap-governance-compliance.md` | 12 個月路線圖、ASVS 5.0 / NIST AI RMF / EU CRA / CSL-PIPL 對齊、MAESTRO 對接 |
 | `docs/templates/` | G0 威脅模型模板、G0 報告模板、finding 與 risk register 範例、g4-review 與人工裁決範例 |
-| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile` JSON Schema |
+| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile`、`blocking-policy` JSON Schema |
 | `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示 |
 | `.claude/skills/vibesec-harness/` | `/vibesec-harness` skill：harness agent 的操作流程 |
 | `.claude/agents/` | 四個 reviewer sub-agent：architecture、appsec、identity、supplychain |
@@ -177,7 +177,7 @@ MultiAgentDelta/
 │   ├── scripts/                   # 失敗通知開 issue（nightly-issue.js、staging-issue.js + 測試）
 │   └── workflows/
 │       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate、summary
-│       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、evals、notify
+│       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、G3 IaC 全量與 G3 全量判定、G4 靜態全量、evals、notify
 │       ├── staging-blackbox.yml   # 每週：G5 DAST/API + G6 AI 紅隊、notify
 │       ├── pr-base-changed.yml    # PR 的目標分支改變時標示 pr-gates 結果作廢、須重跑（#368）
 │       └── review-record-trust.yml# 外部 G4 紀錄須由非作者 approve

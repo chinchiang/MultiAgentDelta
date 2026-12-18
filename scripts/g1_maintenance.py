@@ -11,6 +11,8 @@
 不可違反：
   - incomplete ≠ pass（AGENTS.md #2）：SBOM 缺漏、API 失敗、套件查無資料 → 退出碼 2、JSON status=incomplete，
     絕不把「沒查到」寫成「沒有命中」。incomplete 時不寫 SARIF、刪掉舊檔，已判定的命中只留在 JSON（#243）。
+  - 無法判定的套件有限次數地再查（#582）：deps.dev 的資料偶爾暫時不完整（例如預設版本一時缺 publishedAt）。命令列執行時
+    最多再查 RECHECK_ROUNDS 輪（每輪前等 RECHECK_DELAY × 輪次 秒），只重查仍無法判定的套件；最後仍無法判定 → 照樣 incomplete。
   - 只記錄日期與旗標，不換算分數、不與 CVSS／EPSS 混算（AGENTS.md #4）。
 
 用法：
@@ -34,6 +36,9 @@ API_PATH = "/v3/systems/{system}/packages/{name}"
 SYSTEMS = {"pypi": "pypi", "npm": "npm", "golang": "go", "maven": "maven", "cargo": "cargo", "nuget": "nuget"}
 DEFAULT_DAYS = 730
 TIMEOUT, RETRIES, BACKOFF = 30, 2, 1.0   # 逾時 30 秒、重試 2 次（最多嘗試 3 次，退避 1s、2s）
+# 無法判定的套件（查詢失敗、查無此套件、資料不足）整批再查的輪數與等待（#582）：第 1 輪前等 20 秒、第 2 輪前等 40 秒。
+# 和上面的重試不同層：上面是單一請求的暫時性錯誤；這裡是請求成功、但 deps.dev 當下給的資料不足以判定
+RECHECK_ROUNDS, RECHECK_DELAY = 2, 20.0
 FALLBACK_URI = ".github/workflows/nightly-full.yml"
 PURL = re.compile(r"^pkg:(?P<type>[a-z]+)/(?P<path>[^@?#]+)@(?P<version>[^?#]+)")
 
@@ -208,9 +213,39 @@ def assess(pkg: dict, data: dict, days: int, now: datetime.datetime) -> dict | N
             **({"version_note": local_note} if local_note else {})}
 
 
+def _judge(todo: list[dict], fetch, days: int, now: datetime.datetime) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """逐一查詢並判定 → (命中, [(套件, 無法判定的原因)])。同一個 (system, name) 在這一輪只查一次。"""
+    hits, unresolved, cache = [], [], {}
+    for pkg in todo:
+        key = (pkg["system"], pkg["name"])
+        try:
+            if key not in cache:
+                cache[key] = fetch(*key)
+        except Exception as e:  # 網路／API 失敗：記下來，整體 incomplete
+            unresolved.append((pkg, f"deps.dev 查詢失敗：{type(e).__name__}"))
+            cache[key] = False
+            continue
+        data = cache[key]
+        if data is False:
+            unresolved.append((pkg, "deps.dev 查詢失敗（同套件先前已失敗）"))
+            continue
+        if data is None:
+            unresolved.append((pkg, "deps.dev 查無此套件"))
+            continue
+        try:
+            h = assess(pkg, data, days, now)
+        except Undecidable as e:
+            unresolved.append((pkg, f"deps.dev 資料不足以判定：{e}"))
+            continue
+        if h:
+            hits.append(h)
+    return hits, unresolved
+
+
 def run(sbom_path: pathlib.Path, fetch=None, days: int | None = None,
         now: datetime.datetime | None = None, own: set[tuple[str, str]] | None = None, *,
-        transport=None) -> tuple[dict, list[dict]]:
+        transport=None, recheck_rounds: int = 0, sleep=None) -> tuple[dict, list[dict]]:
+    """recheck_rounds：無法判定的套件再查幾輪（預設 0；命令列執行時是 RECHECK_ROUNDS）。sleep 只給測試注入。"""
     fetch = _fetcher(fetch, transport)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     days = days if days is not None else configured_days()
@@ -228,30 +263,14 @@ def run(sbom_path: pathlib.Path, fetch=None, days: int | None = None,
         # {} 或 components: [] 不是「沒有命中」：SBOM 沒有可檢查的套件（產生失敗或格式不符），查 0 個不能算 pass
         return {**base, "status": "incomplete", "status_reason": "SBOM 沒有任何帶 purl 的元件：沒有套件被檢查（incomplete ≠ pass）",
                 "packages_checked": 0, "not_applicable": [], "unresolved": [], "hits": []}, []
-    hits, unresolved, cache = [], [], {}
-    for pkg in todo:
-        key = (pkg["system"], pkg["name"])
-        try:
-            if key not in cache:
-                cache[key] = fetch(*key)
-        except Exception as e:  # 網路／API 失敗：記下來，整體 incomplete
-            unresolved.append({"purl": pkg["purl"], "reason": f"deps.dev 查詢失敗：{type(e).__name__}"})
-            cache[key] = False
-            continue
-        data = cache[key]
-        if data is False:
-            unresolved.append({"purl": pkg["purl"], "reason": "deps.dev 查詢失敗（同套件先前已失敗）"})
-            continue
-        if data is None:
-            unresolved.append({"purl": pkg["purl"], "reason": "deps.dev 查無此套件"})
-            continue
-        try:
-            h = assess(pkg, data, days, now)
-        except Undecidable as e:
-            unresolved.append({"purl": pkg["purl"], "reason": f"deps.dev 資料不足以判定：{e}"})
-            continue
-        if h:
-            hits.append(h)
+    hits, pending = _judge(todo, fetch, days, now)
+    for round_no in range(1, max(0, recheck_rounds) + 1):   # 有限次數；仍無法判定的留在 pending → incomplete
+        if not pending:
+            break
+        (time.sleep if sleep is None else sleep)(RECHECK_DELAY * round_no)
+        more, pending = _judge([pkg for pkg, _ in pending], fetch, days, now)
+        hits += more
+    unresolved = [{"purl": pkg["purl"], "reason": why} for pkg, why in pending]
     summary = {**base, "packages_checked": len(todo) - len(unresolved), "not_applicable": na,
                "unresolved": unresolved, "hits": hits}
     if unresolved:
@@ -443,8 +462,9 @@ def parse_args(argv) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def check_run(a: argparse.Namespace, *, fetch=None, transport=None) -> gate_result.CheckRun:
-    """維護狀態的檢查執行（nightly，不併入閘門結果）；fetch／transport 只給測試與 selftest 注入（#246、#272）。"""
+def check_run(a: argparse.Namespace, *, fetch=None, transport=None, recheck_rounds: int = 0) -> gate_result.CheckRun:
+    """維護狀態的檢查執行（nightly，不併入閘門結果）；fetch／transport 只給測試與 selftest 注入（#246、#272）。
+    recheck_rounds：無法判定的套件再查幾輪（#582）；main 帶 RECHECK_ROUNDS，測試預設不再查（不等待）。"""
     def findings(summary, policy):   # 複製，不改動摘要
         tier = policy.tier(RULE)
         return [dict(h, rule_id=RULE, policy_tier=tier) for h in summary.get("hits") or []]
@@ -462,7 +482,7 @@ def check_run(a: argparse.Namespace, *, fetch=None, transport=None) -> gate_resu
     # 生命週期（政策讀不到、摘要、SARIF 寫出或刪掉舊檔、依政策 tier 的退出碼）由檢查執行負責（#246）
     return gate_result.CheckRun(
         label="維護狀態", tool_name=TOOL_NAME, version=TOOL_VERSION,
-        check=lambda policy: run(pathlib.Path(a.sbom), fetch=fetch, transport=transport)[0],
+        check=lambda policy: run(pathlib.Path(a.sbom), fetch=fetch, transport=transport, recheck_rounds=recheck_rounds)[0],
         findings=findings, to_sarif=lambda summary, found, policy: to_sarif(summary.get("hits") or [], policy),
         unreadable=lambda problem: {"rule_id": RULE, "status": "incomplete", "status_reason": problem},
         report=report, incomplete_report=incomplete_report,
@@ -476,7 +496,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
         print("\n".join(f"FAIL {x}" for x in fails) or "g1_maintenance selftest ok")
         return 1 if fails else 0
     a = parse_args(argv)
-    return check_run(a).execute(policy_root=policy_root, sarif_path=a.sarif, json_path=a.json)
+    return check_run(a, recheck_rounds=RECHECK_ROUNDS).execute(policy_root=policy_root, sarif_path=a.sarif, json_path=a.json)
 
 
 if __name__ == "__main__":

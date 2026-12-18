@@ -32,11 +32,11 @@ import argparse, contextlib, json, pathlib, re, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import sarif_gate  # noqa: E402  缺 PyYAML 時以 exit 2 結束（無法判定，不視為通過）
-from g0_trifecta import policy_notes, trifecta_findings  # noqa: E402
+from g0_trifecta import leg_cut_config_problem, policy_notes, trifecta_findings  # noqa: E402
 from vibesec_policy import load_policy  # noqa: E402  tier 的唯一來源
 from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#181）
-from agent_signals import MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
+from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
 from g1_manifests import classify, parse_manifest  # noqa: E402  G1 的清單判定與解析（只認 npm／PyPI）
 
 CONTROLS = ["VS-G0-LETHAL-TRIFECTA", "VS-G0-RISK-TIER"]
@@ -69,7 +69,7 @@ COVERAGE_RULES = ("vibesec.g0.threat-gate-disabled", "vibesec.g0.maestro-missing
 
 # ---------------------------------------------------------------- agent 訊號（#380）
 # 受驗樹中顯示系統含有 agent 或 LLM 的證據（GLOSSARY「agent 訊號」），與威脅模型的自述比對。三類：
-#   tool：agent 工具註冊（agent_signals 的 TOOL_CTX＋tool_names；範圍同 g4_static 的 allow-list lint：.py／.ts／.js）
+#   tool：agent 工具註冊（agent_signals 的 TOOL_CTX＋tool_names；範圍同 g4_static 的 allow-list lint：AGENT_CODE_EXTS，#602）
 #   sdk ：相依清單裡的 LLM SDK（config/g0/llm-sdk-packages.yaml；清單經 g1_manifests 解析，只認 npm／PyPI）
 #   mcp ：MCP 程式碼或設定（agent_signals 的 MCP_CTX；範圍同 g4_mcp：MCP_EXTS、略過 MCP_SKIP）
 # 開發用的 agent 設定（Claude Code、Cursor、VS Code 的設定與 .mcp.json；AGENTS.md 等 markdown 本來就不掃）描述的是
@@ -78,7 +78,7 @@ MISMATCH_RULE = "vibesec.g0.model-tree-mismatch"
 SDK_LIST = ROOT / "config/g0/llm-sdk-packages.yaml"   # 一律從工具樹讀（受驗樹不能改自己的名單）
 MODEL_AGENT_KINDS = ("llm", "agent", "mcp_server", "tool")   # 模型宣告了這些元件 → 視為已自述含 agent／LLM
 # tool 也算：它是使用者處理誤報（例如測試 fixture 的 @tool）的確認方式（#380 brief 第 5 點）；但只有宣告 agents，三要素才會評估
-TOOL_EXTS = (".py", ".ts", ".js")
+TOOL_EXTS = AGENT_CODE_EXTS
 SIGNAL_SKIP = (".git/", "_trusted/")                   # 同 g4_static 的 _skip；node_modules/ 任一層都略過
 DEV_AGENT_CONFIG = (".claude/", ".cursor/", ".vscode/")
 DEV_AGENT_FILES = (".mcp.json",)
@@ -334,6 +334,8 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
         # G0 不是 diff 範圍的閘門（每次都讀整份威脅模型）：scope 只影響 G1／G2；G0 例外另比對 agent 條目（#163）
         project = policy.for_project(target, scope="full")
         findings = trifecta_findings(tm, copy, tm_rel, project=project)
+        # 切腳規則表（受信任樹）讀不到 → 切腳一律不採信（fail-closed），而且閘門 incomplete：缺證據不是結論（AGENTS.md 規則 2，#535）
+        leg_cut_problem = leg_cut_config_problem()
         # agent 訊號（#380）：受驗樹（副本）與模型自述比對；名單或檔案讀不到 → 交叉核對未完成（incomplete），其餘照常判定
         sdk, sdk_problem = load_sdk_list(SDK_LIST)
         if sdk_problem:
@@ -390,6 +392,8 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
         ensure_ascii=False, indent=2), encoding="utf-8")
     for x in signal_problems:   # 交叉核對未完成 → 閘門 incomplete；其餘檢查的結果照常保留
         gate.problem(x)
+    if leg_cut_problem:
+        gate.problem(f"切腳規則表無法讀取，致命三要素的切腳無法判定：{leg_cut_problem}")
     return done("complete", tier_fail=bool(tier_fail))
 
 
@@ -597,7 +601,8 @@ def selftest() -> list[str]:
             fails.append("模型仍是範本 → incomplete")
         good = dict(template, system=dict(template["system"], name="proj"))
         (repo / ".claude").mkdir()                # 範本的 egress_allowlist 證據（docs/01 §5：切腳也要可驗證）
-        (repo / ".claude/settings.json").write_text(json.dumps({"permissions": {"deny": ["WebFetch"]}}))
+        # 切對外通訊要 deny 整個 Bash 與 Web 工具（config/g0/leg-cuts.yaml，#535）
+        (repo / ".claude/settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash", "WebFetch", "WebSearch"]}}))
         commit_model(good)
         g = run(repo, out)
         head = git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -683,7 +688,7 @@ def selftest() -> list[str]:
         if g["status"] != "incomplete" or "schema" not in (g["status_reason"] or ""):
             fails.append("不符 schema → incomplete")
         # 三要素未切斷：證據檔是指向目標之外的 symlink（例如操作者本機的 Claude Code 設定）→ 不採信；目標的政策檔不得降級
-        (outside / "settings.json").write_text(json.dumps({"permissions": {"deny": ["mcp__x__merge"]}}))
+        (outside / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash", "WebFetch", "WebSearch"]}}))
         (repo / ".claude/settings.json").unlink()
         (repo / ".claude/settings.json").symlink_to(outside / "settings.json")
         (repo / "config/policy").mkdir(parents=True)
@@ -691,7 +696,7 @@ def selftest() -> list[str]:
             "version: 1\ndefault_tier: advisory\nblocking: []\nadvisory: [{rule_id: vibesec.g0.lethal-trifecta-open}]\n")
         agent = dict(good["agents"][0], trifecta_leg_cut=None, mitigations=["tool_allowlist"],
                      mitigation_evidence={"tool_allowlist": [{"kind": "claude_permission", "ref": ".claude/settings.json",
-                                                               "rules": ["mcp__x__merge"]}]})
+                                                               "rules": ["Bash", "WebFetch", "WebSearch"]}]})
         commit_model(dict(good, agents=[agent]))
         g = run(repo, out)
         if g["status"] != "fail" or g["findings_count"]["blocking"] != 1:
@@ -700,11 +705,21 @@ def selftest() -> list[str]:
             fails.append(f"有未切斷的 agent → VS-G0-LETHAL-TRIFECTA fail（得到 {tri(g)}）")
         # 證據是目標內真正追蹤的檔案 → mitigation 成立（切腳的 tool_allowlist 只採信 deny；ask 是 human_in_the_loop）
         (repo / ".claude/settings.json").unlink()
-        (repo / ".claude/settings.json").write_text(json.dumps({"permissions": {"deny": ["mcp__x__merge"]}}))
+        (repo / ".claude/settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash", "WebFetch", "WebSearch"]}}))
         git(repo, "add", "-A"); git(repo, "commit", "-qm", "real evidence")
         g = run(repo, out)
         if g["status"] != "pass":
             fails.append(f"證據檔是目標追蹤中的檔案 → mitigation 成立、pass（得到 {g['status']}：{g['status_reason']}）")
+        # 切腳規則表（受信任樹）讀不到 → 切腳不採信（發現 blocking），並把規則表列為未完成項目寫進 status_reason：
+        # 絕不是 pass；fail 優先於 incomplete，未完成的原因照樣看得到（AGENTS.md 規則 2，#535）
+        import g0_trifecta
+        saved_lc, g0_trifecta.LEG_CUT_CONFIG = g0_trifecta.LEG_CUT_CONFIG, D / "no-such-leg-cuts.yaml"
+        try:
+            g = run(repo, out)
+        finally:
+            g0_trifecta.LEG_CUT_CONFIG = saved_lc
+        if g["status"] != "fail" or "另有未完成項目：切腳規則表無法讀取" not in (g["status_reason"] or ""):
+            fails.append(f"切腳規則表讀不到 → fail，並列出未完成項目：切腳規則表（得到 {g['status']}：{g['status_reason']}）")
         # --threat-model 指向目標之外的檔案；目標 vibesec.yaml 的路徑不得跳出目標
         ext = D / "beta-threat-model.yaml"
         ext.write_text(yaml.safe_dump(dict(good, risk_tier="L1"), allow_unicode=True), encoding="utf-8")

@@ -44,7 +44,7 @@ import vibesec_providers   # noqa: E402  「能不能送給這個 provider」只
 
 
 def load_provider(name: str, root: pathlib.Path = ROOT) -> dict:
-    pv = (yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8")) or {}).get("providers") or {}
+    pv = vibesec_providers.load_config(root)["providers"]   # 含本機覆寫檔（#537）；與 may_send 讀同一份
     if name not in pv:
         raise KeyError(f"providers.yaml 沒有 provider {name!r}")
     return {"name": name, **(pv[name] or {})}
@@ -65,17 +65,26 @@ def strip_confidence(x):
 
 
 # 只裝 HTTP／HTTPS（與代理）handler：不支援 file:// 等其他 scheme，即使 providers.yaml 的 base_url 被改壞也讀不到本機檔案
-_OPENER = urllib.request.OpenerDirector()
-for _h in (urllib.request.ProxyHandler(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
-           urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
-    _OPENER.add_handler(_h)
+def _opener(*first) -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for h in (*first, urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+              urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(h)
+    return opener
 
 
-def _post(url: str, headers: dict, body: dict, timeout: float) -> dict:
+_OPENER = _opener(urllib.request.ProxyHandler())   # 環境變數指定的 proxy（http_proxy／https_proxy）
+# 直連（#570，規則 7）：不裝 ProxyHandler。能收 confidential／pii 的 provider 與純 HTTP 端點用它，審查包與金鑰不交給 proxy；
+# 哪些 provider 直連由 vibesec_providers.connects_directly 決定
+_DIRECT_OPENER = _opener()
+DIRECT = "_connects_directly"   # _call 寫進 provider 設定的內部鍵；providers.yaml 裡的同名鍵不採用
+
+
+def _post(url: str, headers: dict, body: dict, timeout: float, direct: bool = False) -> dict:
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"base_url 必須是 http(s)：{url!r}")
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **headers})
-    with _OPENER.open(req, timeout=timeout) as r:
+    with (_DIRECT_OPENER if direct else _OPENER).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
@@ -89,7 +98,7 @@ def _openai(p: dict, key: str, system: str, user: str) -> tuple[dict, str | None
     url = p["base_url"].rstrip("/") + "/chat/completions"
     for _ in range(3):
         try:
-            d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120))
+            d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
             break
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:500]
@@ -115,7 +124,7 @@ def _anthropic(p: dict, key: str, system: str, user: str) -> tuple[dict, str | N
     body = {"model": p["model"], "system": system, "max_tokens": p.get("max_tokens", 4096),
             "temperature": p.get("temperature", 0), "messages": [{"role": "user", "content": user + "\n\n只回傳 JSON。"}]}
     d = _post(p["base_url"].rstrip("/") + "/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"},
-              body, p.get("timeout_seconds", 120))
+              body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
     if d.get('stop_reason') not in (None, 'end_turn', 'stop_sequence'):
         raise RuntimeError('Anthropic response incomplete / 回應未完成: ' + str(d['stop_reason'])[:100])
     text = "".join(b.get("text", "") for b in d.get("content") or [] if b.get("type") == "text")
@@ -144,8 +153,10 @@ def _bedrock(p, key, system, user, env, profile=""):
         else:
             session = boto3.Session(aws_access_key_id=key, aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
                                     aws_session_token=env.get("AWS_SESSION_TOKEN"), region_name=region)
+        # 直連的 provider（#570）：proxies={} 讓 botocore 不讀環境變數的 proxy（None 才會去讀）
+        direct = {"proxies": {}} if p.get(DIRECT) else {}
         client = session.client("bedrock-runtime", config=Config(connect_timeout=15,
-                                read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}))
+                                read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}, **direct))
         inference = {"maxTokens": p.get("max_tokens", 4096), "temperature": p.get("temperature", 0)}
         if inference["temperature"] is None:   # providers.yaml 明寫 temperature: null → 不送（部分新模型已不接受此參數）
             del inference["temperature"]
@@ -262,9 +273,11 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     out = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
            "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None}
     # enabled、allowed_data_classes、confidential／pii 只走 sensitive_data_providers：判斷在 vibesec_providers.may_send（#356）
-    allowed, why = vibesec_providers.may_send(vibesec_providers.load_config(root), provider, data_class)
+    config = vibesec_providers.load_config(root)
+    allowed, why = vibesec_providers.may_send(config, provider, data_class)
     if not allowed:
         return {**out, "state": "refused", "note": why}
+    p = {**p, DIRECT: vibesec_providers.connects_directly(config, provider)}   # 一律由這裡決定，蓋掉設定檔裡的同名鍵（#570）
     env_var_name = vibesec_providers.setting(p, "api_key_env")   # 環境變數的名稱，不是金鑰值
     key = env.get(env_var_name, "")
     profile = ""
@@ -518,6 +531,30 @@ def selftest() -> list[str]:
         if r["state"] != "error" or calls.get("http500") != 1: fails.append(f"HTTP 錯誤不重試：{r}／{calls.get('http500')}")
         if output_contract({"output_contract": "finding-opinion", **g4}) != "finding-opinion": fails.append("明列 output_contract 優先")
     srv.shutdown()
+    # 本 repo 的 providers.yaml（#537）：內網 provider 預設停用 → confidential 審查包 refused、不連線；
+    # 提供本機覆寫檔後通過分級判斷（沒有金鑰 → missing，同樣不連線）。能收 confidential 的集合與修改前相同
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d); (root / "config/harness/roles").mkdir(parents=True)
+        (root / "config/harness/roles/architecture.md").write_text("---\nprompt_version: architecture@2026-01-01.1\n---\n角色\n")
+        (root / "config/providers.yaml").write_text((ROOT / "config/providers.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+        from vibesec_provenance import PEPPER_ENV, seal
+        PK = "p" * 40
+        env = {PEPPER_ENV: PK, "HOME": str(root)}   # 不給任何 provider 金鑰：通過分級判斷的也停在 missing、不連線
+        pk = seal({"finding": {"id": "VS-20260101-00000000"}, "data_class": "confidential"}, "review-packet", PK.encode())
+        receivers = lambda: sorted(n for n in vibesec_providers.load_config(root)["providers"]
+                                   if call(n, "architecture", "confidential", pk, root, env)["state"] != "refused")
+        before = receivers()
+        if before != ["lmstudio-local"]:
+            fails.append(f"沒有覆寫檔：只有 lmstudio-local 能收 confidential（得到 {before}）")
+        r = call("intranet-glm", "architecture", "confidential", pk, root, env)
+        if r["state"] != "refused" or "enabled: false" not in (r["note"] or ""):
+            fails.append(f"沒有覆寫檔：intranet-glm → refused（enabled: false）（得到 {r['state']}、{r['note']!r}）")
+        (root / "config/providers.local.yaml").write_text(yaml.safe_dump({"providers": {
+            "intranet-glm": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"},
+            "intranet-deepseek": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"}}}), encoding="utf-8")
+        after = receivers()
+        if after != ["intranet-deepseek", "intranet-glm", "lmstudio-local"]:
+            fails.append(f"有覆寫檔：能收 confidential 的應與修改前相同（intranet-deepseek、intranet-glm、lmstudio-local），得到 {after}")
     return fails
 
 

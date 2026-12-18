@@ -1,0 +1,31 @@
+id: g4-agent-tools-openai-agents-neg-01
+gate: G4
+domain: ai_agent_security
+title: OpenAI Agents SDK 的 @function_tool 與跨行 tools=[…]：只註冊低風險工具 get_ticket
+input:
+  kind: code
+  language: python
+  path: agent/support.py
+  snippet: |
+    from agents import Agent, function_tool
+
+
+    @function_tool
+    def get_ticket(user_id: str) -> str:
+        return backend.run(user_id)
+
+
+    agent = Agent(
+        name="Support",
+        tools=[
+            search_docs,
+            get_ticket,
+        ],
+    )
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: true
+notes: 與 g4-agent-tools-openai-agents-pos-01 成對（#575）。

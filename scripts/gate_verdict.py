@@ -13,9 +13,10 @@
       把子結果（例如 G1 的 SBOM、KEV）併入閘門結果：子結果狀態由 verdict 計算，與原狀態依
       fail > incomplete > pending > pass > not_applicable 取較嚴者；coverage 依 control_id 取代。
   finalize(gate) -> gate
-      最終判定：仍待併入（coverage pending）或必須併入卻缺席（REQUIRED_CONTROLS）的控制視同未實測；
+      最終判定：仍待併入（coverage pending）或必要控制缺席（REQUIRED_CONTROLS：G1 由後續步驟併入的控制，G2、G3 由
+      sarif_gate 推導的控制，#583）視同未實測；
       不採信閘門自報的 status：coverage 有 untested、或 tools 有 missing／error／timeout → 至少 incomplete（#491）；
-      schema 的舊狀態 untested 視為 incomplete。
+      理由文字的去重只影響顯示，不影響判定（#583）；schema 的舊狀態 untested 視為 incomplete。
   is_clean(gate) -> bool
       finalize 後為 pass 或 not_applicable（夜間監測用）。
   enforce(gates, *, mode, incomplete_blocking_gates, report_only=None) -> Decision
@@ -31,6 +32,7 @@
 CLI（workflow 以受信任樹的這支執行；PR head 只提供 gate JSON）：
   python3 scripts/gate_verdict.py enforce --trusted-root _trusted --gate G1=reports/g1-gate.json … \\
       [--mode enforce] [--report-only 理由] [--title 標題] [--markdown-out P] [--json-out P] [--github-output P]
+      --gate 的閘門 ID 不分大小寫（g2 視為 G2）；不是 G0–G6、重複、或沒有路徑 → 用法錯誤 exit 2（#583）。
       --json-out：機器可讀的判定（to_json；報告彙整照抄，#318）。--markdown-out 的內容不變。
   python3 scripts/gate_verdict.py blackbox --trusted-root _trusted --gate G5=… --gate G6=… [--lab] \\
       [--job-result success] [--github-output P]
@@ -38,6 +40,8 @@ CLI（workflow 以受信任樹的這支執行；PR head 只提供 gate JSON）�
 
 輸入不合法（未知狀態、負數計數、缺 control_id、矛盾的 not_applicable）→ ValueError：那是閘門程式的 bug。
 PR head 送進來的 gate JSON 由 CLI 先以 schema 驗證，不合法記 incomplete（不拋例外）。
+CLI 的退出碼：enforce 為 0（不擋）、1（有 blocking 發現）、2（未完成也擋、設定讀不到、用法錯誤，或未預期的例外：
+無法判定，#583；以前例外是 Python 預設的 exit 1，workflow 會解讀成有 blocking 發現）；blackbox 為 0，例外同樣是 2。
 """
 from __future__ import annotations
 import argparse, copy, json, pathlib, re, sys
@@ -61,8 +65,16 @@ TOOL_ALIASES = {
 # vibesec.yaml 沒列、但靶場驗收一定要執行的工具（LLM10 成本面）
 EXTRA_REQUIRED = {"G6": ["vibesec-g6-cost-probe"]}
 LAB_GATE_KEYS = {"G5": "g5_dast_api", "G6": "g6_ai_red_team"}
-# 由後續步驟併入的控制（G1：g1_sbom.py、g1_kev.py）：最終判定時缺席與待併入一樣視同未實測
-REQUIRED_CONTROLS = {"G1": ("VS-G1-SBOM", "ASVS5-V15.2")}
+# 最終判定時一定要出現在 coverage 的控制：缺席視同未實測（自報 pass、coverage 卻是空的閘門結果不得通過，#583）。
+# G1：由後續步驟併入的控制（g1_sbom.py、g1_kev.py），缺席與待併入相同。
+# G2、G3：sarif_gate 推導的控制，須與 sarif_gate.GATE_CONTROLS 的鍵相同（selftest 與 tests/ 比對）；本 module 只用標準函式庫，
+# sarif_gate 需要 PyYAML，所以這裡另寫一份，不 import。
+REQUIRED_CONTROLS = {"G1": ("VS-G1-SBOM", "ASVS5-V15.2"),
+                     "G2": ("ASVS5-V13.3",),
+                     "G3": ("ASVS5-V1.2", "ASVS5-V1.1", "ASVS5-V13.2", "ASVS5-V15.1")}
+# 必要控制缺席時的說明。G1 的文字沿用既有的（那些控制由後續步驟併入）
+MERGED_LATER = ("G1",)
+GATE_IDS = ("G0", "G1", "G2", "G3", "G4", "G5", "G6")
 
 
 # ------------------------------------------------------------------ 輸入檢查（不合法 → ValueError）
@@ -179,18 +191,26 @@ def finalize(gate):
     pend = [f"{c['control_id']} 待併入、視同未實測" + (f"（{c['reason']}）" if c.get("reason") and c["reason"] not in had else "")
             for c in cov if c["state"] == "pending"]
     have = {c["control_id"] for c in cov}
-    pend += [f"{cid} 缺席（應由後續步驟併入）、視同未實測" for cid in REQUIRED_CONTROLS.get(g.get("gate"), ()) if cid not in have]
+    absent = "缺席（應由後續步驟併入）" if g.get("gate") in MERGED_LATER else "缺席（閘門結果沒有這個必要控制）"
+    pend += [f"{cid} {absent}、視同未實測" for cid in REQUIRED_CONTROLS.get(g.get("gate"), ()) if cid not in have]
     # 不採信自報的 status（#491）：自報 pass／pending，卻有未實測的控制、或有工具沒有跑完（missing／error／timeout；
     # G4 的審查 provider 也一樣）→ 至少 incomplete。已是 incomplete／fail 的閘門狀態不變，理由維持閘門自己寫的
+    unfinished = False
     if RANK[base] < RANK["incomplete"]:
-        pend += _untested(cov)
-        pend += [f"{t.get('name')} {t.get('state')}（工具沒有跑完，視同未實測）" for t in g.get("tools") or []
-                 if isinstance(t, dict) and t.get("state") != "ran"]
-    final = max(base, "incomplete", key=RANK.__getitem__) if pend else base
+        untested = _untested(cov)
+        not_ran = [f"{t.get('name')} {t.get('state')}（工具沒有跑完，視同未實測）" for t in g.get("tools") or []
+                   if isinstance(t, dict) and t.get("state") != "ran"]
+        # 判定看的是「有沒有」未實測的控制或沒跑完的工具；理由裡已經寫過的那一句不重複附上，只是顯示上的去重（#583：
+        # 以前去重後的清單同時拿來判定，status_reason 剛好含「<控制> 未實測」的自報 pass 就整筆被濾掉、維持 pass）
+        unfinished = bool(untested or not_ran)
+        pend += [u for u in untested if u not in had] + not_ran
+    # 自報 not_applicable 也一樣（#567）：宣告不適用卻有待併入、未實測的控制或沒跑完的工具 → incomplete
+    if not (pend or unfinished):
+        return g
+    final = max(base, "incomplete", key=RANK.__getitem__)
     g["status"] = final
     if pend:
-        additional = [reason for reason in pend if reason not in had]
-        g["status_reason"] = _combine([(base, g.get("status_reason")), ("incomplete", "；".join(additional))], final)
+        g["status_reason"] = _combine([(base, g.get("status_reason")), ("incomplete", "；".join(pend))], final)
     return g
 
 
@@ -365,8 +385,27 @@ def blackbox_health(gates, *, lab, required_tools, job_result="success") -> list
 
 
 # ------------------------------------------------------------------ CLI：讀檔、schema 驗證、受信任設定
+def gate_specs(specs) -> list[str]:
+    """--gate 的值正規化成 ["G1=path"…]：閘門 ID 去掉前後空白、轉大寫。ID 不是 G0–G6、重複（含只有大小寫不同）、
+    沒有「=」或沒有路徑 → ValueError（用法錯誤）。以前不檢查（#583）：`--gate g2=…` 被當成名叫 g2 的另一個閘門，
+    gate 欄位對不上而記 incomplete，卻不在 incomplete_gate_is_blocking_in_enforce（裡面是 G2）→ enforce 下 exit 0。"""
+    out, seen = [], set()
+    for spec in specs:
+        gid, eq, path = str(spec).partition("=")
+        gid = gid.strip().upper()
+        if not eq or not path:
+            raise ValueError(f"--gate {spec!r}：格式是 G<N>=<路徑>")
+        if gid not in GATE_IDS:
+            raise ValueError(f"--gate {spec!r}：閘門 ID 必須是 {GATE_IDS[0]}–{GATE_IDS[-1]}")
+        if gid in seen:
+            raise ValueError(f"--gate {gid} 指定了兩次")
+        seen.add(gid)
+        out.append(f"{gid}={path}")
+    return out
+
+
 def _load_gates(specs, trusted_root: pathlib.Path):
-    """--gate G1=path → {G1: dict | Invalid | None}。不合法一律 Invalid（不拋例外）。"""
+    """--gate G1=path → {G1: dict | Invalid | None}。不合法一律 Invalid（不拋例外）。specs 的閘門 ID 由呼叫端先驗證（gate_specs）。"""
     try:
         from jsonschema import Draft202012Validator
         validator = Draft202012Validator(json.loads((trusted_root / "schemas/gate-result.schema.json").read_text(encoding="utf-8")))
@@ -471,6 +510,21 @@ def main(argv=None) -> int:
     b = sub.choices["blackbox"]
     b.add_argument("--lab", action="store_true"); b.add_argument("--job-result", default="success")
     a = ap.parse_args(argv)
+    try:
+        a.gate = gate_specs(a.gate)
+    except ValueError as e:
+        ap.error(str(e))   # 用法錯誤：exit 2
+    # 未預期的例外 → exit 2（無法判定，#583）。Python 預設以 exit 1 結束，而 1 在這裡的意思是「有 blocking 發現」：
+    # workflow 會把程式錯誤解讀成發現。規則 2：拿不到判定就是無法判定，不借用別的退出碼
+    try:
+        return _run(a)
+    except Exception as e:   # noqa: BLE001
+        print(f"gate_verdict：未預期的錯誤（{type(e).__name__}：{e}），無法判定（exit 2；不是「有 blocking 發現」）", file=sys.stderr)
+        return 2
+
+
+def _run(a) -> int:
+    """main 的判定部分（參數已解析、--gate 已驗證）。"""
     gates = _load_gates(a.gate, a.trusted_root)
     if a.cmd == "enforce":
         mode, inc, _, errs, notes = _read_settings(a.trusted_root, a.mode)
@@ -592,8 +646,30 @@ def selftest() -> list[str]:
         fails.append(f"finalize：G1 的 KEV 控制缺席（不是 pending）也視同未實測（得到 {finalize(sbom_only)}）")
     if not is_clean(merge(sbom_only, blocking=0, advisory=0, coverage=[ok("ASVS5-V15.2")])):
         fails.append("finalize：G1 的必要控制都併入後為 pass")
-    if not is_clean({**done, "gate": "G3"}):
-        fails.append("finalize：必要控制只適用於 G1")
+    if not is_clean({**done, "gate": "G0"}):
+        fails.append("finalize：必要控制只適用於 REQUIRED_CONTROLS 列出的閘門")
+    # #583：G2、G3 也有必要控制（sarif_gate 推導的控制）。自報 pass、coverage 卻沒有這些控制 → incomplete
+    required = lambda gid: [ok(c) for c in REQUIRED_CONTROLS[gid]]
+    for gid in ("G2", "G3"):
+        empty = {"gate": gid, "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 0},
+                 "coverage": [], "tools": []}
+        f = finalize(empty)
+        if f["status"] != "incomplete" or any(f"{c} 缺席" not in (f["status_reason"] or "") for c in REQUIRED_CONTROLS[gid]):
+            fails.append(f"finalize：{gid} 自報 pass、coverage 為空 → incomplete，理由列出缺席的必要控制（得到 {f['status']}、{f['status_reason']!r}）")
+        if not is_clean({**empty, "coverage": required(gid)}):
+            fails.append(f"finalize：{gid} 的必要控制都在且 pass → pass")
+    try:   # REQUIRED_CONTROLS 的 G2、G3 是 sarif_gate.GATE_CONTROLS 的另一份：兩邊不同步時這裡要失敗
+        from sarif_gate import GATE_CONTROLS
+        for gid, controls in GATE_CONTROLS.items():
+            if sorted(REQUIRED_CONTROLS.get(gid, ())) != sorted(controls):
+                fails.append(f"REQUIRED_CONTROLS[{gid}] 應與 sarif_gate.GATE_CONTROLS 相同（得到 {REQUIRED_CONTROLS.get(gid)}，應為 {list(controls)}）")
+    except ImportError as e:
+        fails.append(f"無法比對 REQUIRED_CONTROLS 與 sarif_gate.GATE_CONTROLS（{e}）")
+    # #583：理由文字的去重不影響判定。自報 pass、status_reason 剛好含「<控制> 未實測」→ 仍是 incomplete，那一句不重複
+    f = finalize({"gate": "G2", "status": "pass", "status_reason": "ASVS5-V13.3 未實測", "findings_count": {"blocking": 0, "advisory": 0},
+                  "coverage": [unt("ASVS5-V13.3")], "tools": [{"name": "gitleaks", "state": "ran"}]})
+    if f["status"] != "incomplete" or (f["status_reason"] or "").count("ASVS5-V13.3 未實測") != 1:
+        fails.append(f"finalize：理由已含未實測的文字 → 仍是 incomplete、文字不重複（得到 {f['status']}、{f['status_reason']!r}）")
     na = {**base, "status": "not_applicable", "status_reason": "不適用", "coverage": []}
     if not is_clean(na) or finalize(na)["status"] != "not_applicable":
         fails.append("is_clean：not_applicable 算乾淨")
@@ -625,15 +701,17 @@ def selftest() -> list[str]:
             fails.append(f"finalize：自報 pass 但工具 {st} → incomplete，理由含工具名稱與狀態（得到 {f['status']}、{f['status_reason']!r}）")
     # 已經是 incomplete／fail 的閘門，狀態不會因此改變：理由維持閘門自己寫的，不重複附上（staging G6 的 redteam 層實例）
     for st in ("incomplete", "fail"):
-        own = {**allok, "status": st, "status_reason": "redteam 生成層未執行：未設定金鑰",
+        own = {**allok, "gate": "G6", "status": st, "status_reason": "redteam 生成層未執行：未設定金鑰",
                "tools": [{"name": "promptfoo-redteam", "state": "missing"}], "coverage": [unt("LLM01:2025", "未設定金鑰")]}
         f = finalize(own)
         if (f["status"], f["status_reason"]) != (st, own["status_reason"]):
             fails.append(f"finalize：已是 {st} 的閘門，理由不重複附上工具與未實測（得到 {f['status']}、{f['status_reason']!r}）")
 
     # enforce：退出碼與 Markdown 跳脫
-    g = lambda gid, st, b=0, reason=None, cov=(): {"gate": gid, "status": st, "status_reason": reason,
-                                                    "findings_count": {"blocking": b, "advisory": 0}, "coverage": list(cov), "tools": []}
+    # G2、G3 預設帶齊必要控制（#583）；G1 維持空的 coverage（既有情境的理由文字含 G1 的缺席說明）
+    g = lambda gid, st, b=0, reason=None, cov=None: {
+        "gate": gid, "status": st, "status_reason": reason, "findings_count": {"blocking": b, "advisory": 0},
+        "coverage": list(cov) if cov is not None else (required(gid) if gid in ("G2", "G3") else []), "tools": []}
     inc = {"G1", "G2"}
     for label, gates, mode, rep, want in [
         ("shadow 永遠 0", {"G1": g("G1", "fail", 3)}, "shadow", None, 0),
@@ -752,7 +830,7 @@ def selftest() -> list[str]:
         D = pathlib.Path(d)
         good = {"gate": "G3", "status": "pass", "status_reason": None, "mode": "shadow", "scope": "full",
                 "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z", "tools": [],
-                "findings_count": {"blocking": 0, "advisory": 0}, "coverage": []}
+                "findings_count": {"blocking": 0, "advisory": 0}, "coverage": required("G3")}
         (D / "g3.json").write_text(json.dumps(good)); (D / "bad.json").write_text("{")
         (D / "g2.json").write_text(json.dumps({**good, "gate": "G2", "status": "weird"}))
         gates = _load_gates(["G3=" + str(D / "g3.json"), "G1=" + str(D / "bad.json"), "G2=" + str(D / "g2.json"),
@@ -869,8 +947,11 @@ def _json_out_selftest() -> list[str]:
     fails: list[str] = []
     base = {"mode": "shadow", "scope": "diff", "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
             "tools": [], "coverage": []}
-    g3 = {**base, "gate": "G3", "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 2}}
-    g2 = {**base, "gate": "G2", "status": "fail", "status_reason": None, "findings_count": {"blocking": 1, "advisory": 0}}
+    cover = lambda gid: [{"control_id": c, "state": "pass", "reason": None} for c in REQUIRED_CONTROLS[gid]]   # 必要控制（#583）
+    g3 = {**base, "gate": "G3", "status": "pass", "status_reason": None, "findings_count": {"blocking": 0, "advisory": 2},
+          "coverage": cover("G3")}
+    g2 = {**base, "gate": "G2", "status": "fail", "status_reason": None, "findings_count": {"blocking": 1, "advisory": 0},
+          "coverage": cover("G2")}
     want_gates = [
         {"gate": "G3", "status": "pass", "status_reason": None, "blocking": 0, "advisory": 2},
         {"gate": "G2", "status": "fail", "status_reason": None, "blocking": 1, "advisory": 0},

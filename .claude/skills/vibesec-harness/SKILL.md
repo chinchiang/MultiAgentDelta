@@ -30,7 +30,7 @@ ls config/catalogs/
 git -C "$TARGET" rev-parse HEAD; git -C "$TARGET" rev-parse --abbrev-ref HEAD
 mkdir -p reports/raw reports/gates
 for b in syft grype trivy gitleaks semgrep checkov zap-baseline.py promptfoo garak; do printf '%s: ' "$b"; command -v "$b" || echo MISSING; done
-for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GLM_API_KEY DEEPSEEK_API_KEY GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY LMSTUDIO_API_TOKEN; do printf '%s: ' "$v"; [ -n "${!v}" ] && echo set || echo UNSET; done
+for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GLM_API_KEY DEEPSEEK_API_KEY GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY LMSTUDIO_API_TOKEN ONPREM_VLLM_API_KEY; do printf '%s: ' "$v"; [ -n "${!v}" ] && echo set || echo UNSET; done
 ```
 
 任一主設定（`vibesec.yaml`、blocking policy）缺席 → 寫 `reports/summary.md` 說明後停止，exit 2。`vibesec.yaml` 的 `mode` 缺席或不是 `shadow`／`enforce` → 不得自行補成 shadow；G0、G1 的腳本會寫出 `incomplete`（`mode` 記 `enforce`、不讀威脅模型、不查 registry、exit 2），照實記錄。缺的工具與環境變數先記下來，稍後對應閘門記 `incomplete`。**不要安裝任何工具或套件。**
@@ -44,7 +44,7 @@ for v in VIBESEC_TARGET_URL VIBESEC_TOKEN_A VIBESEC_TOKEN_B ANTHROPIC_API_KEY OP
 ### G1 供應鏈（必須最先；通過前不得執行任何安裝指令）
 
 ```bash
-# 四層快篩（存在性／相似度／安裝 hook／冷卻期）：只給 --target 時全量掃描目標專案追蹤中的 manifest 與 agent 規則檔；
+# 四層快篩（存在性／相似度／安裝 hook／冷卻期）：只給 --target 時全量掃描目標專案追蹤中（含未追蹤、未被 .gitignore 排除，#568）的 manifest 與 agent 規則檔；
 # diff-aware 時改給 --changed-files <清單> --base <base>（路徑相對目標專案）。exit 1 = blocking、2 = incomplete
 python3 scripts/g1_slopcheck.py --target "$TARGET" \
   --sarif reports/raw/G1/slopcheck.sarif --gate reports/raw/G1/slopcheck-gate.json > reports/raw/G1/slopcheck.json
@@ -85,12 +85,12 @@ python3 scripts/g2_secrets.py --target "$TARGET" --out-dir reports/raw/G2 --gate
 python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/raw/G3 --gate reports/gates/G3.json
 ```
 
-`# nosemgrep` 一律不採信（`--disable-nosem`，本 repo 也一樣，與 CI 一致）；例外只能經阻擋政策核准。外部專案：checkov 掃目標追蹤中檔案的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
+`# nosemgrep` 一律不採信（`--disable-nosem`，本 repo 也一樣，與 CI 一致）；例外只能經阻擋政策核准。外部專案：checkov 掃目標追蹤中檔案（含未追蹤、未被 .gitignore 排除，#568）的副本（去掉 `.checkov.yaml` 與 symlink），trivy 以空目錄為工作目錄，目標自己的設定不會被載入；目標的 `.semgrepignore` 與 `checkov:skip=`／`trivy:ignore` 行內註解工具仍會採信，寫進 `status_reason` 待人工確認。Semgrep 缺席 → G3 `incomplete`；checkov / trivy-config 缺席 → 對應 IaC 控制 `untested`，G3 仍 `incomplete`。SARIF 內 `rule.id` 以 `vibesec.g3.*` 開頭者沿用，否則加前綴 `semgrep:` / `checkov:` / `trivy:`。
 
 ### G4 架構與存取控制
 
 ```bash
-# 與 CI 同一支 scripts/g4_static.py（rules_file_unicode、supabase_rls、agent_tool_allowlist、single_middleware_authz、mcp_resource_indicator），在目標追蹤中檔案的副本上執行
+# 與 CI 同一支 scripts/g4_static.py（rules_file_unicode、supabase_rls、agent_tool_allowlist、single_middleware_authz、mcp_resource_indicator），在目標追蹤中檔案（含未追蹤、未被 .gitignore 排除，#568）的副本上執行
 # + VS-G4-LLM-REVIEW：本 repo 照 CI 讀 reviews/g4；外部專案讀本 repo 的 reviews/g4/external/<目標 HEAD>.yaml（見下）。exit 1 = blocking、2 = incomplete／pending
 python3 scripts/g4_access.py --target "$TARGET" --out-dir reports/raw/G4 --gate reports/gates/G4.json
 ```
@@ -185,9 +185,9 @@ python3 scripts/g0_threat_model.py --target "$TARGET" [--threat-model <file>] --
 1. 替每個發現決定資料分級（docs/08 §12）。`confidential` / `pii` 內容只能送 `allowed_data_classes` 含該級的 provider；本 repo 內的四個 sub-agent 都是 anthropic family，依 `providers.yaml` 的 `anthropic-cloud` 只收 `public, internal`。
 2. 組審查包：finding JSON（去 `review`）、相關檔案路徑與行號範圍、原生輸出片段路徑、威脅模型相關元件、**catalog 片段**（從 `config/catalogs/` 擷取可引用的 control_id / CWE 列表）。
 3. **Round 1（獨立）**：用 Agent tool 分別呼叫 `vibesec-architecture`、`vibesec-appsec`、`vibesec-identity`、`vibesec-supplychain`（依發現類型挑角色；G4 用 architecture + identity）。每個呼叫是**獨立的 sub-agent**，提示內不得含其他角色的輸出。要求回傳 role prompt 定義的 JSON。
-4. 解析：丟棄信心欄位；catalog 外的 ID 改 `null` + `notes`；`confirm` 無 `cited_evidence` 視為 `uncertain`；記 `prompt_version`、`family: anthropic`、`provider: claude-code-subagent`、`model`（inherit 時填實際模型名）。
+4. 解析：丟棄信心欄位；catalog 外的 ID 改 `null` + `notes`；`confirm`／`refute` 無 `cited_evidence` 是不符格式的回應：重問一次，仍不符 → 該 opinion 缺席（不改寫成 `uncertain`，與 `review_provider.py` 一致）；記 `prompt_version`、`family: anthropic`、`provider: claude-code-subagent`、`model`（inherit 時填實際模型名；沒填、或不是 Anthropic 的模型——例如 Claude Code 指向相容端點——這個 provider 就不計入 family，docs/09 §5「family 怎麼算」）。
 5. verdict 分歧或有 `uncertain` → **Round 2**：再呼叫同角色，提示附上其他角色的 rationale 與 cited_evidence（標 `reviewer-anthropic-<role>`），要求逐點回應。仍分歧 → **Round 3**。仍分歧 → `requires_human: true`，少數方 `minority: true`。不多數決。裁決交人，格式與規則見 docs/09 §12（`scripts/ruling.py request <id>` 產生請求留言；你不得自行裁決或代填 `rulings/`）。
-6. **family 門檻**：Claude Code 內的 sub-agent 只算一個 family。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需第二個 family：若環境有 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `GLM_API_KEY`（雲端，只收 `public`／`internal` 或只收 `public`），或地端的 `GLM_LOCAL_KEY`（iec-glm）/ `DEEPSEEK_LOCAL_KEY`（iec-deepseek）/ `LMSTUDIO_API_TOKEN`（lmstudio-local），且資料分級允許（`ANTHROPIC_API_KEY` 與 AWS 憑證（anthropic-bedrock）都和 sub-agent 同屬 anthropic family，不算第二個）；哪個 provider 收哪些分級以 `config/providers.yaml` 的 `allowed_data_classes` 為準。先以 `python3 scripts/review_packet.py build --base <審查包.json> --target "$TARGET" [--diff-base <sha>] --out <含程式碼的審查包.json>` 把威脅模型與受測程式碼（含行號、gitleaks 命中已遮罩；`--base` 必須宣告 `data_class`，其內容也一併掃描遮罩；gitleaks 有命中時分級至少提升為 `confidential`，雲端 provider 會回 `refused`，只能改送 `sensitive_data_providers` 中啟用的地端 provider）附進審查包——外部 provider 不能自己讀 repo，沒有程式碼就無法引用 file:line；指紋金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時自動建立，權限 0600，不放進 repo）；gitleaks 缺席、金鑰拿不到或超過大小上限時不產生審查包，照實記錄、不改送不含程式碼的審查包。再以 `python3 scripts/review_provider.py call --provider <name> --role <role> --data-class <分級> --packet <審查包.json> --out reports/raw/G4/review/round<N>-<role>-<provider>.json` 呼叫（system = 同一份 role prompt，`temperature: 0`，JSON 輸出；分級不允許時回 `refused` 且不送出任何內容；`--data-class` 與審查包的 `data_class` 取較嚴格者，不能用參數降級；只送出 `review_packet.py` 產生、之後沒被改過的審查包，手組或改過的審查包一律 `refused`，要改內容就重新 build，見 ADR 0004），把輸出的 `provider` / `family` / `model` / `prompt_version` 記進 opinion。`state` 為 `missing` / `timeout` / `error` / `refused` 時照實記入 g4-review.yaml 的 providers，不補假意見。否則 finding `validation_status: pending`、`requires_human: true`、`notes: "only 1 family (anthropic) available"`，該控制 coverage `pending`，閘門 `incomplete`。
+6. **family 門檻**：Claude Code 內的 sub-agent 只算一個 family。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需第二個 family：若環境有 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `GLM_API_KEY`（雲端，只收 `public`／`internal` 或只收 `public`），或地端的 `GLM_LOCAL_KEY`（intranet-glm）/ `DEEPSEEK_LOCAL_KEY`（intranet-deepseek）/ `LMSTUDIO_API_TOKEN`（lmstudio-local）/ `ONPREM_VLLM_API_KEY`（onprem_vllm）（內網與 vLLM 在 `providers.yaml` 預設停用，要由不入版控的 config/providers.local.yaml 提供端點並啟用；沒有覆寫檔時呼叫會回 `refused`，照實記錄），且資料分級允許（`ANTHROPIC_API_KEY` 與 AWS 憑證（anthropic-bedrock）都和 sub-agent 同屬 anthropic family，不算第二個）；哪個 provider 收哪些分級以 `config/providers.yaml` 的 `allowed_data_classes` 為準。先以 `python3 scripts/review_packet.py build --base <審查包.json> --target "$TARGET" [--diff-base <sha>] --out <含程式碼的審查包.json>` 把威脅模型與受測程式碼（含行號、gitleaks 命中已遮罩；`--base` 必須宣告 `data_class`，其內容也一併掃描遮罩；gitleaks 有命中時分級至少提升為 `confidential`，雲端 provider 會回 `refused`，只能改送 `sensitive_data_providers` 中啟用的地端 provider）附進審查包——外部 provider 不能自己讀 repo，沒有程式碼就無法引用 file:line；指紋金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時自動建立，權限 0600，不放進 repo）；gitleaks 缺席、金鑰拿不到或超過大小上限時不產生審查包，照實記錄、不改送不含程式碼的審查包。再以 `python3 scripts/review_provider.py call --provider <name> --role <role> --data-class <分級> --packet <審查包.json> --out reports/raw/G4/review/round<N>-<role>-<provider>.json` 呼叫（system = 同一份 role prompt，`temperature: 0`，JSON 輸出；分級不允許時回 `refused` 且不送出任何內容；`--data-class` 與審查包的 `data_class` 取較嚴格者，不能用參數降級；只送出 `review_packet.py` 產生、之後沒被改過的審查包，手組或改過的審查包一律 `refused`，要改內容就重新 build，見 ADR 0004），把輸出的 `provider` / `family` / `model` / `prompt_version` 記進 opinion。`state` 為 `missing` / `timeout` / `error` / `refused` 時照實記入 g4-review.yaml 的 providers，不補假意見。否則 finding `validation_status: pending`、`requires_human: true`、`notes: "only 1 family (anthropic) available"`，該控制 coverage `pending`，閘門 `incomplete`。
 7. 全員 `confirm` 最多升 E2；E3 需實測（G5 HTTP 交換）或人工核對。
 
 ## 步驟 3：評分與 finding 組裝

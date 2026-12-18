@@ -344,7 +344,7 @@ class G0AndG4AccessCopyTrackedTests(unittest.TestCase):
 
             # 本 repo 模式：有審查紀錄但工作目錄修改了非 UTF-8 追蹤檔 → _dirty_tracked 不拋 UnicodeDecodeError，判紀錄過期
             rec = g4_review._example()
-            rec["commit"] = head
+            rec.update(commit=head, scope="full", diff_base=None)   # 範例的 diff_base 不在這個暫存庫的歷史裡（#571）
             (repo.dir / "reviews/g4").mkdir(parents=True)
             (repo.dir / f"reviews/g4/{head}.yaml").write_text(yaml.safe_dump(rec, allow_unicode=True), encoding="utf-8")
             repo.commit("add review")

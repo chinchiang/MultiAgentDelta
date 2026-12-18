@@ -10,7 +10,7 @@
     "review_version": { "const": 1 },
     "gate": { "const": "G4" },
     "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "審查時被測專案的 HEAD（完整 40 碼）。CI 只接受「此 commit 之後只動過 reviews/g4/ 與 rulings/」的 PR head" },
-    "diff_base": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,40}$" },
+    "diff_base": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,40}$", "description": "scope: diff 的審查範圍起點（審的是 diff_base..commit）。必須是 commit SHA（不接受 tag／分支名）、與 commit 的內容有差異；有 PR base 時須在目標分支上且不早於 merge-base（merge-base ≤ diff_base ≤ base）；否則紀錄不採用（#571）" },
     "scope": { "type": "string", "enum": ["diff", "full"] },
     "data_class": { "type": "string", "enum": ["public", "internal", "confidential", "pii"], "description": "送審內容的資料分級（審查包的 data_class）。每個 state: ran 的 provider 的 allowed_data_classes 都必須包含它（AGENTS.md 規則 7）" },
     "reviewed_at": { "type": "string", "format": "date-time" },
@@ -36,8 +36,8 @@
         "required": ["provider", "family", "state"],
         "properties": {
           "provider": { "type": "string", "minLength": 1, "description": "config/providers.yaml 的 provider 名稱，或 claude-code-subagent（SKILL.md 步驟 2）" },
-          "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"] },
-          "model": { "type": ["string", "null"] },
+          "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"], "description": "config/providers.yaml 宣告的 family 標籤（claude-code-subagent 填 anthropic）。計算「至少兩個 family」時不只看它，見 model" },
+          "model": { "type": ["string", "null"], "description": "provider 實際回報的模型名稱（review_provider.py 輸出的 model；sub-agent 為 inherit 時填實際模型名）。state: ran 的 provider 要計入 family，model 必須符合 config/providers.yaml model_families 的樣式：null、不符任何樣式、或屬於另一個 family（地端／內網 provider 例外：以 model 的 family 計）→ 不計入；enabled: false 的 provider 也不計入（#573）" },
           "state": { "type": "string", "enum": ["ran", "missing", "timeout", "error", "refused"], "description": "refused：資料分級不在該 provider 的 allowed_data_classes，未送出任何內容（review_provider.py exit 3）" },
           "note": { "type": ["string", "null"] }
         }
@@ -87,7 +87,7 @@
                 "role": { "type": "string", "enum": ["architecture", "appsec", "identity-authz", "supplychain-cicd"] },
                 "provider": { "type": "string" },
                 "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"] },
-                "model": { "type": ["string", "null"] },
+                "model": { "type": ["string", "null"], "description": "這則意見實際使用的模型。有填時必須與該 provider 計入的 family 相符，否則這則意見不計入 family（#573）；null → 以 providers[] 那一列的 model 為準" },
                 "prompt_version": { "type": ["string", "null"] },
                 "round": { "type": "integer", "minimum": 1, "maximum": 3 },
                 "verdict": { "type": "string", "enum": ["confirm", "refute", "uncertain"] },

@@ -97,6 +97,36 @@ class ResolveScope(unittest.TestCase):
         self.assertEqual(s.rule_files, (self.D / "AGENTS.md",))
         self.assertEqual((s.kind, s.problems, s.notes, s.failure), ("full", (), (), None))
 
+    def test_a_full_scan_also_covers_untracked_files_that_are_not_ignored(self):
+        # #568：AI 助手剛產生、還沒 git add 的清單檔與規則檔也要掃；以前只取追蹤檔，全量掃描沒看到它卻回報 pass
+        for rel in ("requirements.txt", "new/package.json", ".cursorrules"):
+            self.write(rel)
+        git = FakeGit(tracked=["requirements.txt"], untracked=["new/package.json", ".cursorrules", "notes.txt"])
+        s = self.scope(gs.Request(target=self.D), git=git)
+        self.assertEqual(sorted(s.manifests), [self.D / "new/package.json", self.D / "requirements.txt"])
+        self.assertEqual(s.rule_files, (self.D / ".cursorrules",))
+        self.assertEqual((s.kind, s.problems, s.failure), ("full", (), None))
+        self.assertEqual(s.notes, ("掃描範圍包含未追蹤（尚未 git add）的檔：.cursorrules, new/package.json",),
+                         "結果要列出哪些受檢的檔還沒進版控")
+
+    def test_an_untracked_nested_repo_is_walked(self):
+        # git 對未追蹤的巢狀 repo（create-next-app、git clone 留下的）只列出目錄「nested/」，裡面的清單以前整個沒被看到
+        self.write("requirements.txt"); self.write("nested/package.json"); self.write("nested/node_modules/x/package.json")
+        s = self.scope(gs.Request(target=self.D), git=FakeGit(tracked=["requirements.txt"], untracked=["nested/"]))
+        self.assertEqual(sorted(s.manifests), [self.D / "nested/package.json", self.D / "requirements.txt"])
+
+    def test_untracked_dependency_directories_are_skipped_like_a_directory_walk(self):
+        # 沒有 .gitignore 的專案：node_modules 裡每個套件的 package.json 不是這個專案的清單
+        self.write("package.json"); self.write("node_modules/evil/package.json"); self.write("app/.venv/x/requirements.txt")
+        git = FakeGit(tracked=[], untracked=["package.json", "node_modules/evil/package.json", "app/.venv/x/requirements.txt"])
+        s = self.scope(gs.Request(target=self.D), git=git)
+        self.assertEqual(s.manifests, (self.D / "package.json",))
+
+    def test_when_git_cannot_list_untracked_files_the_directory_is_walked(self):
+        self.write("requirements.txt"); self.write("new/package.json")
+        s = self.scope(gs.Request(target=self.D), git=FakeGit(tracked=["requirements.txt"], untracked=None))
+        self.assertEqual(sorted(s.manifests), [self.D / "new/package.json", self.D / "requirements.txt"])
+
     def test_outside_a_git_work_tree_the_directory_is_walked(self):
         self.write("requirements.txt"); self.write("node_modules/x/package.json"); self.write("sub/requirements.txt")
         s = self.scope(gs.Request(target=self.D), git=FakeGit(tracked=None))

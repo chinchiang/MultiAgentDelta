@@ -171,3 +171,37 @@ class SbomIncludeBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SyftWorkingDirectoryTests(unittest.TestCase):
+    """#599：syft 會載入工作目錄的 .syft.yaml（以 syft 1.38.0 的 `config --load` 實測），exclude 可讓套件不進 SBOM。
+    run_syft 必須在空的暫存目錄執行，不得繼承呼叫端（CI 為 PR head 工作區）的工作目錄。"""
+
+    def test_run_syft_runs_in_an_empty_directory_not_the_caller_cwd(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            caller = d / "caller"
+            caller.mkdir()
+            (caller / ".syft.yaml").write_text("exclude: ['./**']\n", encoding="utf-8")
+            record = d / "cwd.txt"
+            script = d / "syft"
+            script.write_text(
+                "#!/bin/sh\n"
+                f'pwd > "{record}"; ls -A >> "{record}"\n'
+                'for a; do case $a in cyclonedx-json=*) printf \'{"bomFormat":"CycloneDX","components":[]}\' '
+                '> "${a#cyclonedx-json=}";; esac; done\n',
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            tree = d / "tree"
+            tree.mkdir()
+            old = os.getcwd()
+            os.chdir(caller)
+            try:
+                g1_sbom.run_syft(pathlib.Path("../tree"), pathlib.Path("../out.json"), str(script))
+            finally:
+                os.chdir(old)
+            lines = record.read_text(encoding="utf-8").splitlines()
+            self.assertNotEqual(pathlib.Path(lines[0]).resolve(), caller.resolve(), "syft 在呼叫端的工作目錄執行")
+            self.assertEqual(lines[1:], [], f"syft 的工作目錄不是空的：{lines[1:]}")
+            self.assertTrue((d / "out.json").is_file(), "相對路徑的輸出應寫到呼叫端解析的位置")

@@ -58,6 +58,8 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 逐
 | `--no-network --no-target` | 31 | 27 | 9 | 87 |
 | `--no-network`（接 vulnapp） | 51 | 46 | 9 | 48 |
 
+另一組參考值（2026-12-18，197 個案例；本機另有 semgrep 1.179.0，其餘同上）：`--no-network --no-target` 為 TP 70、TN 59、STATUS_OK 9、untested 59。
+
 數字對不上時，先比對工具組合，再懷疑程式。
 
 ### CI：和最近一個合併的 PR 相同
@@ -163,6 +165,8 @@ Reference values (2026-12-01, 154 cases; this machine has gitleaks 8.28.0 (`VIBE
 | --- | --- | --- | --- | --- |
 | `--no-network --no-target` | 31 | 27 | 9 | 87 |
 | `--no-network` (with vulnapp) | 51 | 46 | 9 | 48 |
+
+A second set of reference values (2026-12-18, 197 cases; this machine also has semgrep 1.179.0, otherwise as above): `--no-network --no-target` gives TP 70, TN 59, STATUS_OK 9, untested 59.
 
 When the numbers disagree, compare the tool sets before suspecting the code.
 

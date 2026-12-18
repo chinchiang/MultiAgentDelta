@@ -31,12 +31,17 @@ p.is_this_repo(project)：None、root，或 project_root（存在的目錄）→
   python3 scripts/vibesec_policy.py <rule_id>...    # 每行印出「<rule_id> <有效 tier>」（給 shell 步驟用）
   python3 scripts/vibesec_policy.py selftest
 
-政策檔缺席或無法解析、risk_tier／tier_overrides／applies_only_to_gates／incomplete_gate_is_blocking_in_enforce
-不合法 → 例外（incomplete ≠ pass，AGENTS.md #2）；要改政策必須由人類在獨立 PR 決定（規則 1）。
+政策檔缺席或無法解析、不符合 schemas/blocking-policy.schema.json（#583：鍵打錯、blocking 寫成字串清單、promote_to_blocking
+寫成純量這類錯誤，以前會讓規則悄悄變成 advisory）、risk_tier／tier_overrides／applies_only_to_gates／
+incomplete_gate_is_blocking_in_enforce 不合法 → 例外（incomplete ≠ pass，AGENTS.md #2）；要改政策必須由人類在獨立 PR 決定（規則 1）。
+schema 取自本程式所在的樹（CI：_trusted/schemas/），和判定程式同一個版本；schema 讀不到 → 一樣算政策讀不到。
+驗證只用標準函式庫（schema_problems），不依賴 jsonschema 套件。
 """
 from __future__ import annotations
 import contextlib, fnmatch, os, pathlib, sys
 from datetime import date
+
+import json
 
 try:
     import yaml
@@ -63,6 +68,9 @@ POLICY_UNREADABLE = "blocking-policy 無法讀取"
 DIFF_UNEXEMPT_GATES = ("G1", "G2")
 # 例外必須寫明 agent_id 才命中的規則：G0 的致命三要素例外只寫 path_glob，會連同同一份威脅模型之後新增的 agent 一起放行
 AGENT_SCOPED_RULES = frozenset({"vibesec.g0.lethal-trifecta-open"})
+# 政策檔的 schema（#583）：取自本程式所在的樹，不取 Policy 的 root——selftest 的暫存 root 只放政策檔，
+# CI 的判定程式與 schema 同在受信任樹（_trusted/）
+POLICY_SCHEMA = DEFAULT_ROOT / "schemas/blocking-policy.schema.json"
 TOOL_GATE = {"gitleaks": "G2", "semgrep": "G3", "checkov": "G3", "zap": "G5", "promptfoo": "G6", "garak": "G6", "grype": "G1"}
 
 
@@ -78,6 +86,86 @@ class ModeError(ValueError):
     """vibesec.yaml 的 mode 缺席或不合法，或 mode_override 不合法；訊息即未完成原因（load_policy 原樣放進 problem）。"""
 
 
+class PolicySchemaError(ValueError):
+    """blocking-policy.yaml 不符合 schema，或無法驗證（schema 讀不到或用了不支援的關鍵字）；訊息即未完成原因（load_policy 原樣放進 problem）。"""
+
+
+# schema_problems 支援的 JSON Schema 關鍵字。只用標準函式庫、不依賴 jsonschema 套件：CI 的 G4 靜態步驟在安裝
+# PyYAML／jsonschema 之前就以系統的 python3 載入政策（pr-gates.yml），gate_result 也不在執行時用 jsonschema。
+# schema 用了清單以外的關鍵字 → PolicySchemaError（不會悄悄略過看不懂的限制）；tests/ 另以 jsonschema 核對兩邊的判定一致
+_ANNOTATIONS = frozenset({"$schema", "$id", "title", "description", "$defs"})
+_KEYWORDS = frozenset({"$ref", "type", "enum", "required", "properties", "additionalProperties", "items", "uniqueItems",
+                       "minLength", "minimum"})
+_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
+
+
+def _is_type(value, name: str) -> bool:
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if name not in _TYPES:
+        raise PolicySchemaError(f"blocking-policy 的 schema 用了不支援的 type：{name!r}")
+    return isinstance(value, _TYPES[name])
+
+
+def _violations(value, schema, root: dict, path: str) -> list[str]:
+    """value 違反 schema 的地方（["<位置>：<說明>"…]）；位置以 / 分隔，最上層是 (root)。"""
+    if not isinstance(schema, dict):
+        raise PolicySchemaError(f"blocking-policy 的 schema 在 {path} 不是物件")
+    unknown = sorted(set(schema) - _KEYWORDS - _ANNOTATIONS)
+    if unknown:
+        raise PolicySchemaError(f"blocking-policy 的 schema 用了不支援的關鍵字：{'、'.join(unknown)}")
+    here = path or "(root)"
+    out: list[str] = []
+    if "$ref" in schema:
+        ref = str(schema["$ref"])
+        target = (root.get("$defs") or {}).get(ref[len("#/$defs/"):]) if ref.startswith("#/$defs/") else None
+        if target is None:
+            raise PolicySchemaError(f"blocking-policy 的 schema 有無法解析的 $ref：{ref}")
+        out += _violations(value, target, root, path)
+    if "type" in schema:
+        names = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(_is_type(value, n) for n in names):
+            return out + [f"{here}：型別應為 {'／'.join(names)}（得到 {type(value).__name__}）"]
+    if "enum" in schema and not any(value == v and type(value) is type(v) for v in schema["enum"]):
+        out.append(f"{here}：{value!r} 不是允許的值（{'／'.join(map(str, schema['enum']))}）")
+    if isinstance(value, str) and len(value) < schema.get("minLength", 0):
+        out.append(f"{here}：字串長度不得小於 {schema['minLength']}")
+    if "minimum" in schema and _is_type(value, "number") and value < schema["minimum"]:
+        out.append(f"{here}：不得小於 {schema['minimum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties") or {}
+        extra = schema.get("additionalProperties", True)
+        nested: list[str] = []
+        for k, v in value.items():   # 不認得的鍵排最前面：打錯的鍵通常同時造成「缺少必要的鍵」，先報原因
+            child = f"{path}/{k}" if path else str(k)
+            if k in props:
+                nested += _violations(v, props[k], root, child)
+            elif extra is False:
+                out.append(f"{here}：不認得的鍵 {k!r}（打錯？允許的鍵：{'、'.join(props)}）")
+            elif isinstance(extra, dict):
+                nested += _violations(v, extra, root, child)
+        out += [f"{here}：缺少必要的鍵 {k!r}" for k in schema.get("required") or [] if k not in value] + nested
+    if isinstance(value, list):
+        if "items" in schema:
+            for i, v in enumerate(value):
+                out += _violations(v, schema["items"], root, f"{path}/{i}" if path else str(i))
+        if schema.get("uniqueItems") and any(v in value[:i] for i, v in enumerate(value)):
+            out.append(f"{here}：清單內有重複的項目")
+    return out
+
+
+def schema_problems(pol) -> list[str]:
+    """政策檔內容（yaml.safe_load 的結果）不符合 POLICY_SCHEMA 的地方：["<位置>：<說明>"…]；符合 → []。
+    無法驗證（schema 讀不到、不是合法的 JSON、用了不支援的關鍵字）→ PolicySchemaError：沒驗證過的政策不能拿來決定 tier（AGENTS.md 規則 2）。"""
+    try:
+        schema = json.loads(POLICY_SCHEMA.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:   # 缺檔、壞 JSON、編碼錯誤（UnicodeDecodeError 是 ValueError）
+        raise PolicySchemaError(f"blocking-policy 的 schema 無法讀取（schemas/{POLICY_SCHEMA.name}：{type(e).__name__}）") from None
+    return _violations(pol, schema, schema if isinstance(schema, dict) else {}, "")
+
+
 class Policy:
     def __init__(self, root: pathlib.Path | str | None = None, risk_tier: str | None = None,
                  project_root: pathlib.Path | str | None | object = FROM_ENV, mode_override: str | None = None):
@@ -85,7 +173,13 @@ class Policy:
         if project_root is FROM_ENV:
             project_root = os.environ.get("VIBESEC_PROJECT_ROOT")
         self.project_root = pathlib.Path(project_root) if project_root else None
-        pol = yaml.safe_load((self.root / "config/policy/blocking-policy.yaml").read_text(encoding="utf-8")) or {}
+        pol = yaml.safe_load((self.root / "config/policy/blocking-policy.yaml").read_text(encoding="utf-8"))
+        # 形狀先以 schema 驗證（#583）：以前 `or {}`、`if isinstance(r, dict)` 這類寬鬆讀法，讓空檔、打錯的鍵、
+        # 寫成字串清單的 blocking 都讀成「沒有任何 blocking 規則」。只報第一個問題，其餘留給修正後再驗
+        problems = schema_problems(pol)
+        if problems:
+            more = f"（另有 {len(problems) - 1} 處）" if len(problems) > 1 else ""
+            raise PolicySchemaError(f"blocking-policy 不符合 schemas/{POLICY_SCHEMA.name}：{problems[0]}{more}")
         vb_text = (self.root / "vibesec.yaml").read_text(encoding="utf-8")
         if risk_tier is None:
             vb = yaml.safe_load(vb_text) or {}
@@ -188,6 +282,13 @@ class Policy:
             missing = [k for k in EXCEPTION_FIELDS if not ex.get(k)]
             if missing:
                 ignored.append((ex.get("rule_id"), f"{ex.get('rule_id', '?')}：缺少欄位 {', '.join(missing)}"))
+                continue
+            # rule_id、path_glob（與有寫的 agent_id）必須是字串（#583）：清單、數字這類值以前讓 classify 在比對時崩潰
+            # （fnmatch 的 TypeError）。不套用並列入 ignored；rule_id 不是字串就分不出閘門 → 每個閘門都列
+            not_text = [k for k in ("rule_id", "path_glob", "agent_id") if ex.get(k) is not None and not isinstance(ex[k], str)]
+            if not_text:
+                rid = ex["rule_id"] if isinstance(ex["rule_id"], str) else None
+                ignored.append((rid, f"{rid or '?'}：欄位 {', '.join(not_text)} 必須是字串"))
                 continue
             exp = ex["expires"]
             try:
@@ -314,7 +415,7 @@ def load_policy(root: pathlib.Path | str | None = None, **kw) -> tuple[Policy | 
     閘門記一筆未完成原因、狀態 incomplete，不分類任何發現（incomplete ≠ pass，AGENTS.md #2）。kw 原樣交給 Policy。"""
     try:
         return Policy(root, **kw), None
-    except ModeError as e:   # mode 錯誤也是政策讀不到的一種：同一個前綴、同一條閘門路徑（#200）
+    except (ModeError, PolicySchemaError) as e:   # mode 錯誤、不符 schema 也是政策讀不到的一種：同一個前綴、同一條閘門路徑（#200、#583）
         return None, f"{POLICY_UNREADABLE}（{e}）"
     except Exception as e:   # yaml.YAMLError 不是 ValueError 的子類別；任何讀取失敗都不得退回預設 tier 照樣判定
         return None, f"{POLICY_UNREADABLE}（{type(e).__name__}），無法決定發現的 tier"
@@ -407,13 +508,14 @@ def write_exceptions(root: pathlib.Path, exceptions) -> None:
 def selftest() -> list[str]:
     import tempfile
     fails: list[str] = []
+    # 最小的合法政策（schema 的必填鍵，#583）加上各情境要測的鍵：不合法的情境只有被測的那個值不合法
+    doc = lambda **kw: {"default_tier": "advisory", "incomplete_gate_is_blocking_in_enforce": [], "blocking": [], **kw}
     with tempfile.TemporaryDirectory() as d:
         root = pathlib.Path(d); (root / "config/policy").mkdir(parents=True)
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({
-            "default_tier": "advisory",
-            "blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}],
-            "advisory": [{"rule_id": "vibesec.g9.b", "why": "x"}],
-            "tier_overrides": {"L3": {"promote_to_blocking": ["vibesec.g9.b"], "demote_to_advisory": ["vibesec.g9.a"]}}}))
+        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(
+            blocking=[{"rule_id": "vibesec.g9.a", "why": "x"}],
+            advisory=[{"rule_id": "vibesec.g9.b", "why": "x"}],
+            tier_overrides={"L3": {"promote_to_blocking": ["vibesec.g9.b"], "demote_to_advisory": ["vibesec.g9.a"]}})))
         (root / "vibesec.yaml").write_text("mode: shadow\nrisk_tier: L3\n")
         p = Policy(root)
         checks = [
@@ -444,11 +546,10 @@ def selftest() -> list[str]:
         # applies_only_to_gates：清單外閘門的規則有效 tier 為 advisory（發現保留、不阻擋）；分不出閘門的規則不降級。
         # 假規則 ID 在執行期組出：validate.py 會掃 scripts/ 原文中的 vibesec.g<0-6>.* 是否都在 cwe-map
         g1a, g3a, g3b, g4p = ("vibesec." + x for x in ("g1.a", "g3.a", "g3.b", "g4.p"))
-        pol = {"default_tier": "advisory",
-               "blocking": [{"rule_id": r, "why": "x"} for r in (g1a, g3a, "gitleaks:aws", "semgrep:x",
+        pol = doc(blocking=[{"rule_id": r, "why": "x"} for r in (g1a, g3a, "gitleaks:aws", "semgrep:x",
                                                                  "trivy:AVD-1", "zap:40018", "custom-rule")],
-               "tier_overrides": {"L1": {"applies_only_to_gates": ["G1", "G2"], "promote_to_blocking": [g4p]},
-                                  "L3": {"promote_to_blocking": [g3b]}}}
+                  tier_overrides={"L1": {"applies_only_to_gates": ["G1", "G2"], "promote_to_blocking": [g4p]},
+                                  "L3": {"promote_to_blocking": [g3b]}})
         (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(pol))
         l1, l3 = Policy(root, risk_tier="L1"), Policy(root, risk_tier="L3")
         for rid, want in [(g1a, "blocking"), ("gitleaks:aws", "blocking"), (g3a, "advisory"),
@@ -464,12 +565,12 @@ def selftest() -> list[str]:
             fails.append("沒有 applies_only_to_gates 的層級：所有閘門都套用")
         for bad_only in (["G7"], ["g1"], "G1"):
             (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(
-                {"tier_overrides": {"L1": {"applies_only_to_gates": bad_only}}}))
+                doc(tier_overrides={"L1": {"applies_only_to_gates": bad_only}})))
             try:
                 Policy(root, risk_tier="L1"); fails.append(f"applies_only_to_gates={bad_only!r} 應拋出例外")
             except ValueError:
                 pass
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"tier_overrides": {"L9": {}}}))
+        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(tier_overrides={"L9": {}})))
         try:
             Policy(root, risk_tier="L2"); fails.append("tier_overrides 有未知層級 L9 應拋出例外")
         except ValueError:
@@ -477,12 +578,12 @@ def selftest() -> list[str]:
         # for_project → ProjectPolicy.classify：rule_id 相等且 fnmatchcase(path, path_glob) → 命中，tier 降為 advisory、發現保留
         ok_ex = {"rule_id": "vibesec.g9.a", "path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01"}
         want = {"path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01", "agent_id": None}
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"blocking": [{"rule_id": "vibesec.g9.a", "why": "x"}]}))
+        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(blocking=[{"rule_id": "vibesec.g9.a", "why": "x"}])))
         base_policy = Policy(root, risk_tier="L2", project_root=None)
 
         def pps(entries, project=root, today=date(2026, 10, 13), project_root=None, scope="full", blocking=("vibesec.g9.a",)):
             (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(
-                {"blocking": [{"rule_id": r, "why": "x"} for r in blocking], "exceptions": entries}))
+                doc(blocking=[{"rule_id": r, "why": "x"} for r in blocking], exceptions=entries)))
             return Policy(root, risk_tier="L2", project_root=project_root).for_project(project, scope=scope, today=today)
 
         pp = pps([ok_ex])
@@ -681,12 +782,12 @@ def selftest() -> list[str]:
                 os.environ["VIBESEC_PROJECT_ROOT"] = saved
         # incomplete_gate_is_blocking_in_enforce 打錯（G7、小寫、非清單）→ 例外：以前靜默忽略，該閘門 incomplete 就不阻擋了
         for bad_gates in (["G1", "G7"], ["g1"], "G1"):
-            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"incomplete_gate_is_blocking_in_enforce": bad_gates}))
+            (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(incomplete_gate_is_blocking_in_enforce=bad_gates)))
             try:
                 Policy(root, risk_tier="L2"); fails.append(f"incomplete_gate_is_blocking_in_enforce={bad_gates!r} 應拋出例外")
             except ValueError:
                 pass
-        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump({"incomplete_gate_is_blocking_in_enforce": ["G1", "G2"]}))
+        (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(incomplete_gate_is_blocking_in_enforce=["G1", "G2"])))
         if Policy(root, risk_tier="L2").incomplete_blocking_gates != ["G1", "G2"]:
             fails.append("合法的 incomplete_gate_is_blocking_in_enforce 照常讀入")
     # load_policy：閘門開始時建立一次 Policy；政策檔缺席、壞 YAML、不合法 → (None, 未完成原因)，不拋出例外

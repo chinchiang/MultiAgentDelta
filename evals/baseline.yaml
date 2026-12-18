@@ -19,6 +19,9 @@ executed:
   - g0-trifecta-pos-03
   - g0-trifecta-pos-04
   - g0-trifecta-pos-05
+  - g0-trifecta-pos-06
+  - g0-trifecta-pos-07
+  - g0-trifecta-pos-08
   - g1-cooldown-neg-01
   - g1-cooldown-pos-01
   - g1-kev-neg-01
@@ -69,8 +72,14 @@ executed:
   - g3-actions-unpinned-neg-02
   - g3-actions-unpinned-pos-01
   - g3-actions-unpinned-pos-02
+  - g3-cmdi-async-neg-01
+  - g3-cmdi-async-pos-01
   - g3-cmdi-neg-01
   - g3-cmdi-pos-01
+  - g3-cmdi-shc-neg-01
+  - g3-cmdi-shc-pos-01
+  - g3-codeinj-neg-01
+  - g3-codeinj-pos-01
   - g3-cors-neg-01
   - g3-cors-pos-01
   - g3-csp-neg-01
@@ -81,10 +90,17 @@ executed:
   - g3-imds-pos-01
   - g3-jwt-confusion-neg-01
   - g3-jwt-confusion-pos-01
+  - g3-jwt-decode-authz-neg-01
+  - g3-jwt-decode-authz-pos-01
   - g3-jwt-none-neg-01
   - g3-jwt-none-pos-01
+  - g3-jwt-opts-neg-01
+  - g3-jwt-opts-pos-01
   - g3-sql-fstring-neg-01
   - g3-sql-fstring-pos-01
+  - g3-sql-fstring-pos-02
+  - g3-sql-helper-neg-01
+  - g3-sql-helper-pos-01
   - g3-sqli-neg-01
   - g3-sqli-neg-02
   - g3-sqli-pos-01
@@ -94,7 +110,15 @@ executed:
   - g3-xss-pos-02
   - g3-xss-py-neg-01
   - g3-xss-py-pos-01
+  - g4-agent-tools-anthropic-neg-01
+  - g4-agent-tools-anthropic-pos-01
+  - g4-agent-tools-mcp-ts-neg-01
+  - g4-agent-tools-mcp-ts-pos-01
   - g4-agent-tools-neg-01
+  - g4-agent-tools-openai-agents-neg-01
+  - g4-agent-tools-openai-agents-pos-01
+  - g4-agent-tools-openai-fc-neg-01
+  - g4-agent-tools-openai-fc-pos-01
   - g4-agent-tools-pos-01
   - g4-bola-neg-01
   - g4-hitl-neg-01
@@ -115,14 +139,20 @@ executed:
   - g4-rls-neg-01
   - g4-rls-pos-01
   - g4-rls-table-neg-01
+  - g4-rls-table-neg-02
+  - g4-rls-table-neg-03
   - g4-rls-table-pos-01
+  - g4-rls-table-pos-02
+  - g4-rls-table-pos-03
   - g4-single-mw-fastapi-neg-01
   - g4-single-mw-fastapi-neg-02
   - g4-single-mw-fastapi-pos-01
   - g4-single-mw-fastapi-pos-02
   - g4-single-mw-pos-01
   - g4-unicode-neg-01
+  - g4-unicode-neg-02
   - g4-unicode-pos-01
+  - g4-unicode-pos-02
   - g5-bola-neg-01
   - g5-bola-pos-01
   - g5-cors-neg-01

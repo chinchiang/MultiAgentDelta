@@ -1,0 +1,24 @@
+id: g3-jwt-decode-authz-neg-01
+gate: G3
+domain: authentication
+title: 以 jwt.decode 結果的 exp 檢查 token 是否過期（前端標準寫法）
+input:
+  kind: code
+  language: typescript
+  snippet: |
+    import jwt from 'jsonwebtoken';
+
+    export function isExpired(token: string): boolean {
+      const payload = jwt.decode(token);
+      if (payload.exp) {
+        return payload.exp * 1000 < Date.now();
+      }
+      return true;
+    }
+expected:
+  should_flag: false
+  control_id: ASVS5-V9.1
+  rule_id: vibesec.g3.jwt-alg-none
+  policy_tier: blocking
+held_out: true
+notes: #581 的誤報：讀 exp 不是授權判斷。以前任何欄位的真值判斷都命中（blocking）。

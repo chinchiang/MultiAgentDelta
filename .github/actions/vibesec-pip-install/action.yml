@@ -8,6 +8,8 @@
 # .github/actions/vibesec-trusted 或 job 自己的 sparse checkout 取出；根目錄檔案在 cone mode 下一律包含）。
 # source: trusted 時 _trusted/ 沒有這個檔（只會發生在「引入鎖定檔的 PR 合併前」）→ 警告並退回 PR 的版本：
 # 仍強制雜湊，只是雜湊清單由 PR 決定，靠 CODEOWNERS（/requirements-*.txt）把關。
+# PR 改了鎖定檔時，PR 版能不能以 --require-hashes 裝起來，由 pr-gates.yml 的 lockfile-check job 另外檢查（#578；
+# 無權限的 job、暫存 venv，scripts/lockfile_check.py）：閘門 job 仍然只安裝 default branch 的版本。
 # source: workspace 用於沒有 _trusted/ 的 job（nightly 排程只在 default branch 執行，工作區就是 default branch）。
 #
 # 修改鎖定檔的方法見各 requirements-*.in 的檔頭；scripts/validate.py 檢查 workflow 內每個 pip install 都走鎖定檔。
@@ -43,4 +45,5 @@ runs:
         # 鎖定檔缺席 → 安裝失敗（不退回未鎖定的 pip install：缺工具時由各閘門記 incomplete，不是用未驗證的套件湊數）
         test -f "$FILE" || { echo "::error::找不到鎖定檔 $FILE"; exit 2; }
         echo "使用鎖定檔：$FILE"
-        python3 -m pip install --disable-pip-version-check --require-hashes -r "$FILE"
+        # -I：工作目錄是受驗樹（PR head），-m 會把目前目錄放在 sys.path 最前面；PR 放的 pip/ 會取代真正的 pip（#533）
+        python3 -I -m pip install --disable-pip-version-check --require-hashes -r "$FILE"

@@ -405,6 +405,8 @@ def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, locat
     """組出完整的發現（schemas/finding.schema.json），ID 由程式決定（GLOSSARY.md「發現 ID」）。
     evidence_grade、policy_tier 必填、沒有預設（規則 4、5；tier 由閘門或 ApplyPolicy 決定）；validation_status 預設 pending；
     其他沒給的欄位為 null 或 []，description、exception 省略。ID 的 commit 只取 commit 參數，location 照原樣放入（#185 決定）。
+    ID 只看 rule_id、location.path、location.start_line 與 commit：同一個檔案上同一條規則、沒有行號的多筆發現（G0 的各個 agent、
+    G1 同一個清單檔上的各個套件）要由呼叫端在 path 加錨點區分（build_reports.g0_path、dependency_fields，#576），否則 ID 相同。
     這裡只做手動檢查，不跑 jsonschema；CLI 另以 jsonschema 驗證輸出。"""
     _choice("gate", gate, GATES)
     _text("rule_id", rule_id)

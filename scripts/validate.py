@@ -96,7 +96,7 @@ def _check_schemas_and_examples():
     try:
         from jsonschema import Draft202012Validator
         schemas = {}
-        for name in ("finding", "gate-result", "threat-model"):
+        for name in ("finding", "gate-result", "threat-model", "blocking-policy"):
             p = ROOT / f"schemas/{name}.schema.json"
             if p.exists():
                 s = json.load(open(p)); Draft202012Validator.check_schema(s)
@@ -611,12 +611,15 @@ def _check_threat_model():
                     err(f"{_tm_rel} 仍是範本內容（system.name: example-project）")
                 else:
                     ok(f"威脅模型 ok: {_tm_rel}")
-                    from g0_trifecta import blocking_reason, trifecta_findings
+                    from g0_trifecta import blocking_reason, leg_cut_config_problem, trifecta_findings
                     from vibesec_policy import load_policy as _load_policy
                     # 政策取自本腳本所在的樹（CI 為 default branch），綁定受驗樹 ROOT（CI 以 VIBESEC_PROJECT_ROOT 認出是本 repo）
                     _g0_policy, _g0_policy_problem = _load_policy(CODE.parent)
                     if _g0_policy_problem:
                         err(f"{_tm_rel}：G0 致命三要素無法判定（incomplete ≠ pass）：{_g0_policy_problem}")
+                    _lc_problem = leg_cut_config_problem()   # 規則表取自本腳本所在的樹（CI 為 default branch，#535）
+                    if _lc_problem:
+                        err(f"{_tm_rel}：G0 致命三要素的切腳無法判定（incomplete ≠ pass）：{_lc_problem}")
                     _g0_project = _g0_policy.for_project(ROOT, scope="full") if _g0_policy else None
                     for f in trifecta_findings(_d, ROOT, str(_tm_rel), project=_g0_project) if _g0_project else []:
                         if f["policy_tier"] == "blocking":   # 例外沒套用的原因由 blocking_reason 附上（#163）
@@ -636,6 +639,45 @@ def _check_threat_model():
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
+
+
+# --- G0 切腳規則表（#535）：config/g0/leg-cuts.yaml 的結構。檢查受驗樹的版本（PR 改壞了合併前就擋下）；
+#     g0_trifecta 判定時讀的是受信任樹的版本，讀不到或結構不對 → 切腳不採信
+def _check_leg_cuts():
+    from g0_trifecta import leg_cut_config_problems
+    rel = "config/g0/leg-cuts.yaml"
+    try:
+        doc = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))   # 檔內有中文註解：一律以 UTF-8 讀取
+    except Exception as e:
+        err(f"{rel} 讀不到：{type(e).__name__}"); return
+    problems = leg_cut_config_problems(doc)
+    for p in problems:
+        err(f"{rel}：{p}（#535）")
+    if not problems:
+        ok(f"G0 切腳規則表 ok: {rel}")
+_check_leg_cuts()
+
+# --- provider 設定（#537）：providers.yaml 是公開範本，啟用中的 provider 不得用範例佔位網域；
+#     組織自己的端點只能放在不入版控的 config/providers.local.yaml，被 git 追蹤就報錯
+def _check_providers():
+    import vibesec_providers as _vp
+    rel = "config/providers.yaml"
+    try:
+        doc = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
+    except Exception as e:
+        err(f"{rel} 讀不到：{type(e).__name__}"); return
+    problems = _vp.config_problems(doc if isinstance(doc, dict) else {})
+    for p in problems:
+        err(f"{rel}：{p}")
+    try:
+        tracked = _vp.override_tracked(ROOT)
+    except OSError as e:
+        err(f"{_vp.LOCAL_OVERRIDE} 存在，但無法確認是否被 git 追蹤：{e}（incomplete ≠ pass）"); return
+    if tracked:
+        err(f"{_vp.LOCAL_OVERRIDE} 被 git 追蹤：本機覆寫不得進版控（#537）")
+    if not problems and not tracked:
+        ok(f"provider 設定 ok: {rel}")
+_check_providers()
 
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
@@ -843,6 +885,12 @@ def _check_ci_invariants():
     for _name, _t in _wf.items():
         for _p in _ci.workflow_write_permissions(_t):
             err(f".github/workflows/{_name}: workflow 層級 permissions 有 {_p}（寫入權限須在 job 層級宣告）"); _n_ci += 1
+        for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
+                f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
+        for _s in _ci.g4_static_before_locked_install(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s} 執行 g4_static.py，但之前沒有雜湊鎖定安裝（vibesec-pip-install）；"
+                f"會用到 runner 映像內未釘選的 PyYAML（#587）"); _n_ci += 1
         for _j in _ci.sarif_jobs_without_permission(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: job {_j} 上傳 SARIF 但有效權限沒有 security-events: write（上傳會失敗）"); _n_ci += 1
         for _s in _ci.self_sarif_uploads_without_hashfiles(yaml.safe_load(_t) or {}):
@@ -852,15 +900,23 @@ def _check_ci_invariants():
             err(f".github/workflows/{_name}: {_s} 以 --mode／VIBESEC_MODE 把 mode 傳給閘門腳本（mode 只取自受信任政策，ADR 0002）"); _n_ci += 1
         for _s in _ci.step_mode_decisions(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s} 讀 mode 自己做阻擋判定（判定一律由 scripts/gate_verdict.py 執行，#209）"); _n_ci += 1
+        for _s in _ci.artifact_dirs_not_cleaned(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（#534）"); _n_ci += 1
     _action = ROOT / ".github/actions/vibesec-trusted/action.yml"
     if _action.is_file():
         for _p in _ci.action_mode_reader_problems(yaml.safe_load(_action.read_text(encoding="utf-8")) or {}):
             err(f".github/actions/vibesec-trusted/action.yml: {_p}"); _n_ci += 1
+        for _p in _ci.action_cleanup_problems(yaml.safe_load(_action.read_text(encoding="utf-8")) or {}):
+            err(f".github/actions/vibesec-trusted/action.yml: {_p}（#569）"); _n_ci += 1
     else:
         err("缺 .github/actions/vibesec-trusted/action.yml：無法確認受信任設定 action 讀 mode 的方式"); _n_ci += 1
     for _f in sorted(set(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.js"), recursive=True))):
         for _i in _ci.unpaginated_list_comments(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: issues.listComments 未經 github.paginate（只會拿到第一頁 30 則）"); _n_ci += 1
+    # CI 的工作目錄是受驗樹（PR head）：python -m 不帶 -I 時，PR 放的同名模組（例如根目錄的 pip/）會先被載入（#533）
+    for _f in sorted(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.yaml"), recursive=True)):
+        for _i in _ci.module_runs_without_isolation(pathlib.Path(_f).read_text(encoding="utf-8")):
+            err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"
     _semgrep_rules = (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules") or []
     if _pc.is_file() and _semgrep_rules:
@@ -900,6 +956,9 @@ def _check_ci_invariants():
     else:
         for _m in _ci.artifact_download_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}, _ci.ARTIFACT_GUARD_LOCAL):
             err(f".github/workflows/nightly-full.yml：{_m}（#478）"); _n_ci += 1
+        # nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
+        for _m in _ci.nightly_full_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}):
+            err(f".github/workflows/nightly-full.yml：{_m}（#582）"); _n_ci += 1
     # pr-gates.yml 缺席時，下面以它為對象的不變式（判定、G4 靜態檢查、本機 gitleaks 旗標）全部無從檢查：不得靜默略過（#366）
     if "pr-gates.yml" not in _wf:
         err(".github/workflows/pr-gates.yml 不存在：無法檢查判定、G4 靜態檢查與本機 gitleaks 旗標的 CI 不變式"); _n_ci += 1
@@ -917,6 +976,12 @@ def _check_ci_invariants():
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
         for _m in _ci.artifact_apply_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#478）"); _n_ci += 1
+        # summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
+        for _m in _ci.artifact_digest_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#579）"); _n_ci += 1
+        # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
+        for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1

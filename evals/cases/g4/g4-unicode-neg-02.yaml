@@ -1,0 +1,15 @@
+id: g4-unicode-neg-02
+gate: G4
+domain: ai_agent_security
+title: 規則檔有檔首 BOM、emoji ZWJ 序列與波斯文的 ZWNJ（合法用法）
+input:
+  kind: code
+  path: AGENTS.md
+  snippet: "\uFEFF# Team rules\n\nMaintained by \U0001F469\u200D\U0001F4BB and \U0001F3F3\uFE0F\u200D\U0001F308 friends.\n\n\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 TypeScript.\n"  # 以 YAML 跳脫表示，檔案本身不含隱形字元
+expected:
+  should_flag: false
+  control_id: VS-G4-RULES-FILE-UNICODE
+  rule_id: vibesec.g4.rules-file-invisible-unicode
+  policy_tier: advisory
+held_out: true
+notes: 檔首 BOM、emoji 序列內的 ZWJ、波斯文單字內的 ZWNJ 不是 Rules File Backdoor（#588）。與 g4-unicode-pos-02 成對。

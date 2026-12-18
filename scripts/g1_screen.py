@@ -131,7 +131,7 @@ class Request:
 class Env:
     """外部依賴與設定。每個欄位都有兩個實際的轉接器（生產與測試替身），沒有任何模組層的覆寫點。"""
     policy: "Policy"                # 已載入的 vibesec_policy.Policy（讀不到政策由呼叫端以 Outcome.unreadable 處理）
-    git: object                     # Git 接縫：staged()、tracked_files()、show(ref, path)（SubprocessGit／FakeGit）
+    git: object                     # Git 接縫：staged()、tracked_files()、untracked_files()、show(ref, path)（SubprocessGit／FakeGit）
     registry: object                # 套件登錄庫接縫：facts()、requires()（HttpRegistry／FakeRegistry）
     config_root: Path               # 放 vibesec.yaml 與 config/slopsquat/ 的目錄
     today: date
@@ -208,14 +208,28 @@ def is_external_project(env, root: Path) -> bool:
 
 
 def discover(root: Path, git):
-    """列出目標專案的所有 manifest 與 agent 規則檔（相對目標根目錄）。git repo 取追蹤中的檔案，否則走訪目錄。"""
-    files = git.tracked_files()
-    if files is None:
-        files = []
-        for d, dirs, names in os.walk(root):
+    """列出目標專案的所有 manifest 與 agent 規則檔（相對目標根目錄）。git repo 取追蹤中的檔案，加上未追蹤、未被忽略的檔案
+    （#568：AI 助手剛產生、還沒 git add 的清單檔正是「安裝前先掃」要看的；以前只取追蹤檔，全量掃描回報 pass 卻沒看到它）；
+    git 說不出其中任何一份 → 走訪目錄。回傳 (全部檔案, 其中未追蹤的檔)。"""
+    def walk(top: Path):
+        out = []
+        for d, dirs, names in os.walk(top):
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
-            files += [Path(d, n).relative_to(root).as_posix() for n in names]
-    return sorted(files)
+            out += [Path(d, n).relative_to(root).as_posix() for n in names]
+        return out
+
+    files, untracked = git.tracked_files(), git.untracked_files()
+    if files is None or untracked is None:
+        return sorted(walk(root)), ()
+    seen, extra = set(files), []
+    for f in untracked:
+        # 未追蹤的檔與走訪目錄時一樣略過 SKIP_DIRS（沒有 .gitignore 的專案，node_modules 裡每個套件的 package.json 都不是它的清單）
+        if SKIP_DIRS.intersection(Path(f).parts):
+            continue
+        # git 對未追蹤的巢狀 repo 只列出目錄（create-next-app、git clone 留下的）：裡面的清單一樣要看
+        extra += walk(root / f) if f.endswith("/") else [f]
+    extra = sorted(f for f in dict.fromkeys(extra) if f not in seen)
+    return sorted(files + extra), tuple(extra)
 
 
 def _glob_re(pat):
@@ -269,7 +283,9 @@ def resolve_scope(request, env):
     manifests, rule_files = list(request.manifests), list(request.rule_files)
     selected = manifests or rule_files or changed or request.staged or request.changed_lists
     if request.target is not None and not selected:
-        changed = discover(root, git)       # 只給 --target：全量掃描目標專案
+        changed, untracked = discover(root, git)       # 只給 --target：全量掃描目標專案
+    else:
+        untracked = ()
     problems, notes = [], []
     missing = [p for p in dict.fromkeys(manifests + rule_files) if not resolve(root, p).exists()]
     if missing:
@@ -289,6 +305,9 @@ def resolve_scope(request, env):
         (manifests if is_m else rule_files).append(f)
     if gone:
         notes.append(f"變更清單中已刪除的檔（略過）：{', '.join(gone)}")
+    new = sorted(set(untracked).intersection(manifests + rule_files))
+    if new:   # 掃描結果講的是工作目錄，不是 HEAD：列出來，讀結果的人才知道哪些檔還沒進版控（#568）
+        notes.append(f"掃描範圍包含未追蹤（尚未 git add）的檔：{', '.join(new)}")
     if unknown:
         problems.append(f"變更清單中的檔案不存在，且不在 base {request.base}：{', '.join(unknown)}")
     return Scope(manifests=tuple(resolve(root, m) for m in dict.fromkeys(manifests) if resolve(root, m).exists()),

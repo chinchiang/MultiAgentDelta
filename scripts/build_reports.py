@@ -27,14 +27,18 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
         threat_model         解析過的威脅模型（risk_register 的 threat_model_open_threats；沒有則省略）
         not_included_reason  沒有提供任何輸入的閘門的原因文字（--not-included-reason；預設 NOT_INCLUDED）
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
-      加上 vibesec_gate；G2 的 run 移除所有 snippet 與 contextRegion，results 內的 message 改成固定文字
-      （AGENTS.md 規則 7：祕密只留遮罩與指紋）。
+      加上 vibesec_gate；所有 run 都移除 snippet 與 contextRegion（位置的路徑與行列保留），祕密類 result 的 message
+      改成固定文字（AGENTS.md 規則 7：祕密只留遮罩與指紋）。祕密類：G2 的 run 的每筆 result，以及其他 run 中對到
+      vibesec.g2.*、gitleaks:* 或 cwe-map 中 gate: G2 規則的 result（例如 G3 semgrep 發出的 vibesec.g2.hardcoded-llm-key，#536）。
+      相依套件類的發現（G1）：location.path 是清單檔加上套件錨點（#pkg:<套件>@<版本>，有漏洞識別碼時再接 ;vuln:<識別碼>），
+      location.package／version、cve（限 CVE 目錄裡有的）、kev、kev_date 取自 result.properties（dependency_fields，#576）。
+      發現 ID 相同的結果只輸出一筆；發現數與 gate JSON 的 findings_count 不一致的閘門記進 incomplete（count_mismatches）。
       回傳的 incomplete 是 {閘門: [原因…]}（依閘門排序）：報告層級的未完成原因，寫進 summary.md 的 INCOMPLETE 節。
       vibesec.yaml 中 enabled: true 的閘門每一個都要列出：參數指定的檔案缺席或無法解析、SARIF 缺席或無法解析、
       缺 gate JSON（無法決定 created_at，該閘門的 SARIF 發現不輸出），或完全沒有提供輸入，都不能略過（規則 2）。
 """
 from __future__ import annotations
-import argparse, copy, dataclasses, json, pathlib, re, sys
+import argparse, dataclasses, json, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
@@ -44,8 +48,9 @@ from gate_verdict import _cell, _load_gates  # noqa: E402  Markdown 跳脫與 ga
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
-SECRET_GATES = ("G2",)                       # 這些閘門的 SARIF run 不得帶原文片段進 vibesec.sarif
-STRIP_KEYS = frozenset({"snippet", "contextRegion"})
+SECRET_GATES = ("G2",)                       # 這些閘門的 run：每筆 result 都當成祕密類（message 改固定文字）
+SECRET_RULE_PREFIXES = ("vibesec.g2.", "gitleaks:")   # 其他閘門的 run 裡，對到這些規則的 result 也是祕密類（#536）
+STRIP_KEYS = frozenset({"snippet", "contextRegion"})  # 所有 run 都移除（#536：非祕密規則的片段也可能碰巧框到金鑰）
 SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
 
 
@@ -57,6 +62,7 @@ class Context:
     project: object           # Policy.for_project：受驗樹的政策例外（ProjectPolicy）
     rules: dict               # cwe-map 的 rules（規則 → title、cwe、control_ids）
     cwes: frozenset           # CWE 目錄（config/catalogs/）
+    cves: frozenset           # CVE 目錄（config/catalogs/cve-references.yaml）
     mode: str | None
     risk_tier: str | None
     enabled_gates: tuple      # vibesec.yaml 中 enabled: true 的閘門 ID
@@ -70,7 +76,7 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
     return Context(pol=sarif_gate.load_context(policy),
                    project_name=(((cfg or {}).get("project") or {}).get("name") or None), project=policy.for_project(project_root, scope=scope),
-                   rules=rules, cwes=frozenset(gate_result.known_cwes()), mode=policy.mode, risk_tier=policy.risk_tier,
+                   rules=rules, cwes=frozenset(gate_result.known_cwes()), cves=frozenset(gate_result.known_cves()), mode=policy.mode, risk_tier=policy.risk_tier,
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
                    min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2))
 
@@ -318,22 +324,79 @@ def _tool_cwe(result: dict, rule: dict | None, known: set[str]) -> tuple[str | N
     return None, "cwe：規則不在 cwe-map，工具也沒有 CWE 標籤，填 null"
 
 
+CVE_ID = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")   # schemas/finding.schema.json 的 cve
+
+
+def _text(v) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+def dependency_fields(result: dict, known_cves) -> dict:
+    """相依套件類（location.kind 為 dependency）的結果：從 result.properties 取出套件、版本、漏洞與 KEV（#576）。
+    回傳 {"anchor", "package", "version", "cve", "kev", "kev_date", "notes"}；properties 沒有套件 → anchor 為 None。
+
+    anchor 接在 location.path 後面，用途與 G0 的 #agent:／#threat: 相同（g0_path）：這類結果只有清單檔的路徑、沒有行號，
+    發現 ID 的公式只看規則、路徑、行號與 commit，同一個清單檔上同一條規則的多筆發現（不同套件、不同 CVE）會撞成
+    同一個 ID 而被合併。格式：#pkg:<套件>@<版本>，有漏洞識別碼時再接 ;vuln:<識別碼>；只有 purl 時直接用 purl（本身以 pkg: 開頭）。
+    cve 只放 CVE 目錄裡有的 ID（AGENTS.md 規則 3）；工具回報、目錄裡沒有的寫進 notes。KEV 與日期分欄照抄（規則 4）。"""
+    props = result.get("properties") if isinstance(result.get("properties"), dict) else {}
+    package, version, purl = _text(props.get("package")), _text(props.get("version")), _text(props.get("purl"))
+    reported = [c for c in [props.get("cve"), *(props.get("cves") if isinstance(props.get("cves"), list) else [])]
+                if isinstance(c, str) and CVE_ID.match(c)]
+    reported = list(dict.fromkeys(reported))
+    vuln = _text(props.get("cve")) or _text(props.get("vuln_id"))
+    anchor = None
+    if package:
+        anchor = f"#pkg:{package}" + (f"@{version}" if version else "")
+    elif purl:
+        anchor = "#" + (purl if purl.startswith("pkg:") else f"pkg:{purl}")
+    if anchor and vuln:
+        anchor += f";vuln:{vuln}"
+    usable = [c for c in reported if c in known_cves]
+    notes = []
+    if reported and not usable:
+        notes.append(f"cve：工具回報的 {'、'.join(reported)} 不在 config/catalogs/ 的 CVE 目錄，填 null（AGENTS.md 規則 3）")
+    elif len(reported) > 1:
+        notes.append("cve：工具回報 " + "、".join(reported) + "，取目錄裡有的第一個")
+    kev = props.get("kev") if isinstance(props.get("kev"), bool) else None
+    kev_date = None
+    if kev and isinstance(props.get("kev_date"), str):
+        try:
+            import datetime
+            kev_date = datetime.date.fromisoformat(props["kev_date"]).isoformat()
+        except ValueError:
+            notes.append(f"kev_date：工具回報的 {props['kev_date']!r} 不是日期，填 null")
+    return {"anchor": anchor, "package": package, "version": version if package else None, "cve": usable[0] if usable else None,
+            "kev": kev, "kev_date": kev_date, "notes": notes}
+
+
 def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]:
     out = []
     rules = _rules_by_id(entry.get("doc"))
+    kind = location_kind(entry["gate"], entry["tool"])
     for r in entry.get("results") or []:
         line = _start_line(r)
-        severity = _severity(r, rules.get(r.get("ruleId")))
+        dep = dependency_fields(r, ctx.cves) if kind == "dependency" else None
+        tool_rule = rules.get(r.get("_rule_id") or r.get("ruleId"))   # _rule_id：read_sarif 解析的工具規則 ID（含 ruleIndex，#584）
+        severity = _severity(r, tool_rule)
         for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, ctx.project):
             meta = ctx.rules.get(f["rule_id"]) or {}
             control_id, control_notes = _control_fields(meta)
             notes = [] if severity else [SEVERITY_NOTE]
             cwe = meta.get("cwe")
             if not meta:
-                cwe, why = _tool_cwe(r, rules.get(r.get("ruleId")), ctx.cwes)
+                cwe, why = _tool_cwe(r, tool_rule, ctx.cwes)
                 notes.append(why)
             notes += control_notes
-            loc = {"kind": location_kind(entry["gate"], entry["tool"]), "path": f["location"] or None, "start_line": line}
+            loc = {"kind": kind, "path": f["location"] or None, "start_line": line}
+            extra = {}
+            if dep and dep["anchor"]:   # 政策例外已在 to_findings 以清單檔的路徑比對過；錨點只加在發現的 location.path
+                loc["path"] = (loc["path"] or "") + dep["anchor"]
+                if dep["package"]:
+                    loc.update(package=dep["package"], version=dep["version"])
+            if dep:
+                notes += dep["notes"]
+                extra = {"cve": dep["cve"], "kev": dep["kev"], "kev_date": dep["kev_date"]}
             out.append(_finding_or_reject(
                 _where(f["rule_id"], loc), reject,
                 gate=entry["gate"], rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"],
@@ -343,7 +406,7 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=cwe, severity=severity,
                 control_id=control_id,
                 evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes="；".join(notes) or None,
-                exception=f.get("exception")))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
+                exception=f.get("exception"), **extra))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
     return [f for f in out if f is not None]
 
 
@@ -369,15 +432,30 @@ def _redact_messages(value, label: str):
     return value
 
 
-def _secret_run(run: dict) -> dict:
-    """G2 的 run：移除 snippet／contextRegion，results 內的 message 改成「<ruleId>（原文已移除…）」（#318 code review）。"""
+def needs_redaction(rule_ids, ctx: Context) -> bool:
+    """是否有祕密類規則：vibesec.g2.*、gitleaks:*，或 cwe-map 中 gate: G2 的規則（#536）。
+    rule_ids 是 sarif_gate.result_rule_ids 的結果。（名稱不含 secret：CodeQL 會把這類函式的回傳值當成敏感資料，#208）"""
+    return any(rid.startswith(SECRET_RULE_PREFIXES) or (ctx.rules.get(rid) or {}).get("gate") == "G2" for rid in rule_ids)
+
+
+def _result_needs_redaction(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
+    """這筆 result 對到的規則（與 findings 同一份 result_rule_ids）有沒有祕密類。"""
+    return needs_redaction(sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules), rules), ctx)
+
+
+def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) -> dict:
+    """移除所有 snippet／contextRegion（不論規則）；祕密類 result 的 message 改成「<ruleId>（原文已移除…）」。
+    whole_run_secret（G2 的 run）：每筆 result 都當成祕密類（#318 code review）。回傳新物件，不改輸入。"""
+    rules = sarif_gate.run_rules(run)
     run = _strip(run)
     if isinstance(run.get("results"), list):
-        run["results"] = [_redact_messages(r, str(r.get("ruleId") or "")) if isinstance(r, dict) else r for r in run["results"]]
+        run["results"] = [_redact_messages(r, sarif_gate.reported_rule_id(r, rules))
+                          if isinstance(r, dict) and (whole_run_secret or _result_needs_redaction(r, tool, rules, ctx)) else r
+                          for r in run["results"]]
     return run
 
 
-def merged_sarif(entries: list[dict]) -> dict:
+def merged_sarif(entries: list[dict], ctx: Context) -> dict:
     """vibesec.sarif：見模組說明。read_sarif 拒絕的（results 為 None）或沒有原始 SARIF 的輸入不串接。"""
     runs = []
     for entry in sorted(entries, key=lambda e: (e["gate"], e["tool"])):
@@ -387,7 +465,7 @@ def merged_sarif(entries: list[dict]) -> dict:
         for run in doc.get("runs") or []:
             if not isinstance(run, dict):
                 continue
-            run = _secret_run(run) if entry["gate"] in SECRET_GATES else copy.deepcopy(run)
+            run = _redacted_run(run, entry["tool"], entry["gate"] in SECRET_GATES, ctx)
             props = run.get("properties") if isinstance(run.get("properties"), dict) else {}
             run["properties"] = {**props, "vibesec_gate": entry["gate"]}
             runs.append(run)
@@ -401,11 +479,12 @@ def _sort_key(f: dict) -> tuple:
             src.get("tool") or "", src.get("tool_version") or "")
 
 
-def _ordered_unique(findings: list[dict]) -> list[dict]:
+def _ordered_unique(findings: list[dict], merged: dict | None = None) -> list[dict]:
     """依閘門、rule_id、path、start_line 排序（工具名稱與版本只用來讓結果確定）；發現 ID 重複時只留排序最前面的一筆，
     其他來源的工具與版本寫進 notes。tier 取最嚴：升為 blocking 時拿掉 exception（例外只把 blocking 降為 advisory）。
     注意：ID 相同 ＝ 規則、路徑、行號相同，而 tier 只由規則與路徑決定（project.classify），所以重複的發現 tier 目前一定相同；
-    取最嚴是防禦性的寫法，以免日後 tier 的來源改變時悄悄取到較寬的那筆。"""
+    取最嚴是防禦性的寫法，以免日後 tier 的來源改變時悄悄取到較寬的那筆。
+    merged（選填）：記下每個重複的發現 ID 原本有幾筆（{ID: 筆數}，只記 2 筆以上的），給 count_mismatches 寫明（#576）。"""
     kept: dict[str, dict] = {}
     others: dict[str, list[str]] = {}
     for f in sorted(findings, key=_sort_key):
@@ -413,6 +492,8 @@ def _ordered_unique(findings: list[dict]) -> list[dict]:
         if first is None:
             kept[f["id"]] = f
             continue
+        if merged is not None:
+            merged[f["id"]] = merged.get(f["id"], 1) + 1
         label = lambda x: " ".join(v for v in ((x.get("sources") or {}).get("tool"), (x.get("sources") or {}).get("tool_version")) if v)
         srcs = others.setdefault(f["id"], [])
         if label(f) != label(first) and label(f) not in srcs:   # 同一個工具回報兩次不是「其他來源」
@@ -426,6 +507,31 @@ def _ordered_unique(findings: list[dict]) -> list[dict]:
         f = kept[fid]
         f["notes"] = _append_notes(f.get("notes"), "其他來源：" + "、".join(srcs))
     return list(kept.values())
+
+
+def count_mismatches(findings: list[dict], gates: dict, merged: dict) -> dict[str, str]:
+    """findings.json 的發現數與 gate JSON 的 findings_count 不一致的閘門 → 說明（#576）。只比有 gate JSON 的閘門。
+    比的是總數（blocking＋advisory）：tier 在兩邊可以不同（例如報告彙整是 diff 範圍、閘門是 full，政策例外的套用不同）。
+    被 refute 的審查發現不算（g4_review 的閘門計數也不含）。不一致不一定是錯：不同工具在同一個位置命中同一條規則本來就
+    合併成一筆；閘門計了、卻沒有交給彙整的來源也會不一致。兩種都寫明，讓讀報告的人知道 findings.json 不等於閘門的計數。
+    merged 是 _ordered_unique 記下的 {發現 ID: 合併前的筆數}。"""
+    out = {}
+    for g in sorted(gates):
+        fc = gates[g].get("findings_count") if isinstance(gates[g].get("findings_count"), dict) else {}
+        blocking, advisory = fc.get("blocking"), fc.get("advisory")
+        if not (_is_int(blocking) and _is_int(advisory)):
+            continue
+        mine = [f for f in findings if f["gate"] == g and f.get("validation_status") != "refuted"]
+        if len(mine) == blocking + advisory:
+            continue
+        why = (f"發現數與 gate JSON 的計數不一致：findings.json 有 {len(mine)} 筆（不含被 refute 的），"
+               f"gate JSON 計 {blocking + advisory} 筆（blocking {blocking}、advisory {advisory}）")
+        dup = [(f["id"], merged[f["id"]]) for f in findings if f["gate"] == g and f["id"] in merged]
+        if dup:
+            why += ("；其中發現 ID 相同（規則、路徑、行號相同）而合併成一筆的："
+                    + "、".join(f"{fid}（{n} 筆 → 1 筆）" for fid, n in dup))
+        out[g] = why
+    return out
 
 
 REGISTER_KINDS = ("architecture", "prompt")   # 風險登錄收的發現：沒有程式位置、要人追蹤的架構與 prompt 類
@@ -707,11 +813,15 @@ def build(inputs: dict, ctx: Context) -> dict:
         for g in sorted(gates):
             add(g, why)
         commits = []
+    merged: dict[str, int] = {}
+    unique = _ordered_unique(findings, merged)
+    for g, why in count_mismatches(unique, gates, merged).items():
+        add(g, why)
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,
            "commit": commits[0] if commits else None, "mode": ctx.mode, "risk_tier": ctx.risk_tier,
-           "findings": _ordered_unique(findings)}
+           "findings": unique}
     incomplete = {g: incomplete[g] for g in sorted(incomplete)}
-    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or []),
+    return {"findings": doc, "risk_register": risk_register(doc, inputs, ctx), "sarif": merged_sarif(inputs.get("sarif") or [], ctx),
             "summary_md": summary_md(doc, incomplete, inputs, ctx, violations), "incomplete": incomplete}
 
 
