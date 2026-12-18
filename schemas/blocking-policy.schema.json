@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/blocking-policy.schema.json",
+  "title": "VibeSec Blocking Policy",
+  "description": "config/policy/blocking-policy.yaml 的形狀（#583）。scripts/vibesec_policy.py 載入政策時驗證，不符 → 政策讀不到，閘門記 incomplete（AGENTS.md 規則 2）：鍵打錯或型別寫錯時，以前所有規則會悄悄變成 advisory。本檔只檢查形狀，不決定任何規則的 tier；要改政策內容必須由人類在獨立 PR 決定（AGENTS.md 規則 1）。規則 ID 是否存在於 config/catalogs/ 由 scripts/validate.py 檢查。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["default_tier", "incomplete_gate_is_blocking_in_enforce", "blocking"],
+  "properties": {
+    "version": { "type": "integer", "minimum": 1 },
+    "default_tier": { "$ref": "#/$defs/tier", "description": "不在 blocking／advisory 清單、也不是 vibesec.* 的規則的 tier" },
+    "incomplete_gate_is_blocking_in_enforce": {
+      "$ref": "#/$defs/gates",
+      "description": "enforce 下未完成（incomplete／pending）也擋 merge 的閘門"
+    },
+    "blocking": { "$ref": "#/$defs/rules" },
+    "advisory": { "$ref": "#/$defs/rules" },
+    "tier_overrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "依 vibesec.yaml 的 risk_tier 調整；鍵只能是 L1／L2／L3",
+      "properties": {
+        "L1": { "$ref": "#/$defs/override" },
+        "L2": { "$ref": "#/$defs/override" },
+        "L3": { "$ref": "#/$defs/override" }
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "description": "已核准的例外。這裡只要求是清單，不檢查每一筆的形狀：不是對映、欄位缺席、型別不對、格式無效或已過期的例外，由 vibesec_policy.Policy.for_project 逐筆判定為不套用（欄位有問題的另列在閘門的 status_reason）。例外只會把 blocking 降為 advisory，不套用就是維持較嚴的 tier，所以單筆寫錯不必讓整份政策讀不到。"
+    }
+  },
+  "$defs": {
+    "tier": { "type": "string", "enum": ["blocking", "advisory"] },
+    "gates": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "enum": ["G0", "G1", "G2", "G3", "G4", "G5", "G6"] }
+    },
+    "rule_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule_id"],
+        "properties": {
+          "rule_id": { "type": "string", "minLength": 1 },
+          "why": { "type": "string" }
+        }
+      }
+    },
+    "override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "applies_only_to_gates": { "$ref": "#/$defs/gates", "description": "只有這些閘門的規則會阻擋；其他閘門照樣執行，發現保留" },
+        "promote_to_blocking": { "$ref": "#/$defs/rule_ids" },
+        "demote_to_advisory": { "$ref": "#/$defs/rule_ids" }
+      }
+    }
+  }
+}

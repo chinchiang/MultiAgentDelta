@@ -96,7 +96,7 @@ def _check_schemas_and_examples():
     try:
         from jsonschema import Draft202012Validator
         schemas = {}
-        for name in ("finding", "gate-result", "threat-model"):
+        for name in ("finding", "gate-result", "threat-model", "blocking-policy"):
             p = ROOT / f"schemas/{name}.schema.json"
             if p.exists():
                 s = json.load(open(p)); Draft202012Validator.check_schema(s)

@@ -139,7 +139,7 @@ flowchart LR
 | `docs/12-pilot-and-evaluation.md` | 四週試點、固定評測案例（數量見 `evals/README.md`）、三組比較、驗收門檻 |
 | `docs/13-roadmap-governance-compliance.md` | 12 個月路線圖、ASVS 5.0 / NIST AI RMF / EU CRA / CSL-PIPL 對齊、MAESTRO 對接 |
 | `docs/templates/` | G0 威脅模型模板、G0 報告模板、finding 與 risk register 範例、g4-review 與人工裁決範例 |
-| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile` JSON Schema |
+| `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile`、`blocking-policy` JSON Schema |
 | `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示 |
 | `.claude/skills/vibesec-harness/` | `/vibesec-harness` skill：harness agent 的操作流程 |
 | `.claude/agents/` | 四個 reviewer sub-agent：architecture、appsec、identity、supplychain |
