@@ -87,7 +87,8 @@ def sql_code(body: str) -> str:
     out, i, n = [], 0, len(body)
     while i < n:
         ch = body[i]
-        tag = _DOLLAR_TAG.match(body, i) if ch == "$" else None
+        # 識別字後面的 $ 是識別字的一部分（a$$ 是合法名稱），不是 dollar-quoting 的開頭
+        tag = _DOLLAR_TAG.match(body, i) if ch == "$" and not (body[i - 1:i].isalnum() or body[i - 1:i] in ("_", "$")) else None
         if tag:
             j = body.find(tag.group(0), tag.end())
             j = n if j < 0 else j + len(tag.group(0))

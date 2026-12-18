@@ -52,6 +52,11 @@ class SqlCommentStrippingCannotHideStatements(unittest.TestCase):
         sql = "create table notes (id int);\nselect $$x$$;\n-- alter table notes enable row level security;\n"
         self.assertEqual(self.hits(sql), [NO_RLS])
 
+    def test_dollar_inside_an_identifier_does_not_open_a_string(self):
+        # a$$ 是識別字：後面的 -- 是真的註解，裡面的 enable 不算數
+        sql = "create table notes (id int);\nselect 1 as a$$; -- alter table notes enable row level security; $$\n"
+        self.assertEqual(self.hits(sql), [NO_RLS])
+
     def test_plain_comments_are_still_ignored_when_nothing_is_ambiguous(self):
         self.assertEqual(self.hits(ENABLED + "-- create table old (id int);\n/* alter table public.ok disable row level security; */\n"), [])
 
