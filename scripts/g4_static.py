@@ -116,8 +116,43 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
 
     # 2) Supabase migrations RLS
-    # 兩個 glob 會重疊（supabase/migrations 也符合 **/migrations）→ 去重，避免同一檔案重複回報
+    # 「建表未啟用 RLS」只在有 Supabase 訊號時啟用（#574）：Prisma、Flyway、Knex、Django 的 migrations/*.sql 也建表，
+    # 但授權不靠 RLS，以前每張表都報（L3 下為 blocking）。訊號分三層，由近到遠：
+    #   檔案路徑在 supabase/ 目錄下；SQL 本身用到 Supabase 的結構（SUPABASE_SQL）；
+    #   樹中有 supabase/config.toml、相依清單列了 Supabase 套件、或程式 import 了 Supabase client（supabase_tree_signal）。
+    # 「明確停用 RLS」不看訊號：敘述本身就是證據，任何 migration 都報（與 semgrep 的 supabase-rls-disabled 一致）。
+    SUPABASE_SQL = re.compile(r'\bauth\.(?:uid|jwt|role)\s*\(|\bauth\.users\b|\bstorage\.(?:objects|buckets)\b|'
+                              r'\bsupabase_\w+|\bservice_role\b', re.I)
+    SUPABASE_PKG = {   # 相依清單檔名 → 該檔列出 Supabase 套件的樣式
+        "package.json": re.compile(r'["\']@supabase/[\w.-]+["\']\s*:|["\']supabase["\']\s*:'),
+        "pyproject.toml": re.compile(r'(?m)^\s*["\']?supabase(?:[-_][\w-]+)?["\']?\s*(?:[=<>~!\[,;"\']|$)|["\']supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;"\']|$)', re.I),
+        "Pipfile": re.compile(r'(?m)^\s*["\']?supabase(?:[-_][\w-]+)?["\']?\s*=', re.I),
+        "pubspec.yaml": re.compile(r'(?m)^\s*supabase(?:_flutter)?\s*:', re.I),
+        "go.mod": re.compile(r'github\.com/supabase(?:-community)?/', re.I),
+    }
+    SUPABASE_REQ = re.compile(r'(?m)^\s*supabase(?:[-_][\w-]+)?\s*(?:[=<>~!\[;#]|$)', re.I)   # requirements*.txt
+    SUPABASE_IMPORT = re.compile(r'["\']@supabase/|^\s*(?:from|import)\s+supabase\b', re.M)
+    _supabase_tree = []   # 只算一次，而且只在需要時才讀檔（有不在 supabase/ 下、SQL 本身也沒有訊號的建表 migration）
+    def supabase_tree_signal():
+        if _supabase_tree:
+            return _supabase_tree[0]
+        found = None
+        for f in _files(""):
+            if _skip(f): continue
+            name = f.rsplit("/", 1)[-1]
+            if f == "supabase/config.toml" or f.endswith("/supabase/config.toml"):
+                found = f; break
+            pat = SUPABASE_PKG.get(name) or (SUPABASE_REQ if re.fullmatch(r'requirements[\w.-]*\.txt', name) else None) \
+                or (SUPABASE_IMPORT if name.endswith((".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")) else None)
+            if pat is None: continue
+            body = _read(f, "ASVS5-V8.2")   # 讀不到 → 無法確認有沒有訊號，控制記 untested（不是 not_applicable）
+            if body is not None and pat.search(body):
+                found = f; break
+        _supabase_tree.append(found)
+        return found
+    # 兩個條件會重疊（supabase/migrations 也符合 **/migrations）→ 同一檔只看一次
     SQL_MIGRATIONS = 0   # 沒有任何 migration → ASVS5-V8.2 not_applicable（沒有可查的表，不是「已啟用 RLS」）
+    RLS_IN_SCOPE = 0     # 有 Supabase 訊號、實際檢查了建表的 migration 數；0 → 沒有 RLS 靜態檢查的對象
     for p in [f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")]:
         if _skip(p): continue
         SQL_MIGRATIONS += 1
@@ -125,8 +160,11 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         if body is None: continue
         if re.search(r'disable\s+row\s+level\s+security', body, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
-        for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', body, re.I):
-            tbl = m.group(1)
+        tables = [m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', body, re.I)]
+        if not ("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (tables and supabase_tree_signal())):
+            continue
+        RLS_IN_SCOPE += 1
+        for tbl in tables:
             if not re.search(rf'alter\s+table\s+["`]?{re.escape(tbl)}["`]?\s+enable\s+row\s+level\s+security', body, re.I):
                 add("vibesec.g4.supabase-table-without-rls", "warning",
                     f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
@@ -247,11 +285,19 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return "untested" if ctl in READ_ERR else "pass"
     def _why(ctl):
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
+    def _rls_entry():
+        # 有發現 → fail；有檔案讀不到 → untested；有 Supabase 訊號且檢查過 → pass；其餘沒有檢查對象 → not_applicable（附理由）
+        state = _state("vibesec.g4.supabase-rls-disabled", "vibesec.g4.supabase-table-without-rls", ctl="ASVS5-V8.2")
+        if state != "pass" or RLS_IN_SCOPE:
+            return {"control_id": "ASVS5-V8.2", "state": state, "reason": _why("ASVS5-V8.2")}
+        if SQL_MIGRATIONS:
+            return {"control_id": "ASVS5-V8.2", "state": "not_applicable",
+                    "reason": f"有 {SQL_MIGRATIONS} 個 migrations 的 .sql 檔，但沒有 Supabase 訊號（supabase/ 目錄、supabase/config.toml、"
+                              "相依清單的 Supabase 套件、程式 import、SQL 中的 auth.uid() 等）：RLS 靜態檢查不適用"}
+        return {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "沒有 supabase／migrations 的 .sql 檔，RLS 靜態檢查無對象"}
     entries = [
         {"control_id": "VS-G4-RULES-FILE-UNICODE", "state": _state("vibesec.g4.rules-file-invisible-unicode"), "reason": None},
-        ({"control_id": "ASVS5-V8.2", "state": _state("vibesec.g4.supabase-rls-disabled", "vibesec.g4.supabase-table-without-rls", ctl="ASVS5-V8.2"), "reason": _why("ASVS5-V8.2")}
-         if SQL_MIGRATIONS else
-         {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "沒有 supabase／migrations 的 .sql 檔，RLS 靜態檢查無對象"}),
+        _rls_entry(),
         {"control_id": "ASVS5-V8.3", "state": _state("vibesec.g4.single-middleware-authz", ctl="ASVS5-V8.3"), "reason": _why("ASVS5-V8.3")},
         {"control_id": "VS-G4-AGENT-TOOL-ALLOWLIST", "state": _state("vibesec.g4.agent-tool-overexposure", ctl="VS-G4-AGENT-TOOL-ALLOWLIST"), "reason": _why("VS-G4-AGENT-TOOL-ALLOWLIST")},
         {"control_id": "ASVS5-V2.3", "state": _state("vibesec.g4.missing-hitl", ctl="ASVS5-V2.3"), "reason": _why("ASVS5-V2.3")},

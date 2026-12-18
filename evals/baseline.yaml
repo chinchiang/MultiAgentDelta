@@ -131,7 +131,9 @@ executed:
   - g4-rls-neg-01
   - g4-rls-pos-01
   - g4-rls-table-neg-01
+  - g4-rls-table-neg-02
   - g4-rls-table-pos-01
+  - g4-rls-table-pos-02
   - g4-single-mw-fastapi-neg-01
   - g4-single-mw-fastapi-neg-02
   - g4-single-mw-fastapi-pos-01

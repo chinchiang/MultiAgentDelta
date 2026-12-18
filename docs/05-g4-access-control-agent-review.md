@@ -79,6 +79,14 @@ create policy "todos_delete_own" on public.todos
 
 規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（同一 migration 建表但無 enable，advisory（L3 升 blocking）；經 G3 回報時 semgrep 規則對到 `supabase-rls-disabled`，L3 同樣是 blocking，兩條路徑等級一致，#401）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
 
+「建表未啟用 RLS」只在有 **Supabase 訊號**時啟用（#574）：Prisma、Flyway、Knex、Django 的 `migrations/*.sql` 也建表，但授權不靠 RLS。`scripts/g4_static.py` 認得的訊號：
+
+- migration 檔在 `supabase/` 目錄下（任何層級，例如 `apps/web/supabase/migrations/`）；
+- SQL 本身用到 Supabase 的結構：`auth.uid()`／`auth.jwt()`／`auth.role()`、`auth.users`、`storage.objects`／`storage.buckets`、`supabase_` 開頭的識別碼、`service_role`；
+- 樹中有 `supabase/config.toml`，相依清單列了 Supabase 套件（`package.json` 的 `@supabase/*` 或 `supabase`；`requirements*.txt`、`pyproject.toml`、`Pipfile` 的 `supabase`；`pubspec.yaml`、`go.mod`），或程式 import 了 Supabase client（`"@supabase/…"`、`from supabase import`）。
+
+沒有訊號時不回報建表，coverage `ASVS5-V8.2` 記 `not_applicable` 並寫明理由；判斷訊號時有檔案讀不到 → `untested`（AGENTS.md 規則 2）。`disable row level security` 不看訊號，任何 migration 都回報。semgrep 的 `supabase-table-without-rls`（經 G3 回報）一次只看一個檔，無法判斷整個專案用不用 Supabase，所以只看 `**/supabase/migrations/**`；migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查涵蓋。
+
 ### 3. 單一 middleware 授權 → 資料層縱深防禦（`single_middleware_authz`）
 
 檢查項（LLM 輔助 + 人工）：

@@ -843,10 +843,13 @@ rules:
       vibesec_rule_id: vibesec.g4.supabase-rls-disabled
       category: security
       technology: [supabase, postgres]
+    # 只看 supabase/ 目錄下的 migration（#574）：以前連 **/migrations/**/*.sql 都看，Prisma、Flyway、Knex、Django 的建表
+    # migration 每張表都命中（L3 下 G3 fail）。semgrep 規則一次只看一個檔，無法判斷「這個專案用不用 Supabase」；
+    # migration 放在其他目錄的 Supabase 專案由 G4 靜態檢查（scripts/g4_static.py）涵蓋：它會看整棵樹的 Supabase 訊號
+    # （supabase/config.toml、相依清單、程式 import、SQL 中的 auth.uid() 等）。
     paths:
       include:
         - "**/supabase/migrations/**"
-        - "**/migrations/**/*.sql"
     # 建表後（同檔任何位置）找不到 `alter table [public.]<TABLE> enable row level security` 才命中
     pattern-regex: (?is)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?(?P<TABLE>\w+)"?\s*\((?!.*alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:public\.)?"?(?P=TABLE)"?\s+enable\s+row\s+level\s+security)
 
