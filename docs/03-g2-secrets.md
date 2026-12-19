@@ -23,7 +23,7 @@
 |---|---|---|---|
 | 本機 pre-commit | `gitleaks protect --staged --config config/gitleaks.toml --redact` | 暫存區 | 阻止 commit（開發者可修正後重試；**不可** `--no-verify` 繞過，CI 會再擋一次） |
 | CI 每次 push / PR（`pr-gates.yml` 的「Gitleaks（PR 範圍的 commit）」） | 驗過 SHA-256 的 gitleaks 二進位執行 `gitleaks git`（config 取自 default branch 的 `_trusted/config/gitleaks.toml`） | 本 PR 新增的 commit | blocking（push protection） |
-| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2 --scope full` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
+| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2 --scope full` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
 
 性質：確定性、低誤報（熵值 + 關鍵字 + allowlist），因此屬 **blocking**。工具缺席或逾時 → `incomplete`。
 
@@ -73,14 +73,15 @@ gitleaks protect --staged --config config/gitleaks.toml --redact --verbose
 
 # 3) CI：新 commit 範圍（PR；與 pr-gates.yml 相同。RANGE 為 ${BASE_SHA}..HEAD，沒有 base 時為 -1 HEAD）
 gitleaks git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
-  --ignore-gitleaks-allow --log-opts="--text ${RANGE}" \
+  --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" \
   --redact --no-banner --exit-code 0 --report-format sarif --report-path results.sarif
 
 # 4) 夜間全歷史（diff_aware: false；nightly-full.yml 的 g2-history job）
 #    --exit-code 0：命中由 sarif_gate.py 判定；gitleaks 非 0 退出 = 工具錯誤 → 刪掉 SARIF，G2 incomplete
 #    --ignore-gitleaks-allow：不採信程式碼裡的 gitleaks:allow；--text：不受 .gitattributes 的 binary／-diff 影響
+#    --diff-merges=remerge：git log -p 預設不印 merge commit 的差異；只出現在 merge commit 的內容（evil merge）要靠它才看得到（#548）
 gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
-  --ignore-gitleaks-allow --log-opts="--text --all --full-history" \
+  --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" \
   --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .
 # --scope full：全歷史掃描（沒給時預設 diff，PR 的變更）
 python3 scripts/sarif_gate.py --gate G2 --tool gitleaks=reports/g2-history.sarif \

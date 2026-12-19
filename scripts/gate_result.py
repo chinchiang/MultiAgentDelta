@@ -37,6 +37,10 @@
                                              VS-<created_at 的 UTC 日期>-<sha256(rule_id ␀ path ␀ start_line ␀ commit)[:8]>，
                                              ␀ 是 NUL、null 編成空字串；control_id／cwe／cve 不在 config/catalogs/ → ValueError
   known_controls() / known_cwes() / known_cves() -> set[str]   config/catalogs/ 內的控制 ID、CWE、CVE
+  cap_excerpts(gate=None, sarif_doc=None, limit=EXCERPT_LIMIT) 就地截短閘門 JSON 與 SARIF 中可能帶有目標回應的文字（#510）：
+                                             coverage[].reason、SARIF results[].message.text 各 ≤ limit 字，status_reason ≤ 4×limit 字，
+                                             超過的部分換成「…（已截短，原長 N 字）」。黑箱閘門（G5、G6）的結果會上傳成 artifact
+                                             與 Code Scanning，外部目標的回應不得整段進入（AGENTS.md 規則 7）
 
 控制覆蓋不變式：宣告在 controls、卻沒有 cover 的控制，result() 時補成 untested（原因：未執行）；宣告在 deferred、
 卻沒有 cover 的控制補成 pending。漏回報只會讓閘門變嚴，不可能變成 pass。cover 未宣告的控制 → ValueError。
@@ -123,6 +127,35 @@ def sarif(driver, rules, results) -> dict:
            "informationUri": driver.get("informationUri") or INFORMATION_URI,
            **{k: v for k, v in driver.items() if k not in ("name", "version", "informationUri")}, "rules": rules}
     return {"$schema": SARIF_SCHEMA, "version": "2.1.0", "runs": [{"tool": {"driver": drv}, "results": results}]}
+
+
+# 證據摘錄上限（#510）：足以看出是哪個請求、哪段回應，不足以搬走整份回應
+EXCERPT_LIMIT = 1000
+
+
+def cap_text(text, limit: int = EXCERPT_LIMIT):
+    """字串超過 limit 字 → 前 limit 字＋截短標記；其他型別原樣回傳。"""
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    return text[:limit] + f"…（已截短，原長 {len(text)} 字）"
+
+
+def cap_excerpts(gate: dict | None = None, sarif_doc: dict | None = None, limit: int = EXCERPT_LIMIT):
+    """就地截短：gate 的 coverage[].reason（≤ limit）與 status_reason（≤ 4×limit）、SARIF 每個 result 的 message.text（≤ limit）。
+    回傳 (gate, sarif_doc)。結構不是預期的形狀時跳過該處（閘門程式自己產生的資料；schema 由各自的 selftest 驗證）。"""
+    if isinstance(gate, dict):
+        if "status_reason" in gate:
+            gate["status_reason"] = cap_text(gate["status_reason"], 4 * limit)
+        for c in gate.get("coverage") or []:
+            if isinstance(c, dict) and "reason" in c:
+                c["reason"] = cap_text(c["reason"], limit)
+    if isinstance(sarif_doc, dict):
+        for run in sarif_doc.get("runs") or []:
+            for r in (run.get("results") or []) if isinstance(run, dict) else []:
+                msg = r.get("message") if isinstance(r, dict) else None
+                if isinstance(msg, dict) and "text" in msg:
+                    msg["text"] = cap_text(msg["text"], limit)
+    return gate, sarif_doc
 
 
 def remove_stale(path) -> bool:
@@ -519,6 +552,33 @@ def selftest() -> list[str]:
         e = sorted(schema.iter_errors(g), key=str)
         return e[0].message if e else None
 
+    def capped():
+        # #510：長的 reason／message 截短並標出原長；短的、非字串、缺欄位都不動；結果仍符合 schema
+        long_, short = "x" * (EXCERPT_LIMIT + 5), "y" * EXCERPT_LIMIT
+        g = {"gate": "G6", "status": "incomplete", "status_reason": "z" * (4 * EXCERPT_LIMIT + 1), "mode": "shadow",
+             "scope": "full", "tools": [], "findings_count": {"blocking": 0, "advisory": 0},
+             "started_at": now(), "finished_at": now(), "exit_code": 0,
+             "coverage": [{"control_id": "LLM01:2025", "state": "untested", "reason": long_},
+                          {"control_id": "LLM02:2025", "state": "untested", "reason": short},
+                          {"control_id": "LLM05:2025", "state": "pass", "reason": None}]}
+        doc = sarif({"name": "t", "version": "1"}, [], [{"ruleId": "r", "message": {"text": long_}},
+                                                         {"ruleId": "r", "message": {"text": short}}, {"ruleId": "r"}])
+        cap_excerpts(g, doc)
+        texts = [r.get("message", {}).get("text") for r in doc["runs"][0]["results"]]
+        want_long = "x" * EXCERPT_LIMIT + f"…（已截短，原長 {EXCERPT_LIMIT + 5} 字）"
+        if [c["reason"] for c in g["coverage"]] != [want_long, short, None] or texts != [want_long, short, None]:
+            return f"coverage／message 截短不符：{[c['reason'] and len(c['reason']) for c in g['coverage']]} {texts and [t and len(t) for t in texts]}"
+        if not g["status_reason"].startswith("z" * (4 * EXCERPT_LIMIT) + "…（已截短") or len(g["status_reason"]) > 4 * EXCERPT_LIMIT + 30:
+            return f"status_reason 應截到 4×{EXCERPT_LIMIT} 字（得到 {len(g['status_reason'])} 字）"
+        g2 = {"coverage": [{"control_id": "a", "state": "pass"}]}
+        cap_excerpts(g2, None)
+        if g2 != {"coverage": [{"control_id": "a", "state": "pass"}]}:
+            return f"沒有 status_reason／reason 的欄位不得被加上（得到 {g2}）"
+        if cap_excerpts(None, None) != (None, None) or cap_text(5) != 5:
+            return "None 與非字串應原樣回傳"
+        return errs(g)
+    check("cap_excerpts（#510）", capped)
+
     ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
     run = lambda **kw: GateRun("G3", **{"controls": ["C1", "C2"], "mode": "shadow", "scope": "full", **kw})
 
@@ -605,7 +665,10 @@ def selftest() -> list[str]:
     check("待人工裁決 → pending", t_awaiting)
 
     def t_na():
-        r = run(); r.not_applicable("沒有 IaC 檔")
+        r = run(controls=["C1"]); r.not_applicable("沒有 IaC 檔")
+        if r.result()["status"] != "incomplete":
+            return "不適用但宣告的控制漏回報應為 incomplete"
+        r.cover("C1", "not_applicable", "沒有 IaC 檔")
         g = r.result()
         if g["status"] != "not_applicable" or g["status_reason"] != "沒有 IaC 檔" or errs(g):
             return f"得到 {g['status']}：{g['status_reason']}（{errs(g)}）"

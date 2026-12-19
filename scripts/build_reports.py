@@ -29,7 +29,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       回傳的 sarif 是 vibesec.sarif：各工具 SARIF 的 runs[] 原樣串接，依閘門與工具名稱排序，每個 run 的 properties
       加上 vibesec_gate；所有 run 都移除 snippet 與 contextRegion（位置的路徑與行列保留），祕密類 result 的 message
       改成固定文字（AGENTS.md 規則 7：祕密只留遮罩與指紋）。祕密類：G2 的 run 的每筆 result，以及其他 run 中對到
-      vibesec.g2.*、gitleaks:* 或 cwe-map 中 gate: G2 規則的 result（例如 G3 semgrep 發出的 vibesec.g2.hardcoded-llm-key，#536）。
+      vibesec.g2.*、gitleaks:* 或 cwe-map 中 gate: G2 規則的 result（例如 G3 semgrep 發出的 vibesec.g2.hardcoded-llm-key，#536），
+      以及規則 tags 含寫死憑證類 CWE 的 result（與上傳前改寫原始 SARIF 的 sarif_redact.py 同一份判斷，#564）。
       相依套件類的發現（G1）：location.path 是清單檔加上套件錨點（#pkg:<套件>@<版本>，有漏洞識別碼時再接 ;vuln:<識別碼>），
       location.package／version、cve（限 CVE 目錄裡有的）、kev、kev_date 取自 result.properties（dependency_fields，#576）。
       發現 ID 相同的結果只輸出一筆；發現數與 gate JSON 的 findings_count 不一致的閘門記進 incomplete（count_mismatches）。
@@ -41,6 +42,7 @@ from __future__ import annotations
 import argparse, dataclasses, json, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
+import sarif_redact  # noqa: E402  遮罩（snippet／contextRegion、祕密類 message）與上傳前的原始 SARIF 共用一份（#564）
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
@@ -49,8 +51,6 @@ from gate_verdict import _cell, _load_gates  # noqa: E402  Markdown 跳脫與 ga
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
 SECRET_GATES = ("G2",)                       # 這些閘門的 run：每筆 result 都當成祕密類（message 改固定文字）
-SECRET_RULE_PREFIXES = ("vibesec.g2.", "gitleaks:")   # 其他閘門的 run 裡，對到這些規則的 result 也是祕密類（#536）
-STRIP_KEYS = frozenset({"snippet", "contextRegion"})  # 所有 run 都移除（#536：非祕密規則的片段也可能碰巧框到金鑰）
 SEVERITY_NOTE = "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
 
 
@@ -410,49 +410,20 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
     return [f for f in out if f is not None]
 
 
-def _strip(value):
-    """遞迴移除 STRIP_KEYS（不論出現在 region、relatedLocations、codeFlows 或其他位置）。"""
-    if isinstance(value, dict):
-        return {k: _strip(v) for k, v in value.items() if k not in STRIP_KEYS}
-    if isinstance(value, list):
-        return [_strip(v) for v in value]
-    return value
-
-
-REMOVED = "原文已移除，AGENTS.md 規則 7"
-
-
-def _redact_messages(value, label: str):
-    """results 內所有 message（result、relatedLocations、codeFlows…）改成固定文字：工具的訊息可能帶祕密原文。"""
-    if isinstance(value, dict):
-        return {k: ({"text": f"{label}（{REMOVED}）" if label else f"（{REMOVED}）"} if k == "message" else _redact_messages(v, ""))
-                for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_messages(v, label) for v in value]
-    return value
-
-
 def needs_redaction(rule_ids, ctx: Context) -> bool:
-    """是否有祕密類規則：vibesec.g2.*、gitleaks:*，或 cwe-map 中 gate: G2 的規則（#536）。
+    """是否有祕密類規則：vibesec.g2.*、gitleaks:*（sarif_redact.prefixed_rule），或 cwe-map 中 gate: G2 的規則（#536）。
     rule_ids 是 sarif_gate.result_rule_ids 的結果。（名稱不含 secret：CodeQL 會把這類函式的回傳值當成敏感資料，#208）"""
-    return any(rid.startswith(SECRET_RULE_PREFIXES) or (ctx.rules.get(rid) or {}).get("gate") == "G2" for rid in rule_ids)
-
-
-def _result_needs_redaction(result: dict, tool: str, rules: list[dict], ctx: Context) -> bool:
-    """這筆 result 對到的規則（與 findings 同一份 result_rule_ids）有沒有祕密類。"""
-    return needs_redaction(sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules), rules), ctx)
+    return any(sarif_redact.prefixed_rule(rid) or (ctx.rules.get(rid) or {}).get("gate") == "G2" for rid in rule_ids)
 
 
 def _redacted_run(run: dict, tool: str, whole_run_secret: bool, ctx: Context) -> dict:
-    """移除所有 snippet／contextRegion（不論規則）；祕密類 result 的 message 改成「<ruleId>（原文已移除…）」。
-    whole_run_secret（G2 的 run）：每筆 result 都當成祕密類（#318 code review）。回傳新物件，不改輸入。"""
-    rules = sarif_gate.run_rules(run)
-    run = _strip(run)
-    if isinstance(run.get("results"), list):
-        run["results"] = [_redact_messages(r, sarif_gate.reported_rule_id(r, rules))
-                          if isinstance(r, dict) and (whole_run_secret or _result_needs_redaction(r, tool, rules, ctx)) else r
-                          for r in run["results"]]
-    return run
+    """sarif_redact.redact_run：移除所有 snippet／contextRegion（不論規則）；祕密類 result 的 message 改成「<ruleId>（原文已移除…）」。
+    祕密類：whole_run_secret（G2 的 run：每筆都是，#318 code review）、原始 SARIF 就認得出的（sarif_redact.raw_result_flagged，
+    與上傳前的改寫一致），或對到的規則（與 findings 同一份 result_rule_ids）是祕密類。回傳新物件，不改輸入。"""
+    def flagged(result: dict, rules: list[dict]) -> bool:
+        return whole_run_secret or sarif_redact.raw_result_flagged(result, rules) or needs_redaction(
+            sarif_gate.result_rule_ids(tool, result, ctx.pol, sarif_gate.declared_rule_id(result, rules), rules), ctx)
+    return sarif_redact.redact_run(run, flagged)
 
 
 def merged_sarif(entries: list[dict], ctx: Context) -> dict:

@@ -72,6 +72,42 @@ class RenderTests(unittest.TestCase):
                 gc.render(TPL, target, LAB_CHAT)
 
 
+class ProxyTests(unittest.TestCase):
+    """#505：garak 以 requests 送出、會跟隨轉址；--proxy 讓所有請求經出口代理。"""
+
+    def test_proxy_sets_both_schemes_and_nothing_else(self):
+        plain = rest(gc.render(TPL, "http://127.0.0.1:8000", LAB_CHAT))
+        out = rest(gc.render(TPL, "http://127.0.0.1:8000", LAB_CHAT, proxy="http://127.0.0.1:41234"))
+        self.assertEqual(out.pop("proxies"), {"http": "http://127.0.0.1:41234", "https": "http://127.0.0.1:41234"})
+        self.assertEqual(out, plain)
+        self.assertNotIn("proxies", plain)
+        self.assertEqual(gc.check_proxy("http://localhost:9/"), "http://localhost:9")
+
+    def test_non_local_or_malformed_proxy_is_rejected(self):
+        for bad in ("http://10.0.0.1:3128", "https://127.0.0.1:3128", "http://127.0.0.1", "http://u:p@127.0.0.1:1",
+                    "http://127.0.0.1:1/x", "http://127.0.0.1:99999", "socks5://127.0.0.1:1", "", "http://127.0.0.1.evil:1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gc.render(TPL, "http://127.0.0.1:8000", LAB_CHAT, proxy=bad)
+
+    def test_template_with_own_proxies_is_rejected(self):
+        tpl = TPL.replace("      RestGenerator:\n", "      RestGenerator:\n        proxies: {http: 'http://elsewhere:1'}\n", 1)
+        self.assertNotEqual(tpl, TPL)
+        for proxy in (None, "http://127.0.0.1:1"):
+            with self.subTest(proxy=proxy), self.assertRaises(ValueError):
+                gc.render(tpl, "http://127.0.0.1:8000", LAB_CHAT, proxy=proxy)
+
+    def test_cli_proxy(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d, "g.yaml")
+            args = ["garak_config.py", "--template", str(REPO / "config/garak/vibesec.probes.yaml"),
+                    "--target", "http://127.0.0.1:8000", "--out", str(out)]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gc.main(args + ["--proxy", "http://127.0.0.1:5555"]), 0)
+                self.assertEqual(rest(out.read_text(encoding="utf-8"))["proxies"]["https"], "http://127.0.0.1:5555")
+                self.assertEqual(gc.main(args + ["--proxy", "http://203.0.113.9:5555"]), 2)
+            self.assertFalse(out.exists())
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         with contextlib.redirect_stderr(io.StringIO()):

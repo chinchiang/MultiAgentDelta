@@ -49,7 +49,7 @@
     "rationale": { "type": "string", "minLength": 20, "description": "為什麼這樣裁決；需回應分歧點" },
     "minority_acknowledged": {
       "type": "array",
-      "description": "finding 中每一則 minority 意見都必須逐一回應",
+      "description": "每個（角色, provider）最後一輪判斷與 decision 不同的意見（含 uncertain；defer 時所有 confirm／refute）都必須逐一回應；由 ruling.py 推導，不看意見自填的 minority 標記（#500）",
       "items": {
         "type": "object",
         "additionalProperties": false,

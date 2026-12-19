@@ -29,8 +29,8 @@ jobs:
       security-events: write   # upload-sarif
       actions: read            # upload-sarif 查詢 workflow run
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.187.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
+      image: semgrep/semgrep:1.187.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,24 +55,25 @@ jobs:
           while IFS= read -r c; do args+=(--config "$c"); done <<< "$CONFIGS"
           # --disable-nosem 與 PR 閘門一致；--max-target-bytes=0：不靜默跳過 >1 MB 的檔案
           # -j 4：與 CI runner 的 4 vCPU、scripts/g3_sast.py 的 SEMGREP_MAX_JOBS 一致（#344）
+          # 原始 SARIF 寫在 $RUNNER_TEMP（不在 reports/）：semgrep 的 region.snippet 帶比對到的原文（含金鑰，#564 實測），
+          # 只有經 sarif_redact.py 改寫後的版本才放進 reports/、上傳 code scanning 與 artifact（AGENTS.md 規則 7）
+          RAW="$RUNNER_TEMP/semgrep-full.raw.sarif"
           semgrep scan --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
-            --sarif --output reports/semgrep-full.sarif
+            --sarif --output "$RAW"
           code=$?
           set -e
           echo "semgrep exit=$code"
           if [ "$code" != "0" ]; then
-            rm -f reports/semgrep-full.sarif
+            rm -f "$RAW"
             echo "::error::semgrep 執行失敗（exit $code）→ 全量 SAST incomplete"
             exit 1
           fi
           # 退出碼 0 也要確認 SARIF 真的產出且可解析、有 runs，否則同樣是 incomplete；
-          # 壞掉的檔案改名保留成 artifact 供查，不上傳 Code scanning
+          # 壞掉的檔案留在 $RUNNER_TEMP、不上傳（無法改寫就可能帶原文，#564）
           python3 -I -c '
-          import json, os, sys
-          p = "reports/semgrep-full.sarif"
+          import json, sys
+          p = sys.argv[1]
           def bad(msg):
-              if os.path.exists(p):
-                  os.replace(p, "reports/semgrep-full.invalid.sarif")
               sys.exit(f"::error::{msg} → 全量 SAST incomplete")
           try:
               runs = json.load(open(p, encoding="utf-8")).get("runs")
@@ -82,11 +83,16 @@ jobs:
               bad("semgrep SARIF 沒有 runs")
           n = sum(len(r.get("results") or []) for r in runs)
           print(f"semgrep SARIF：{n} 筆結果")
-          '
+          ' "$RAW"
           # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets（#374）；寫不進去 → incomplete
-          if ! python3 -I scripts/semgrep_registry.py annotate --sarif reports/semgrep-full.sarif --record reports/semgrep-rulesets.json; then
-            mv -f reports/semgrep-full.sarif reports/semgrep-full.invalid.sarif
+          if ! python3 -I scripts/semgrep_registry.py annotate --sarif "$RAW" --record reports/semgrep-rulesets.json; then
             echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 全量 SAST incomplete"
+            exit 1
+          fi
+          # 移除 snippet／contextRegion、改寫祕密類 message（scripts/sarif_redact.py）；失敗 → 不產生 reports/semgrep-full.sarif、
+          # job 變紅（incomplete；不改傳原始 SARIF）
+          if ! python3 -I scripts/sarif_redact.py --in "$RAW" --out reports/semgrep-full.sarif; then
+            echo "::error::semgrep SARIF 遮罩失敗 → 全量 SAST incomplete"
             exit 1
           fi
       # 算未完成的工具執行通知（#456）：PR 的 compare_ci 拿這份清單和 PR 的 summary log 比對，和 nightly 相同的工具剖析失敗
@@ -486,9 +492,10 @@ jobs:
           # --ignore-gitleaks-allow：程式碼裡的 `# gitleaks:allow` 是受測方自己寫的，不採信（例外只能經 blocking-policy）
           # --log-opts --text：.gitattributes 設 binary／-diff 時 git log -p 只印 "Binary files differ"，gitleaks 完全看不到
           #   內容（實測 0 筆）；--text 強制以文字比對。--all --full-history 與 gitleaks 預設相同（掃所有 ref）
+          # --diff-merges=remerge：只出現在 merge commit 的內容（evil merge）預設看不到；作法與理由同 pr-gates（#548）
           set +e
           "$RUNNER_TEMP/gitleaks" git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
-            --ignore-gitleaks-allow --log-opts="--text --all --full-history" \
+            --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" \
             --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif . 2>&1 | tail -5
           code=${PIPESTATUS[0]}
           set -e
@@ -553,20 +560,29 @@ jobs:
       - name: 建立 reports/（runner 擁有）
         run: mkdir -p reports
 
-      # 行內抑制（checkov:skip=…、trivy:ignore:…）不採信，作法同 pr-gates：掃描前把標記改寫成無效字串（例外只能經 blocking-policy）
-      - name: 停用行內抑制註解（checkov:skip／trivy:ignore）
+      # 行內抑制（checkov:skip=…、bridgecrew:skip=…、trivy:ignore:…、tfsec:ignore:…）不採信，作法同 pr-gates：掃描前把標記
+      # 改寫成無效字串（例外只能經 blocking-policy）。標記清單以 ci_invariants.INLINE_SUPPRESSION_MARKERS 為準（#548）
+      - name: 停用行內抑制註解（checkov:skip／trivy:ignore 等）
         shell: bash
         run: |
           # git grep：0 = 有命中、1 = 沒有命中、其他 = 錯誤 → 中止（不能確認就不掃；不吞錯）
           set +e
-          git grep -lzIE 'checkov:skip|trivy:ignore' -- . > "$RUNNER_TEMP/vibesec-suppressions.lst"
+          # -a、不加 -I：受測方可用 .gitattributes（*.tf -diff、binary）或 NUL 位元組讓 git 把檔案當二進位，-I 就會略過、
+          # 抑制註解照樣被 checkov／trivy 採信（#507）。二進位檔裡的標記也改寫（工具會讀它就要處理）
+          git grep -lzaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- . > "$RUNNER_TEMP/vibesec-suppressions.lst"
           rc=$?
           set -e
           if [ "$rc" -gt 1 ]; then echo "::error::git grep 失敗（exit $rc），無法確認行內抑制註解 → 不執行 IaC 掃描"; exit 1; fi
           while IFS= read -r -d '' f; do
-            sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
+            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/bridgecrew:skip/bridgecrew-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g; s/tfsec:ignore/tfsec-ignore-disabled-by-vibesec/g' -- "$f"
             printf '%s\n' "$f" >> reports/_neutralized-suppressions.txt
           done < "$RUNNER_TEMP/vibesec-suppressions.lst"
+          # 改寫後再找一次：還有標記（sed 沒改到、檔名讀錯）或 git grep 失敗 → 中止（不能確認就不掃）
+          set +e
+          git grep -qaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- .
+          rc=$?
+          set -e
+          if [ "$rc" != 1 ]; then echo "::error::改寫後仍有行內抑制註解或 git grep 失敗（exit $rc）→ 不執行 IaC 掃描"; exit 1; fi
 
       - name: Checkov（IaC → SARIF）
         id: checkov

@@ -27,6 +27,8 @@
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
   trusted_validate_wiring(pr)             pr-gates 的受信任驗證 job 不執行 PR 的任何程式，只以 -I 執行 _trusted/ 的腳本（#508）
   g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
+  blackbox_egress_wiring(staging)         ZAP 不用 zaproxy/action-*、API Scan 帶 -O；promptfoo eval／garak 經出口代理，g6_gate 讀代理紀錄（規則 8，#505）
+  blackbox_artifact_scope(staging)        外部目標的 artifact 只上傳閘門 JSON、自產 SARIF 與狀態摘要，不含原始輸出（規則 7，#510）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -451,6 +453,94 @@ def g6_promptfoo_wiring(staging: dict) -> list[str]:
 GITLEAKS_SCAN_FLAGS = ("--config", "--gitleaks-ignore-path", "--ignore-gitleaks-allow")
 LOCAL_GITLEAKS_STEPS = ("**本機 gitleaks**", "**Local gitleaks**")   # workflow.md 中英兩段該步驟的標題（不綁步驟編號）
 _NUMBERED_ITEM = re.compile(r"^\d+\.\s")
+
+
+ZAP_API_STEP = "ZAP API Scan"
+EGRESS_CALL = "python3 -I _trusted/scripts/egress_proxy.py serve"
+EGRESS_LOGS = {"promptfoo": "reports/g6-egress-promptfoo.jsonl", "garak": "reports/g6-egress-garak.jsonl"}
+
+
+def blackbox_egress_wiring(staging: dict) -> list[str]:
+    """第三方工具只能打授權目標（AGENTS.md 規則 8，#505）：
+    - 不用 zaproxy/action-*（它們會另外上傳完整報告，#510）；ZAP API Scan 以 zap-api-scan.py 執行並帶 -O <值>
+      （沒有 -O 時 ZAP 匯入 OpenAPI 會改打 spec 的 servers）；
+    - promptfoo eval、garak 步驟以 `python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL"` 啟動出口代理，
+      紀錄寫到 EGRESS_LOGS；promptfoo eval 那一行設 HTTP_PROXY／HTTPS_PROXY 並以 npm_config_offline 只讀快取；
+      garak_config.py 帶 --proxy；
+    - G6 彙整步驟以 --egress-log <layer>=<紀錄> 交給 g6_gate.py（有非預期的擋下 → 該層不採信）。"""
+    out: list[str] = []
+    for job in (staging.get("jobs") or {}).values():
+        for st in (job or {}).get("steps") or []:
+            if str(st.get("uses") or "").startswith("zaproxy/action-"):
+                out.append(f"「{st.get('name')}」使用 {st.get('uses')}：ZAP action 會另外上傳完整報告（#510），改以 docker 執行")
+    zap = _matching_steps(staging, ZAP_API_STEP)
+    if len(zap) != 1:
+        out.append(f"應恰有一個「{ZAP_API_STEP}」步驟（得到 {len(zap)} 個）")
+    else:
+        code = _code_lines(zap[0][1])
+        line = next((ln for ln in code.splitlines() if "zap-api-scan.py" in ln), None)
+        if line is None:
+            out.append(f"「{ZAP_API_STEP}」步驟沒有執行 zap-api-scan.py")
+        elif not re.search(r'\s-O\s+("[^"]+"|[^\s;)"]+)', line):
+            out.append(f"「{ZAP_API_STEP}」步驟的 zap-api-scan.py 沒有 -O <授權目標>（ZAP 會改打 OpenAPI spec 的 servers，#505）")
+    steps = {prefix: _matching_steps(staging, prefix) for prefix in (G6_EVAL_STEP, G6_GARAK_STEP, G6_GATE_STEP)}
+    for prefix, layer in ((G6_EVAL_STEP, "promptfoo"), (G6_GARAK_STEP, "garak")):
+        if len(steps[prefix]) != 1:
+            out.append(f"應恰有一個「{prefix}」步驟（得到 {len(steps[prefix])} 個）")
+            continue
+        code = _code_lines(steps[prefix][0][1])
+        serve = next((ln for ln in code.splitlines() if EGRESS_CALL in ln), None)
+        if serve is None:
+            out.append(f"「{prefix}」步驟沒有以 `{EGRESS_CALL}` 啟動出口代理（#505）")
+            continue
+        if _flag_value_on_line(code, EGRESS_CALL, "--allow") != "$VIBESEC_TARGET_URL":
+            out.append(f"「{prefix}」步驟的出口代理 --allow 不是 \"$VIBESEC_TARGET_URL\"（只允許授權目標）")
+        if _flag_value_on_line(code, EGRESS_CALL, "--log") != EGRESS_LOGS[layer]:
+            out.append(f"「{prefix}」步驟的出口代理 --log 不是 {EGRESS_LOGS[layer]}")
+        if layer == "promptfoo":
+            run = next((ln for ln in code.splitlines() if re.search(r"promptfoo@[^\s]*\s+eval\s", ln)), "")
+            if not all(re.search(rf'\b{v}="\$PROXY"', run) for v in ("HTTP_PROXY", "HTTPS_PROXY")) \
+                    or "npm_config_offline=true" not in run:
+                out.append(f"「{prefix}」步驟的 promptfoo eval 沒有在同一行設 HTTP_PROXY／HTTPS_PROXY=\"$PROXY\" 與 "
+                           "npm_config_offline=true（不經出口代理就會跟隨轉址，#505）")
+        elif _flag_value_on_line(code, "_trusted/scripts/garak_config.py", "--proxy") is None:
+            out.append(f"「{prefix}」步驟的 garak_config.py 沒有 --proxy（garak 不經出口代理就會跟隨轉址，#505）")
+    if len(steps[G6_GATE_STEP]) == 1:
+        gate = _code_lines(steps[G6_GATE_STEP][0][1])
+        for layer, log in EGRESS_LOGS.items():
+            if f"--egress-log {layer}={log}" not in gate:
+                out.append(f"「{G6_GATE_STEP}」步驟沒有 --egress-log {layer}={log}（g6_gate 不會檢查代理紀錄，#505）")
+    else:
+        out.append(f"應恰有一個「{G6_GATE_STEP}」步驟（得到 {len(steps[G6_GATE_STEP])} 個）")
+    return out
+
+
+LAB_UPLOAD_IF = "always() && steps.target.outputs.is_vulnapp == 'true'"
+EXTERNAL_UPLOAD_PATHS = frozenset({"reports/g5-gate.json", "reports/g6-gate.json", "reports/g5-api-probes.sarif",
+                                   "reports/g6.sarif", "reports/blackbox-status.md"})
+
+
+def blackbox_artifact_scope(staging: dict) -> list[str]:
+    """外部目標的回應是未分類資料（AGENTS.md 規則 7，#510）：staging-blackbox 每個 upload-artifact 步驟，
+    除非條件恰為 LAB_UPLOAD_IF（只在打 job 內啟動的靶場時執行），path 只能是 EXTERNAL_UPLOAD_PATHS 中的檔案
+    （不得有目錄、萬用字元、排除規則或其他檔案）。至少要有一個外部目標的上傳步驟（否則外部目標的閘門結果不留存）。"""
+    out: list[str] = []
+    external = 0
+    for job in (staging.get("jobs") or {}).values():
+        for st in (job or {}).get("steps") or []:
+            if not str(st.get("uses") or "").startswith("actions/upload-artifact@"):
+                continue
+            if str(st.get("if") or "").strip() == LAB_UPLOAD_IF:
+                continue
+            external += 1
+            paths = [p.strip() for p in str((st.get("with") or {}).get("path") or "").splitlines() if p.strip()]
+            extra = [p for p in paths if p not in EXTERNAL_UPLOAD_PATHS]
+            if extra or not paths:
+                out.append(f"「{st.get('name')}」在外部目標也會執行，上傳路徑含閘門結果以外的檔案：{extra or '（未指定）'}"
+                           f"（只允許 {', '.join(sorted(EXTERNAL_UPLOAD_PATHS))}；靶場的完整上傳條件須恰為 {LAB_UPLOAD_IF!r}）")
+    if not external:
+        out.append("沒有外部目標的 artifact 上傳步驟（外部目標的閘門結果不留存）")
+    return out
 
 
 def _has_flag(text: str, flag: str) -> bool:
@@ -1064,6 +1154,192 @@ def semgrep_baseline_env(wf: dict) -> list[str]:
             for m in out]
 
 
+SEMGREP_RUN = re.compile(r"\bsemgrep\s+(?:ci|scan)\b")
+SARIF_REDACT = "sarif_redact.py"
+
+
+def _expand_var(value: str, before: list[str]) -> str:
+    """value 若整個是 $NAME／${NAME}，換成 before 中最後一次 `NAME=…` 的值（去引號）；否則原樣。只展開一層。"""
+    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", value)
+    if not m:
+        return value
+    vals = [ln.split("=", 1)[1].strip().strip('"') for ln in before if re.match(rf"\s*(?:export\s+)?{m.group(1)}=", ln)]
+    return vals[-1] if vals else value
+
+
+def semgrep_sarif_redaction(wf: dict) -> list[str]:
+    """semgrep 的原始 SARIF 不得直接上傳（AGENTS.md 規則 7，#564）：region.snippet 帶比對到的原文（實測含完整金鑰）。
+    每個執行 `semgrep ci|scan` 的步驟：--output 必須寫在 $RUNNER_TEMP（工作區之外：上傳 reports/ 的 artifact、
+    upload-sarif 都拿不到），同一步驟之後要以 sarif_redact.py --in <同一個路徑> --out <報告路徑> 改寫；
+    --out 不得與 --in 相同。註解行不算。semgrep 沒有 --output 也回報（輸出位置無法確認）。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        for st in ((job or {}).get("steps") or []):
+            code = _code_lines(st)
+            lines = code.splitlines()
+            idx = [i for i, ln in enumerate(lines) if SEMGREP_RUN.search(ln)]
+            if not idx:
+                continue
+            label = f"{jname}「{st.get('name', '?')}」"
+            for i in idx:
+                raw = _flag_value_on_line(lines[i], "semgrep", "--output")
+                if raw is None:
+                    out.append(f"{label}：semgrep 沒有 --output，原始 SARIF 的位置無法確認")
+                    continue
+                where = _expand_var(raw, lines[:i])
+                if not where.startswith(("$RUNNER_TEMP/", "${RUNNER_TEMP}/")):
+                    out.append(f"{label}：semgrep 的 --output（{raw}）不在 $RUNNER_TEMP：原始 SARIF 帶 snippet 原文，不得放在會上傳的位置")
+                    continue
+                later = "\n".join(ln for ln in lines[i + 1:] if SARIF_REDACT in ln)
+                src = _flag_value_on_line(later, SARIF_REDACT, "--in")
+                dst = _flag_value_on_line(later, SARIF_REDACT, "--out")
+                if src != raw or not dst:
+                    out.append(f"{label}：semgrep 之後沒有以 {SARIF_REDACT} --in {raw} --out <報告路徑> 改寫原始 SARIF")
+                elif dst == src:
+                    out.append(f"{label}：{SARIF_REDACT} 的 --out 與 --in 相同（原始 SARIF 不得留在要上傳的位置）")
+    return out
+
+
+GITLEAKS_GIT_RUN = re.compile(r"gitleaks[\"']?\s+git(?=\s|$)")
+GITLEAKS_LOG_OPTS = ("--text", "--diff-merges=remerge")
+_LOG_OPTS_ARG = re.compile(r"(?<![\w-])--log-opts(?:=|\s+)(\"[^\"]*\"|'[^']*'|\S+)")
+
+
+def _log_opts_problems(command: str) -> list[str]:
+    """一段 gitleaks git 指令（已接起續行）的 --log-opts 缺哪些必要參數；沒有 --log-opts 也算缺。"""
+    m = _LOG_OPTS_ARG.search(command)
+    if not m:
+        return ["沒有 --log-opts（gitleaks 預設的 git log 不印 merge commit 的差異）"]
+    tokens = m.group(1).strip("\"'").split()
+    missing = [o for o in GITLEAKS_LOG_OPTS if o not in tokens]
+    return [f"--log-opts 少了 {'、'.join(missing)}"] if missing else []
+
+
+def gitleaks_log_opts(wf: dict) -> list[str]:
+    """每個執行 `gitleaks git` 的步驟，--log-opts 都要帶 --text 與 --diff-merges=remerge（#548）。
+    --text：.gitattributes 設 binary／-diff 時 git log -p 只印 Binary files differ；--diff-merges=remerge：git log -p
+    預設不印 merge commit 的差異，只出現在 merge commit 的內容（evil merge）gitleaks 看不到（實測 8.28.0 為 0 筆）。
+    remerge 而不是 first-parent／-m：乾淨的 merge 沒有差異，不會以 merge commit 的 ID 重複回報同一筆（指紋會換）。
+    註解行不算；以反斜線續行的指令先接起來。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        for st in ((job or {}).get("steps") or []):
+            for ln in _code_lines(st).splitlines():
+                if GITLEAKS_GIT_RUN.search(ln):
+                    out += [f"{jname}「{st.get('name', '?')}」：gitleaks git 的 {m}" for m in _log_opts_problems(ln)]
+    return out
+
+
+# 行內抑制註解：checkov／trivy 一定採信、也沒有關閉選項 → 掃描前改寫成無效字串（#507）。bridgecrew:skip 是 checkov 的
+# 舊名（3.4.11 實測仍採信）、tfsec:ignore 是 trivy 為了相容 tfsec 保留的寫法（#548）。清單只在這裡；兩個 workflow 的
+# 改寫步驟由 inline_suppression_wiring 核對，g3_sast.py 對外部專案的提示也由 validate 核對與這份一致
+INLINE_SUPPRESSION_MARKERS = ("checkov:skip", "bridgecrew:skip", "trivy:ignore", "tfsec:ignore")
+INLINE_SUPPRESSION_STEPS = {
+    "pr-gates.yml": ("g3-iac", "停用受測方的行內抑制註解（checkov:skip／trivy:ignore 等）"),
+    "nightly-full.yml": ("g3-iac-full", "停用行內抑制註解（checkov:skip／trivy:ignore 等）"),
+}
+_GIT_GREP_PATTERN = re.compile(r"\bgit\s+grep\s+(?:-\w+\s+)*'([^']*)'")
+_SED_SCRIPT = re.compile(r"\bsed\s+(?:-[\w-]+\s+)*'([^']*)'")
+_SED_SUB = re.compile(r"s/([^/]*)/([^/]*)/g")
+
+
+def inline_suppression_wiring(wf: dict, job: str, name: str) -> list[str]:
+    """改寫行內抑制註解的步驟（#507、#548）：每個 `git grep -E '<樣式>'`（改寫前找檔、改寫後再確認，至少兩個）的樣式
+    都要含 INLINE_SUPPRESSION_MARKERS 的每一個；sed 要把每一個標記換成不含冒號的字串（改寫後不再是標記）。
+    找不到步驟、git grep 少於兩個或沒有 sed → 回報（無法確認，不是通過）。註解行不算。"""
+    steps = [st for st in ((((wf.get("jobs") or {}).get(job) or {}).get("steps")) or []) if st.get("name") == name]
+    if len(steps) != 1:
+        return [f"{job} 應恰有一個「{name}」步驟（得到 {len(steps)} 個）"]
+    code = _code_lines(steps[0])
+    out = []
+    greps = _GIT_GREP_PATTERN.findall(code)
+    if len(greps) < 2:
+        out.append(f"「{name}」應有改寫前、改寫後各一個 git grep -E '<樣式>'（得到 {len(greps)} 個）")
+    for pat in greps:
+        missing = [m for m in INLINE_SUPPRESSION_MARKERS if m not in pat.split("|")]
+        if missing:
+            out.append(f"「{name}」的 git grep 樣式（{pat}）少了 {'、'.join(missing)}")
+    seds = _SED_SCRIPT.findall(code)
+    if not seds:
+        out.append(f"「{name}」沒有 sed 改寫")
+    subs = {src: dst for script in seds for src, dst in _SED_SUB.findall(script)}
+    for m in INLINE_SUPPRESSION_MARKERS:
+        if m not in subs:
+            out.append(f"「{name}」的 sed 沒有改寫 {m}")
+        elif ":" in subs[m]:
+            out.append(f"「{name}」的 sed 把 {m} 換成 {subs[m]}：改寫後的字串不得含冒號（仍可能是抑制標記）")
+    return out
+
+
+_G3_INLINE = re.compile(r'^INLINE_SUPPRESSIONS\s*=\s*r?"([^"]*)"', re.M)
+
+
+def g3_inline_marker_drift(g3_sast_src: str) -> list[str]:
+    """scripts/g3_sast.py 的 INLINE_SUPPRESSIONS（對外部專案列出行內抑制註解）要涵蓋 INLINE_SUPPRESSION_MARKERS 的每一個，
+    也不得多出清單外的標記（清單只有一份，#548）。各項可帶結尾的 =（checkov:skip=）。找不到常數 → 回報。"""
+    m = _G3_INLINE.search(g3_sast_src)
+    if not m:
+        return ["scripts/g3_sast.py 找不到 INLINE_SUPPRESSIONS：無法核對行內抑制標記"]
+    have = {alt.rstrip("=") for alt in m.group(1).split("|")}
+    out = [f"scripts/g3_sast.py 的 INLINE_SUPPRESSIONS 少了 {x}" for x in INLINE_SUPPRESSION_MARKERS if x not in have]
+    out += [f"scripts/g3_sast.py 的 INLINE_SUPPRESSIONS 有清單外的 {x}（先加進 ci_invariants.INLINE_SUPPRESSION_MARKERS）"
+            for x in sorted(have - set(INLINE_SUPPRESSION_MARKERS))]
+    return out
+
+
+_ANCHORED_DIR = re.compile(r"^\(\^\|/\)(?:[A-Za-z0-9_-]|\\\.)+\(/\|\$\)$")
+
+
+def checkov_skip_paths(cfg: dict) -> list[str]:
+    """config/checkov/.checkov.yaml 的 skip-path 每一項都要是錨定的完整目錄名 (^|/)名稱(/|$)（. 要跳脫）：checkov 拿它做
+    regex 子字串搜尋，寫成 dist 會連 distribution/ 一起跳過（3.4.11 實測，#548）。不是清單 → 回報。"""
+    paths = cfg.get("skip-path", [])
+    if not isinstance(paths, list):
+        return [f"skip-path 應是清單（得到 {type(paths).__name__}）"]
+    return [f"skip-path 的 {p!r} 不是錨定的完整目錄名（寫成 '(^|/)名稱(/|$)'，. 要寫成 \\.）"
+            for p in paths if not (isinstance(p, str) and _ANCHORED_DIR.match(p))]
+
+
+SETUP_NODE_ACTION = "actions/setup-node@"
+# 指令位置：行首或 ; & | ( $( 之後，可帶 if／then／!／timeout N 等前置字與 VAR=… 前綴（echo node 不算）
+_NODE_CMD = re.compile(r"(?:^|[;&|(]|\$\()\s*(?:(?:if|then|else|do|!|time|exec|timeout\s+\S+)\s+)*"
+                       r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(node|npx|npm)(?=\s|$)")
+_SHA_PIN = re.compile(r"@[0-9a-f]{40}$")
+_EXACT_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def node_runtime_pinned(wf: dict) -> list[str]:
+    """執行 node／npx／npm 的 job，第一個這種步驟之前要有 actions/setup-node@<40 碼 SHA>，node-version 寫成完整版本號
+    （x.y.z）、package-manager-cache: false（#613）：runner image 內建的 Node 隨 image 更新漂移，可能落後安全更新；
+    快取跨 PR 共用。指令位置的 node／npx／npm 才算（見 _NODE_CMD），註解行不算。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        setup_ok, problems = False, []
+        for st in ((job or {}).get("steps") or []):
+            uses = str(st.get("uses") or "")
+            if uses.startswith(SETUP_NODE_ACTION):
+                w = st.get("with") or {}
+                ver = str(w.get("node-version", ""))
+                problems = []
+                if not _SHA_PIN.search(uses):
+                    problems.append(f"{uses} 沒有釘到 40 碼 commit SHA")
+                if not _EXACT_VERSION.match(ver):
+                    problems.append(f"node-version（{ver or '未設定'}）不是完整版本號 x.y.z")
+                if w.get("package-manager-cache") is not False:
+                    problems.append("沒有設 package-manager-cache: false")
+                setup_ok = not problems
+                continue
+            m = next((m for ln in _code_lines(st).splitlines() for m in [_NODE_CMD.search(ln)] if m), None)
+            if m:
+                where = f"{jname}「{st.get('name', '?')}」執行 {m.group(1)}"
+                if problems:
+                    out += [f"{where}，但之前的 setup-node：{x}" for x in problems]
+                elif not setup_ok:
+                    out.append(f"{where}，之前沒有 {SETUP_NODE_ACTION}<SHA> 釘選 Node.js 版本（會用 runner image 內建的）")
+                break   # 每個 job 只看第一個執行 Node 的步驟
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -1098,6 +1374,8 @@ def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
         missing = [f for f in GITLEAKS_SCAN_FLAGS if not _has_flag(command, f)]
         if missing:
             out.append(f"docs/agents/workflow.md「{head}」的指令少了 PR CI G2 用到的旗標：{'、'.join(missing)}")
+        out += [f"docs/agents/workflow.md「{head}」的 gitleaks {m}（#548）"
+                for m in _log_opts_problems(re.sub(r"\\\n\s*", " ", command))]
     return out
 
 
@@ -1683,16 +1961,20 @@ def selftest() -> list[str]:
 
     # #366：workflow.md 第 7 步（中英兩段）的本機 gitleaks 必須帶 PR CI G2 用到的掃描旗標
     ci_run = ('"$RUNNER_TEMP/gitleaks" git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \\\n'
-              '  --ignore-gitleaks-allow --log-opts="--text ${RANGE}" --redact --no-banner --exit-code 0\n')
+              '  --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" --redact --no-banner --exit-code 0\n')
     pr_wf = lambda run: {"jobs": {"g2": {"steps": [{"id": "gitleaks", "name": "Gitleaks", "run": run}]}}}
     local = ('"$(python3 -I scripts/fetch_gitleaks.py)" git --config /tmp/wt-main/config/gitleaks.toml \\\n'
              '     --gitleaks-ignore-path /tmp/wt-main/.gitleaksignore --ignore-gitleaks-allow \\\n'
-             '     --log-opts="--text origin/main..HEAD" --no-banner --redact .')
+             '     --log-opts="--text --diff-merges=remerge origin/main..HEAD" --no-banner --redact .')
     md = lambda zh, en: (f"6. **code review**：…\n7. **本機 gitleaks**：\n   ```bash\n   {zh}\n   ```\n   必須沒有發現。\n8. **開 PR**：…\n"
                          f"\n6. **Code review**: …\n7. **Local gitleaks**:\n   ```bash\n   {en}\n   ```\n   must find nothing.\n8. **Open the PR**: …\n")
     drift = globals().get("local_gitleaks_flag_drift")
     for label, wf, text, want_bad in [
         ("中英兩段都帶三個旗標", pr_wf(ci_run), md(local, local), False),
+        ("中文段的 log-opts 少 --diff-merges=remerge（#548 以前）", pr_wf(ci_run),
+         md(local.replace(" --diff-merges=remerge", ""), local), "本機 gitleaks**」的 gitleaks --log-opts 少了 --diff-merges=remerge"),
+        ("英文段沒有 --log-opts", pr_wf(ci_run),
+         md(local, local.replace(' \\\n     --log-opts="--text --diff-merges=remerge origin/main..HEAD"', "")), "Local gitleaks**」的 gitleaks 沒有 --log-opts"),
         ("中文段少 --config", pr_wf(ci_run), md(local.replace("--config /tmp/wt-main/config/gitleaks.toml ", ""), local), "本機 gitleaks"),
         ("英文段少 --ignore-gitleaks-allow", pr_wf(ci_run), md(local, local.replace("--ignore-gitleaks-allow ", "")), "Local gitleaks"),
         ("第 8 步的旗標不算第 7 步的", pr_wf(ci_run),
@@ -1857,8 +2139,170 @@ def selftest() -> list[str]:
             fails.append(f"g6_promptfoo_wiring「{label}」應回報問題（得到 {got}）")
         elif isinstance(want_bad, str) and not any(want_bad in m for m in got):
             fails.append(f"g6_promptfoo_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
+
+    # #505：第三方工具只能打授權目標（ZAP -O、promptfoo／garak 經出口代理、g6_gate 讀代理紀錄）
+    zap_ok = ('docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \\\n'
+              '  zap-api-scan.py -t "${VIBESEC_TARGET_URL%/}/openapi.json" -f openapi -J report_json.json -c rules.conf \\\n'
+              '  -I -O "${VIBESEC_TARGET_URL%/}"\n')
+    serve = lambda log, extra="": (f'python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL" \\\n'
+                                   f'  --log {log} --port-file "$PORT_FILE"{extra} &\n')
+    pf_ok = (serve("reports/g6-egress-promptfoo.jsonl", " --expected-refusal r.promptfoo.app") +
+             'HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" NO_PROXY="" \\\n'
+             '  npm_config_offline=true npx --yes "promptfoo@${V}" eval -c t.yaml --no-cache\n')
+    gk_ok = (serve("reports/g6-egress-garak.jsonl") +
+             'python3 -I _trusted/scripts/garak_config.py --root _trusted --out g.yaml --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"\n'
+             'garak --config g.yaml\n')
+    gate_eg = ("args=(--eval e.json --egress-log promptfoo=reports/g6-egress-promptfoo.jsonl "
+               "--egress-log garak=reports/g6-egress-garak.jsonl)\npython3 _trusted/scripts/g6_gate.py \"${args[@]}\"\n")
+
+    def eg_wf(zap=zap_ok, pf=pf_ok, gk=gk_ok, gate=gate_eg, extra=()):
+        return {"jobs": {"blackbox": {"steps": [
+            {"name": "ZAP API Scan（OpenAPI）", "run": zap}, {"name": "G6 promptfoo eval（決定性）", "run": pf},
+            {"name": "G6 garak（LLM）", "run": gk}, {"name": "G6 彙整（x）", "run": gate}, *extra]}}}
+    fails += _wiring_cases("blackbox_egress_wiring", blackbox_egress_wiring, [
+        ("接線正確", eg_wf(), False),
+        ("ZAP API Scan 沒有 -O", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "")), "-O"),
+        ("-O 只在註解裡", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "") + "# -O x\n"), "-O"),
+        ("改回 ZAP action", eg_wf(extra=[{"name": "ZAP Baseline", "uses": "zaproxy/action-baseline@" + "0" * 40}]),
+         "zaproxy/action-baseline"),
+        ("ZAP API Scan 不見了", eg_wf(zap="echo skip\n"), "zap-api-scan.py"),
+        ("promptfoo 沒有出口代理", eg_wf(pf=pf_ok.split("&\n", 1)[1]), "啟動出口代理"),
+        ("promptfoo 那一行沒有 HTTPS_PROXY", eg_wf(pf=pf_ok.replace('HTTPS_PROXY="$PROXY" ', "")), "HTTP_PROXY／HTTPS_PROXY"),
+        ("promptfoo 不是只讀快取", eg_wf(pf=pf_ok.replace("npm_config_offline=true ", "")), "npm_config_offline"),
+        ("代理允許的不是授權目標", eg_wf(pf=pf_ok.replace('--allow "$VIBESEC_TARGET_URL"', "--allow http://evil.example")), "--allow"),
+        ("promptfoo 代理紀錄寫到別處", eg_wf(pf=pf_ok.replace("g6-egress-promptfoo.jsonl", "x.jsonl")), "--log"),
+        ("garak 沒有 --proxy", eg_wf(gk=gk_ok.replace(' --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"', "")), "--proxy"),
+        ("garak 沒有出口代理", eg_wf(gk=gk_ok.split("&\n", 1)[1]), "G6 garak"),
+        ("彙整步驟沒有 garak 的代理紀錄", eg_wf(gate=gate_eg.replace(" --egress-log garak=reports/g6-egress-garak.jsonl", "")),
+         "--egress-log garak="),
+        ("彙整步驟不見了", {"jobs": {"blackbox": {"steps": eg_wf()["jobs"]["blackbox"]["steps"][:3]}}}, "G6 彙整"),
+    ])
+
+    # #510：外部目標的 artifact 只有閘門結果
+    up = lambda cond, path: {"name": "Upload", "uses": "actions/upload-artifact@" + "0" * 40, "if": cond, "with": {"path": path}}
+    ext_paths = "reports/g5-gate.json\nreports/g6-gate.json\nreports/g5-api-probes.sarif\nreports/g6.sarif\nreports/blackbox-status.md\n"
+    ext_if = "always() && steps.target.outputs.is_vulnapp != 'true'"
+    art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
+    fails += _wiring_cases("semgrep_sarif_redaction", semgrep_sarif_redaction, _redaction_cases())
+    fails += _merge_diff_and_suppression_selftest()
+    fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
+        ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
+        ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
+        ("外部也上傳整個 reports/", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, "reports/")), "reports/"),
+        ("外部多了 promptfoo 原始輸出", art(up(ext_if, ext_paths + "reports/g6-promptfoo.json")), "g6-promptfoo.json"),
+        ("外部用萬用字元", art(up(ext_if, "reports/*.json")), "reports/*.json"),
+        ("只有一個不分目標的完整上傳", art(up("always()", "reports/")), "reports/"),
+        ("靶場條件被放寬（|| 也會在外部執行）",
+         art(up("always() || steps.target.outputs.is_vulnapp == 'true'", "reports/"), up(ext_if, ext_paths)), "reports/"),
+        ("外部沒有指定 path", art(up(ext_if, "")), "未指定"),
+        ("沒有外部目標的上傳", art(up(LAB_UPLOAD_IF, "reports/")), "沒有外部目標"),
+    ])
     return fails
 
+
+
+def _merge_diff_and_suppression_selftest() -> list[str]:
+    """#548：gitleaks 的 --log-opts、行內抑制標記清單、g3_sast.py 的標記、checkov skip-path。"""
+    gl = lambda run: {"jobs": {"g2": {"steps": [{"name": "Gitleaks", "run": run}]}}}
+    ok = ('"$RUNNER_TEMP/gitleaks" git . --config c.toml \\\n'
+          '  --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" \\\n  --redact --exit-code 0\n')
+    fails = _wiring_cases("gitleaks_log_opts", gitleaks_log_opts, [
+        ("帶 --text 與 --diff-merges=remerge", gl(ok), False),
+        ("nightly 的全歷史寫法", gl('"$RUNNER_TEMP/gitleaks" git --log-opts="--text --all --full-history --diff-merges=remerge" .\n'), False),
+        ("下載 gitleaks 的步驟不算", gl('curl -o "$RUNNER_TEMP/gitleaks.tgz" https://x/gitleaks/gitleaks/releases\n'), False),
+        ("少 --diff-merges=remerge（#548 以前）", gl(ok.replace(" --diff-merges=remerge", "")), "少了 --diff-merges=remerge"),
+        ("少 --text", gl(ok.replace("--text ", "")), "少了 --text"),
+        ("first-parent 不算", gl(ok.replace("remerge", "first-parent")), "少了 --diff-merges=remerge"),
+        ("沒有 --log-opts", gl('"$RUNNER_TEMP/gitleaks" git . --config c.toml --redact\n'), "沒有 --log-opts"),
+        ("--log-opts 只寫在註解", gl('# --log-opts="--text --diff-merges=remerge"\n"$RUNNER_TEMP/gitleaks" git . --redact\n'), "沒有 --log-opts"),
+        ("PATH 上的 gitleaks 也檢查", gl("gitleaks git --log-opts=--text .\n"), "少了 --diff-merges=remerge"),
+    ])
+    sed = ("LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/bridgecrew:skip/bridgecrew-skip-x/g; "
+           "s/trivy:ignore/trivy-ignore-x/g; s/tfsec:ignore/tfsec-ignore-x/g' -- \"$f\"\n")
+    pat = "'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore'"
+    good = (f"git grep -lzaE {pat} -- . > \"$L\"\nwhile read f; do\n  {sed}done < \"$L\"\n"
+            f"git grep -qaE {pat} -- .\n")
+    sup = lambda run, name="S": {"jobs": {"j": {"steps": [{"name": name, "run": run}]}}}
+    check = lambda wf: inline_suppression_wiring(wf, "j", "S")
+    fails += _wiring_cases("inline_suppression_wiring", check, [
+        ("四個標記都找、都改寫", sup(good), False),
+        ("找不到步驟", sup(good, name="其他"), "應恰有一個「S」步驟"),
+        ("改寫前的 git grep 少 tfsec:ignore", sup(good.replace("|tfsec:ignore'", "'", 1)), "少了 tfsec:ignore"),
+        ("改寫後的複查少 bridgecrew:skip", sup(good[::-1].replace("|bridgecrew:skip"[::-1], "", 1)[::-1]), "少了 bridgecrew:skip"),
+        ("只有兩個標記（#548 以前）", sup(good.replace("|bridgecrew:skip", "").replace("|tfsec:ignore", "")), "少了 bridgecrew:skip、tfsec:ignore"),
+        ("沒有改寫後的複查", sup(good.rsplit("git grep", 1)[0]), "各一個 git grep"),
+        ("sed 沒有改寫 bridgecrew:skip", sup(good.replace(" s/bridgecrew:skip/bridgecrew-skip-x/g;", "")), "sed 沒有改寫 bridgecrew:skip"),
+        ("改寫成仍含冒號的字串", sup(good.replace("tfsec-ignore-x", "tfsec:ignore-x")), "不得含冒號"),
+        ("sed 只寫在註解", sup(good.replace("  LC_ALL", "  # LC_ALL")), "沒有 sed 改寫"),
+    ])
+    src = lambda v: f'# 說明\nINLINE_SUPPRESSIONS = r"{v}"\n'
+    fails += _wiring_cases("g3_inline_marker_drift", g3_inline_marker_drift, [
+        ("與清單一致", src("checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore"), False),
+        ("少兩個舊寫法（#548 以前）", src("checkov:skip=|trivy:ignore"), "少了 bridgecrew:skip"),
+        ("多出清單外的標記", src("checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore|kics-scan ignore"), "清單外"),
+        ("找不到常數", "X = 1\n", "找不到 INLINE_SUPPRESSIONS"),
+    ])
+    fails += _wiring_cases("checkov_skip_paths", checkov_skip_paths, [
+        ("錨定的目錄名", {"skip-path": ["(^|/)dist(/|$)", "(^|/)\\.venv(/|$)", "(^|/)node_modules(/|$)"]}, False),
+        ("沒有 skip-path", {}, False),
+        ("子字串（#548 以前）", {"skip-path": ["dist"]}, "'dist' 不是錨定"),
+        ("只錨定開頭", {"skip-path": ["(^|/)build"]}, "不是錨定"),
+        (". 沒跳脫", {"skip-path": ["(^|/).venv(/|$)"]}, "不是錨定"),
+        ("多層路徑", {"skip-path": ["(^|/)examples/vulnapp/infra(/|$)"]}, "不是錨定"),
+        ("不是清單", {"skip-path": "dist"}, "應是清單"),
+    ])
+    fails += _wiring_cases("node_runtime_pinned", node_runtime_pinned, _node_pin_cases())
+    return fails
+
+
+def _node_pin_cases() -> list:
+    sha = "actions/setup-node@" + "0" * 40
+    setup = lambda **w: {"name": "Setup Node.js", "uses": sha,
+                         "with": {"node-version": "24.24.0", "package-manager-cache": False, **w}}
+    run = lambda code, name="跑 Node": {"name": name, "run": code}
+    wf = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
+    return [
+        ("先 setup-node 再 node --test", wf(setup(), run("node --version\nnode --test a.test.js\n")), False),
+        ("沒有 Node 的 job 不需要", wf(run("python3 -I x.py\necho node\n")), False),
+        ("名稱只是含 node 的字", wf(run("cat nodes.txt; ./node_modules/.bin/x --flag\n")), False),
+        ("github-script 不算", wf({"uses": "actions/github-script@" + "0" * 40, "with": {"script": "node"}}), False),
+        ("沒有 setup-node（#613 以前）", wf(run("node --test a.test.js\n")), "之前沒有 actions/setup-node"),
+        ("setup-node 在之後", wf(run("node --test a.test.js\n"), setup()), "之前沒有 actions/setup-node"),
+        ("VAR=… 前綴的 npx", wf(run('npm_config_offline=true npx --yes "p@1" eval\n')), "執行 npx"),
+        ("if ! npx", wf(run("if ! npx --yes -p p@1 true; then exit 1; fi\n")), "執行 npx"),
+        ("timeout 前置的 npx", wf(run("timeout 1800 npx --yes p@1 redteam run\n")), "執行 npx"),
+        ("&& 之後的 node", wf(run("cd x && node y.js\n")), "執行 node"),
+        ("註解裡的 npm 不算", wf(run("# npm ci\necho ok\n")), False),
+        ("tag 而不是 SHA", wf({**setup(), "uses": "actions/setup-node@v7"}, run("node x.js\n")), "沒有釘到 40 碼 commit SHA"),
+        ("版本只寫主版號", wf(setup(**{"node-version": "24"}), run("node x.js\n")), "不是完整版本號"),
+        ("lts/* 不算釘選", wf(setup(**{"node-version": "lts/*"}), run("node x.js\n")), "不是完整版本號"),
+        ("沒關套件快取", wf({**setup(), "with": {"node-version": "24.24.0"}}, run("npm ci\n")), "package-manager-cache: false"),
+        ("另一個 job 的 setup-node 不算", {"jobs": {"a": {"steps": [setup()]}, "b": {"steps": [run("node x.js\n")]}}},
+         "b「跑 Node」執行 node"),
+    ]
+
+
+def _redaction_cases() -> list:
+    def wf(run):
+        return {"jobs": {"g3": {"steps": [{"name": "Semgrep", "run": run}]}}}
+    ok = ('RAW="$RUNNER_TEMP/semgrep.raw.sarif"\nsemgrep ci --config x \\\n  --sarif --output "$RAW" || true\n'
+          'python3 -I _trusted/scripts/sarif_redact.py --in "$RAW" --out reports/semgrep.sarif\n')
+    return [
+        ("原始 SARIF 寫在 $RUNNER_TEMP、之後改寫進 reports/", wf(ok), False),
+        ("直接寫 $RUNNER_TEMP 路徑", wf('semgrep scan --sarif --output "$RUNNER_TEMP/r.sarif"\n'
+                                       'python3 scripts/sarif_redact.py --in "$RUNNER_TEMP/r.sarif" --out reports/s.sarif\n'), False),
+        ("沒有 semgrep 的步驟不檢查", wf("echo semgrep-ish\n"), False),
+        ("--output 在 reports/（#564 以前的寫法）", wf("semgrep ci --sarif --output reports/semgrep.sarif\n"), "不在 $RUNNER_TEMP"),
+        ("變數指到 reports/", wf('RAW=reports/x.sarif\nsemgrep ci --sarif --output "$RAW"\n'
+                                'python3 sarif_redact.py --in "$RAW" --out reports/y.sarif\n'), "不在 $RUNNER_TEMP"),
+        ("拿掉改寫步驟", wf(ok.rsplit("python3", 1)[0]), "沒有以 sarif_redact.py"),
+        ("改寫步驟只寫在註解", wf(ok.replace("python3 -I", "# python3 -I")), "沒有以 sarif_redact.py"),
+        ("改寫在 semgrep 之前", wf(ok.split("\n", 1)[0] + "\n" + ok.split("\n")[3] + "\nsemgrep ci --sarif --output \"$RAW\"\n"),
+         "沒有以 sarif_redact.py"),
+        ("改寫的 --in 不是 semgrep 的輸出", wf(ok.replace('--in "$RAW"', "--in other.sarif")), "沒有以 sarif_redact.py"),
+        ("--out 與 --in 相同", wf(ok.replace("--out reports/semgrep.sarif", '--out "$RAW"')), "--out 與 --in 相同"),
+        ("semgrep 沒有 --output", wf("semgrep ci --sarif > reports/s.sarif\n"), "沒有 --output"),
+    ]
 
 
 def _wiring_cases(label: str, check, cases) -> list[str]:

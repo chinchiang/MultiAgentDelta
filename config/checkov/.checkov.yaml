@@ -20,13 +20,15 @@ directory:
 external-checks-dir:
   - config/checkov/custom
 
+# skip-path 的每一項是 regex，checkov 拿它對路徑做子字串搜尋：寫成 dist 會連 distribution/、build 會連 infra/buildkite/、
+# rebuild-tools/ 一起跳過（checkov 3.4.11 實測）。一律錨定成「完整的一層目錄名」：(^|/)名稱(/|$)。
+# 以前的 examples/vulnapp/infra 不存在（靶場沒有 IaC），已移除（#548）。新增項目照同樣寫法，. 要跳脫
 skip-path:
-  - node_modules
-  - .venv
-  - venv
-  - dist
-  - build
-  - examples/vulnapp/infra   # 靶場刻意有漏洞的 IaC；由 evals 專用工作流另行掃描
+  - '(^|/)node_modules(/|$)'
+  - '(^|/)\.venv(/|$)'
+  - '(^|/)venv(/|$)'
+  - '(^|/)dist(/|$)'
+  - '(^|/)build(/|$)'
 
 check:
   # ---- AWS：IMDSv2 / 中繼資料 / SSRF 路徑（G3 核心） ----

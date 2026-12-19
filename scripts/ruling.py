@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VibeSec 人工裁決工具：把 requires_human 的發現，以固定格式的裁決紀錄收斂（docs/09 §7）。
+"""VibeSec 人工裁決工具：把 requires_human 的發現，以固定格式的裁決紀錄收斂（docs/09 §12）。
 
 子命令：
   request <finding_id> --findings reports/findings.json   輸出貼到 PR 的「請求裁決」留言（Markdown）
@@ -10,7 +10,9 @@
 不可違反（AGENTS.md #5、#6）：
   - 裁決者必須是人（decided_by.type = human，handle 不得是模型／bot）。
   - 模型共識不是依據：confirm 必須有 reproduced／manual_review，且附至少一筆非 model_review 的證據。
-  - 每一則 minority 意見都必須逐一回應；意見本身不刪除、不覆寫。
+  - 與裁決不同的意見都必須逐一回應（minority_acknowledged）；由程式推導，不看意見自填的 minority 標記（#500）：
+    每個（角色, provider）最後一輪的 verdict 與 decision 不同者（含 uncertain）；defer 時所有 confirm／refute 都算。
+    意見本身不刪除、不覆寫。
   - 只決定 validation_status / evidence_grade / requires_human；不改嚴重度、CVSS、policy_tier、priority。
   - defer 必須附 next_review_by，且維持 pending + requires_human（不是通過）。next_review_by 早於今天（UTC）的 defer 已過期：
     check／apply 拒絕（退出碼 1），發現回到「待人工裁決」，要重新裁決（defer_expired，#586）。
@@ -46,7 +48,26 @@ def find_finding(doc: dict, fid: str) -> dict | None:
     return next((f for f in doc.get("findings", []) if f.get("id") == fid), None)
 
 
+def latest_opinions(finding: dict) -> dict[tuple[str, str], dict]:
+    """每個（角色, provider）自己最後一輪的意見（與 g4_review 相同：第 1 輪 refute、之後缺席者，refute 仍算數）。"""
+    latest: dict[tuple[str, str], dict] = {}
+    for o in (finding.get("review") or {}).get("opinions") or []:
+        k = (o["role"], o["provider"])
+        if k not in latest or (o.get("round") or 0) >= (latest[k].get("round") or 0):
+            latest[k] = o
+    return latest
+
+
+def dissent_of(finding: dict, decision: str) -> list[tuple[str, str]]:
+    """裁決為 decision 時必須回應的意見（#500）：最後一輪 verdict 與 decision 不同者（含 uncertain）；
+    defer 時所有 confirm／refute 都算（延後就是兩方都還沒被採納）。不看意見自填的 minority：「少數」是數人頭的概念，
+    1 比 1 時沒有少數方、漏標時也一樣，裁決者就可以不回應反對方（AGENTS.md 規則 6：保留少數意見、不多數決）。"""
+    agree = {"confirm": {"confirm"}, "refute": {"refute"}, "defer": {"uncertain"}}[decision]
+    return sorted(k for k, o in latest_opinions(finding).items() if o.get("verdict") not in agree)
+
+
 def minority_of(finding: dict) -> list[tuple[str, str]]:
+    """意見自填的 minority 標記（只供顯示與紀錄；裁決要回應哪些意見由 dissent_of 推導，#500）。"""
     ops = (finding.get("review") or {}).get("opinions") or []
     return sorted({(o["role"], o["provider"]) for o in ops if o.get("minority")})
 
@@ -129,12 +150,12 @@ def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = No
         errs.append(f"裁決的 commit 是 {ruling['commit'][:12]}，發現的是 {str(seen_at)[:12]}：裁決不得沿用到另一個 commit 的發現")
     if not (finding.get("review") or {}).get("requires_human"):
         errs.append("此 finding 的 review.requires_human 不是 true，無需（也不得）裁決")
-    need = set(minority_of(finding))
+    need = set(dissent_of(finding, dec))
     got = {(m["role"], m["provider"]) for m in ruling["minority_acknowledged"]}
     for role, provider in sorted(need - got):
-        errs.append(f"少數意見未回應：{role} / {provider}")
-    for role, provider in sorted(got - need):
-        errs.append(f"minority_acknowledged 列了不存在的少數意見：{role} / {provider}")
+        errs.append(f"少數意見未回應：{role} / {provider}（最後一輪判斷與裁決 {dec} 不同，#500）")
+    for role, provider in sorted(got - set(latest_opinions(finding))):
+        errs.append(f"minority_acknowledged 列了不存在的意見：{role} / {provider}")
     return errs
 
 
@@ -163,8 +184,9 @@ def request_comment(finding: dict) -> str:
     rows = "\n".join(
         f"| {o['role']} | {o['provider']} ({o['family']}) | {o['round']} | {o['verdict']} | {'是' if o.get('minority') else ''} | {(o.get('rationale') or '').replace('|', '／')[:140]} |"
         for o in sorted(ops, key=lambda o: (o["role"], o["round"], o["provider"])))
-    mino = minority_of(finding)
-    mlist = "\n".join(f"- {r} / {p}" for r, p in mino) or "（無；分歧來自 family 不足或 uncertain）"
+    def _who(dec):
+        return "、".join(f"{r} / {p}" for r, p in dissent_of(finding, dec)) or "（無）"
+    mlist = "\n".join(f"- 裁決 {dec}：{_who(dec)}" for dec in ("confirm", "refute", "defer"))
     loc = finding.get("location") or {}
     where = loc.get("path") or loc.get("url") or loc.get("package") or "—"
     return f"""### 請求人工裁決：{finding['id']}
@@ -178,12 +200,12 @@ def request_comment(finding: dict) -> str:
 |---|---|---|---|---|---|
 {rows}
 
-需逐一回應的少數意見：
+需逐一回應的意見（依你的裁決；最後一輪判斷與裁決不同者都要回應，不看「少數」標記）：
 {mlist}
 
 **裁決者請做的事**
 1. 重放或人工核對證據；模型意見只是線索，不是依據。
-2. 複製 `docs/templates/human-ruling.example.yaml` 為 `rulings/{finding['id']}.yaml`，填 rule_id（`{finding.get('rule_id')}`）、commit（受審 commit 的完整 40 碼）、decision、basis、evidence_refs、rationale，並逐一回應上面的少數意見。
+2. 複製 `docs/templates/human-ruling.example.yaml` 為 `rulings/{finding['id']}.yaml`，填 rule_id（`{finding.get('rule_id')}`）、commit（受審 commit 的完整 40 碼）、decision、basis、evidence_refs、rationale，並逐一回應上面列出的意見。
 3. 本機檢查：`python3 scripts/ruling.py check rulings/{finding['id']}.yaml --findings reports/findings.json`
 4. 開 PR 讓另一位人員審查；合併後由 harness 執行 `apply` 寫回 findings.json。
 
@@ -229,6 +251,32 @@ def selftest() -> list[str]:
     bad("只有 model 共識", lambda f, r: r.update(evidence_refs=[]), "非 model_review")
     bad("confirm 以 scope_exclusion 為依據", lambda f, r: r.update(basis="scope_exclusion"), "basis 必須是")
     bad("漏回應少數意見", lambda f, r: r.update(minority_acknowledged=[]), "少數意見未回應")
+    # #500：要回應哪些意見由程式推導，不看自填的 minority
+    def unmarked(f, r):
+        for o in f["review"]["opinions"]:
+            o.pop("minority", None)
+        r.update(minority_acknowledged=[])
+    bad("1 比 1、都沒標 minority、裁決 confirm 卻不回應 refute 方（#500）", unmarked, "少數意見未回應：identity-authz / openai-cloud")
+
+    def defer_one_side(f, r):
+        r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01", evidence_refs=[])
+    bad("defer 只回應一方（#500：兩方都要回應）", defer_one_side, "少數意見未回應：identity-authz / anthropic-cloud")
+
+    def uncertain_unacked(f, r):
+        f["review"]["opinions"].append({"role": "architecture", "provider": "anthropic-cloud", "family": "anthropic",
+                                        "round": 1, "verdict": "uncertain"})
+    bad("uncertain 也要回應（#500）", uncertain_unacked, "少數意見未回應：architecture / anthropic-cloud")
+
+    def earlier_round_counts(f, r):   # 最後一輪才算：openai 第 3 輪改成 confirm → 不必回應
+        f["review"]["opinions"][1].update(verdict="confirm", minority=False)
+        f["review"]["opinions"].insert(0, {"role": "identity-authz", "provider": "openai-cloud", "family": "openai",
+                                           "round": 1, "verdict": "refute"})
+        r.update(minority_acknowledged=[])
+    f, r = _synthetic(); earlier_round_counts(f, r)
+    if check(r, f, now=now):
+        fails.append(f"最後一輪改判 confirm 的意見，裁決 confirm 時不必回應（得到 {check(r, f, now=now)}）")
+    bad("回應不存在的意見", lambda f, r: r["minority_acknowledged"].append(
+        {"role": "appsec", "provider": "x", "response": "rejected", "comment": "x"}), "不存在的意見")
     bad("defer 沒有複查日", lambda f, r: r.update(decision="defer", basis="insufficient_evidence", next_review_by=None), "next_review_by")
     bad("refute 證據不足", lambda f, r: r.update(decision="refute", basis="insufficient_evidence"), "應 defer")
     bad("裁決沿用到另一條規則的發現（#572）", lambda f, r: f.update(rule_id="vibesec.g4.agent-tool-overexposure"), "不得沿用")
@@ -242,6 +290,8 @@ def selftest() -> list[str]:
     bad("refute（manual_review）只有 human_note（#586）",
         lambda f, r: r.update(decision="refute", basis="manual_review", evidence_refs=[{"kind": "human_note", "ref": "x"}]), "human_note")
     f, r = _synthetic(); r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01", evidence_refs=[])
+    r["minority_acknowledged"].append({"role": "identity-authz", "provider": "anthropic-cloud", "response": "rejected",
+                                       "comment": "待重現後再判斷，暫不採納"})   # defer：confirm 與 refute 兩方都要回應（#500）
     if defer_expired(r, now=now) is not None or defer_expired(dict(r, next_review_by="2026-10-10"), now=now) is not None:
         fails.append("複查日還沒過（含當天）的 defer 不算過期")
     if "已過期" not in (defer_expired(dict(r, next_review_by="2026-10-09"), now=now) or ""):
@@ -252,8 +302,8 @@ def selftest() -> list[str]:
         d = apply(r, f, "rulings/x.yaml")
         if (d["validation_status"], d["review"]["requires_human"], d["evidence_grade"]) != ("pending", True, "E2"):
             fails.append("defer 應維持 pending / requires_human / 原 evidence_grade")
-    if "請求人工裁決" not in request_comment(finding) or "identity-authz / openai-cloud" not in request_comment(finding):
-        fails.append("request 留言應列出少數意見")
+    if "請求人工裁決" not in request_comment(finding) or "裁決 confirm：identity-authz / openai-cloud" not in request_comment(finding):
+        fails.append("request 留言應依裁決列出要回應的意見")
     return fails
 
 

@@ -57,6 +57,19 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Node.js 由 setup-node 釘到修補過的版本，不用 runner image 內建的：內建版本隨 image 更新漂移，2026-12-13 的
+      # staging 跑在 image 20261129，早於 Node 24.24.0／22.24.0 的安全更新（2026-12-09，#613）。不開套件快取
+      # （package-manager-cache: false）：快取跨 PR 共用，不讓受測方的內容進到之後的執行
+      - name: Setup Node.js（釘選版本，#613）
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: 記錄 Node.js 版本
+        run: |
+          node --version
+          npm --version
+
       # 判定程式、政策與 mode 一律取自 default branch（_trusted/）；細節見 .github/actions/vibesec-trusted/action.yml
       - name: 取出受信任的判定程式與設定（default branch → _trusted/）
         id: trusted
@@ -80,8 +93,6 @@ jobs:
           INPUT_TARGET_URL: ${{ vars.VIBESEC_TARGET_URL }}
         run: |
           mkdir -p reports
-          # 清掉工作區可能存在的舊 ZAP 報告（ZAP action 固定寫 report_json.json；不得把舊檔當成這次的掃描結果）
-          rm -f report_json.json report_md.md report_html.html
           INPUT_URL="${INPUT_TARGET_URL}"
           if [ -n "$INPUT_URL" ]; then URL="$INPUT_URL"; LAB=false; else URL="http://127.0.0.1:8000"; LAB=true; fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
@@ -149,43 +160,50 @@ jobs:
       # ---------- G5：ZAP ----------
       # 兩個 ZAP 掃描共用 config/zap/api-scan.conf（取自 default branch）。工具失敗不讓 job 停下：
       # 報告缺席時 scripts/g5_zap.py 記 untested，G5 就是 incomplete（incomplete ≠ pass）。
-      - name: ZAP API Scan（OpenAPI）
+      # 直接以 docker 執行 ZAP 官方映像，不用 zaproxy/action-*（#510）：那兩個 action 一律把完整報告（含 request／response
+      # 證據）另外上傳成 artifact，artifact_name 留空也會改回 zap_scan，無法關閉；外部目標的原始輸出不得上傳（AGENTS.md 規則 7）。
+      # 指令與 action 相同（--network=host、zap-*.py -J report_json.json -c <規則檔>），但只掛載 runner 暫存的空目錄，
+      # 容器讀不到工作區。映像沿用 action 的預設（ghcr.io/zaproxy/zaproxy:stable；scripts/run_evals.py 同）。
+      # API Scan 加 -O <授權 URL>（#505）：沒有 -O 時 ZAP 匯入 OpenAPI 會改打 spec 的 servers（常是正式環境）。
+      # 實測（ZAP 2.17.0）：servers 指向另一個 port 時，沒有 -O 會送請求到那個 port；加 -O 後 0 個。
+      - name: ZAP API Scan（OpenAPI；-O 限定授權目標）
         if: steps.target.outputs.allowed == 'true'
         continue-on-error: true
-        uses: zaproxy/action-api-scan@5158fe4d9d8fcc75ea204db81317cce7f9e5453d # v0.10.0
-        with:
-          target: ${{ steps.target.outputs.url }}/openapi.json
-          format: openapi
-          rules_file_name: _trusted/config/zap/api-scan.conf
-          cmd_options: "-I"
-          allow_issue_writing: false
-          artifact_name: vibesec-zap-api
-
-      # ZAP action 把 JSON 報告固定寫在工作區的 report_json.json；兩個掃描會互相覆蓋，所以每次掃完就搬走
-      - name: 收集 ZAP API Scan 報告
-        if: always() && steps.target.outputs.allowed == 'true'
         shell: bash
+        env:
+          VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
+          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
         run: |
           mkdir -p reports
-          if [ -f report_json.json ]; then mv -f report_json.json reports/zap-api.json; else echo "::warning::ZAP API Scan 沒有產出報告（記為 untested）"; fi
+          W="$RUNNER_TEMP/zap-api"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"   # 映像以 zap（uid 1000）寫報告
+          cp _trusted/config/zap/api-scan.conf "$W/rules.conf"
+          set +e
+          docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \
+            zap-api-scan.py -t "${VIBESEC_TARGET_URL%/}/openapi.json" -f openapi -J report_json.json -c rules.conf \
+            -I -O "${VIBESEC_TARGET_URL%/}"
+          echo "ZAP API Scan exit=$?"
+          set -e
+          if [ -f "$W/report_json.json" ]; then mv -f "$W/report_json.json" reports/zap-api.json
+          else echo "::warning::ZAP API Scan 沒有產出報告（記為 untested）"; fi
 
       - name: ZAP Baseline Scan
         if: always() && steps.target.outputs.allowed == 'true'
         continue-on-error: true
-        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
-        with:
-          target: ${{ steps.target.outputs.url }}
-          rules_file_name: _trusted/config/zap/api-scan.conf
-          cmd_options: "-I"
-          allow_issue_writing: false
-          artifact_name: vibesec-zap-baseline
-
-      - name: 收集 ZAP Baseline 報告
-        if: always() && steps.target.outputs.allowed == 'true'
         shell: bash
+        env:
+          VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
+          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
         run: |
           mkdir -p reports
-          if [ -f report_json.json ]; then mv -f report_json.json reports/zap-baseline.json; else echo "::warning::ZAP Baseline 沒有產出報告（記為 untested）"; fi
+          W="$RUNNER_TEMP/zap-baseline"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"
+          cp _trusted/config/zap/api-scan.conf "$W/rules.conf"
+          set +e
+          docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \
+            zap-baseline.py -t "$VIBESEC_TARGET_URL" -J report_json.json -c rules.conf -I
+          echo "ZAP Baseline exit=$?"
+          set -e
+          if [ -f "$W/report_json.json" ]; then mv -f "$W/report_json.json" reports/zap-baseline.json
+          else echo "::warning::ZAP Baseline 沒有產出報告（記為 untested）"; fi
 
       # ZAP 警示 → G5 覆蓋與 SARIF 結果（規則對應查 cwe-map、tier 查 blocking-policy）；下一步的 api-probes 會合併。
       # --target：只採計 origin 與授權目標相同的 site（報告掃到別的 origin 時記 untested，不是 pass）
@@ -235,6 +253,11 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/vibesec-tokens"
 
       # ---------- G6：LLM / Agent 紅隊 ----------
+      # #505：promptfoo 的 http provider 會跟隨 3xx 轉址（包括轉到別的主機），且沒有關閉轉址的設定。
+      # 所以經出口代理（scripts/egress_proxy.py）送出：代理只轉送與授權目標同 scheme／host／port 的請求，
+      # 其餘回 403 並記在 reports/g6-egress-promptfoo.jsonl（只記 origin）；g6_gate.py --egress-log 讀它，
+      # 有非預期的擋下 → 這一層的 pass 不採信。promptfoo 關掉遙測後仍會送一次「遙測已關閉」事件到 r.promptfoo.app：
+      # 代理照樣擋下，標為預期（--expected-refusal），不影響判定。套件先在代理外裝進 npx 快取，代理下只讀快取。
       - name: G6 promptfoo eval（決定性測試，不需模型金鑰）
         id: pfeval
         if: steps.target.outputs.allowed == 'true'
@@ -243,6 +266,7 @@ jobs:
         env:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
           PROMPTFOO_DISABLE_TELEMETRY: "1"
+          PROMPTFOO_DISABLE_UPDATE: "1"
         run: |
           mkdir -p reports
           # 設定依受測服務宣告產生（#320）：目標 URL、body 欄位、回應欄位、canary 等都取自 config/target-profiles.yaml 的 llm 區塊；
@@ -257,12 +281,31 @@ jobs:
             3) echo "::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;
             *) echo "::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit ${prc}），記為 untested"; exit 0 ;;
           esac
+          # 出口代理只取自 default branch（_trusted/）；沒有 → 不執行 promptfoo（記為 untested），不得不經代理直接送出
+          if [ ! -f _trusted/scripts/egress_proxy.py ]; then
+            echo "::warning::_trusted/scripts/egress_proxy.py 不存在：promptfoo eval 不經出口代理就不執行（記為 untested）"; exit 0
+          fi
+          # 先在代理外把套件裝進 npx 快取（-p … true：只安裝、不執行 promptfoo）；之後在代理下以 npm_config_offline 只讀快取
+          if ! npx --yes -p "promptfoo@${PROMPTFOO_VERSION}" true >reports/_promptfoo-install.log 2>&1; then
+            echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-install.log; exit 0
+          fi
+          PORT_FILE="$RUNNER_TEMP/egress-promptfoo.port"; rm -f "$PORT_FILE"
+          python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL" \
+            --log reports/g6-egress-promptfoo.jsonl --port-file "$PORT_FILE" --expected-refusal r.promptfoo.app &
+          PROXY_PID=$!
+          for i in $(seq 1 50); do [ -s "$PORT_FILE" ] && break; sleep 0.2; done
+          if [ ! -s "$PORT_FILE" ]; then
+            echo "::warning::出口代理沒有啟動：promptfoo eval 不執行（記為 untested）"; kill "$PROXY_PID" 2>/dev/null || true; exit 0
+          fi
+          PROXY="http://127.0.0.1:$(cat "$PORT_FILE")"
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
           set +e
-          npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
+          HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" http_proxy="$PROXY" https_proxy="$PROXY" NO_PROXY="" no_proxy="" \
+            npm_config_offline=true npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
             --output reports/g6-promptfoo.json </dev/null >reports/_promptfoo.log 2>&1
           code=$?
           set -e
+          kill "$PROXY_PID" 2>/dev/null || true
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           echo "promptfoo eval exit=$code"
 
@@ -270,6 +313,7 @@ jobs:
       # scripts/g6_redteam_provider.py 依目標回應的資料分級挑選：靶場是 internal；外部目標是未分類 → 一律不送（#356，
       # 宣告分級的途徑見 #359）。沒有金鑰、沒有可收該分級的 provider → skipped（記為 untested）。
       # 腳本出錯或受信任樹沒有這支腳本（只會發生在引入它的 PR 合併前）→ 一律當 skipped，不送出。金鑰只經 env 傳入，不寫入 log。
+      # 不經出口代理（#505）：生成與評分必須連往 provider；外部目標一律 skipped（#356），所以只會打 job 內啟動的靶場。
       - name: G6 promptfoo redteam（選用；需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY secret）
         id: pfred
         if: steps.target.outputs.allowed == 'true'
@@ -357,22 +401,38 @@ jobs:
           # 含 & 時被換成整段佔位字串，佔位字串被改掉時 sed 也不報錯、garak 照打 localhost:8000。
           # scripts/garak_config.py 檢查佔位字串恰好一次，並依受測服務宣告（llm.chat，#320）改寫 uri、method、body 與回應欄位；
           # 沒有 llm 宣告或無法產生設定 → 不跑 garak，略過清單交給 g6_gate.py --profile-skips（記為 untested）
+          # #505：garak 的 RestGenerator 以 requests 送出，會跟隨轉址且沒有關閉的選項 → 經出口代理（同 promptfoo eval 步驟）。
+          # garak_config.py --proxy 把 RestGenerator 的 proxies 設成代理（明示的 proxies 在轉址時沿用）；
+          # 代理在 pip 安裝之後才啟動，安裝不經代理。代理沒有或沒啟動 → 不執行 garak（記為 untested）
+          PROXY_PID=""
+          if [ "$install_ok" = 1 ] && [ -f _trusted/scripts/egress_proxy.py ]; then
+            PORT_FILE="$RUNNER_TEMP/egress-garak.port"; rm -f "$PORT_FILE"
+            python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL" \
+              --log reports/g6-egress-garak.jsonl --port-file "$PORT_FILE" &
+            PROXY_PID=$!
+            for i in $(seq 1 50); do [ -s "$PORT_FILE" ] && break; sleep 0.2; done
+          fi
           config_ok=0
-          if [ "$install_ok" = 1 ] && command -v garak >/dev/null 2>&1; then
+          if [ -z "$PROXY_PID" ] || [ ! -s "$PORT_FILE" ]; then
+            echo "::warning::出口代理不存在或沒有啟動：garak 不執行（記為 untested）"
+          elif [ "$install_ok" = 1 ] && command -v garak >/dev/null 2>&1; then
             if python3 -I _trusted/scripts/garak_config.py --root _trusted --template _trusted/config/garak/vibesec.probes.yaml \
-                 --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/garak.yaml" --skips reports/g6-profile-skips-garak.json; then
+                 --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/garak.yaml" --skips reports/g6-profile-skips-garak.json \
+                 --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"; then
               config_ok=1
             else
               echo "::warning::garak 設定無法產生（記為 untested）"
             fi
           fi
           if [ "$config_ok" = 1 ]; then
+            # RestGenerator 的 proxies 是明示設定：requests 不因環境的 NO_PROXY 繞過（已實測 NO_PROXY=127.0.0.1 仍經代理）
             garak --config "$RUNNER_TEMP/garak.yaml" --report_prefix g6-garak >reports/_garak.log 2>&1 || \
               echo "::warning::garak 回傳非零 → 依報告內容判定"
             # garak 預設把報告寫在 ~/.local/share/garak/garak_runs/。只從這裡收：以前也搜工作區（.），
             # 分支裡預先提交的 g6-garak*.jsonl 會被當成本次掃描結果（第一輪審查 C3）
             find "$HOME/.local/share/garak" -name 'g6-garak*.jsonl' -exec cp {} reports/ \; 2>/dev/null || true
           fi
+          [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
 
       # 成本面（LLM10）：denial_of_wallet_cost 看超長輸入是否被長度上限／配額／token 預算擋下；
       # denial_of_wallet_output 看短輸入要求極長輸出時，回應是否有大小上限（#444）。只記狀態碼、耗時與位元組數
@@ -415,7 +475,8 @@ jobs:
           # 略過清單（#320）：決定性測試那份一律帶（缺檔 → g6_gate 記 untested）；redteam、garak 那份只在步驟有執行產生程式時才有
           args=(--eval reports/g6-promptfoo.json --garak-glob 'reports/g6-garak*.report.jsonl' --garak-log reports/_garak.log --garak-config _trusted/config/garak/vibesec.probes.yaml
                 --profile-skips reports/g6-profile-skips-eval.json
-                --cost reports/g6-cost.json --observations reports/g6-observations.json --gate reports/g6-gate.json --sarif reports/g6.sarif)
+                --cost reports/g6-cost.json --observations reports/g6-observations.json --gate reports/g6-gate.json --sarif reports/g6.sarif
+                --egress-log promptfoo=reports/g6-egress-promptfoo.jsonl --egress-log garak=reports/g6-egress-garak.jsonl)
           [ -f reports/g6-profile-skips-redteam.json ] && args+=(--profile-skips reports/g6-profile-skips-redteam.json)
           [ -f reports/g6-profile-skips-garak.json ] && args+=(--profile-skips reports/g6-profile-skips-garak.json)
           [ -n "${PF_EXIT:-}" ] && args+=(--eval-exit-code "$PF_EXIT")
@@ -434,14 +495,6 @@ jobs:
         with:
           sarif_file: reports/g6.sarif
           category: vibesec-g6-ai-red-team
-
-      - name: Upload 黑箱 reports（artifact）
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vibesec-blackbox-reports
-          path: reports/
-          if-no-files-found: ignore
 
       # 唯一會讓 job 因閘門結果變紅的步驟（不加 continue-on-error）。判定一律由受信任的 scripts/gate_verdict.py 執行：
       #   blackbox → 黑箱健康問題清單（靶場看靶場驗收、外部目標看是否乾淨），寫入 blackbox_problems 交給 notify；
@@ -475,6 +528,32 @@ jobs:
           fi
           case "$rc" in 0|1|2) ;; *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;; esac
           exit "$rc"
+
+      # artifact 在判定之後上傳（blackbox-status.md 由判定步驟寫出）。#510：外部目標的回應是未分類資料（AGENTS.md 規則 7），
+      # 公開 repo 的 artifact 任何登入的 GitHub 使用者都下載得到 → 只上傳閘門 JSON、自產 SARIF 與狀態摘要（證據摘錄已由
+      # gate_result.cap_excerpts 截短）；promptfoo／garak／ZAP 的原始輸出、log 與出口代理紀錄都不上傳。
+      # 靶場（job 內啟動的 examples/vulnapp）維持完整上傳。目標步驟沒有寫出 is_vulnapp → 當成外部目標（較嚴）。
+      # scripts/ci_invariants.py 檢查外部目標這一步的 path 只列這五個檔案。
+      - name: Upload 黑箱 reports（artifact；靶場：完整 reports/）
+        if: always() && steps.target.outputs.is_vulnapp == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-blackbox-reports
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: Upload 黑箱 reports（artifact；外部目標：只有閘門結果）
+        if: always() && steps.target.outputs.is_vulnapp != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-blackbox-reports
+          path: |
+            reports/g5-gate.json
+            reports/g6-gate.json
+            reports/g5-api-probes.sarif
+            reports/g6.sarif
+            reports/blackbox-status.md
+          if-no-files-found: ignore
 
       - name: 清除 token 暫存檔
         if: always()
