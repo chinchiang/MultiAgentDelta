@@ -108,7 +108,7 @@ class InlineSuppressionStepTests(unittest.TestCase):
             repo.git("commit", "-qm", "x")
             p = self.run_step(which, repo, path_prefix=fake)
             self.assertNotEqual(p.returncode, 0, "git grep exit 128 必須中止，不得當成沒有抑制註解")
-            self.assertIn("git grep", p.stdout.decode("utf-8", "replace"))
+            self.assertIn("無法確認行內抑制註解", p.stdout.decode("utf-8", "replace"))   # 第一次搜尋就中止，不是靠改寫後的複查
 
     def test_marker_left_after_rewrite_aborts(self):
         """改寫後再找一次：sed 沒改到（這裡以不做事的假 sed 模擬）→ 中止，不得帶著抑制註解進 IaC 掃描。"""
