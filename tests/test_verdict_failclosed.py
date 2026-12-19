@@ -139,6 +139,18 @@ class RequiredControlsTest(EnforceCliCase):
         self.assertEqual(gate_verdict.finalize(gate_json("G3", status="not_applicable", status_reason="不適用",
                                                          coverage=[]))["status"], "not_applicable")
 
+    def test_not_applicable_with_unfinished_work_is_incomplete(self):
+        """#567：自報不適用，卻有待併入、未實測的控制或沒跑完的工具 → incomplete（以前 finalize 一律放行 not_applicable）。
+        必要控制缺席不在此列（上一則：停用的閘門沒有 coverage）。"""
+        na = dict(status="not_applicable", status_reason="不適用", coverage=[])
+        for desc, extra in (("待併入", {"coverage": [{"control_id": "ASVS5-V1.2", "state": "pending", "reason": None}]}),
+                            ("未實測", {"coverage": [{"control_id": "ASVS5-V1.2", "state": "untested", "reason": None}]}),
+                            ("工具逾時", {"tools": [{"name": "semgrep", "state": "timeout"}]})):
+            with self.subTest(desc):
+                g = gate_json("G3", **{**na, **extra})
+                self.assertEqual(gate_verdict.finalize(g)["status"], "incomplete")
+                self.assertFalse(gate_verdict.is_clean(g))
+
 
 class PolicySchemaTest(unittest.TestCase):
     """(c) 政策檔寫錯 → 載入失敗（政策讀不到，閘門 incomplete），不是悄悄變成 advisory。"""

@@ -605,7 +605,10 @@ def selftest() -> list[str]:
     check("待人工裁決 → pending", t_awaiting)
 
     def t_na():
-        r = run(); r.not_applicable("沒有 IaC 檔")
+        r = run(controls=["C1"]); r.not_applicable("沒有 IaC 檔")
+        if r.result()["status"] != "incomplete":
+            return "不適用但宣告的控制漏回報應為 incomplete"
+        r.cover("C1", "not_applicable", "沒有 IaC 檔")
         g = r.result()
         if g["status"] != "not_applicable" or g["status_reason"] != "沒有 IaC 檔" or errs(g):
             return f"得到 {g['status']}：{g['status_reason']}（{errs(g)}）"
