@@ -327,7 +327,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
 
 # ------------------------------------------------------------------ git
 def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(PROJECT), *args], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", str(PROJECT), *args], capture_output=True, text=True, encoding="utf-8")
 
 
 def freshness(commit: str, head: str) -> tuple[bool, str, int]:
@@ -361,7 +361,7 @@ def review_scope_problem(record: dict, base: str | None, head: str, repo: pathli
     repo：git 歷史所在的 repo（預設 PROJECT；外部專案傳受驗樹）。"""
     if record.get("scope") != "diff":
         return None
-    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)) if repo else _git
+    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")) if repo else _git
     commit, declared = record["commit"], record.get("diff_base")
     if not declared:
         return "scope: diff 的紀錄沒有 diff_base，無法確認審查範圍"

@@ -10,6 +10,7 @@
 政策讀不到時走 Outcome.unreadable(...) 路徑。
 """
 from __future__ import annotations
+import dataclasses
 import difflib
 import itertools
 import json
@@ -17,6 +18,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,7 +32,7 @@ import gate_result  # noqa: E402  閘門結果與自產 SARIF 骨架（不依賴
 from gate_verdict import REQUIRED_CONTROLS, verdict  # noqa: E402  狀態判定的唯一來源（不依賴 PyYAML）
 from g1_git import GitFailure, SubprocessGit  # noqa: E402
 from g1_manifests import REQUIREMENTS_RE, classify, parse_manifest, pep508  # noqa: E402
-from g1_registry import HttpRegistry, NotFound, Unavailable, Unknown, canon, valid_name  # noqa: E402
+from g1_registry import Found, HttpRegistry, NotFound, Unavailable, Unknown, canon, valid_name  # noqa: E402
 
 if TYPE_CHECKING:       # 只給型別標註：快篩不在匯入時就要求 PyYAML（政策在 default_env 才載入）
     from vibesec_policy import Policy
@@ -563,8 +565,61 @@ def _edit_distance(a: str, b: str) -> int:
     return d[-1][-1]
 
 
-def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True):
-    """blacklist → 與熱門清單的名稱相似度（fuzzy=False 為鎖定檔中的間接相依，只查黑名單）。"""
+# 名稱相似度命中時「已成熟」的門檻（#553）：知名的合法套件（preact～react、boto～boto3）名稱本來就相近，
+# registry 的發布歷史顯示已經存在很久、廣為使用時，降為 advisory 的 typosquat 疑慮（發現保留、需人工確認）。
+# PyPI 的 JSON API 沒有下載量，改以版本數代替（維護者決定）。查不到或資料不完整 → 不算成熟，維持 blocking（fail closed）。
+MATURE_MIN_AGE_DAYS = 365
+MATURE_NPM_WEEKLY_DOWNLOADS = 10_000
+MATURE_PYPI_MIN_RELEASES = 10
+
+
+class _MemoRegistry:
+    """同一次快篩內同一個（生態系, 名稱, 版本）只查一次 registry：套件檢查與相似度的成熟度判斷共用結果。"""
+
+    def __init__(self, inner):
+        self._inner, self._facts, self._lock = inner, {}, threading.Lock()
+
+    def facts(self, eco, name, ver):
+        key = (eco, name, ver)
+        with self._lock:
+            if key in self._facts:
+                return self._facts[key]
+        r = self._inner.facts(eco, name, ver)
+        with self._lock:
+            return self._facts.setdefault(key, r)
+
+    def requires(self, name, ver):
+        return self._inner.requires(name, ver)
+
+
+def maturity(env, eco, pkg, ver):
+    """registry 顯示套件已成熟 → 說明字串（寫進發現的理由）；否則 None。任何資料缺漏或錯誤都是 None（不降級）。"""
+    try:
+        r = env.registry.facts(eco, pkg, ver)
+        if not isinstance(r, Found):
+            return None
+        f = r.facts
+        first = f.first_published_at
+        age = age_days(first) if isinstance(first, str) and first else None
+        if age is None or age < MATURE_MIN_AGE_DAYS:
+            return None
+        if eco == "npm":
+            dl = f.weekly_downloads
+            if isinstance(dl, int) and not isinstance(dl, bool) and dl >= MATURE_NPM_WEEKLY_DOWNLOADS:
+                return f"首次發布 {first[:10]}、上週下載 {dl}"
+            return None
+        n = f.release_count
+        if eco == "pypi" and isinstance(n, int) and not isinstance(n, bool) and n >= MATURE_PYPI_MIN_RELEASES:
+            return f"首次發布 {first[:10]}、{n} 個版本"
+        return None
+    except Exception:
+        return None
+
+
+def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True, ver=None, mature=None):
+    """blacklist → 與熱門清單的名稱相似度（fuzzy=False 為鎖定檔中的間接相依，只查黑名單）。
+    mature：名稱高度相似時呼叫的成熟度判斷（maturity 的簽名）；回傳說明字串時降為 advisory（#553）。
+    同形字／分隔符與黑名單的命中不降級。"""
     it = lookup(blacklist, eco, pkg)
     if it:
         hint = f"；正確名稱應為 {it['looks_like']}" if it.get("looks_like") else ""
@@ -587,8 +642,13 @@ def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True):
         dist = _edit_distance(pl, cg)
         if ratio >= c["similarity"] or (len(pl) >= c.get("min_name_length", 4)
                                         and 0 < dist <= (1 if len(pl) <= 5 else c.get("levenshtein_max", 2))):
-            return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None,
-                       f"名稱與熱門套件 '{good}' 高度相似（ratio={ratio:.2f}, edit={dist}），疑似 typosquat", "blocking",
+            why = f"名稱與熱門套件 '{good}' 高度相似（ratio={ratio:.2f}, edit={dist}）"
+            ok = mature(env, eco, pkg, ver) if mature else None
+            if ok:
+                return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None,
+                           f"{why}，但 registry 顯示是已成熟的套件（{ok}）：降為 advisory，需人工確認不是 typosquat",
+                           "advisory", "similarity")
+            return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None, f"{why}，疑似 typosquat", "blocking",
                        "similarity")
     return None
 
@@ -1159,6 +1219,7 @@ def screen(request: Request, env: Env) -> Outcome:
             indirect[m] = requirements_indirect(env, m)
 
     jobs = list(dict.fromkeys((e, n, v) for _, pk, _ in targets for e, n, v in pk))
+    env = dataclasses.replace(env, registry=_MemoRegistry(env.registry))   # 相似度的成熟度判斷沿用同一次查詢（#553）
     with ThreadPoolExecutor(max_workers=env.workers) as ex:
         checked = dict(zip(jobs, ex.map(lambda j: _check_job(env, j[0], j[1], j[2], c), jobs)))
 
@@ -1167,7 +1228,7 @@ def screen(request: Request, env: Env) -> Outcome:
         for eco, name, ver in packages:
             found = []
             fuzzy = (name.lower(), ver) not in indirect.get(source, ())
-            sim = similarity_check(env, name, eco, popular.get(eco, set()), blacklist, c, fuzzy)
+            sim = similarity_check(env, name, eco, popular.get(eco, set()), blacklist, c, fuzzy, ver=ver, mature=maturity)
             if sim:
                 found.append(sim)
             fs, reason = checked[(eco, name, ver)]

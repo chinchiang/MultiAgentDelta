@@ -978,8 +978,8 @@ def selftest() -> list[str]:
     check("known_controls()", t_known_controls)
 
     def cli(payload):
-        p = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), "finding"], input=payload,
-                           capture_output=True, text=True, timeout=60)
+        p = subprocess.run([sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve()), "finding"], input=payload,
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
         return p.returncode, p.stdout, p.stderr
 
     def t_cli_ok():

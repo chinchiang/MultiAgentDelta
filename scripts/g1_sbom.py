@@ -77,7 +77,7 @@ def _identity(sbom: dict) -> set[tuple]:
 def export_tree(target: pathlib.Path, commit: str, dest: pathlib.Path) -> str:
     try:
         sha = subprocess.run(["git", "-C", str(target), "rev-parse", "--verify", f"{commit}^{{commit}}"],
-                             capture_output=True, text=True, check=True).stdout.strip()
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
         data = subprocess.run(["git", "-C", str(target), "archive", "--format=tar", sha],
                               capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as e:
@@ -129,7 +129,7 @@ def run_syft(tree: pathlib.Path, out: pathlib.Path, binary: str) -> dict:
     try:
         with tempfile.TemporaryDirectory(prefix="vibesec-syft-cwd-") as cwd:
             r = subprocess.run([binary, f"dir:{tree}", "-q", "-o", f"cyclonedx-json={out}"],
-                               capture_output=True, text=True, env=env, timeout=600, cwd=cwd)
+                               capture_output=True, text=True, encoding="utf-8", env=env, timeout=600, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SbomError(f"syft 無法執行：{e}") from e
     if r.returncode != 0 or not out.is_file():
@@ -253,7 +253,7 @@ def selftest() -> list[str]:
     with tempfile.TemporaryDirectory() as d:
         repo = pathlib.Path(d) / "repo"
         (repo / "web").mkdir(parents=True)
-        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8", check=True)
         git("init", "-q")
         git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t"); git("config", "commit.gpgsign", "false")
         (repo / "web/package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
@@ -353,7 +353,7 @@ def selftest() -> list[str]:
     with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
         repo, fake_syft = pathlib.Path(d, "repo"), pathlib.Path(d, "syft")
         repo.mkdir()
-        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8", check=True)
         git("init", "-q"); git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t"); git("config", "commit.gpgsign", "false")
         (repo / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
             "node_modules/left-pad": {"version": "1.3.0", "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"},

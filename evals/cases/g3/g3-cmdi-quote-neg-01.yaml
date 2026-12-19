@@ -1,0 +1,24 @@
+id: g3-cmdi-quote-neg-01
+gate: G3
+domain: input_validation
+title: subprocess shell=True 的變數經 shlex.quote
+input:
+  kind: code
+  path: app/tools.py
+  snippet: |
+    import shlex
+    import subprocess
+
+    from flask import request
+
+
+    def ping():
+        host = request.args.get("host")
+        subprocess.run(f"ping -c 1 {shlex.quote(host)}", shell=True)
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.command-injection
+  policy_tier: blocking
+held_out: true
+notes: '#595：淨化函式以前無效（subprocess.run(...) 整個呼叫被當成來源）。'

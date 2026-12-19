@@ -19,7 +19,7 @@ def clean_environ():
 
 
 def git(cwd, *args, check=True):
-    return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, text=True, check=check, env=clean_environ())
+    return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=check, env=clean_environ())
 
 
 def write_raw(directory, rel_bytes, data=b"x\n"):

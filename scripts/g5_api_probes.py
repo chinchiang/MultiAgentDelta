@@ -1091,9 +1091,9 @@ def selftest() -> list[str]:
     import subprocess
     with tempfile.TemporaryDirectory() as d:
         try:
-            r = subprocess.run([sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--help"], cwd=d,
+            r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(pathlib.Path(__file__).resolve()), "--help"], cwd=d,
                                env={"PATH": os.environ.get("PATH", ""), "VIBESEC_TARGET_URL": "http://192.0.2.1:8000"},
-                               capture_output=True, text=True, timeout=120)
+                               capture_output=True, text=True, encoding="utf-8", timeout=120)
             rc, made = r.returncode, (pathlib.Path(d) / "reports").exists()
         except Exception as ex:
             rc, made = f"{type(ex).__name__}: {ex}", None

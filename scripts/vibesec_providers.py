@@ -72,7 +72,7 @@ def override_tracked(root: pathlib.Path) -> bool:
     import subprocess
     if not (root / LOCAL_OVERRIDE).exists():
         return False
-    r = subprocess.run(["git", "-C", str(root), "ls-files", "--", LOCAL_OVERRIDE], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(root), "ls-files", "--", LOCAL_OVERRIDE], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         raise OSError(f"git ls-files 失敗（exit {r.returncode}）")
     return bool(r.stdout.strip())

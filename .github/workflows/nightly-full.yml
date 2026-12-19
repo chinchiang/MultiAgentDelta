@@ -238,7 +238,7 @@ jobs:
           try:
               if kev_src.get("status") not in ("fetched", "cached"):
                   raise ValueError(kev_src.get("status_reason") or "KEV feed 未取得")
-              kev_set, kev_released = load_kev(CACHE / "kev.json")
+              kev_set, kev_released = load_kev(CACHE / "kev.json", kev_src)   # 新鮮度與 g1_kev.py 同一套判斷（#546）
           except Exception as e:
               kev_set, kev_reason = None, f"KEV 未知：{type(e).__name__}: {e}"
               print(kev_reason)

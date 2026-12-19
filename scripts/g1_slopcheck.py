@@ -162,7 +162,7 @@ def selftest():
         git(D, "init", "-q")
         git(D, "add", "package.json")
         git(D, "commit", "-qm", "init")
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=D, env=git_env, check=True).stdout.strip()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", cwd=D, env=git_env, check=True).stdout.strip()
         gp, sp = Path(d, "G1.json"), Path(d, "G1.sarif")
         express_ok = Found(Facts("npm", "express", "4.21.2", "2020-01-01T00:00:00Z", {}, 10 ** 6))
         rec = FakeRegistry({

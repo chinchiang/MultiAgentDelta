@@ -53,7 +53,7 @@ class EnvGuardFailClosedTests(unittest.TestCase):
             self.assertIsNone(rec["error"])
             self.assertEqual(rec["committed"], [r"cfg-\xff/.env"])
             p = subprocess.run(
-                [sys.executable, "-I", str(ROOT / "scripts/env_guard.py"), "--target", str(repo.dir), "--json"],
+                [sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/env_guard.py"), "--target", str(repo.dir), "--json"],
                 capture_output=True,
                 timeout=30,
             )

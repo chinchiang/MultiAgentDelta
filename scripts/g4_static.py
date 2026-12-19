@@ -473,7 +473,7 @@ def selftest() -> list[str]:
     rls = "alter table notes disable row level security;\n"     # vibesec.g4.supabase-rls-disabled（blocking）
 
     def run(*args, cwd, script=me):
-        p = subprocess.run([sys.executable, "-I", str(script), *map(str, args)], cwd=cwd, capture_output=True, text=True, timeout=300)
+        p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(script), *map(str, args)], cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=300)
         return p.returncode
 
     import contextlib, re

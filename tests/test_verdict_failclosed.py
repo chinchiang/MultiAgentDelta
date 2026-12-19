@@ -303,9 +303,9 @@ class UnexpectedErrorTest(EnforceCliCase):
     def test_unwritable_output_from_the_command_line_is_exit_2(self):
         """真正的命令列（python3 -I，和 workflow 相同）：--markdown-out 指到不存在的目錄 → 以前是 traceback、exit 1。"""
         p = self.write("g3.json", gate_json("G3"))
-        r = subprocess.run([sys.executable, "-I", str(self.tree / "scripts/gate_verdict.py"), "enforce", "--trusted-root", str(self.tree),
+        r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.tree / "scripts/gate_verdict.py"), "enforce", "--trusted-root", str(self.tree),
                             "--gate", f"G3={p}", "--markdown-out", str(self.dir / "no-such-dir/summary.md")],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
         self.assertEqual(r.returncode, 2, r.stderr[-400:])
         self.assertIn("無法判定", r.stderr)
 

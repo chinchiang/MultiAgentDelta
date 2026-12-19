@@ -174,7 +174,8 @@ class SemgrepRunner(Runner):
             try:
                 p = subprocess.run([self.bin, "--config", str(SEMGREP_RULES), "--json", "--quiet",
                                     "--metrics=off", "--disable-version-check", "."],
-                                   capture_output=True, text=True, timeout=180, cwd=d)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=d,
+                                   env={**os.environ, "PYTHONUTF8": "1"})   # semgrep 是 Python 程式（#557）
                 if p.returncode not in (0, 1) or not p.stdout.strip():   # 1 = 有發現；其他 = 崩潰，不是「沒發現」（第四次審視 S-12）
                     return None, f"semgrep 執行失敗（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}"
                 data = json.loads(p.stdout)
@@ -609,8 +610,8 @@ class G4StaticRunner(Runner):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(snippet, encoding="utf-8")
             try:
-                subprocess.run([sys.executable, "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
-                               check=True, capture_output=True, text=True, timeout=120)
+                subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
+                               check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
                 sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"G4 靜態檢查執行失敗：{type(e).__name__}"
@@ -689,7 +690,7 @@ class GitleaksRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "dir", d, "--config", str(ROOT / "config/gitleaks.toml"),
                                     "--report-format", "json", "--report-path", str(report),
                                     "--exit-code", "0", "--no-banner", "--log-level", "error"],
-                                   capture_output=True, text=True, timeout=120)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
                 if p.returncode != 0:
                     return None, f"gitleaks 執行失敗：exit {p.returncode} {p.stderr.strip()[:120]}"
                 found = {f.get("RuleID") for f in json.loads(report.read_text(encoding="utf-8") or "[]")}
@@ -713,7 +714,8 @@ class CheckovRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "-d", d, "--config-file", str(ROOT / "config/checkov/.checkov.yaml"),
                                     "--external-checks-dir", str(ROOT / "config/checkov/custom"),
                                     "-o", "json", "--output-file-path", "console", "--soft-fail"],
-                                   capture_output=True, text=True, timeout=300, cwd=d)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=300, cwd=d,
+                                   env={**os.environ, "PYTHONUTF8": "1"})   # checkov 是 Python 程式（#557）
                 data = json.loads(p.stdout or "[]")
             except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"checkov 執行失敗：{type(e).__name__}"
@@ -750,7 +752,7 @@ class EnvCheckRunner(Runner):
     def run(self, case):
         inp = case["input"]
         with tempfile.TemporaryDirectory() as d:
-            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, timeout=30)
+            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
             try:
                 git("init", "-q")
                 if inp.get("gitignore") is not None:
@@ -765,7 +767,7 @@ class EnvCheckRunner(Runner):
                 git("add", "-f", "--", *inp["files"])  # 案例描述「已提交」：-f 即使被 ignore 也追蹤
                 subprocess.run(["bash", "-c", self.code], env={**os.environ,
                    "VIBESEC_CONFIG": str(ROOT / "vibesec.yaml")},
-                               cwd=d, capture_output=True, text=True, timeout=60)
+                               cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=60)
                 out = json.loads((pathlib.Path(d) / "reports/g2-envcheck.json").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f".env 檢查執行失敗：{type(e).__name__}"
@@ -994,7 +996,7 @@ class ZapRunner(Runner):
         # zap-baseline.py 要求 /zap/wrk 是掛載點。不掛主機目錄（否則要把暫存目錄開成 777 讓容器內的 zap 使用者寫入），
         # 改用具名 volume（沿用映像內 /zap/wrk 的擁有者）：create → cp 設定進去 → start → cp 報告出來 → 刪容器與 volume
         name = f"vibesec-eval-zap-{os.getpid()}-{srv.server_address[1]}"
-        dk = lambda *a, timeout=120: subprocess.run([self.docker, *a], capture_output=True, text=True, timeout=timeout)
+        dk = lambda *a, timeout=120: subprocess.run([self.docker, *a], capture_output=True, text=True, encoding="utf-8", timeout=timeout)
         try:
             with tempfile.TemporaryDirectory() as d:
                 # 新 volume 的根目錄屬於 root：先以一次性容器把它交給 zap 使用者（只動這個隔離的 volume，首次會拉映像）
@@ -1014,10 +1016,10 @@ class ZapRunner(Runner):
                 if not rep.exists():
                     return None, f"ZAP baseline 沒有產出報告（exit {p.returncode}）：{(p.stderr or p.stdout or '').strip()[-120:]}"
                 out = pathlib.Path(d) / "g5-zap.json"
-                subprocess.run([sys.executable, str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
+                subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
                                 "--conf", str(ROOT / "config/zap/api-scan.conf"),
                                 "--target", f"http://127.0.0.1:{srv.server_address[1]}", "--out", str(out)],
-                               check=True, capture_output=True, text=True, timeout=60, cwd=ROOT)
+                               check=True, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
                 z = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             return None, f"ZAP 執行失敗：{type(e).__name__}"
@@ -1049,6 +1051,8 @@ class IntegrationRunner(Runner):
     檢查閘門狀態（incomplete ≠ pass）。案例以 input.integration 指定情境：
       g1-registry-timeout  g1_slopcheck.py 經「接受連線但永不回應」的本機 proxy 查 registry（真的逾時）
       g1-tree              g1_slopcheck.py --target 全量掃描 input.files 寫出的受驗樹（不支援的生態系清單、沒有任何清單，#316）
+      g1-similarity        g1_screen.screen 掃 input.added，registry 替身依 input.registry_history 給發布歷史（名稱相似的
+                           已成熟套件降為 advisory、閘門 pass；不成熟維持 blocking、閘門 fail，#553）
       g5-endpoint-405      g5_api_probes.run_probes 打本機 stub（/openapi.json 200、其餘 405）
       g5-off-origin        同上，但 stub 的 OIDC discovery jwks_uri 與 openapi paths 指向另一個埠的 canary 伺服器：
                            canary 收到任何請求（含帶 Authorization 的）即判執行失敗（規則 8：只能打授權目標）
@@ -1057,7 +1061,7 @@ class IntegrationRunner(Runner):
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
-    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g5-endpoint-405", "g5-off-origin", "g6-gate")
+    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g5-endpoint-405", "g5-off-origin", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1081,7 +1085,8 @@ class IntegrationRunner(Runner):
             return "案例未標記 input.integration（整合層情境）"
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
-        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g5-endpoint-405": "G5", "g5-off-origin": "G5",
+        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g5-endpoint-405": "G5",
+                            "g5-off-origin": "G5",
                             "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
@@ -1098,7 +1103,8 @@ class IntegrationRunner(Runner):
         return hits, (shown(err) if err else err), gate, shown
 
     def _scenario(self, case):
-        return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g5-endpoint-405": self._g5_405,
+        return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
+                "g5-endpoint-405": self._g5_405,
                 "g5-off-origin": self._g5_off_origin,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
@@ -1127,8 +1133,8 @@ class IntegrationRunner(Runner):
                 env = {k: v for k, v in os.environ.items() if k.lower() not in ("no_proxy", "https_proxy", "http_proxy", "all_proxy")}
                 env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy})
                 gp = pathlib.Path(d) / "g1-gate.json"   # 與 pr-gates.yml 相同的閘門結果檔
-                p = subprocess.run([sys.executable, str(SLOPCHECK), "--manifest", str(mf), "--gate", str(gp)],
-                                   capture_output=True, text=True, timeout=180, cwd=ROOT, env=env)
+                p = subprocess.run([sys.executable, "-X", "utf8", str(SLOPCHECK), "--manifest", str(mf), "--gate", str(gp)],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT, env=env)
                 if not gp.exists():
                     return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
                 gate = json.loads(gp.read_text(encoding="utf-8"))
@@ -1152,13 +1158,39 @@ class IntegrationRunner(Runner):
                 p.write_text(text, encoding="utf-8")
             dp.mkdir(exist_ok=True)
             gp = pathlib.Path(d) / "g1-gate.json"
-            p = subprocess.run([sys.executable, str(SLOPCHECK), "--target", str(dp), "--gate", str(gp)],
-                               capture_output=True, text=True, timeout=180, cwd=ROOT)
+            p = subprocess.run([sys.executable, "-X", "utf8", str(SLOPCHECK), "--target", str(dp), "--gate", str(gp)],
+                               capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT)
             if not gp.exists():
                 return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
             gate = json.loads(gp.read_text(encoding="utf-8"))
             out = json.loads(p.stdout or "{}")
         return {f.get("rule_id") for f in out.get("findings", [])}, None, gate
+
+    # -- G1：名稱相似度命中時依 registry 的發布歷史判斷成熟度（#553）-----------------
+    def _g1_similarity(self, case):
+        """不連網：registry 替身對每個套件回同一份發布歷史（input.registry_history：first_published_days_ago、
+        weekly_downloads（npm）、releases）。走與 CI 相同的 g1_screen.screen，回傳發現與閘門結果。"""
+        inp = case["input"]
+        h = inp["registry_history"]
+        first = (datetime.now(timezone.utc) - timedelta(days=int(h["first_published_days_ago"]))).isoformat()
+        policy, problem = load_policy(self.policy_root)
+        if problem:
+            return None, problem, None
+        with tempfile.TemporaryDirectory() as d:
+            dp = pathlib.Path(d) / "tree"   # 固定的目錄名：status_reason 會寫出目標專案名稱，案例列要可重現（#476）
+            dp.mkdir()
+            mf = _write_g1_manifest(dp, inp["ecosystem"], inp.get("added") or [])
+            parsed = parse_manifest([mf], root=dp)
+            if not parsed.entries:
+                return None, "案例清單未解析出任何套件條目", None
+            npm = inp["ecosystem"] == "npm"
+            reg = FakeRegistry({(e.eco, e.name, e.version): Found(Facts(
+                e.eco, e.name, e.version or "1.0.0", first, {} if npm else None,
+                int(h["weekly_downloads"]) if npm else None, first, int(h["releases"]))) for e in parsed.entries})
+            env = build_env(policy, git=SubprocessGit(dp), registry=reg, config_root=self.policy_root)
+            out = screen(G1Request(target=dp, manifests=(mf.name,)), env)
+            gate = out.to_gate_run("2026-01-01T00:00:00+00:00", "0" * 40)
+            return {f.get("rule_id") for f in (out.to_stdout() or {}).get("findings", [])}, None, gate
 
     # -- G5：端點回 405／目標回應指向其他來源 ----------------------------------
     @staticmethod
@@ -1298,7 +1330,7 @@ class IntegrationRunner(Runner):
                      "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}}]} if ev is not None else "{malformed")
                 (dp / "obs.json").write_text(obs if isinstance(obs, str) else json.dumps(obs), encoding="utf-8")
                 args += ["--observations", str(dp / "obs.json")]
-            subprocess.run(args, check=True, capture_output=True, text=True, timeout=60, cwd=ROOT)
+            subprocess.run(args, check=True, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
             gate = json.loads((dp / "gate.json").read_text(encoding="utf-8"))
             sarif = json.loads((dp / "g6.sarif").read_text(encoding="utf-8"))
         return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None, gate

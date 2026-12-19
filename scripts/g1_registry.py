@@ -78,6 +78,9 @@ class Facts:
     published_at: str | Unknown                      # 該版本的發布時間（ISO 字串）；不在發布紀錄或時間不明 → Unknown
     install_scripts: Mapping | Unknown | None        # npm：該版本的 scripts；版本不在發布紀錄 → Unknown；PyPI 沒有這項資料 → None
     weekly_downloads: int | Unknown | None           # npm：上週下載量；查不到或格式不符 → Unknown；PyPI 沒有這項資料 → None
+    # 套件的發布歷史（#553：名稱相似度命中時判斷是否為已成熟的合法套件）；沒查到 → Unknown（不算成熟）
+    first_published_at: str | Unknown = Unknown("未查詢")   # 第一次發布的時間（npm 的 time.created；PyPI 最早上傳檔案的時間）
+    release_count: int | Unknown = Unknown("未查詢")        # 發布過的版本數（PyPI 只算有上傳檔案的版本）
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,23 @@ class NotFound:
 @dataclass(frozen=True)
 class Unavailable:
     reason: str          # 例如 "HTTP 500"、逾時訊息；呼叫端把它組進「registry 查詢失敗」的未完成原因
+
+
+def _pypi_history(releases) -> tuple[str | Unknown, int | Unknown]:
+    """PyPI 的發布歷史：最早上傳檔案的時間與有上傳檔案的版本數。格式不符 → 兩者都是 Unknown。"""
+    try:
+        times, count = [], 0
+        for files in releases.values():
+            ts = [f["upload_time_iso_8601"] for f in files or []
+                  if isinstance(f, dict) and isinstance(f.get("upload_time_iso_8601"), str) and f["upload_time_iso_8601"]]
+            if ts:
+                count += 1
+                times.append(min(ts))
+        if not times:
+            return Unknown("沒有上傳檔案的版本"), Unknown("沒有上傳檔案的版本")
+        return min(times), count
+    except Exception as e:
+        return Unknown(type(e).__name__), Unknown(type(e).__name__)
 
 
 # ---------------------------------------------------------------- 生產轉接器
@@ -145,7 +165,14 @@ class HttpRegistry:
                 raise ValueError(f"downloads 欄位缺漏或格式不符（{dl!r}）")
         except Exception as e:
             dl = Unknown(type(e).__name__)
-        return Found(Facts("npm", name, target, published if isinstance(published, str) and published else Unknown("發布時間不明"), scripts, dl))
+        try:
+            created = times.get("created")
+            first = created if isinstance(created, str) and created else Unknown("time.created 缺漏")
+            count = len(versions) if isinstance(versions, dict) else Unknown("versions 格式不符")
+        except Exception as e:
+            first, count = Unknown(type(e).__name__), Unknown(type(e).__name__)
+        return Found(Facts("npm", name, target, published if isinstance(published, str) and published else Unknown("發布時間不明"), scripts, dl,
+                           first, count))
 
     def _pypi(self, name, ver):
         meta, bad = self._metadata(f"https://pypi.org/pypi/{urllib.parse.quote(name, safe='')}/json")
@@ -160,7 +187,9 @@ class HttpRegistry:
             upload = ((rel[0] or {}).get("upload_time_iso_8601") or "") if rel and isinstance(rel[0], dict) else ""
         except Exception as e:
             return Unavailable(f"回應格式不符（{type(e).__name__}）")
-        return Found(Facts("pypi", name, target, upload if isinstance(upload, str) and upload else Unknown("版本不在發布紀錄或發布時間不明"), None, None))
+        first, count = _pypi_history(releases)
+        return Found(Facts("pypi", name, target, upload if isinstance(upload, str) and upload else Unknown("版本不在發布紀錄或發布時間不明"), None, None,
+                           first, count))
 
     def requires(self, name, ver):
         """該版本在 PyPI 宣告的相依名稱（PEP 503 正規化；含 extra 與環境標記限定的相依）。查不到回空集合。"""

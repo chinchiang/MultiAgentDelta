@@ -1,14 +1,23 @@
 id: g3-cmdi-pos-01
 gate: G3
 domain: input_validation
-title: subprocess shell=True 拼接使用者輸入
+title: subprocess shell=True 拼接 HTTP 參數
 input:
   kind: code
   path: app/tools.py
-  snippet: subprocess.run(f"ping -c 1 {host}", shell=True)
+  snippet: |
+    import subprocess
+
+    from flask import request
+
+
+    def ping():
+        host = request.args.get("host")
+        subprocess.run(f"ping -c 1 {host}", shell=True)
 expected:
   should_flag: true
   control_id: ASVS5-V1.2
   rule_id: vibesec.g3.command-injection
   policy_tier: blocking
 held_out: false
+notes: '#595：以前的 snippet 沒有來源，是靠 subprocess.run(...) 被誤當成來源才命中；改成真的有 HTTP 參數流入。'

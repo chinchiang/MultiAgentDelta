@@ -32,7 +32,7 @@
   python3 scripts/ci_invariants.py selftest
 """
 from __future__ import annotations
-import copy, pathlib, re, sys
+import ast, copy, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path（artifact_guard）
 
@@ -1452,6 +1452,50 @@ def step_mode_decisions(wf: dict) -> list[str]:
     return out
 
 
+def _sets_pythonutf8(call) -> bool:
+    """呼叫自己以 env 明示 PYTHONUTF8（例如測試刻意關掉 UTF-8 模式）：由呼叫端決定，不要求 -X utf8。"""
+    for k in call.keywords:
+        if k.arg == "env" and isinstance(k.value, ast.Dict):
+            if any(isinstance(x, ast.Constant) and x.value == "PYTHONUTF8" for x in k.value.keys):
+                return True
+    return False
+
+
+_SUBPROCESS_CALLS = frozenset({"run", "check_output", "Popen", "call", "check_call"})
+
+
+def subprocess_utf8_problems(src: str) -> list[tuple[int, str]]:
+    """子程序的文字輸出一律以 UTF-8 讀寫（#557）：Windows（cp950 等 locale）下，text=True 沒指定 encoding 會以 locale
+    解碼，子程序的中文輸出就 UnicodeDecodeError；Python 子程序沒有 -X utf8 時，它自己的 stdout 也以 locale 編碼。
+
+    - subprocess.run／check_output／Popen／call／check_call 帶 text=True 時要同時指定 encoding=。
+    - 參數清單以 sys.executable（或 PYTHON）開頭的呼叫，下一個參數要是 "-X", "utf8"；env 明示 PYTHONUTF8 的除外。
+    回傳 (行號, 說明)；原始碼無法剖析時回傳一筆（fail closed）。"""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [(e.lineno or 0, f"無法剖析，無法確認子程序的編碼設定：{e.msg}")]
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        kws = {k.arg: k for k in n.keywords if k.arg}
+        t = kws.get("text")
+        fname = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
+        if fname in _SUBPROCESS_CALLS and t is not None and not (isinstance(t.value, ast.Constant) and t.value.value is False) and "encoding" not in kws:
+            out.append((n.lineno, "text=True 沒有指定 encoding（Windows 會以 locale 解碼，#557）"))
+        if n.args and isinstance(n.args[0], ast.List) and n.args[0].elts:
+            first, rest = n.args[0].elts[0], n.args[0].elts[1:]
+            is_py = (isinstance(first, ast.Attribute) and first.attr == "executable"
+                     and isinstance(first.value, ast.Name) and first.value.id == "sys") \
+                or (isinstance(first, ast.Name) and first.id == "PYTHON")
+            utf8 = len(rest) >= 2 and all(isinstance(x, ast.Constant) for x in rest[:2]) \
+                and [rest[0].value, rest[1].value] == ["-X", "utf8"]
+            if is_py and not utf8 and not _sets_pythonutf8(n):
+                out.append((n.lineno, "Python 子程序沒有 -X utf8（子程序的 stdout 會以 locale 編碼，#557）"))
+    return sorted(out)
+
+
 def selftest() -> list[str]:
     fails: list[str] = []
     SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
@@ -2076,6 +2120,7 @@ def selftest() -> list[str]:
     art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
     fails += _wiring_cases("semgrep_sarif_redaction", semgrep_sarif_redaction, _redaction_cases())
     fails += _merge_diff_and_suppression_selftest()
+    fails += _issue557_selftest()
     fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
         ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
         ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
@@ -2090,6 +2135,31 @@ def selftest() -> list[str]:
     ])
     return fails
 
+
+
+def _issue557_selftest() -> list[str]:
+    cases = [
+        ("text=True 沒有 encoding", 'subprocess.run(["git"], text=True)\n', 1),
+        ("text=True 有 encoding", 'subprocess.run(["git"], text=True, encoding="utf-8")\n', 0),
+        ("text=False 不管", 'subprocess.run(["git"], text=False)\n', 0),
+        ("text=變數也要 encoding", 'subprocess.run(["git"], text=t)\n', 1),
+        ("sys.executable 沒有 -X utf8", 'subprocess.run([sys.executable, "-I", "x.py"], capture_output=True)\n', 1),
+        ("sys.executable 有 -X utf8", 'subprocess.run([sys.executable, "-X", "utf8", "-I", "x.py"])\n', 0),
+        ("-X 放在後面不算", 'subprocess.run([sys.executable, "-I", "-X", "utf8"])\n', 1),
+        ("PYTHON 常數", 'subprocess.run([PYTHON, "-c", "1"])\n', 1),
+        ("env 明示 PYTHONUTF8", 'subprocess.run([sys.executable, "-c", "1"], env={**os.environ, "PYTHONUTF8": "0"})\n', 0),
+        ("兩項都缺", 'subprocess.run([sys.executable, "x.py"], text=True)\n', 2),
+        ("不是子程序的 text= 參數", 'self.write_override(text=text)\n', 0),
+        ("check_output 也算", 'subprocess.check_output(["git"], text=True)\n', 1),
+        ("非 Python 指令", 'subprocess.run(["semgrep", "--version"])\n', 0),
+        ("無法剖析", 'subprocess.run(\n', 1),
+    ]
+    fails = []
+    for label, src, want in cases:
+        got = subprocess_utf8_problems(src)
+        if len(got) != want:
+            fails.append(f"subprocess_utf8_problems（{label}）：預期 {want} 筆，得到 {got}")
+    return fails
 
 
 def _merge_diff_and_suppression_selftest() -> list[str]:

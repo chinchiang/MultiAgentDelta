@@ -17,7 +17,7 @@ nightly 富化的 kev 欄位記 null（未知），絕不記 false。
 退出碼：0 取得新 feed；3 下載失敗、沿用快取（feed 可用但可能過舊）；2 incomplete（沒有可用的 feed）。
 """
 from __future__ import annotations
-import argparse, datetime, json, pathlib, sys
+import argparse, datetime, hashlib, json, pathlib, sys
 from typing import Callable
 
 SOURCES = (
@@ -28,6 +28,9 @@ MAX_BYTES = 64 * 1024 * 1024   # feed 目前約 1–2 MB；上限防止異常回
 # 快取年齡上限：CISA 每週更新 KEV 數次；快取的 dateReleased 超過此天數就不採用（記 incomplete）。
 # 以前任何年齡的快取都接受，而快取可能來自很久以前的 Actions cache，甚至是 PR 強制提交的 .cache/kev.json（第二輪審查 M11）
 MAX_CACHE_AGE_DAYS = 7
+OFFICIAL_SOURCES = frozenset(name for name, _ in SOURCES)
+# 本次執行從官方來源取得的 feed：新鮮度以取得時間判斷（#546），取得時間超過此時數就不算「本次」
+FRESH_FETCH_MAX_AGE_HOURS = 24
 
 
 def _now() -> str:
@@ -87,9 +90,10 @@ def fetch(out: pathlib.Path, fetcher: Callable[[str], bytes] = http_fetch, max_a
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_name(out.name + ".download")
         tmp.write_bytes(raw); tmp.replace(out)
+        # sha256：g1_kev.py 以它確認摘要說的「本次從官方來源取得」就是它讀到的那份 feed（#546）
         return {"status": "fetched", "status_reason": None, "source": name, "source_url": url,
                 "date_released": data.get("dateReleased"), "catalog_size": len(data["vulnerabilities"]),
-                "fetched_at": _now(), "errors": errors}
+                "fetched_at": _now(), "sha256": hashlib.sha256(raw).hexdigest(), "errors": errors}
     # 兩個來源都失敗：既有快取若結構完整則沿用（標記 cached，dateReleased 看得出新舊）
     if out.is_file():
         try:

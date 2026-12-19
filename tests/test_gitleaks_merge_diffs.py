@@ -54,7 +54,7 @@ def log_opts_in_use() -> dict[str, str]:
 
 
 def git(repo: pathlib.Path, *args: str, check: bool = True) -> str:
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=ENV)
+    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", env=ENV)
     if check and p.returncode:
         raise AssertionError(f"git {' '.join(args)} 失敗：{p.stderr}")
     return p.stdout
@@ -146,7 +146,7 @@ class MergeDiffsVisible(unittest.TestCase):
                     p = subprocess.run([binary, "git", str(repo), "--no-banner", "--redact", "--exit-code", "0",
                                         "--log-opts=" + opts.replace("{RANGE}", f"{base}..{merge}"),
                                         "--report-format", "json", "--report-path", str(report)],
-                                       capture_output=True, text=True, env=ENV)
+                                       capture_output=True, text=True, encoding="utf-8", env=ENV)
                     self.assertEqual(p.returncode, 0, p.stderr)
                     found = [f for f in json.loads(report.read_text()) if f["RuleID"] == "aws-access-token"]
                     self.assertEqual(len(found), want, f"{where}：{repo.name} 應有 {want} 筆（得到 {len(found)}）")
