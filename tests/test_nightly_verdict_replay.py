@@ -262,6 +262,16 @@ class G3FullUnexpectedIncomplete(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("config/new-file.yaml", out)
 
+    def test_the_2026_12_18_nightly_notification_is_expected(self):
+        """main nightly 2026-12-18（run 50355725728，#608）轉紅的那一則：review-record-trust.yml 的內部比對錯誤（#457 同一類）。
+        清單補上後，這一則與它連帶的「負責工具未完成：semgrep」控制都算預期內。"""
+        rule = "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell"
+        tonight = parse_failure(rule, ".github/workflows/review-record-trust.yml")
+        notes = [n for n in known_parse_failures() if "review-record-trust.yml" not in n["message"]["text"]] + [tonight]
+        rc, out, _ = self.run_both(notes)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("::error::", out)
+
     def test_a_rule_timeout_on_a_known_file_turns_the_job_red(self):
         timeout = {"level": "warning", "message": {"text": "Timeout when running config.semgrep.vibesec.r on docs/threat-model.yaml:\n x"}}
         rc, out, _ = self.run_both(known_parse_failures() + [timeout])
