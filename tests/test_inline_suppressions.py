@@ -110,6 +110,20 @@ class InlineSuppressionStepTests(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0, "git grep exit 128 必須中止，不得當成沒有抑制註解")
             self.assertIn("git grep", p.stdout.decode("utf-8", "replace"))
 
+    def test_marker_left_after_rewrite_aborts(self):
+        """改寫後再找一次：sed 沒改到（這裡以不做事的假 sed 模擬）→ 中止，不得帶著抑制註解進 IaC 掃描。"""
+        fake = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, fake, True)
+        (pathlib.Path(fake) / "sed").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(pathlib.Path(fake) / "sed", 0o755)
+        for which, repo in self.both():
+            repo.write("main.tf", TF.decode("utf-8"))
+            repo.git("add", "-A")
+            repo.git("commit", "-qm", "x")
+            p = self.run_step(which, repo, path_prefix=fake)
+            self.assertNotEqual(p.returncode, 0, "改寫後仍有 checkov:skip 必須中止")
+            self.assertIn("改寫後仍有", p.stdout.decode("utf-8", "replace"))
+
     def test_trusted_tree_excluded_on_pr_gates(self):
         with TempRepo() as repo:
             repo.write("_trusted/config/x.tf", "# checkov:skip=CKV_AWS_1\n")
