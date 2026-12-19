@@ -103,7 +103,7 @@ jobs:
       - name: Upload SlopCheck SARIF
         if: always() && hashFiles('reports/g1-slopcheck.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g1-slopcheck.sarif
           category: vibesec-g1-slopcheck
@@ -111,12 +111,12 @@ jobs:
       - name: 安裝 Syft（官方 action，釘選 SHA）
         id: syft
         continue-on-error: true
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       - name: 安裝 Grype（官方 action，釘選 SHA）
         id: grype
         continue-on-error: true
-        uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
 
       - name: 將 Syft / Grype 加入 PATH
         continue-on-error: true
@@ -141,7 +141,7 @@ jobs:
       - name: Upload SBOM SARIF
         if: always() && hashFiles('reports/g1-sbom.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g1-sbom.sarif
           category: vibesec-g1-sbom
@@ -162,7 +162,7 @@ jobs:
       - name: Upload Grype SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/grype.sarif
           category: vibesec-g1-grype
@@ -198,7 +198,7 @@ jobs:
       - name: Upload KEV SARIF
         if: always() && hashFiles('reports/g1-kev.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g1-kev.sarif
           category: vibesec-g1-kev
@@ -217,7 +217,7 @@ jobs:
       - name: Upload Trivy SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/trivy-fs.sarif
           category: vibesec-g1-trivy
@@ -319,7 +319,7 @@ jobs:
       - name: Upload Gitleaks SARIF（若產生）
         if: always() && hashFiles('results.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: results.sarif
           category: vibesec-g2-gitleaks
@@ -417,7 +417,7 @@ jobs:
       - name: Upload Semgrep SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/semgrep.sarif
           category: vibesec-g3-semgrep
@@ -484,7 +484,7 @@ jobs:
 
       - name: Checkov（IaC → SARIF）
         continue-on-error: true
-        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           config_file: config/checkov/.checkov.yaml
           skip_path: _trusted
@@ -494,7 +494,7 @@ jobs:
       - name: Upload Checkov SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/results_sarif.sarif
           category: vibesec-g3-checkov
@@ -512,7 +512,7 @@ jobs:
       - name: Upload Trivy config SARIF
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/trivy-config.sarif
           category: vibesec-g3-trivy-config
@@ -642,7 +642,7 @@ jobs:
       - name: Upload G4 static SARIF
         if: always() && hashFiles('reports/g4-static.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g4-static.sarif
           category: vibesec-g4-static
