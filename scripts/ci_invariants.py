@@ -1303,7 +1303,7 @@ def approval_permission_wiring(wf: dict) -> list[str]:
     for jid, job in ((wf or {}).get("jobs") or {}).items():
         for st in (job or {}).get("steps") or []:
             script = str(((st or {}).get("with") or {}).get("script") or "")
-            if "listReviews" in script and "getCollaboratorPermissionLevel" not in script:
+            if "listReviews" in script and not re.search(r"\bgithub\.rest\.repos\.getCollaboratorPermissionLevel\s*\(", script):
                 out.append(f"job {jid} 的「{st.get('name') or st.get('id') or '（無名步驟）'}」讀 review 卻沒有以 "
                            f"getCollaboratorPermissionLevel 核對核准者的寫入權")
     return out
@@ -2189,6 +2189,9 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
         ("有權限 API", step(rev + perm), False),
         ("不讀 review", step("core.info('x')"), False),
         ("只看 author_association", step(rev + "if (TRUSTED.has(r.author_association)) ok.push(r);"), "getCollaboratorPermissionLevel"),
+        ("呼叫名打錯（只出現在字串裡）", step(rev + "await github.rest.repos.getCollaboratorPermissionLevelX({username: u});\n"),
+         "getCollaboratorPermissionLevel"),
+        ("只出現在註解", step(rev + "// getCollaboratorPermissionLevel\n"), "getCollaboratorPermissionLevel"),
     ])
     return fails
 

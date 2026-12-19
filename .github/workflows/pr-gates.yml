@@ -722,7 +722,9 @@ jobs:
   repo-validate:
     name: 倉庫驗證（validate.py）
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # validate.py 跑三次（PR 版、default branch 版、enforce 副本）各約 3 分鐘，加上 node 測試；10 分鐘在 #616 被逾時取消
+    # （三次 validate 共 9 分 54 秒）。逾時 → job cancelled → 「倉庫驗證」不是 success，PR 不會被誤放行，只是要重跑。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
