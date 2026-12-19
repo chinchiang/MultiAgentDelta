@@ -340,6 +340,15 @@ class PolicyGatesNotPassedTest(EnforceCliCase):
         rc, _, _ = self.enforce(f"G3={self.write('g3.json', gate_json('G3'))}", extra=("--partial", "  "))
         self.assertEqual(rc, 2)
 
+    def test_abbreviated_partial_is_a_usage_error(self):
+        """argparse 預設接受縮寫：--part 會被當成 --partial，繞過 pr-gates 對 --partial 的字面檢查。"""
+        for flag in ("--part", "--parti"):
+            with self.subTest(flag=flag):
+                rc, verdict, err = self.enforce(f"G3={self.write('g3.json', gate_json('G3'))}", extra=(flag, "繞過"))
+                self.assertEqual(rc, 2)
+                self.assertIsNone(verdict)
+                self.assertIn(flag, err)
+
     def test_self_reported_pass_with_blocking_is_fail(self):
         """自報 pass 卻有 blocking 計數：以前 is_clean 當成乾淨（nightly、外部目標通知漏報）。"""
         g = gate_json("G3", findings_count={"blocking": 1, "advisory": 0})
