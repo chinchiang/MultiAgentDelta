@@ -8,7 +8,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
       [--threat-model docs/threat-model.yaml] [--not-included-reason 文字] [--scope diff|full] --out-dir reports/
   python3 scripts/build_reports.py selftest
   退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema（四份都不寫出）、寫檔失敗 → 2；
-  不使用 1（不做判定；selftest 子命令失敗除外）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同，tier 與 gate JSON 的計數同源）。
+  不使用 1（不做判定；selftest 子命令失敗除外）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同）。tier 與 gate JSON 的計數同源（#550）：閘門在 SARIF 的
+  result.properties.policy_tier 宣告了 tier 就採用它（reconcile_tier），沒有宣告才以 sarif_gate.to_findings 重算。
 
 公開入口（interface）：
   context(policy, *, project_root, scope) -> Context
@@ -46,7 +47,7 @@ import sarif_redact  # noqa: E402  遮罩（snippet／contextRegion、祕密類 
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
-from gate_verdict import _cell, _load_gates  # noqa: E402  Markdown 跳脫與 gate JSON 的 schema 驗證只有一份（判定也用它）
+from gate_verdict import _cell, _load_gates, finalize  # noqa: E402  Markdown 跳脫、gate JSON 的 schema 驗證與最終判定只有一份
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_INCLUDED = "本次執行未納入"   # 沒有提供輸入的閘門的預設原因；nightly 等呼叫端以 --not-included-reason 指定（#350）
@@ -370,6 +371,28 @@ def dependency_fields(result: dict, known_cves) -> dict:
             "kev": kev, "kev_date": kev_date, "notes": notes}
 
 
+TIERS = ("blocking", "advisory")
+
+
+def declared_tier(result: dict) -> str | None:
+    """閘門寫進 SARIF result.properties.policy_tier 的 tier（G1 的 slopcheck／KEV／SBOM 等由 vibesec 產生的 SARIF）；沒有或不合法 → None。"""
+    props = result.get("properties")
+    tier = props.get("policy_tier") if isinstance(props, dict) else None
+    return tier if tier in TIERS else None
+
+
+def reconcile_tier(computed: dict, declared: str | None) -> tuple[str, dict | None, str | None]:
+    """findings.json 的 tier 與閘門計數同源（#550）→ (tier, exception, note)。
+    閘門在 SARIF 宣告了 tier → 採用宣告值（閘門的 findings_count 就是依它算的）：G1 允許清單降為 advisory 的發現不會在報告
+    變回 blocking；g1_kev／g1_sbom 不套用例外的 blocking 也不會在報告被例外降為 advisory。與 to_findings 重算的值不同時
+    notes 寫明兩者；重算時命中的政策例外只在最後是 advisory 時帶入。沒有宣告（gitleaks、semgrep 等外部工具）→ 照 to_findings。"""
+    tier, exc = computed["policy_tier"], computed.get("exception")
+    if declared is None or declared == tier:
+        return tier, exc, None
+    note = f"policy_tier 採閘門宣告的 {declared}（與閘門計數同源）；報告彙整依政策重算為 {tier}"
+    return declared, (exc if declared == "advisory" else None), note
+
+
 def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]:
     out = []
     rules = _rules_by_id(entry.get("doc"))
@@ -382,7 +405,10 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
         for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, ctx.project):
             meta = ctx.rules.get(f["rule_id"]) or {}
             control_id, control_notes = _control_fields(meta)
+            tier, exception, tier_note = reconcile_tier(f, declared_tier(r))
             notes = [] if severity else [SEVERITY_NOTE]
+            if tier_note:
+                notes.append(tier_note)
             cwe = meta.get("cwe")
             if not meta:
                 cwe, why = _tool_cwe(r, tool_rule, ctx.cwes)
@@ -401,12 +427,12 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
                 _where(f["rule_id"], loc), reject,
                 gate=entry["gate"], rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"],
                 evidence_grade=evidence_grade(entry["gate"], entry["tool"]),
-                policy_tier=f["policy_tier"], sources={"tool": entry["tool"], "tool_version": entry.get("version")},
+                policy_tier=tier, sources={"tool": entry["tool"], "tool_version": entry.get("version")},
                 location=loc,
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=cwe, severity=severity,
                 control_id=control_id,
                 evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes="；".join(notes) or None,
-                exception=f.get("exception"), **extra))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
+                exception=exception, **extra))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
     return [f for f in out if f is not None]
 
 
@@ -581,9 +607,21 @@ def _matrix(gate_ids: list[str], gates: dict, verdict: dict | None) -> list[str]
     return out
 
 
-def _incomplete_lines(incomplete: dict[str, list[str]], verdict: dict | None) -> list[str]:
-    """彙整記下的原因，加上判定 JSON 中 incomplete 的閘門與 status_reason；依閘門排序，原文相同只寫一次。"""
+def _incomplete_lines(incomplete: dict[str, list[str]], verdict: dict | None, gates: dict | None = None) -> list[str]:
+    """彙整記下的原因，加上判定 JSON 中 incomplete 的閘門與 status_reason；依閘門排序，原文相同只寫一次。
+    沒有判定 JSON（判定步驟崩潰、缺席或無法讀取）→ 改以每份 gate JSON 的最終判定（gate_verdict.finalize）列出 incomplete 的閘門
+    （#550：以前只列彙整層的原因，自報 incomplete、或自報 pass 但工具沒跑完的閘門都漏列）。這是列出事實，不是判定。"""
     merged: dict[str, list[str]] = {g: list(w) for g, w in incomplete.items()}
+    if verdict is None:
+        for g, gate in sorted((gates or {}).items()):
+            try:
+                f = finalize(gate) if isinstance(gate, dict) else None
+            except (ValueError, TypeError, KeyError) as e:   # 形狀不對的 gate JSON：列出，不讓彙整崩潰
+                f = {"status": "incomplete", "status_reason": f"gate JSON 無法做最終判定（{type(e).__name__}）"}
+            if f and f.get("status") == "incomplete":
+                why = (f.get("status_reason") or "incomplete（gate JSON 沒有 status_reason）") + "（沒有判定 JSON：依 gate JSON 的最終判定列出）"
+                if why not in merged.setdefault(g, []):
+                    merged[g].append(why)
     for r in (verdict or {}).get("gates") or []:
         if r.get("status") == "incomplete":
             why = r.get("status_reason") or "incomplete（判定 JSON 沒有 status_reason）"
@@ -712,7 +750,7 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
     sections = [
         [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}"],
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
-        ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict)],
+        ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict, gates)],
         ["## 3. 致命三要素（G0）", *_trifecta(g0_included, inputs.get("threat_model"))],
         ["## 4. 發現（依 priority）", *_findings_table(findings_doc["findings"])],
         ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates)],

@@ -532,7 +532,7 @@ class TamperBlocksInEnforce(ApplyCase):
         self.assertEqual(self.apply(), 0)
 
     def decide(self, mode):
-        """只判定 G4（G1、G2 不放進來，避免佔位的 gate JSON 觸發政策清單）。回傳 (退出碼, 判定 JSON)。"""
+        """只判定 G4（G1、G2 不放進來，避免佔位的 gate JSON 觸發政策清單；以 --partial 明示，#551）。回傳 (退出碼, 判定 JSON)。"""
         import gate_verdict
         import shutil
         from vibesec_policy import set_mode_line
@@ -542,7 +542,8 @@ class TamperBlocksInEnforce(ApplyCase):
         shutil.copytree(repo / "schemas", self.policy_root / "schemas", dirs_exist_ok=True)
         with contextlib.redirect_stdout(io.StringIO()):
             rc = gate_verdict.main(["enforce", "--trusted-root", str(self.policy_root),
-                                    "--gate", f"G4={self.reports / 'g4-gate.json'}", "--json-out", str(out)])
+                                    "--gate", f"G4={self.reports / 'g4-gate.json'}", "--json-out", str(out),
+                                    "--partial", "測試只判定 G4（#551）"])
         return rc, json.loads(out.read_text(encoding="utf-8"))
 
     def test_preempted_upload_blocks_in_enforce_regardless_of_policy_list(self):

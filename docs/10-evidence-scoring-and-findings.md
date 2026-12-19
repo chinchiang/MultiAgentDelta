@@ -215,7 +215,7 @@
 | state | 意義 |
 |---|---|
 | `pass` | 已測且無發現 |
-| `fail` | 已測且有 `validation_status != refuted` 的發現 |
+| `fail` | 已測且有對應這個控制、`policy_tier: blocking` 的發現（`validation_status != refuted`）；只有 advisory 發現時記 `pass`（#550：與 `scripts/sarif_gate.py`、`scripts/g1_screen.py` 的實作一致） |
 | `pending` | 已測但結論待驗證（如審查 family 不足、E1 待分流） |
 | `untested` | 本次未測（工具缺席、逾時、缺 token、diff 範圍外） |
 | `not_applicable` | 依設計不適用，**必附 `reason`**（schema 強制） |
@@ -238,12 +238,12 @@ coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 | 4 | 有待人工裁決的發現 | `pending` |
 | 5 | 以上皆無 | `pass` |
 
-- **`fail` 只代表有 blocking 發現**：只有 advisory 發現時為 `pass`，advisory 照實計入 `findings_count` 與 `coverage`（控制可為 `fail`）；是否阻擋只看政策 tier。
+- **`fail` 只代表有 blocking 發現**：只有 advisory 發現時為 `pass`，advisory 照實計入 `findings_count`，對應的控制維持 `pass`（控制 `fail` 也只代表有 blocking 發現，見 §9 的表）；是否阻擋只看政策 tier。
 - **`incomplete` 優先於 `pending`**：證據不完整比「證據完整、待人判斷」更不確定。
 - **子結果併入**（例如 G1 的 SBOM、KEV）：依 `fail > incomplete > pending > pass > not_applicable` 取較嚴者，只升不降。
 - **最終判定**：消費閘門結果前，`coverage` 仍為 `pending`（待併入）的控制視同 `untested`，閘門至少為 `incomplete`。閘門自報的 `status` 不直接採信：`coverage` 有 `untested`、或 `tools` 有 `missing`／`error`／`timeout`，閘門至少為 `incomplete`（#491）；`status_reason` 寫了什麼不影響這項判定。必要控制缺席也視同 `untested`（#583）：G1 是由後續步驟併入的 `VS-G1-SBOM`、`ASVS5-V15.2`，G2、G3 是 `sarif_gate.py` 推導的控制（`gate_verdict.REQUIRED_CONTROLS`）。
 - 閘門程式不輸出 `untested` 這個閘門狀態；舊資料中的 `untested` 視為 `incomplete`。
-- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門 `incomplete`、`pending` 或缺席，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。例外：閘門因 artifact 完整性失敗而 `incomplete`（`status_reason` 帶 `gate_verdict.TAMPER_MARK`，#598）時不看政策清單，enforce 下一律 2。這種情況是同一個 run 裡剛好一份同名 artifact、digest 卻核對不過（digest 不符、上傳的 job 沒有傳出 digest、API 沒有列出 digest），只有執行 PR 程式的 job 搶先上傳同名 artifact 才會出現（`scripts/artifact_guard.py`）；重跑單一 job 留下的同名多份、artifact 缺席不帶標記，照政策清單處理。這項收緊由維護者在 #598 決定，`blocking-policy.yaml` 不變；shadow 的實際退出碼不變，假設判定照同一規則算。`--gate` 的閘門 ID 不分大小寫，不是 `G0`–`G6` 或重複 → 用法錯誤（exit 2）；`gate_verdict.py` 未預期的例外也是 exit 2（無法判定），不使用代表「有 blocking 發現」的 1（#583）。
+- **阻擋判定**（enforce）：shadow 或靶場只報告 → 0；政策 `incomplete_gate_is_blocking_in_enforce` 列出的閘門 `incomplete`、`pending` 或缺席，或 mode／政策讀不到 → 2（優先）；有 blocking（或狀態為 `fail`）→ 1。PR head 送來的 gate JSON 先以 schema 驗證，不合法或缺席 → `incomplete`。政策列出、卻沒有以 `--gate` 傳入的閘門也算缺席（#551）；只判定部分閘門的呼叫端（nightly 的 G3／G4 全量、staging 的 G5／G6）以 `--partial <理由>` 明示，這些閘門改列在附註。pr-gates 的判定不得帶 `--partial`（`ci_invariants.verdict_wiring`）。自報 `pass`／`not_applicable` 卻有 blocking 計數的閘門，最終判定為 `fail`（與依計數阻擋一致；`is_clean` 與黑箱健康同樣不當成乾淨）；`pending` 帶 blocking 是待裁決，維持 `pending`。例外：閘門因 artifact 完整性失敗而 `incomplete`（`status_reason` 帶 `gate_verdict.TAMPER_MARK`，#598）時不看政策清單，enforce 下一律 2。這種情況是同一個 run 裡剛好一份同名 artifact、digest 卻核對不過（digest 不符、上傳的 job 沒有傳出 digest、API 沒有列出 digest），只有執行 PR 程式的 job 搶先上傳同名 artifact 才會出現（`scripts/artifact_guard.py`）；重跑單一 job 留下的同名多份、artifact 缺席不帶標記，照政策清單處理。這項收緊由維護者在 #598 決定，`blocking-policy.yaml` 不變；shadow 的實際退出碼不變，假設判定照同一規則算。`--gate` 的閘門 ID 不分大小寫，不是 `G0`–`G6` 或重複 → 用法錯誤（exit 2）；`gate_verdict.py` 未預期的例外也是 exit 2（無法判定），不使用代表「有 blocking 發現」的 1（#583）。
 
 ## 10. 重測規則
 

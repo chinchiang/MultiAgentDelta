@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """CI 設定的不變式（由 scripts/validate.py 呼叫）：防止已修過的 CI 弱點被改回去。
 
-  workflow_write_permissions(text)        workflow 層級的 permissions 不得有 write（寫入權限按 job 宣告）
+  workflow_write_permissions(text)        workflow 層級要有 permissions，且不得有 write（寫入權限按 job 宣告；含 flow 寫法，#549）
+  unpinned_uses(doc)                      workflow／composite action 的 uses 都釘 40 字元 commit SHA（本地 ./ 與 docker digest 除外，#549）
+  precommit_unpinned_revs(text)           .pre-commit-config.yaml 的 rev 都是 40 字元 commit SHA（#549）
+  pr_workflow_script_runs(wf)             PR 觸發的 workflow：只有 PR_CODE_JOBS 可以執行本分支的 scripts/（其他 job 只用 _trusted/，#549）
+  kev_feed_wiring(pr)                     pr-gates 的 KEV feed 不沿用快取、寫在工作區之外（#549）
   unpaginated_list_comments(text)         issues.listComments 必須經 github.paginate（否則只拿到第一頁 30 則）
   precommit_semgrep_drift(pc, rules)      pre-commit 的 semgrep --config 與 vibesec.yaml g3 semgrep_rules 一致
-  untrusted_script_runs(text)             workflow 不得執行本分支的 scripts/（判定程式只採用 _trusted/）
+  untrusted_script_runs(text)             執行本分支 scripts/ 的行（python3／bash／node scripts/…、-m scripts.…、cd scripts）；
+                                          validate 套用到 staging-blackbox.yml，PR 觸發的 workflow 由 pr_workflow_script_runs 依 job 套用
   module_runs_without_isolation(text)     python -m 必須帶 -I（-m 會把工作目錄放進 sys.path，受驗樹的同名模組會先載入，#533）
   sed_target_substitution(text)           不得以 sed 把受測目標 URL 代入設定（URL 含 # 或 & 會壞）
   sarif_jobs_without_permission(wf)       有 upload-sarif 的 job，有效權限須含 security-events: write
@@ -40,7 +45,24 @@ _WRITE = re.compile(r"^\s+[a-z-]+:\s*write\b")
 
 
 def workflow_write_permissions(text: str) -> list[str]:
-    """workflow 層級 permissions 區塊中的 write 權限（'scope: write'）。"""
+    """workflow 層級 permissions 的問題：write 權限（block 與 flow 寫法 `permissions: {contents: write}`、write-all），
+    以及沒有宣告 workflow 層級 permissions（預設權限由 repo 設定決定，可能是讀寫，#549）。YAML 解析不了時退回逐行比對。"""
+    try:
+        import yaml
+        doc = yaml.safe_load(text)
+    except Exception:   # noqa: BLE001  語法錯誤由 validate 的 YAML 檢查回報；這裡照舊逐行比對
+        doc = None
+    if isinstance(doc, dict):
+        if "permissions" not in doc:
+            return ["沒有宣告（預設權限由 repo 設定決定；至少宣告 permissions: {} 或 contents: read）"]
+        perms = doc["permissions"]
+        if perms in ("write-all", "read-all"):
+            return ["write-all"] if perms == "write-all" else []
+        if perms is None or perms == {}:
+            return []
+        if not isinstance(perms, dict):
+            return [f"不是 mapping（{perms!r}）"]
+        return [f"{k}: {v}" for k, v in perms.items() if v == "write"]
     out, inside = [], False
     for ln in text.splitlines():
         if re.match(r"^permissions:\s*(?:#.*)?$", ln):
@@ -68,11 +90,113 @@ def precommit_semgrep_drift(precommit: str, rules: list[str]) -> tuple[list[str]
     return sorted(want - have), sorted(have - want)
 
 
+_UNTRUSTED_SCRIPT = re.compile(
+    r"(?:\b(?:python3?|bash|sh|node)(?:\s+-\S+)*\s+|=\s*[\"']?)(?:\./)?scripts/"   # python3 scripts/x.py、S=scripts/…
+    r"|\bpython3?(?:\s+-\S+)*\s+-[A-Za-z]*m\s*scripts\."                              # python3 -m scripts.x（#549）
+    r"|\bcd\s+[\"']?(?:\./)?scripts(?:[/\"'\s;&|)]|$)")                                # cd scripts && python3 x.py（#549）
+
+
 def untrusted_script_runs(text: str) -> list[int]:
-    """執行或指向本分支 scripts/（不經 _trusted/）的行號：python3／bash／node scripts/…、S=scripts/…。註解行略過。"""
-    pat = re.compile(r"(?:\b(?:python3?|bash|sh|node)(?:\s+-\S+)*\s+|=\s*[\"']?)(?:\./)?scripts/")
+    """執行或指向本分支 scripts/（不經 _trusted/）的行號：python3／bash／node scripts/…、S=scripts/…、python3 -m scripts.…、
+    cd scripts。註解行略過。"""
     return [i for i, ln in enumerate(text.splitlines(), 1)
-            if not ln.lstrip().startswith("#") and pat.search(ln.split(" #", 1)[0])]
+            if not ln.lstrip().startswith("#") and _UNTRUSTED_SCRIPT.search(ln.split(" #", 1)[0])]
+
+
+# PR 觸發的 workflow 中，刻意執行 PR head 程式的 job（沒有寫入權限、不持有祕密）：repo-validate 跑 PR 版的 validate.py 與
+# 測試（PR 自己的檢查），lockfile-check 以 PR 版 lockfile_check.py 安裝 PR 的鎖定檔（#578）。其他 job 的判定程式只能取自 _trusted/。
+PR_CODE_JOBS = frozenset({"repo-validate", "lockfile-check"})
+_PR_EVENTS = ("pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment")
+
+
+def pr_workflow_script_runs(wf: dict) -> list[str]:
+    """PR 觸發的 workflow（on 含 pull_request*）裡，PR_CODE_JOBS 以外的 job 執行本分支 scripts/ 的步驟（#549）。
+    以前 untrusted_script_runs 只套用在 staging-blackbox.yml；PR 觸發的 workflow 改成依 job 檢查。"""
+    on = wf.get("on", wf.get(True))
+    events = set(on) if isinstance(on, dict) else ({on} if isinstance(on, str) else set(on or []))
+    if not events & set(_PR_EVENTS):
+        return []
+    out = []
+    for jid, job in (wf.get("jobs") or {}).items():
+        if jid in PR_CODE_JOBS:
+            continue
+        for st in (job or {}).get("steps") or []:
+            if untrusted_script_runs(_code_lines(st)):
+                out.append(f"job {jid} 的「{st.get('name') or st.get('id') or '（無名步驟）'}」執行本分支的 scripts/"
+                           f"（只有 {'、'.join(sorted(PR_CODE_JOBS))} 可以；判定程式只能取自 _trusted/）")
+    return out
+
+
+_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+def unpinned_uses(doc: dict) -> list[str]:
+    """workflow（jobs.*.steps、jobs.*.uses）與 composite action（runs.steps）的 uses 沒有釘 40 字元 commit SHA 的（#549）。
+    本地 action（./…）與以 sha256 digest 指定的 docker://…@sha256:… 不在此限。"""
+    uses = []
+    for jid, job in ((doc or {}).get("jobs") or {}).items():
+        if isinstance(job, dict) and job.get("uses"):
+            uses.append((f"job {jid}", job["uses"]))
+        for st in (job or {}).get("steps") or [] if isinstance(job, dict) else []:
+            if isinstance(st, dict) and st.get("uses"):
+                uses.append((f"job {jid}", st["uses"]))
+    for st in (((doc or {}).get("runs") or {}).get("steps") or []) if isinstance((doc or {}).get("runs"), dict) else []:
+        if isinstance(st, dict) and st.get("uses"):
+            uses.append(("action", st["uses"]))
+    out = []
+    for where, u in uses:
+        u = str(u)
+        if u.startswith("./") or re.fullmatch(r"docker://[^@\s]+@sha256:[0-9a-f]{64}", u):
+            continue
+        ref = u.rpartition("@")[2] if "@" in u else ""
+        if not _SHA40.match(ref):
+            out.append(f"{where} 的 uses: {u} 沒有釘 40 字元 commit SHA")
+    return out
+
+
+def precommit_unpinned_revs(text: str) -> list[str]:
+    """.pre-commit-config.yaml 的 rev 不是 40 字元 commit SHA 的（tag 可以被移動，#549）。local／meta repo 沒有 rev，不檢查。"""
+    try:
+        import yaml
+        doc = yaml.safe_load(text) or {}
+    except Exception as e:   # noqa: BLE001
+        return [f"無法解析（{type(e).__name__}）"]
+    out = []
+    for r in doc.get("repos") or []:
+        if not isinstance(r, dict) or r.get("repo") in ("local", "meta"):
+            continue
+        if not _SHA40.match(str(r.get("rev") or "")):
+            out.append(f"{r.get('repo')} 的 rev: {r.get('rev')} 不是 40 字元 commit SHA")
+    return out
+
+
+KEV_FETCH = "_trusted/scripts/fetch_kev.py"
+KEV_CHECK = "_trusted/scripts/g1_kev.py"
+
+
+def kev_feed_wiring(pr: dict) -> list[str]:
+    """pr-gates 的 KEV feed（#549）：
+      - 不使用 actions/cache（PR 裡執行 PR 程式的 job 能存入同名快取，restore 時 PR 的 scope 先被找到）；
+      - fetch_kev.py --out 與 g1_kev.py --kev-feed 是同一個路徑，而且在工作區之外（以 $RUNNER_TEMP 開頭）：
+        工作區的 .cache/ 是 PR 可以提交的檔案，下載失敗時會被沿用。"""
+    out, outs, feeds = [], [], []
+    for jid, job in (pr.get("jobs") or {}).items():
+        for st in (job or {}).get("steps") or []:
+            if str(st.get("uses") or "").startswith("actions/cache"):
+                out.append(f"job {jid} 的「{st.get('name') or '（無名步驟）'}」使用 actions/cache（PR 可以存入同名快取）")
+            code = _code_lines(st)
+            if KEV_FETCH in code:
+                outs.append(_flag_value_on_line(code, KEV_FETCH, "--out"))
+            if KEV_CHECK in code:
+                feeds.append(_flag_value_on_line(code, KEV_CHECK, "--kev-feed"))
+    if len(outs) != 1 or len(feeds) != 1:
+        return out + [f"pr-gates.yml 應恰有一個 {KEV_FETCH} 與一個 {KEV_CHECK} 步驟（得到 {len(outs)}、{len(feeds)} 個）"]
+    for label, v in (("fetch_kev.py --out", outs[0]), ("g1_kev.py --kev-feed", feeds[0])):
+        if not (v or "").startswith(("$RUNNER_TEMP/", "${RUNNER_TEMP}/")):
+            out.append(f"{label} 不在工作區之外（{v!r}；應以 $RUNNER_TEMP/ 開頭）")
+    if outs[0] != feeds[0]:
+        out.append(f"g1_kev.py --kev-feed（{feeds[0]!r}）不是 fetch_kev.py --out 寫出的檔（{outs[0]!r}）")
+    return out
 
 
 _PYTHON_CMD = re.compile(r"(?:^|[\s;&|(/'\"`])python(?:3(?:\.\d+t?)?)?(?=\s)")
@@ -220,6 +344,9 @@ def verdict_wiring(pr_gates: dict, staging: dict) -> list[str]:
     run = _step_runs(pr_gates, "summary", name=VERDICT_STEP)
     if run is None or "_trusted/scripts/gate_verdict.py enforce" not in run:
         out.append(f"pr-gates.yml summary 的「{VERDICT_STEP}」沒有以 _trusted/scripts/gate_verdict.py enforce 判定")
+    elif re.search(r"(?:^|\s)--partial(?:[\s=]|$)", _code_lines({"run": run})):
+        # PR 的判定涵蓋 G1–G4：--partial 會讓政策列出、卻沒傳入的閘門不算缺席（#551）
+        out.append(f"pr-gates.yml summary 的「{VERDICT_STEP}」不得帶 --partial（政策列出卻沒傳入的閘門必須算缺席）")
     run = _step_runs(staging, "blackbox", step_id="verdict")
     for cmd in ("blackbox", "enforce"):
         if run is None or f"_trusted/scripts/gate_verdict.py {cmd}" not in run:
@@ -1430,6 +1557,8 @@ def action_cleanup_problems(action: dict) -> list[str]:
         out.append(f"「{CLEANUP_STEP_NAME}」的 find 沒有以 NUL 分隔路徑（-print0 與 read -r -d ''）")
     if re.search(r"""\becho\b[^\n;]*\$\{?f\b|\bprintf\s+(["'])(?:(?!\1).)*\$\{?f\b""", body):   # printf 的格式字串裡不得有 $f
         out.append(f"「{CLEANUP_STEP_NAME}」逐字印出受測方可控的路徑（用 printf %q）")
+    if not re.search(r"^\s*rm\s+-rf\b[^\n]*\s\.cache(?:/)?(?:\s|$)", code, re.M):
+        out.append(f"「{CLEANUP_STEP_NAME}」沒有刪除工作區的 .cache（PR 可以提交，#549）")
     for m in re.finditer(r"\bcp\s+([^\s;]+)\s+([^\s;]+)", code):
         if not re.search(r"rm -f -- " + re.escape(m.group(2)) + r"\s*;\s*$", code[:m.start()]):
             out.append(f"「{CLEANUP_STEP_NAME}」複製到 {m.group(2)} 之前沒有先刪除（目的地是 symlink 時 cp 會寫到連結指向的檔）")
@@ -1608,6 +1737,13 @@ def selftest() -> list[str]:
         fails.append(f"verdict_wiring：inline summary、staging 缺 blackbox 與 outputs 應各回報一項（得到 {verdict_wiring(inline, st_bad)}）")
     if len(verdict_wiring({}, {})) != 4:
         fails.append("verdict_wiring：找不到步驟也要回報")
+    for label, extra, want in (("帶 --partial", " --partial x", 1), ("--partial=", " --partial=x", 1), ("續行後帶", " \\\n  --partial x", 1),
+                               ("註解裡的 --partial", "\n# 不得帶 --partial", 0), ("其他旗標", " --partial-x", 0)):
+        pr = {"jobs": {"summary": {"steps": [{"name": VERDICT_STEP,
+                                              "run": "python3 _trusted/scripts/gate_verdict.py enforce --trusted-root _trusted" + extra}]}}}
+        got = [m for m in verdict_wiring(pr, st_ok) if "--partial" in m]
+        if len(got) != want:
+            fails.append(f"verdict_wiring（{label}）：預期 {want} 項 --partial 問題，得到 {got}")
     st = lambda run: {"jobs": {"g4": {"steps": [{"name": "G4 靜態檢查（Unicode / RLS）", "run": run}]}}}
     ok_run = "python3 -I _trusted/scripts/g4_static.py --target . --out reports --commit \"$COMMIT_SHA\"\n"
     for label, wf, want in [
@@ -1755,7 +1891,8 @@ def selftest() -> list[str]:
                   "find . \\( -path ./_trusted -o -path ./.git \\) -prune -o \\( -type f -o -type l \\) \\\n"
                   "  \\( -name .semgrepignore \\) \\\n"
                   "  -print0 | while IFS= read -r -d '' f; do\n"
-                  "    rm -f -- \"$f\"; printf '::warning::移除 %q\\n' \"$f\"\n  done\n")
+                  "    rm -f -- \"$f\"; printf '::warning::移除 %q\\n' \"$f\"\n  done\n"
+                  "rm -rf reports results.sarif .cache\n")
     clean = lambda run: {"runs": {"steps": [{"name": CLEANUP_STEP_NAME, "run": run}]}}
     for label, a, want in [
         ("現行寫法", clean(good_clean), 0),
@@ -1763,6 +1900,8 @@ def selftest() -> list[str]:
         ("以換行分隔（舊版）", clean(good_clean.replace("-print0 | while IFS= read -r -d '' f", "-print | while IFS= read -r f")), 1),
         ("逐字印出路徑", clean(good_clean.replace("printf '::warning::移除 %q\\n' \"$f\"", 'echo "::warning::移除 $f"')), 1),
         ("複製前沒有先刪（舊版）", clean(good_clean.replace('rm -f -- "$f"; cp', "cp")), 1),
+        ("沒有刪 .cache（#549）", clean(good_clean.replace(" .cache\n", "\n")), 1),
+        ("註解裡才有 .cache", clean(good_clean.replace(" .cache\n", "\n# rm -rf .cache\n")), 1),
         ("步驟缺席", {"runs": {"steps": []}}, 1),
         ("沒有 find", clean("rm -rf reports\n"), 1),
     ]:
@@ -2262,6 +2401,72 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
         ("呼叫名打錯（只出現在字串裡）", step(rev + "await github.rest.repos.getCollaboratorPermissionLevelX({username: u});\n"),
          "getCollaboratorPermissionLevel"),
         ("只出現在註解", step(rev + "// getCollaboratorPermissionLevel\n"), "getCollaboratorPermissionLevel"),
+    ])
+    fails += _issue549_selftest()
+    return fails
+
+
+def _issue549_selftest() -> list[str]:
+    """#549：workflow 層級 permissions（flow 寫法、缺席）、uses 釘 SHA、pre-commit rev 釘 SHA、PR workflow 依 job 的
+    scripts/ 檢查（含 -m 與 cd 寫法）、KEV feed 不沿用快取。各一正一反以上。"""
+    fails = []
+    for label, text, want in (
+            ("block 唯讀", "on: push\npermissions:\n  contents: read\njobs: {}\n", []),
+            ("空 mapping", "on: push\npermissions: {}\njobs: {}\n", []),
+            ("block write", "on: push\npermissions:\n  contents: write\njobs: {}\n", ["contents: write"]),
+            ("flow write", "on: push\npermissions: {contents: write, issues: read}\njobs: {}\n", ["contents: write"]),
+            ("write-all", "on: push\npermissions: write-all\njobs: {}\n", ["write-all"]),
+            ("缺 permissions", "on: push\njobs: {}\n", ["沒有宣告"]),
+            ("job 層級的 write 不算", "on: push\npermissions: {}\njobs:\n  a:\n    permissions: {issues: write}\n", [])):
+        got = workflow_write_permissions(text)
+        if (want == [] and got) or (want and not (len(got) == 1 and want[0] in got[0])):
+            fails.append(f"workflow_write_permissions（{label}）：預期 {want}，得到 {got}")
+    sha = "a" * 40
+    fails += _wiring_cases("unpinned_uses", unpinned_uses, [
+        ("釘 SHA", {"jobs": {"a": {"steps": [{"uses": f"actions/checkout@{sha}"}]}}}, False),
+        ("本地 action", {"jobs": {"a": {"steps": [{"uses": "./.github/actions/x"}]}}}, False),
+        ("docker digest", {"jobs": {"a": {"steps": [{"uses": "docker://img@sha256:" + "b" * 64}]}}}, False),
+        ("tag", {"jobs": {"a": {"steps": [{"uses": "actions/checkout@v4"}]}}}, "actions/checkout@v4"),
+        ("短 SHA", {"jobs": {"a": {"steps": [{"uses": "actions/checkout@" + "a" * 7}]}}}, "沒有釘"),
+        ("沒有 ref", {"jobs": {"a": {"steps": [{"uses": "actions/checkout"}]}}}, "沒有釘"),
+        ("docker tag", {"jobs": {"a": {"steps": [{"uses": "docker://img:1.0"}]}}}, "docker://img:1.0"),
+        ("reusable workflow", {"jobs": {"a": {"uses": "o/r/.github/workflows/x.yml@main"}}}, "x.yml@main"),
+        ("composite action", {"runs": {"steps": [{"uses": "actions/setup-python@v5"}]}}, "setup-python@v5"),
+    ])
+    for label, text, n in (("都釘 SHA", f"repos:\n  - repo: https://x/a\n    rev: {sha}\n  - repo: local\n    hooks: []\n", 0),
+                           ("tag", "repos:\n  - repo: https://x/a\n    rev: v1.0.0\n", 1),
+                           ("缺 rev", "repos:\n  - repo: https://x/a\n", 1)):
+        if len(precommit_unpinned_revs(text)) != n:
+            fails.append(f"precommit_unpinned_revs（{label}）：預期 {n} 項，得到 {precommit_unpinned_revs(text)}")
+    for label, line, hit in (("python3 scripts/x.py", "python3 scripts/x.py", True), ("python3 -I -m scripts.x", "python3 -I -m scripts.x", True),
+                             ("python3 -Im scripts.x", "python3 -Im scripts.x", True), ("cd scripts && python3 x.py", "cd scripts && python3 x.py", True),
+                             ("cd ./scripts/", "cd ./scripts/; ls", True), ("_trusted", "python3 -I _trusted/scripts/x.py", False),
+                             ("cd _trusted/scripts", "cd _trusted/scripts && ls", False), ("-m pip", "python3 -I -m pip install x", False),
+                             ("註解", "# python3 scripts/x.py", False), ("scripts_dir 變數名", "cd scripts_dir", False)):
+        if bool(untrusted_script_runs(line)) is not hit:
+            fails.append(f"untrusted_script_runs（{label}）：應為 {hit}")
+    pr_wf = lambda jid, run, on=None: {True: on or {"pull_request": None}, "jobs": {jid: {"steps": [{"name": "s", "run": run}]}}}
+    fails += _wiring_cases("pr_workflow_script_runs", pr_workflow_script_runs, [
+        ("受信任樹", pr_wf("g1", "python3 -I _trusted/scripts/x.py"), False),
+        ("repo-validate 可以", pr_wf("repo-validate", "python3 scripts/validate.py"), False),
+        ("lockfile-check 可以", pr_wf("lockfile-check", "python3 -I scripts/lockfile_check.py check"), False),
+        ("不是 PR 觸發", pr_wf("g1", "python3 scripts/x.py", {"schedule": [{"cron": "0 0 * * *"}]}), False),
+        ("閘門 job 跑本分支", pr_wf("g1", "python3 scripts/x.py"), "job g1"),
+        ("-m 寫法", pr_wf("summary", "python3 -I -m scripts.gate_verdict"), "job summary"),
+        ("cd 寫法、續行", pr_wf("summary", "cd scripts \\\n && python3 x.py"), "job summary"),
+        ("pull_request_target", pr_wf("t", "python3 scripts/x.py", {"pull_request_target": None}), "job t"),
+        ("on 是清單", pr_wf("t", "python3 scripts/x.py", ["pull_request"]), "job t"),
+    ])
+    rt = "$RUNNER_TEMP/vibesec-kev/kev.json"
+    kev = lambda out, feed, extra=(): {"jobs": {"g1": {"steps": [*extra,
+        {"name": "f", "run": f"python3 _trusted/scripts/fetch_kev.py --out {out} --meta reports/k.json"},
+        {"name": "k", "run": f"python3 _trusted/scripts/g1_kev.py --grype r.json --kev-feed {feed} --sarif s"}]}}}
+    fails += _wiring_cases("kev_feed_wiring", kev_feed_wiring, [
+        ("RUNNER_TEMP", kev(f'"{rt}"', f'"{rt}"'), False),
+        ("工作區 .cache", kev(".cache/kev.json", ".cache/kev.json"), "不在工作區之外"),
+        ("兩個路徑不同", kev(f'"{rt}"', '"$RUNNER_TEMP/other.json"'), "不是 fetch_kev.py --out"),
+        ("actions/cache", kev(f'"{rt}"', f'"{rt}"', [{"name": "c", "uses": "actions/cache/restore@" + sha}]), "actions/cache"),
+        ("沒有 KEV 步驟", {"jobs": {}}, "應恰有一個"),
     ])
     return fails
 
