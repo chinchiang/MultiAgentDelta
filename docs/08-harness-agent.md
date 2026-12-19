@@ -94,6 +94,7 @@ harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席�
 | 目的 | 試點期只報告 | 驗收後正式阻擋 |
 | blocking 發現 | 照常記錄為 `policy_tier: blocking`，但 exit 0 | exit 1 |
 | blocking 閘門 `incomplete` | 記錄，exit 0 | 若該閘門列在 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）→ exit 2 |
+| 閘門因 artifact 完整性失敗而 `incomplete`（#598） | 記錄，exit 0（假設判定為 exit 2） | 不看 `incomplete_gate_is_blocking_in_enforce`，一律 exit 2 |
 | 報告 | 完整產出，`summary.md` 標題註明 `[SHADOW]` | 完整產出 |
 | SARIF 上傳 | 照常（`output.upload_code_scanning: true`） | 照常 |
 
@@ -188,7 +189,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 |---|---|---|
 | `0` | `mode: shadow`；靶場只報告（staging 目標為 `examples/vulnapp`）；或 `mode: enforce` 且無 blocking 發現、無 blocking 閘門 incomplete | 通過、影子模式或只報告 |
 | `1` | `mode: enforce` 且至少一個閘門有 blocking 發現（`policy_tier: blocking` 且 `validation_status != refuted`），或閘門狀態為 `fail` | 阻擋 PR / 部署 |
-| `2` | `mode: enforce` 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；或 mode／blocking-policy 無法載入 | 「不知道」也要擋。這是 incomplete ≠ pass 的 CI 落地 |
+| `2` | `mode: enforce` 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；任一閘門因 artifact 完整性失敗而 `incomplete`（不看政策清單，#598，見 docs/10 §9.1）；或 mode／blocking-policy 無法載入 | 「不知道」也要擋。這是 incomplete ≠ pass 的 CI 落地 |
 
 判定一律由 `scripts/gate_verdict.py enforce` 執行（docs/10 §9.1、`GLOSSARY.md`「阻擋判定」）：`pr-gates.yml` 的 summary、`staging-blackbox.yml` 的 verdict 步驟與 harness 本機都用同一份規則，**`2` 優先於 `1`**。CI 以受信任樹（`_trusted/`）的這支程式執行；PR head 只提供 gate JSON，先以受信任的 schema 驗證，缺席、無法解析或不符 schema → 該閘門 `incomplete`。消費前先做最終判定：仍待併入（`coverage` 為 `pending`）或必須併入卻缺席的控制（G1 的 `VS-G1-SBOM`、`ASVS5-V15.2`）視同 `untested`；不採信閘門自報的 `status`，`coverage` 有 `untested`、或 `tools` 有 `missing`／`error`／`timeout`（含 G4 的審查 provider）時，閘門至少為 `incomplete`（#491）。`--mode` 只能把 shadow 升為 enforce，不能降級。`summary.md` 必須同時列出 blocking 與 incomplete 兩者。
 
@@ -270,7 +271,7 @@ CI 的閘門狀態摘要（`reports/gate-status.md`，由 `gate_verdict.py enfor
 
 ### (b) GitHub Actions
 
-五條工作流：`pr-gates.yml`（G1–G4；Semgrep 與 G1 diff-aware，其餘全樹。以 workflow_dispatch 手動觸發時沒有 base，Semgrep 全量掃描、G1 以 `HEAD~1` 為基準，但 G3 的 scope 仍標 diff、依 diff 政策判定，見 #480、#163）、`nightly-full.yml`（Semgrep 全量、G1、G2 歷史、G3 IaC 與 G3 全量判定、G4 靜態全量、evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6）、`review-record-trust.yml`（外部 G4 紀錄不得自證）、`pr-base-changed.yml`（PR 的目標分支改變時標示 pr-gates 結果作廢，#368）。G4 靜態檢查由受信任樹的 `scripts/g4_static.py` 執行（`python3 -I`，本機 `scripts/g4_access.py` 與 `run_evals.py` 執行同一支），`scripts/ci_invariants.py` 擋下改回 workflow 內 inline 的寫法。Actions 以確定性工具為主；唯一例外是 staging 的選用 promptfoo redteam 會用模型金鑰呼叫 LLM（評分／攻擊生成）。SARIF 上傳 Code Scanning、各 `reports/*-gate.json` 當 artifact 保留；`findings.json`、`risk_register.json`、`summary.md`、`vibesec.sarif` 由 `scripts/build_reports.py` 確定性產生（GLOSSARY.md「報告彙整」，§9）：PR 由 `pr-gates.yml` 的 summary job 在 `gate_verdict` 之後以 `python3 -I _trusted/scripts/build_reports.py` 產生（SARIF 只給各 gate JSON 列出的工具；G4 審查發現取自 `g4_review gate --findings-out`），併進 `vibesec-pr-summary` artifact，step summary 仍只顯示 `gate-status.md`；`scripts/ci_invariants.py` 擋下改呼叫工作區的腳本。harness 也先呼叫它，再補 `notes` 標記「待 harness 補」的欄位。LLM 審查由 (a) 或 (c) 讀取 artifact 後執行。Actions 自身也是被審對象：第三方 Action 必須固定完整 SHA、`permissions:` 最小化、`pull_request_target` 需追查完整路徑（docs/09 §9 原則 2）。
+五條工作流：`pr-gates.yml`（G1–G4；只由 `pull_request` 觸發，Semgrep 與 G1 diff-aware，其餘全樹。不提供 `workflow_dispatch`：手動觸發沒有 base，產生的 check 卻與 PR 的同名，見 #547）、`nightly-full.yml`（Semgrep 全量、G1、G2 歷史、G3 IaC 與 G3 全量判定、G4 靜態全量、evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6）、`review-record-trust.yml`（外部 G4 紀錄不得自證）、`pr-base-changed.yml`（PR 的目標分支改變時標示 pr-gates 結果作廢，#368）。G4 靜態檢查由受信任樹的 `scripts/g4_static.py` 執行（`python3 -I`，本機 `scripts/g4_access.py` 與 `run_evals.py` 執行同一支），`scripts/ci_invariants.py` 擋下改回 workflow 內 inline 的寫法。Actions 以確定性工具為主；唯一例外是 staging 的選用 promptfoo redteam 會用模型金鑰呼叫 LLM（評分／攻擊生成）。SARIF 上傳 Code Scanning、各 `reports/*-gate.json` 當 artifact 保留；`findings.json`、`risk_register.json`、`summary.md`、`vibesec.sarif` 由 `scripts/build_reports.py` 確定性產生（GLOSSARY.md「報告彙整」，§9）：PR 由 `pr-gates.yml` 的 summary job 在 `gate_verdict` 之後以 `python3 -I _trusted/scripts/build_reports.py` 產生（SARIF 只給各 gate JSON 列出的工具；G4 審查發現取自 `g4_review gate --findings-out`），併進 `vibesec-pr-summary` artifact，step summary 仍只顯示 `gate-status.md`；`scripts/ci_invariants.py` 擋下改呼叫工作區的腳本。harness 也先呼叫它，再補 `notes` 標記「待 harness 補」的欄位。LLM 審查由 (a) 或 (c) 讀取 artifact 後執行。Actions 自身也是被審對象：第三方 Action 必須固定完整 SHA、`permissions:` 最小化、`pull_request_target` 需追查完整路徑（docs/09 §9 原則 2）。
 
 ### (c) 未來 Python CLI（僅規格）
 

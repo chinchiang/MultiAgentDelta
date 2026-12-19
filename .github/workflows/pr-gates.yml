@@ -9,7 +9,9 @@ on:
     # 目標分支改變仍會讓 diff／過期判斷用的 base 失效：由 pr-base-changed.yml 以 fail 的「目標分支一致性」check 提醒，
     # 要人 close 再 reopen（或 push 新 commit）重跑。scripts/ci_invariants.py base_change_wiring 擋下加回 edited。
     types: [opened, synchronize, reopened]
-  workflow_dispatch:
+  # 不提供 workflow_dispatch（#547）：手動觸發沒有 base，G1／G2 只看最後一個 commit、人工裁決檢查整步略過，產生的
+  # 「VibeSec Summary」「倉庫驗證」等 check 卻與 PR 觸發的同名、掛在同一個 head SHA 上，可以蓋掉較嚴的那次結果。
+  # scripts/ci_invariants.py pr_gates_triggers 擋下加回其他觸發。
 
 # 最小權限：workflow 層級只給 read；寫入權限由需要的 job 各自宣告（job 層級會整組取代這裡）。
 # 同 repo 分支的 PR 會拿到可寫的 GITHUB_TOKEN，所以不讓每個 job（含第三方 action）都繼承寫入權。
@@ -272,7 +274,7 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
-          # PR：base..HEAD（HEAD 是 PR 的 merge commit，含 merge 帶入的 commit）；手動觸發沒有 base → 只掃 HEAD 這個 commit
+          # PR：base..HEAD（HEAD 是 PR 的 merge commit，含 merge 帶入的 commit）；沒有 base（只由 pull_request 觸發，不應發生）→ 只掃 HEAD
           # --diff-merges=remerge：git log -p 預設不印 merge commit 的差異，只出現在 merge commit 的內容（evil merge：
           #   解衝突時順手加的金鑰）gitleaks 看不到（實測 0 筆）。remerge 印「重做一次自動合併」與實際結果的差異：
           #   evil merge 抓得到、乾淨的 merge 沒有差異，不會重複回報同一筆（first-parent 會，指紋也跟著換，#548）
@@ -375,7 +377,7 @@ jobs:
       - name: Semgrep（vibesec 規則 + OWASP Top Ten + security-audit，diff-aware）
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         shell: bash
-        # baseline 只由下面有保護的 --baseline-commit 傳入：PR 為 origin/<base>（diff-aware），workflow_dispatch 沒有 base_ref
+        # baseline 只由下面有保護的 --baseline-commit 傳入：PR 為 origin/<base>（diff-aware）；沒有 base_ref 時（不應發生，#547）全量
         # → 不設 baseline、全量掃描（#480）。不得在 env 設 SEMGREP_BASELINE_REF／SEMGREP_BASELINE_COMMIT：semgrep 會把它們當成
         # --baseline-commit，沒有 base_ref 時值是 origin/，semgrep 失敗、G3 incomplete（ci_invariants.semgrep_baseline_env）。
         # 全量掃描時 G3 的 scope 仍標 diff：pr_scope_wiring（#163）不允許 pr-gates 傳其他 --scope；diff 不套用路徑型例外，較嚴。
@@ -620,12 +622,24 @@ jobs:
               last.set(r.user.login.toLowerCase(), r);
             }
             const author = pr.user.login.toLowerCase();
-            // 只採計有 repo 寫入關係者的核准：公開 repo 上任何帳號都能 approve（第三次 harness 審查 N2）
+            // 只採計有寫入權的人類帳號（#547、#604）：公開 repo 上任何帳號都能 approve（第三次 harness 審查 N2），而
+            // author_association 的 COLLABORATOR 包含只有 read／triage 權限的協作者、MEMBER 也不保證有寫入權。逐一以權限 API
+            // 核對 write 以上（maintain 回報為 write），帳號類型必須是 User（排除 Bot）。查詢失敗 → 不採計（fail closed）
             const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-            const ok = [...last.entries()]
-              .filter(([login, r]) => login !== author && r.state === 'APPROVED' && r.commit_id === pr.head.sha
-                && TRUSTED.has(r.author_association))
-              .map(([login]) => login);
+            const WRITE = new Set(['admin', 'write']);
+            const ok = [];
+            for (const [login, r] of last.entries()) {
+              if (login === author || r.state !== 'APPROVED' || r.commit_id !== pr.head.sha) continue;
+              if (!TRUSTED.has(r.author_association) || r.user.type !== 'User') continue;
+              try {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel(
+                  {owner: context.repo.owner, repo: context.repo.repo, username: r.user.login});
+                if (WRITE.has(data.permission)) ok.push(login);
+                else core.info(`@${login} 的權限是 ${data.permission}（需要 write 以上），approve 不採計`);
+              } catch (e) {
+                core.warning(`無法查詢 @${login} 的權限（HTTP ${e.status || '?'}），approve 不採計`);
+              }
+            }
             core.info(`head ${pr.head.sha} 上的非作者 approve：${ok.join(', ') || '（無）'}`);
             core.setOutput('approvers', ok.join(','));
             // PR 內 commit 的作者與提交者（#603）：他們的 approve 不算數，也不能當 recorded_by／decided_by。
@@ -861,7 +875,7 @@ jobs:
           python-version: "3.11"
 
       # 取法與 G1 的「偵測變更的 manifest 檔」相同（-z、兩個 git diff 都失敗時步驟失敗，不變成空清單）。
-      # 手動觸發沒有 base_ref：不比對，下一步以 --all 檢查全部鎖定檔。
+      # 沒有 base_ref（只由 pull_request 觸發，不應發生，#547）：不比對，下一步以 --all 檢查全部鎖定檔。
       - name: 偵測變更的檔案
         id: lock-diff
         shell: bash
