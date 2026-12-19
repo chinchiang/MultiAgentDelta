@@ -23,7 +23,7 @@ g6_gate.py 不據此判定該層不採信。不能拿來放行任何主機。
 只用標準函式庫。只綁 127.0.0.1。
 """
 from __future__ import annotations
-import argparse, http.client, http.server, json, pathlib, select, socket, socketserver, sys, threading
+import argparse, http.client, http.server, json, pathlib, re, select, socket, socketserver, sys, threading
 from urllib.parse import urlsplit
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -52,6 +52,11 @@ class Log:
     def write(self, **rec):
         with self.lock, self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _header_safe(text) -> str:
+    """去掉 CR、LF、NUL（標頭與狀態列不得含換行）。"""
+    return re.sub(r"[\r\n\x00]", "", str(text or ""))
 
 
 def make_handler(allow: tuple[str, str, int], log: Log, expected: frozenset = frozenset()):
@@ -121,7 +126,8 @@ def make_handler(allow: tuple[str, str, int], log: Log, expected: frozenset = fr
             p = urlsplit(self.path)
             target = (p.path or "/") + (f"?{p.query}" if p.query else "")
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
-            conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
+            # 連線對象取自授權 origin 本身（上面已確認相同），不取自請求：請求只決定路徑與方法
+            conn = http.client.HTTPConnection(a_host, a_port, timeout=TIMEOUT)
             try:
                 conn.request(self.command, target, body=body, headers=headers)
                 resp = conn.getresponse()   # http.client 不跟隨轉址：3xx 原樣交回工具，工具再送的請求同樣經過本代理
@@ -131,10 +137,13 @@ def make_handler(allow: tuple[str, str, int], log: Log, expected: frozenset = fr
                 return
             finally:
                 conn.close()
-            self.send_response(resp.status, resp.reason)
+            self.send_response(resp.status, _header_safe(resp.reason))
             for k, v in resp.getheaders():
-                if k.lower() not in HOP_BY_HOP and k.lower() != "content-length":
-                    self.send_header(k, v)
+                # http.client 保留折行標頭（obs-fold），值會含 CR／LF：原樣轉送等於讓目標在工具收到的回應裡插入標頭
+                # （response splitting）。含 CR／LF／NUL 的標頭整個丟掉
+                if k.lower() in HOP_BY_HOP or k.lower() == "content-length" or _header_safe(k + v) != k + v:
+                    continue
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if self.command != "HEAD":
@@ -206,6 +215,11 @@ def selftest() -> list[str]:
 
         def do_GET(self):
             Up.hits.append(f"{self.server.server_address[1]}{self.path}")
+            if self.path == "/fold":   # 折行標頭：續行裡藏一個 Set-Cookie
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Fold: a\r\n Set-Cookie: injected=1\r\nX-Ok: fine\r\n"
+                                 b"Content-Length: 2\r\nConnection: close\r\n\r\nok")
+                self.close_connection = True
+                return
             if self.path.startswith("/redir"):
                 self.send_response(302)
                 self.send_header("Location", self.server.redirect_to)
@@ -258,6 +272,18 @@ def selftest() -> list[str]:
             fails.append("授權 origin 的 GET 應原樣轉送（含 query）")
         if get(f"http://127.0.0.1:{ap}/echo", b"hello") != (200, b"hello"):
             fails.append("授權 origin 的 POST body 應原樣轉送")
+        # 回應標頭含 CR／LF（折行）→ 不得原樣轉送給工具（response splitting）；其他標頭照常
+        raw = socket.create_connection(("127.0.0.1", pp), timeout=10)
+        raw.sendall(f"GET http://127.0.0.1:{ap}/fold HTTP/1.1\r\nHost: 127.0.0.1:{ap}\r\nConnection: close\r\n\r\n".encode())
+        got = b""
+        while chunk := raw.recv(65536):
+            got += chunk
+        raw.close()
+        head = got.split(b"\r\n\r\n", 1)[0]
+        if b"injected" in head or b"X-Fold" in head or b"X-Ok: fine" not in head or not got.endswith(b"ok"):
+            fails.append(f"含 CR／LF 的回應標頭要整個丟掉、其他標頭照常轉送（得到 {head!r}）")
+        if _header_safe("a\r\nb\x00c") != "abc" or _header_safe(None) != "":
+            fails.append("_header_safe 應去掉 CR、LF、NUL")
         Up.hits.clear()
         st, _ = get(f"http://127.0.0.1:{ap}/redir")
         if st != 403 or any(h.startswith(str(op)) for h in Up.hits):
