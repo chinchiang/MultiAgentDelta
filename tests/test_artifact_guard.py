@@ -295,6 +295,21 @@ class DigestPlanTest(PlanTest):
         self.assertEqual((got[self.G1]["id"], got[self.G1]["reason"]), (11, None))
         self.assertEqual(got[self.G4]["id"], 14)
 
+    def test_tamper_flag_only_for_a_single_copy_that_fails_the_digest_check(self):
+        """#598：剛好一份、digest 核對不過（不符、job 沒傳出、API 沒列出）才標 tamper；其他原因不標。"""
+        cases = (("digest 不符", self.listing(dart(11, self.G1, f"sha256:{D2}")), D1, True),
+                 ("job 沒傳出", self.listing(dart(11, self.G1, f"sha256:{D1}")), "", True),
+                 ("API 沒列出", self.listing(dart(11, self.G1, None)), D1, True),
+                 ("相符", self.listing(dart(11, self.G1, f"sha256:{D1}")), D1, False),
+                 ("預期值格式不對", self.listing(dart(11, self.G1, f"sha256:{D1}")), "xyz", False),
+                 ("零份、job 說有上傳", self.listing(), D1, False),
+                 ("同名多份", self.listing(dart(11, self.G1, f"sha256:{D1}"), dart(12, self.G1, f"sha256:{D2}")), D1, False))
+        for label, pages, exp, want in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                got = self.entries(pages, G1=exp)
+                self.assertIs(got[self.G1].get("tamper", False), want)
+
     def test_bad_expectations_exit_2(self):
         for extra in (["--expect-digest", f"vibesec-other={D1}"],                       # 不在 --name 裡
                       ["--expect-digest", "no-equals-sign"],
@@ -494,6 +509,74 @@ class DigestMismatchMakesTheGateIncomplete(ApplyCase):
         for g in ("g1", "g2", "g3"):
             self.assertEqual((self.reports / f"{g}-gate.json").read_text(encoding="utf-8"), self.original[g], g)
         self.assertEqual(self.verdict()["G4"]["status"], "incomplete")
+
+
+class TamperBlocksInEnforce(ApplyCase):
+    """#598：同名 artifact 被搶先上傳（剛好一份、digest 核對不過）→ apply 在原因前加 TAMPER_MARK →
+    gate_verdict 在 enforce 下不看 incomplete_gate_is_blocking_in_enforce（G4 不在清單），一律 exit 2；
+    shadow 的實際退出碼不變、假設判定為 2。重跑單一 job 留下的同名多份照政策清單處理（G4 只報告）。"""
+
+    NAMES = ["vibesec-g1-reports", "vibesec-g2-reports", "vibesec-g3-semgrep-reports", "vibesec-g3-iac-reports",
+             "vibesec-g4-reports"]
+
+    def plan_g4(self, *g4_copies, g4_expect=D1):
+        listing = [dart(100 + i, n, f"sha256:{D1}") for i, n in enumerate(self.NAMES[:-1])] + list(g4_copies)
+        args = ["plan", "--repo", "o/r", "--run-id", "1", "--out", str(self.d / "plan.json")]
+        for n in self.NAMES:
+            args += ["--name", n, "--expect-digest", f"{n}={g4_expect if n == 'vibesec-g4-reports' else D1}"]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = artifact_guard.main(args, env=ENV, transport=FakeTransport([{"total_count": len(listing),
+                                                                               "artifacts": listing}]),
+                                     sleep=lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.apply(), 0)
+
+    def decide(self, mode):
+        """只判定 G4（G1、G2 不放進來，避免佔位的 gate JSON 觸發政策清單）。回傳 (退出碼, 判定 JSON)。"""
+        import gate_verdict
+        import shutil
+        from vibesec_policy import set_mode_line
+        out = self.d / f"verdict-{mode}.json"
+        repo = pathlib.Path(artifact_guard.__file__).resolve().parent.parent
+        set_mode_line(self.policy_root / "vibesec.yaml", f"mode: {mode}")
+        shutil.copytree(repo / "schemas", self.policy_root / "schemas", dirs_exist_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = gate_verdict.main(["enforce", "--trusted-root", str(self.policy_root),
+                                    "--gate", f"G4={self.reports / 'g4-gate.json'}", "--json-out", str(out)])
+        return rc, json.loads(out.read_text(encoding="utf-8"))
+
+    def test_preempted_upload_blocks_in_enforce_regardless_of_policy_list(self):
+        import gate_verdict
+        for label, copies, exp in (("digest 不符", [dart(200, "vibesec-g4-reports", f"sha256:{D2}")], D1),
+                                   ("job 沒傳出 digest", [dart(200, "vibesec-g4-reports", f"sha256:{D2}")], ""),
+                                   ("API 沒列出 digest", [dart(200, "vibesec-g4-reports", None)], D1)):
+            with self.subTest(label=label):
+                self.plan_g4(*copies, g4_expect=exp)
+                g4 = self.gate("g4")
+                self.assertEqual(g4["status"], "incomplete")
+                self.assertTrue(g4["status_reason"].startswith(gate_verdict.TAMPER_MARK), g4["status_reason"])
+                rc, v = self.decide("enforce")
+                self.assertEqual((rc, v["exit_code"]), (2, 2), v)
+                self.assertTrue(any("artifact 完整性失敗" in b for b in v.get("block", [])) or
+                                "artifact 完整性失敗" in (v.get("reason") or ""), v)
+                rc, v = self.decide("shadow")
+                self.assertEqual(rc, 0)
+                self.assertEqual((v.get("hypothetical") or {}).get("exit_code"), 2, v)
+
+    def test_rerun_duplicates_still_follow_the_policy_list(self):
+        import gate_verdict
+        self.plan_g4(dart(200, "vibesec-g4-reports", f"sha256:{D1}"), dart(201, "vibesec-g4-reports", f"sha256:{D1}"))
+        g4 = self.gate("g4")
+        self.assertEqual(g4["status"], "incomplete")
+        self.assertNotIn(gate_verdict.TAMPER_MARK, g4["status_reason"])
+        rc, v = self.decide("enforce")
+        self.assertEqual(rc, 0, v)   # G4 不在 incomplete_gate_is_blocking_in_enforce：只報告（與 #598 之前相同）
+
+    def test_tamper_flag_of_the_wrong_type_makes_the_plan_unreadable(self):
+        self.write_plan({n: dict(self.OK) for n in self.NAMES[:-1]} |
+                        {"vibesec-g4-reports": {"id": None, "count": 1, "reason": "r", "tamper": "yes"}})
+        self.assertEqual(self.apply(), 0)
+        self.assertIn("形狀不對", self.gate("g4")["status_reason"])
 
 
 if __name__ == "__main__":
