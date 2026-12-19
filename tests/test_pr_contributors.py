@@ -75,8 +75,8 @@ class TrustCapExcludesContributors(unittest.TestCase):
 
 class ApproversOnHeadExcludesContributors(unittest.TestCase):
     def test_contributors_are_not_approvers(self):
-        reviews = [{"user": {"login": "Alice"}, "state": "APPROVED", "commit_id": "h", "author_association": "OWNER"},
-                   {"user": {"login": "carol"}, "state": "APPROVED", "commit_id": "h", "author_association": "MEMBER"}]
+        reviews = [{"user": {"login": "Alice", "type": "User"}, "state": "APPROVED", "commit_id": "h", "author_association": "OWNER", "permission": "write"},
+                   {"user": {"login": "carol", "type": "User"}, "state": "APPROVED", "commit_id": "h", "author_association": "MEMBER", "permission": "write"}]
         self.assertEqual(g4_review.approvers_on_head(reviews, "bot-opener", "h", contributors={"alice"}), ["carol"])
 
 
@@ -95,8 +95,8 @@ class ExternalTrustCli(unittest.TestCase):
             r.write(f"reviews/g4/external/{rec['commit']}.yaml", yaml.safe_dump(rec, allow_unicode=True))
             head = r.commit("record")
             reviews = pathlib.Path(d) / "reviews.json"
-            reviews.write_text(json.dumps([{"user": {"login": "alice"}, "state": "APPROVED", "commit_id": head,
-                                            "author_association": "COLLABORATOR"}]), encoding="utf-8")
+            reviews.write_text(json.dumps([{"user": {"login": "alice", "type": "User"}, "state": "APPROVED", "commit_id": head,
+                                            "author_association": "COLLABORATOR", "permission": "write"}]), encoding="utf-8")
             args = ["external-trust", "--base", base, "--head", head, "--pr-author", "bot-opener", "--reviews", str(reviews)]
             if commits is not None:
                 c = pathlib.Path(d) / "commits.json"

@@ -48,7 +48,7 @@ def run_external_trust(repo: pathlib.Path, base: str, head: str, reviews: list) 
 
 
 def approve(login: str, head: str) -> dict:
-    return {"user": {"login": login}, "state": "APPROVED", "commit_id": head, "author_association": "COLLABORATOR"}
+    return {"user": {"login": login, "type": "User"}, "state": "APPROVED", "commit_id": head, "author_association": "COLLABORATOR", "permission": "write"}
 
 
 class ExternalTrustChecksChangedRulings(unittest.TestCase):

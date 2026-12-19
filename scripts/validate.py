@@ -1041,6 +1041,12 @@ def _check_ci_invariants():
         # summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
         for _m in _ci.artifact_digest_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#579）"); _n_ci += 1
+        # pr-gates 只由 pull_request 觸發；讀 review 的步驟以權限 API 核對核准者（#547、#604）
+        for _m in _ci.pr_gates_triggers(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#547）"); _n_ci += 1
+        for _wn in ("pr-gates.yml", "review-record-trust.yml"):
+            for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
+                err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
         # KEV feed 不沿用快取、寫在工作區之外（#549）
         for _m in _ci.kev_feed_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#549）"); _n_ci += 1
