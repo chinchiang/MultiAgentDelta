@@ -260,7 +260,7 @@ CI 的閘門狀態摘要（`reports/gate-status.md`，由 `gate_verdict.py enfor
 
 ### (a) Claude Code — `/vibesec-harness` skill
 
-`.claude/skills/vibesec-harness/SKILL.md` 驅動。agent 用 Bash 執行確定性工具，用 Agent tool 呼叫 `.claude/agents/vibesec-*.md` 四個 reviewer sub-agent（第一輪各自獨立呼叫、不共享上下文；交叉輪把其他角色的 rationale 當輸入再呼叫）。語法：
+`.claude/skills/vibesec-harness/SKILL.md` 驅動。agent 用 Bash 執行確定性工具，用 Agent tool 呼叫 `.claude/agents/vibesec-*.md` 四個 reviewer sub-agent（第一輪各自獨立呼叫、不共享上下文；交叉輪把其他角色的 rationale 當輸入再呼叫）。sub-agent 只有 `Read`／`Grep`／`Glob`、沒有 Bash，角色提示把審查包與受驗樹的文字界定為不可信資料（#498，`scripts/reviewer_prompts.py` 由 `validate.py` 檢查）。語法：
 
 ```
 /vibesec-harness [--gate g1,g2] [--mode shadow|enforce] [--diff <base>] [--target <path>] [--target-url <url>]

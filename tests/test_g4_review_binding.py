@@ -18,6 +18,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import g4_review  # noqa: E402
+import ruling as ruling_tool  # noqa: E402
 
 from gitrepo import TempRepo, git  # noqa: E402
 
@@ -194,6 +195,10 @@ class RulingBinding(unittest.TestCase):
         ruling = g4_review._example_ruling(self.fid, self.rule, self.record["commit"])
         ruling.update(decision="refute", basis="manual_review")
         ruling.update(ruling_fields)
+        # 回應每個與裁決不同的最後一輪意見（#500：由 dissent_of 推導，不看 minority 標記）
+        ruling["minority_acknowledged"] = [{"role": role, "provider": prov, "response": "rejected", "comment": "測試"}
+                                           for role, prov in ruling_tool.dissent_of(
+                                               {"review": {"opinions": self.record["findings"][0]["opinions"]}}, ruling["decision"])]
         return g4_review.evaluate(copy.deepcopy(self.record), self.cfg, self.controls, None, ruling_loader=lambda ref: ruling)
 
     def test_a_ruling_for_this_finding_applies(self):

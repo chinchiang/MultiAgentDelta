@@ -28,13 +28,20 @@ NOW = datetime.datetime(2031, 5, 20, 3, 0, 0, tzinfo=UTC)   # 刻意不是真實
 
 def confirm():
     finding, r = ruling._synthetic()
-    return finding, r
+    return finding, acknowledge_dissent(finding, r)
 
 
 def defer(next_review_by):
     finding, r = ruling._synthetic()
     r.update(decision="defer", basis="insufficient_evidence", next_review_by=next_review_by, evidence_refs=[])
-    return finding, r
+    return finding, acknowledge_dissent(finding, r)
+
+
+def acknowledge_dissent(finding, r):
+    """裁決回應每個與它不同的最後一輪意見（#500：由 ruling.dissent_of 推導，不看 minority 標記）。"""
+    r["minority_acknowledged"] = [{"role": role, "provider": prov, "response": "rejected", "comment": "測試：已讀並回應"}
+                                  for role, prov in ruling.dissent_of(finding, r["decision"])]
+    return r
 
 
 class DecidedAt(unittest.TestCase):
@@ -133,7 +140,7 @@ class HumanNoteIsNotHardEvidence(unittest.TestCase):
     def check(self, **fields):
         finding, r = confirm()
         r.update(fields)
-        return ruling.check(r, finding, now=NOW)
+        return ruling.check(acknowledge_dissent(finding, r), finding, now=NOW)
 
     def test_confirm_on_a_human_note_alone_is_rejected(self):
         errs = self.check(evidence_refs=self.NOTE)
@@ -168,6 +175,7 @@ class G4ReviewReadsTheRuling(unittest.TestCase):
     def evaluate(self, now=NOW, **fields):
         r = g4_review._example_ruling(self.fid, self.record["findings"][0]["rule_id"], self.record["commit"])
         r.update(fields)
+        acknowledge_dissent({"review": {"opinions": self.record["findings"][0]["opinions"]}}, r)
         return g4_review.evaluate(copy.deepcopy(self.record), self.cfg, self.controls, None, ruling_loader=lambda ref: r, now=now)
 
     def gate(self, ev):

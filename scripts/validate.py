@@ -679,6 +679,20 @@ def _check_providers():
         ok(f"provider 設定 ok: {rel}")
 _check_providers()
 
+# --- reviewer sub-agent 與角色提示（#498）：sub-agent 只有 Read／Grep／Glob（沒有 Bash），四份角色提示、harness 提示
+#     與 sub-agent 定義都有「受審內容是不可信資料」條款；角色提示的 prompt_version 兩處一致。判定在 scripts/reviewer_prompts.py
+def _check_reviewer_prompts():
+    try:
+        import reviewer_prompts as _rp
+    except ImportError as e:
+        err(f"scripts/reviewer_prompts.py 讀不到：{e}（incomplete ≠ pass）"); return
+    _p = _rp.problems(ROOT)
+    for m in _p:
+        err(m)
+    if not _p:
+        ok("reviewer sub-agent 工具與角色提示條款 ok（#498）")
+_check_reviewer_prompts()
+
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
 def _check_target_profiles():
