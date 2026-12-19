@@ -29,7 +29,7 @@ import sarif_notifications  # noqa: E402  檔案、JSON、runs 的結構檢查�
 
 SECRET_RULE_PREFIXES = ("vibesec.g2.", "gitleaks:")   # 對到這些規則的 result 是祕密類（#536）
 SECRET_RULE_INFIX = ".vibesec.g2."                    # semgrep 的規則 ID 帶設定檔路徑前綴（#564 實測）
-SECRET_CWES = frozenset({"CWE-798", "CWE-259", "CWE-321"})   # 寫死的憑證、密碼、金鑰
+SECRET_CWES = frozenset({"CWE-798"})   # 寫死的憑證（只用 config/catalogs/cwe-map.yaml 有的 ID，AGENTS.md 規則 3）
 STRIP_KEYS = frozenset({"snippet", "contextRegion"})  # 所有 run 都移除（#536：非祕密規則的片段也可能碰巧框到金鑰）
 REMOVED = "原文已移除，AGENTS.md 規則 7"
 
