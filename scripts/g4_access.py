@@ -110,6 +110,42 @@ def _committed(root: pathlib.Path, rel: str) -> bool:
         return False
 
 
+DEFAULT_TRUSTED_REF = "refs/remotes/origin/main"
+
+
+def trusted_ref(root: pathlib.Path) -> str | None:
+    """受信任分支（#503）：origin 的 default branch（refs/remotes/origin/HEAD 指向的分支），沒有設定時 origin/main。
+    該 ref 不存在（沒有 fetch、沒有 origin）→ None，呼叫端 fail-closed（最高 pending）。不讀環境變數：
+    被注入的 harness 可以設環境變數把它指向本機分支。"""
+    ref = _git(root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD") or DEFAULT_TRUSTED_REF
+    return ref if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") else None
+
+
+def trust_problem(root: pathlib.Path, rel: str, what: str) -> str | None:
+    """rel 是否「可信」（#503）：已提交到本機 HEAD、工作目錄沒有修改，而且受信任分支上有內容相同的檔案。
+    只在本機 HEAD 的檔案沒有經過 PR 與 CODEOWNERS 審核（agent 自己 git commit 一份就能過 _committed）。
+    回傳不可信的理由（含路徑），可信 → None。what：「審查紀錄」或「裁決」，寫進理由。"""
+    if not _committed(root, rel):
+        return f"{what} {rel} 尚未提交到本 repo 或有未提交的修改（未經 PR 與 CODEOWNERS 審核）"
+    ref = trusted_ref(root)
+    if ref is None:
+        return (f"{what} {rel}：取不到受信任分支（{DEFAULT_TRUSTED_REF} 或 origin/HEAD；請先 git fetch origin），"
+                "無法確認已經 PR 與 CODEOWNERS 審核（fail-closed）")
+    want, have = _git(root, "rev-parse", "-q", "--verify", f"{ref}:{rel}"), _git(root, "rev-parse", "-q", "--verify", f"HEAD:{rel}")
+    if want is None:
+        return f"{what} {rel} 只在本機 HEAD、不在受信任分支 {ref}（未經 PR 與 CODEOWNERS 審核）"
+    if want != have:
+        return f"{what} {rel} 與受信任分支 {ref} 的版本不同（未經 PR 與 CODEOWNERS 審核）"
+    return None
+
+
+def ruling_trust_problems(root: pathlib.Path, record: dict) -> list[str]:
+    """紀錄引用的每個裁決（ruling_ref）都要可信（#503；外部紀錄見 #600）：已提交裁決在本機被改（confirm 改 refute）
+    也會翻轉結論。只看被引用的裁決：未被引用的 rulings/ 修改不影響這份紀錄。"""
+    refs = sorted({str(f["ruling_ref"]) for f in record.get("findings") or [] if isinstance(f, dict) and f.get("ruling_ref")})
+    return [p for p in (trust_problem(root, r, "裁決") for r in refs) if p]
+
+
 def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls: set[str], root: pathlib.Path = ROOT):
     """外部專案的審查紀錄 root/reviews/g4/external/<commit>.yaml。
     回傳 (record, evaluation, record_ref, 沒有可用紀錄的理由, 信任上限的理由)。"""
@@ -137,12 +173,9 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
     scope_problem = g4_review.review_scope_problem(rec, None, commit, repo=target)   # 審查範圍不得是空的（#571）
     if scope_problem:
         return None, None, None, f"{rel}：{scope_problem}", None
-    cap = None if _committed(root, rel) else f"{rel} 尚未提交到本 repo（未經 PR 與 CODEOWNERS 審核）"
-    if cap is None:   # 紀錄引用的裁決也要已提交（#600）：以前只核對紀錄檔，本機改過的裁決照樣翻轉結論
-        dirty = sorted({str(f.get("ruling_ref")) for f in rec.get("findings") or []
-                        if isinstance(f, dict) and f.get("ruling_ref") and not _committed(root, str(f["ruling_ref"]))})
-        if dirty:
-            cap = f"{rel} 引用的裁決 {', '.join(dirty)} 尚未提交到本 repo（未經 PR 與 CODEOWNERS 審核）"
+    # 紀錄與它引用的裁決都要可信（#600、#503）：已提交到本 repo、沒有未提交的修改，而且在受信任分支上內容相同
+    problems = [p for p in [trust_problem(root, rel, "審查紀錄")] if p] + ruling_trust_problems(root, rec)
+    cap = "；".join(problems) or None
     return rec, ev, rel, None, cap
 
 
@@ -161,7 +194,8 @@ def find_self_record(target: pathlib.Path, commit: str, cfg: dict, controls: set
     """目標是本 repo：與 CI 相同以 g4_review.find_record 找紀錄（freshness 只比 commit..HEAD），再補上工作目錄的檢查——
     本機掃的是工作目錄的內容，不是已提交的 commit（規則同外部專案）：
       · reviews/g4/ 與 rulings/ 以外的追蹤中檔案有未提交的修改 → 掃描內容不是紀錄審查的程式碼，紀錄過期、不採用；
-      · 採用的紀錄未提交或有未提交的修改 → 沒有經過 PR 與 CODEOWNERS，最高 pending。
+      · 採用的紀錄或它引用的裁決不可信（未提交、有未提交的修改、不在受信任分支或版本不同；trust_problem，#503）
+        → 沒有經過 PR 與 CODEOWNERS，最高 pending。未被引用的 rulings/ 修改不影響紀錄。
     回傳 (record, evaluation, record_ref, 沒有可用紀錄的理由, 信任上限的理由)。"""
     record, ev, ref, reason = g4_review.find_record(commit, cfg, controls)
     if record is None:
@@ -175,7 +209,9 @@ def find_self_record(target: pathlib.Path, commit: str, cfg: dict, controls: set
         shown = "、".join(changed[:5]) + ("…" if len(changed) > 5 else "")
         return None, None, None, (f"工作目錄有未提交的程式變更（{len(changed)} 檔：{shown}），"
                                   f"掃描的內容不是 {ref} 審查的程式碼，紀錄已過期"), None
-    cap = None if _committed(target, ref) else f"{ref} 尚未提交或有未提交的修改（未經 PR 與 CODEOWNERS 審核）"
+    # 本機也套用裁決上限（#503）：紀錄與它引用的裁決都要可信，否則最高 pending，理由寫明路徑
+    problems = [p for p in [trust_problem(target, ref, "審查紀錄")] if p] + ruling_trust_problems(target, record)
+    cap = "；".join(problems) or None
     return record, ev, ref, None, cap
 
 
@@ -444,6 +480,14 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         if f"審查紀錄 {rel}" not in why or "尚未提交到本 repo" not in why or g["status"] != "pending":
             fails.append(f"未提交到本 repo 的外部紀錄會被讀取但最高 pending（得到 {g['status']}：{why}）")
         git(home, "add", "-A"); git(home, "commit", "-qm", "record")
+        g, why, _ = ext("外部紀錄只在本機 HEAD")   # #503：沒有受信任分支（沒有 fetch／origin）→ fail-closed
+        if g["status"] != "pending" or "取不到受信任分支" not in why:
+            fails.append(f"外部紀錄已提交、但取不到受信任分支 → 最高 pending（得到 {g['status']}：{why}）")
+        git(home, "update-ref", "refs/remotes/origin/main", "HEAD~1")   # 受信任分支還沒有這份紀錄
+        g, why, _ = ext("外部紀錄不在受信任分支")
+        if g["status"] != "pending" or "不在受信任分支" not in why or rel not in why:
+            fails.append(f"外部紀錄只在本機 HEAD、不在受信任分支 → 最高 pending（#503；得到 {g['status']}：{why}）")
+        git(home, "update-ref", "refs/remotes/origin/main", "HEAD")   # 視同已經 PR 合併
         committed, why, llm = ext("外部紀錄已提交")
         if f"審查紀錄 {rel}" not in why or "尚未提交" in why or committed["status"] != "pass" or llm.get("state") != "pass":
             fails.append(f"已提交、條件都滿足的外部紀錄 → G4 pass（得到 {committed['status']}：{why}）")
@@ -453,19 +497,19 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             fails.append(f"外部紀錄在本 repo 有未提交的修改 → 最高 pending（得到 {g['status']}：{why}）")
         git(home, "checkout", "--", rel)
         rec_unsigned = dict(rec, recorded_by={"handle": ""})
-        put(rec_unsigned); git(home, "commit", "-qam", "unsigned")
+        put(rec_unsigned); git(home, "commit", "-qam", "unsigned"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
         g, why, _ = ext("外部紀錄未經人確認")
         if g["status"] == "pass" or "recorded_by.handle" not in why:
             fails.append(f"recorded_by.handle 空白的外部紀錄不能讓 G4 pass（得到 {g['status']}：{why}）")
-        put(rec); git(home, "commit", "-qam", "signed")
+        put(rec); git(home, "commit", "-qam", "signed"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
         rec_human = g4_review._example(); rec_human.update(commit=c1, scope="full", diff_base=None)   # 有待人工裁決的發現：照 g4_review 的規則推導
-        put(rec_human); git(home, "commit", "-qam", "needs ruling")
+        put(rec_human); git(home, "commit", "-qam", "needs ruling"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
         g, why, _ = ext("外部紀錄待裁決")
         ev = g4_review.evaluate(rec_human, g4_review.load_cfg(), g4_review.known_controls())
         expected = g4_review.derive_gate(none_gate, rec_human, ev, None, rel)[0]["status"]
         if g["status"] != expected or "待人工裁決" not in why:
             fails.append(f"外部紀錄的狀態照 g4_review 的規則推導（預期 {expected}，得到 {g['status']}：{why}）")
-        put(rec); git(home, "commit", "-qam", "signed again")
+        put(rec); git(home, "commit", "-qam", "signed again"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
         (repo / "app.py").write_text("print('changed')\n")   # 目標有未提交的修改：掃描內容不是紀錄審查的 commit
         g, why, _ = ext("目標有未提交修改")
         if "未提交的修改" not in why or f"審查紀錄 {rel}" in why:
@@ -505,6 +549,14 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             if "不得自證" in why or f"審查紀錄 {rel}" not in why or "尚未提交" not in why or g["status"] != "pending":
                 fails.append(f"本 repo 未提交的 reviews/g4/<HEAD>.yaml 會被讀取但最高 pending（得到 {g['status']}：{why}）")
             git(repo, "add", "-A"); git(repo, "commit", "-qm", "record")
+            g, why, _ = own("本 repo 紀錄只在本機 HEAD")   # #503：agent 自己 git commit 一份不算經過審核
+            if g["status"] != "pending" or "取不到受信任分支" not in why:
+                fails.append(f"本 repo 紀錄已提交、但取不到受信任分支 → 最高 pending（#503；得到 {g['status']}：{why}）")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD~1")
+            g, why, _ = own("本 repo 紀錄不在受信任分支")
+            if g["status"] != "pending" or "只在本機 HEAD、不在受信任分支" not in why or rel not in why:
+                fails.append(f"本 repo 紀錄只在本機 HEAD、不在受信任分支 → 最高 pending（#503；得到 {g['status']}：{why}）")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")   # 視同已經 PR 合併
             g, why, llm = own("本 repo 紀錄已提交")
             if f"審查紀錄 {rel}" not in why or "尚未提交" in why or g["status"] != "pass" or llm.get("state") != "pass":
                 fails.append(f"本 repo 已提交、條件都滿足的紀錄 → G4 pass（得到 {g['status']}：{why}）")
@@ -520,6 +572,36 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             if "未提交的程式變更" in why or f"審查紀錄 {rel}" not in why:
                 fails.append(f"只有 rulings/ 未提交 → 紀錄仍採用（得到 {g['status']}：{why}）")
             git(repo, "rm", "-q", "--cached", "rulings/r.yaml")
+            (repo / "rulings/r.yaml").unlink()
+            # 紀錄引用的裁決（#503）：已提交且在受信任分支 → 可信；本機改過（confirm 改 refute）→ 最高 pending，理由含路徑
+            rec_r = g4_review._example(); rec_r.update(commit=c1, scope="full", diff_base=None)
+            fid, rid = rec_r["findings"][0]["id"], rec_r["findings"][0]["rule_id"]
+            rref = f"rulings/{fid}.yaml"
+            rec_r["findings"][0]["ruling_ref"] = rref
+            rul = g4_review._example_ruling(fid, rid, c1)
+            (repo / rref).write_text(yaml.safe_dump(rul, allow_unicode=True), encoding="utf-8")
+            (repo / rel).write_text(yaml.safe_dump(rec_r, allow_unicode=True), encoding="utf-8")
+            git(repo, "add", "-A"); git(repo, "commit", "-qm", "ruling"); git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            cfg_, ctl_ = g4_review.load_cfg(), g4_review.known_controls()
+            _, ev_r, _, why_r, cap_r = find_self_record(repo, c1, cfg_, ctl_)
+            if why_r or cap_r or (ev_r or {}).get("errors"):
+                fails.append(f"紀錄與裁決都已提交且在受信任分支 → 可信、沒有上限（#503；得到 {why_r}、{cap_r}、{(ev_r or {}).get('errors')}）")
+            (repo / rref).write_text(yaml.safe_dump(dict(rul, rationale=rul["rationale"] + "（本機未審核的修改）"), allow_unicode=True),
+                                     encoding="utf-8")   # 已提交的裁決在本機被改
+            _, _, _, why_r, cap_r = find_self_record(repo, c1, cfg_, ctl_)
+            if why_r or not cap_r or rref not in cap_r or "裁決" not in cap_r:
+                fails.append(f"已提交的裁決在本機被改 → 紀錄最高 pending，理由含 {rref}（#503；得到 {why_r}、{cap_r}）")
+            git(repo, "checkout", "--", rref)
+            git(repo, "commit", "-qm", "local only", "--allow-empty")
+            (repo / rref).write_text(yaml.safe_dump(dict(rul, rationale=rul["rationale"] + " 本機補充"), allow_unicode=True),
+                                     encoding="utf-8")
+            git(repo, "commit", "-qam", "local ruling edit")   # 本機提交的裁決版本與受信任分支不同
+            _, _, _, why_r, cap_r = find_self_record(repo, c1, cfg_, ctl_)
+            if not cap_r or "與受信任分支" not in cap_r or rref not in cap_r:
+                fails.append(f"裁決只在本機提交、與受信任分支版本不同 → 最高 pending（#503；得到 {why_r}、{cap_r}）")
+            git(repo, "reset", "-q", "--hard", "refs/remotes/origin/main")
+            (repo / rel).write_text(yaml.safe_dump(rec, allow_unicode=True), encoding="utf-8")   # 回到沒有發現的紀錄
+            git(repo, "commit", "-qam", "back"); git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             (repo / "app.py").write_text("print('changed')\n")   # freshness 只比 commit..HEAD，看不到這個
             g, why, llm = own("本 repo 有未提交的程式變更")
             if g["status"] != "incomplete" or "未提交的程式變更" not in why or "app.py" not in why \

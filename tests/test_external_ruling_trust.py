@@ -112,6 +112,8 @@ class LocalExternalRecordNeedsCommittedRulings(unittest.TestCase):
             reviews.write(f"reviews/g4/external/{head}.yaml", yaml.safe_dump(rec, allow_unicode=True))
             reviews.write(ref, yaml.safe_dump(ruling, allow_unicode=True))
             reviews.commit("record")
+            # 本機的「可信」要能在受信任分支取得（#503）：視同紀錄與裁決已經 PR 合併
+            reviews.git("update-ref", "refs/remotes/origin/main", "HEAD")
             with mock.patch.object(g4_review, "PROJECT", reviews.dir):
                 record, _, _, reason, cap = g4_access.find_external_record(target.dir, head, self.cfg, self.controls,
                                                                            root=reviews.dir)

@@ -176,10 +176,13 @@ class FamilyCount(Base):
 class HighRiskFinding(Base):
     """高風險發現的「意見來自幾個 family」同樣只算可核對的 family：不足 → 交人工裁決，不能憑標籤離開 pending。"""
 
-    def test_opinions_from_two_verified_families_do_not_need_a_human(self):
+    def test_opinions_from_two_verified_families_have_no_family_gap(self):
         rec = record([("anthropic-cloud", "anthropic", "claude-sonnet-5-5", "ran"), ("openai-cloud", "openai", "gpt-5", "ran")],
                      finding_providers=["anthropic-cloud", "openai-cloud"])
-        self.assertIs(self.evaluate(rec)["findings"][0]["requires_human"], False)
+        ev = self.evaluate(rec)
+        self.assertEqual(ev["family_notes"], [])
+        # 沒有 family 缺口；但這是沒有裁決的 blocking 發現，有效狀態仍交人工（#502：derive_gate 在等它的裁決）
+        self.assertIs(ev["findings"][0]["requires_human"], True)
 
     def test_opinions_from_one_real_family_need_a_human(self):
         rec = record([("lmstudio-local", "nvidia", "deepseek/deepseek-r1-0528-qwen3-8b", "ran"),

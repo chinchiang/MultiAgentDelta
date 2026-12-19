@@ -271,6 +271,11 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             family_notes.append(f"{fid}: 高風險（{risk}）的意見只來自 {len(op_verified)} 個可核對的 family"
                                 f"（需 ≥ {cfg['min_families']}，標籤上有 {len(op_families)} 個）→ 交人工裁決")
         needs_human = divergent or has_minority or few_families or few_verified
+        # 紀錄與意見不一致（#500）：最後一輪的判斷分成兩種以上，卻沒有任何意見標 minority。標記只是紀錄
+        # （裁決要回應哪些意見由 ruling.dissent_of 推導），但它與意見對不上，代表紀錄是手改或產生錯誤
+        if len(verdicts - {"uncertain"}) > 1 and not has_minority:
+            errors.append(f"{fid}: 各（角色, provider）最終的判斷分歧（{'、'.join(sorted(verdicts))}），卻沒有任何意見標 minority"
+                          "（紀錄與意見不一致；保留少數意見，AGENTS.md 規則 6）")
         ruling = None
         if f.get("ruling_ref"):
             ruling = ruling_loader(f["ruling_ref"])
@@ -307,7 +312,11 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             # 不列為紀錄違規：紀錄一旦作廢，這筆待裁決的 blocking 發現就從 findings_count 消失（變寬）
             expired = ruling_tool.defer_expired(ruling, now)
         else:
-            status, req_human = f["validation_status"], f["requires_human"] or needs_human
+            # 沒有有效裁決、未被 refute 的 blocking 發現一律交人工（#502，docs/09 §4 第 5 點）：derive_gate 把它放進
+            # pending_ruling_blocking 等裁決；以前模型一致 confirm 時 requires_human 是 false，ruling.py 拒絕受理、
+            # summary 的需人工裁決節也不列，閘門在等一個沒有路可走的裁決
+            status = f["validation_status"]
+            req_human = f["requires_human"] or needs_human or (tier == "blocking" and status != "refuted")
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
@@ -886,6 +895,22 @@ def _selftest() -> list[str]:
         fails.append(f"一致 confirm 的 blocking 發現應能通過驗證：{ev6['errors']}")
     elif gate_of(r6, ev6)["status"] != "pending":
         fails.append("未裁決的 blocking 發現 → 閘門應為 pending，不是 pass")
+    elif ev6["findings"][0]["requires_human"] is not True:
+        fails.append("一致 confirm、blocking、無裁決 → 有效狀態 requires_human 必須為 true（#502：否則 ruling.py 不受理、summary 不列）")
+    else:
+        fo6 = findings_out(r6, ev6, "reviews/g4/x.yaml", None)["findings"][0]
+        as_finding = {"id": fo6["id"], "rule_id": fo6["rule_id"], "review": {"requires_human": fo6["requires_human"],
+                                                                           "opinions": fo6["opinions"]}}
+        rul6 = _example_ruling(f6["id"], f6["rule_id"], r6["commit"])
+        rul6["minority_acknowledged"] = []   # 兩方都 confirm：裁決 confirm 時沒有要回應的不同意見
+        if (e6 := ruling_tool.check(rul6, as_finding)):
+            fails.append(f"一致 confirm 的 blocking 發現（#502）：ruling.check 應受理 confirm 裁決（得到 {e6}）")
+    # advisory、一致 confirm、無裁決：不交人工（#502 只針對 blocking）
+    r6a = copy.deepcopy(r6); r6a["findings"][0].update(policy_tier="advisory", rule_id="vibesec.g4.rules-file-invisible-unicode")
+    ev6a = evaluate(r6a, cfg, controls, None)
+    got6a = [(x["policy_tier"], x["high_risk"], x["requires_human"]) for x in ev6a["findings"]]
+    if ev6a["errors"] or got6a != [("advisory", None, False)]:
+        fails.append(f"advisory、非高風險、一致 confirm → 有效狀態不需 requires_human（#502 只針對 blocking；得到 {ev6a['errors']}、{got6a}）")
     # 靜態 blocking 永遠 fail
     s = _static(); s["findings_count"]["blocking"] = 1
     if derive_gate(s, r4, ev4, None, "x")[0]["status"] != "fail":
@@ -910,6 +935,10 @@ def _selftest() -> list[str]:
     bad("未知 provider", lambda r: r["providers"][1].update(provider="mystery-llm"), "不在 config/providers.yaml")
     bad("意見來自未執行的 provider", lambda r: r["providers"][1].update(state="error"), "未執行的 provider")
     bad("分歧卻不交人工", lambda r: r["findings"][0].update(requires_human=False), "requires_human 必須為 true")
+    def unmarked_split(r):   # #500：判斷分歧但沒有任何意見標 minority
+        for o in r["findings"][0]["opinions"]:
+            o["minority"] = False
+    bad("分歧但沒有標 minority（#500）", unmarked_split, "沒有任何意見標 minority")
     bad("無裁決卻 confirmed", lambda r: r["findings"][0].update(validation_status="confirmed"), "只能是 pending")
     bad("只有模型意見卻 E3", lambda r: r["findings"][0].update(evidence_grade="E3"), "最高 E2")
     bad("缺 VS-G4-LLM-REVIEW", lambda r: r["coverage"][0].update(control_id="VS-G4-RULES-FILE-UNICODE"), "coverage 缺")
