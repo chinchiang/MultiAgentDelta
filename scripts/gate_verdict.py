@@ -21,7 +21,7 @@
       finalize 後為 pass 或 not_applicable（夜間監測用）。
   enforce(gates, *, mode, incomplete_blocking_gates, report_only=None) -> Decision
       阻擋判定：shadow 或 report_only → 0；enforce 下政策列為「incomplete 也擋」的閘門未完成、或 mode／政策
-      讀不到 → 2（優先）；有 blocking（或狀態為 fail）→ 1。Decision 含跳脫後的 Markdown 與 GitHub outputs。
+      讀不到、或閘門因 artifact 完整性失敗（TAMPER_MARK，#598）而 incomplete → 2（優先）；有 blocking（或狀態為 fail）→ 1。Decision 含跳脫後的 Markdown 與 GitHub outputs。
       shadow 下（report_only 除外）以同一套規則另算假設判定（GLOSSARY.md「假設判定」、#334）：Decision 的
       hypothetical 為 {code, block, notes}（其餘情況為 None），Markdown 在判定行後多印「**假設為 enforce**：exit N …」；
       實際退出碼不變。判定行寫實際結果（#336）：只有退出碼不為 0 才寫「阻擋」；實際不擋卻有 errors（設定錯誤，
@@ -55,6 +55,11 @@ COVERAGE_STATES = ("pass", "fail", "pending", "untested", "not_applicable")
 RANK = {"not_applicable": 0, "pass": 1, "pending": 2, "incomplete": 3, "fail": 4}
 UNFINISHED_PREFIX = "另有未完成項目："
 CONFIG_ERROR_PREFIX = "⚠ 設定錯誤："   # 實際不擋卻有設定錯誤時的 summary 行（#336）
+# artifact 遭搶先上傳的訊號（#598）：artifact_guard apply 把「剛好一份同名 artifact，digest 卻核對不過」的閘門記 incomplete，
+# 原因前加這個標記。這種情況只有同一個 run 裡別的 job（執行 PR 程式的 repo-validate）搶先上傳同名 artifact 才會出現，
+# 所以 _judge 不看 incomplete_gate_is_blocking_in_enforce：帶標記的 incomplete 一律記 2（enforce 與 shadow 的假設判定）。
+# 同名多份（重跑單一 job）、artifact 缺席不帶標記，照政策清單處理。標記只會讓判定更嚴（fail-closed）。
+TAMPER_MARK = "[artifact 完整性失敗]"
 # vibesec.yaml gates.*.tools 的名稱 → gate JSON tools[].name（由 g5_api_probes、g5_zap、g6_gate 寫入）。
 # 前綴另存變數：「"api-…": "較長的識別碼字串"」會被 gitleaks generic-api-key 誤判為金鑰（#139；.gitleaksignore 已有前例）
 _G5_TOOL = "vibesec-g5-"
@@ -334,6 +339,7 @@ def to_json(d: dict) -> dict:
 
 def _judge(rows, incomplete_blocking_gates, errors) -> dict:
     """enforce 的判定規則（只有這一份；enforce 與 shadow 的假設判定共用）：2 優先於 1。
+    原因帶 TAMPER_MARK 的 incomplete 閘門不看 incomplete_blocking_gates，一律記 2（#598）。
     回傳 {"code", "block"（阻擋原因）, "notes"（依政策只報告的閘門）}；errors（mode／政策讀不到）→ 2。"""
     block, notes, code = [], [], 0
     for r in rows:
@@ -342,7 +348,9 @@ def _judge(rows, incomplete_blocking_gates, errors) -> dict:
         if blocks_by_count(r["status"], b):
             block.append(f"{r['gate']} {r['label']}（blocking {b}{waiting}）"); code = code or 1
         if r["status"] in ("incomplete", "pending"):
-            if incomplete_blocking_gates is None or r["gate"] in incomplete_blocking_gates:
+            if r["status"] == "incomplete" and TAMPER_MARK in (r.get("reason") or ""):
+                block.append(f"{r['gate']} {r['label']}（artifact 完整性失敗：不看政策清單，enforce 下一律擋，#598）"); code = 2
+            elif incomplete_blocking_gates is None or r["gate"] in incomplete_blocking_gates:
                 block.append(f"{r['gate']} {r['label']}（政策：enforce 下未完成也擋）"); code = 2
             elif not waiting:   # 待裁決的 blocking 已依計數擋下，不再附「只報告」（看起來會像矛盾）
                 notes.append(f"{r['gate']} {r['label']} 依政策只報告（不在 incomplete_gate_is_blocking_in_enforce）")
@@ -769,6 +777,18 @@ def selftest() -> list[str]:
                                                       ["G4 incomplete 依政策只報告（不在 incomplete_gate_is_blocking_in_enforce）"], None) \
             or tail != "**判定：阻擋** — G1 incomplete（政策：enforce 下未完成也擋）；G3 fail（blocking 1）":
         fails.append(f"enforce 的阻擋原因、附註與判定行應與 #334 之前相同（得到 {d['block']}、{d['notes']}、{tail!r}）")
+    # artifact 完整性失敗（#598）：G4 不在政策清單，帶 TAMPER_MARK 的 incomplete 仍記 2；shadow 實際 0、假設 2；
+    # 不帶標記的 G4 incomplete 照舊只報告；pending 不看標記
+    tam = g("G4", "incomplete", reason=TAMPER_MARK + "g4-review 的 digest 不符")
+    d = enforce({"G4": tam}, mode="enforce", incomplete_blocking_gates=inc)
+    if d["code"] != 2 or not any("artifact 完整性失敗" in b for b in d["block"]) or d["notes"]:
+        fails.append(f"enforce：帶 TAMPER_MARK 的 incomplete 不看政策清單一律記 2（得到 {d['code']}、{d['block']}、{d['notes']}）")
+    d = enforce({"G4": tam}, mode="shadow", incomplete_blocking_gates=inc)
+    if d["code"] != 0 or (d.get("hypothetical") or {}).get("code") != 2:
+        fails.append(f"shadow：帶 TAMPER_MARK 的實際退出碼不變（0）、假設判定為 2（得到 {d['code']}、{d.get('hypothetical')}）")
+    d = enforce({"G4": g("G4", "pending", reason=TAMPER_MARK)}, mode="enforce", incomplete_blocking_gates=inc)
+    if d["code"] != 0:
+        fails.append(f"enforce：pending 不看 TAMPER_MARK（得到 {d['code']}）")
     want = HYPO + "exit 2 — blocking-policy 無法讀取：未完成的閘門一律視為阻擋"
     got = [ln for ln in enforce({"G3": g("G3", "pass")}, mode="shadow", incomplete_blocking_gates=None)["markdown"].split("\n")
            if ln.startswith(HYPO)]

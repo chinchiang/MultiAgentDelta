@@ -249,7 +249,7 @@ python3 scripts/gate_verdict.py enforce --trusted-root . \
 
 - `0`：shadow；或 enforce 且無 blocking 發現、無 blocking 閘門 incomplete。
 - `1`：enforce 且有 `policy_tier: blocking` 且 `validation_status != refuted` 的發現，或閘門狀態為 `fail`。
-- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）內的閘門 incomplete、pending 或缺席；或 mode／政策讀不到。
+- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）內的閘門 incomplete、pending 或缺席；任一閘門因 artifact 完整性失敗而 incomplete（不看政策清單，#598）；或 mode／政策讀不到。
 - 同時 1 與 2 → 回 2，summary 兩者都列。
 
 最後回覆使用者：exit code、一行理由、INCOMPLETE 清單、blocking 發現數、`requires_human` 數、報告路徑；有 `reports/raw/extra-findings.json` 時列出其中的發現，並註明它們不在四份報告裡（#467）。不要只說「完成」。

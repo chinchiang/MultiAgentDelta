@@ -1280,6 +1280,35 @@ def _on(wf: dict) -> dict:
     return on if isinstance(on, dict) else {}
 
 
+def pr_gates_triggers(pr_gates: dict) -> list[str]:
+    """pr-gates 只由 pull_request 觸發（#547）：手動觸發（workflow_dispatch）沒有 base，G1／G2 只看最後一個 commit、
+    人工裁決檢查整步略過，產生的同名 check 卻掛在同一個 head SHA 上，可以蓋掉 PR 觸發那次較嚴的結果。
+    push、schedule 等其他觸發同理（沒有 PR 的 base 與 review）。on 不是 mapping（例如 `on: [pull_request, workflow_dispatch]`）
+    也回報：無法確認觸發清單。"""
+    on = pr_gates.get("on", pr_gates.get(True))
+    if not isinstance(on, dict):
+        return [f"on 應是只有 pull_request 的 mapping（得到 {type(on).__name__}：{on!r}），無法確認沒有其他觸發"]
+    extra = sorted(str(k) for k in on if k != "pull_request")
+    out = [f"不得有 pull_request 以外的觸發：{', '.join(extra)}（沒有 base 的執行會產生同名 check，蓋掉 PR 的結果）"] if extra else []
+    if "pull_request" not in on:
+        out.append("缺 pull_request 觸發")
+    return out
+
+
+def approval_permission_wiring(wf: dict) -> list[str]:
+    """讀 PR review 的 github-script（以 listReviews 取清單）都要以權限 API 核對核准者（#547、#604）：
+    author_association 的 COLLABORATOR／MEMBER 不保證有寫入權，公開 repo 上任何帳號都能 approve。
+    沒有 getCollaboratorPermissionLevel 的步驟就是只看 author_association（或什麼都不看）。"""
+    out = []
+    for jid, job in ((wf or {}).get("jobs") or {}).items():
+        for st in (job or {}).get("steps") or []:
+            script = str(((st or {}).get("with") or {}).get("script") or "")
+            if "listReviews" in script and not re.search(r"\bgithub\.rest\.repos\.getCollaboratorPermissionLevel\s*\(", script):
+                out.append(f"job {jid} 的「{st.get('name') or st.get('id') or '（無名步驟）'}」讀 review 卻沒有以 "
+                           f"getCollaboratorPermissionLevel 核對核准者的寫入權")
+    return out
+
+
 def base_change_wiring(pr_gates: dict, base_changed: dict | None) -> list[str]:
     """改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 以 fail 的 check 提醒（#368）。
     pr-gates 監聽 edited → 改標題或內文就整套重跑；而在 job 層略過又會產生同名的 skipped check，蓋掉真正的結果。
@@ -2213,6 +2242,27 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
         ("不是清單", {"skip-path": "dist"}, "應是清單"),
     ])
     fails += _wiring_cases("node_runtime_pinned", node_runtime_pinned, _node_pin_cases())
+    pr = {"types": ["opened", "synchronize", "reopened"]}
+    fails += _wiring_cases("pr_gates_triggers", pr_gates_triggers, [
+        ("只有 pull_request", {True: {"pull_request": pr}}, False),
+        ("字串鍵 on", {"on": {"pull_request": pr}}, False),
+        ("加回 workflow_dispatch", {True: {"pull_request": pr, "workflow_dispatch": None}}, "workflow_dispatch"),
+        ("push", {True: {"pull_request": pr, "push": {"branches": ["main"]}}}, "push"),
+        ("pull_request_target", {True: {"pull_request_target": pr}}, "pull_request_target"),
+        ("清單形式", {True: ["pull_request", "workflow_dispatch"]}, "無法確認"),
+        ("缺 on", {}, "無法確認"),
+    ])
+    rev = "const r = await github.paginate(github.rest.pulls.listReviews, {});\n"
+    perm = "await github.rest.repos.getCollaboratorPermissionLevel({username: u});\n"
+    step = lambda script: {"jobs": {"j": {"steps": [{"name": "s", "with": {"script": script}}, {"run": "echo listReviews"}]}}}
+    fails += _wiring_cases("approval_permission_wiring", approval_permission_wiring, [
+        ("有權限 API", step(rev + perm), False),
+        ("不讀 review", step("core.info('x')"), False),
+        ("只看 author_association", step(rev + "if (TRUSTED.has(r.author_association)) ok.push(r);"), "getCollaboratorPermissionLevel"),
+        ("呼叫名打錯（只出現在字串裡）", step(rev + "await github.rest.repos.getCollaboratorPermissionLevelX({username: u});\n"),
+         "getCollaboratorPermissionLevel"),
+        ("只出現在註解", step(rev + "// getCollaboratorPermissionLevel\n"), "getCollaboratorPermissionLevel"),
+    ])
     return fails
 
 

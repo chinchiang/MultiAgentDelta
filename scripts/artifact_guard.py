@@ -21,6 +21,9 @@ plan，和 API 列出的 digest 比對。有 --expect-digest 的名稱：
   零份、預期值非空               → ID 留空，附原因（job 說上傳了卻列不到）；
   零份、預期值是空字串            → 同上面的「零份」（缺席 → incomplete）。
 有原因的名稱由 apply 把依賴它的閘門記 incomplete。
+其中「剛好一份、digest 不符／預期值是空字串／API 沒有列出 digest」只有同名 artifact 被搶先上傳才會出現（#598）：plan 在該名稱
+標 tamper: true，apply 在原因前加 gate_verdict.TAMPER_MARK，gate_verdict 在 enforce 下不看政策清單、一律記 exit 2
+（shadow 的實際退出碼不變）。同名多份、零份、預期值格式不對、列不出不標 tamper，照政策清單處理。
 
 用法（CI 以 python3 -I 執行受信任的副本）：
   python3 -I scripts/artifact_guard.py plan --repo <owner/repo> --run-id <id> --name <artifact> [--name …] \\
@@ -44,6 +47,7 @@ import argparse, http.client, json, pathlib, re, sys, time, urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path
 import https_only  # noqa: E402  只走 HTTPS、驗證憑證、不跟隨轉址；5xx 重試
+from gate_verdict import TAMPER_MARK  # noqa: E402  搶先上傳的標記只有一份（gate_verdict 依它判定，#598）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOL_NAME, VERSION = "vibesec-artifact-guard", "1.0.0"
@@ -105,6 +109,12 @@ def digest_reason(name: str, count: int, listed, expected: str) -> str | None:
     return None
 
 
+def is_tamper(count: int, expected: str) -> bool:
+    """純函式：digest_reason 有原因時，是不是搶先上傳的訊號（#598）。剛好一份、預期值是空字串或合法的 SHA-256
+    → 是（digest 不符、job 沒傳出 digest 卻有同名、API 沒列出 digest）；零份（缺席）、預期值格式不對 → 不是。"""
+    return count == 1 and (not expected.strip() or norm_digest(expected) is not None)
+
+
 def make_transport(env: dict):
     """生產轉接器：Authorization 取自 GITHUB_TOKEN。沒有 token → None（呼叫端記為無法判定）。"""
     bearer = (env or {}).get("GITHUB_TOKEN")
@@ -161,6 +171,8 @@ def decide(names, artifacts: list[dict] | None, problem: str | None, expected: d
             why = digest_reason(name, len(same), same[0].get("digest") if same else None, expected[name])
             if why:
                 entry.update(id=None, reason=why)
+                if is_tamper(len(same), expected[name]):
+                    entry["tamper"] = True
         plan[name] = entry
     return plan
 
@@ -278,7 +290,8 @@ def read_plan(path: str) -> tuple[dict | None, str | None]:
         return None, f"{path} 無法解析（{type(e).__name__}）"
     arts = doc.get("artifacts") if isinstance(doc, dict) else None
     if not isinstance(arts, dict) or not all(
-            isinstance(v, dict) and (v.get("reason") is None or isinstance(v.get("reason"), str)) for v in arts.values()):
+            isinstance(v, dict) and (v.get("reason") is None or isinstance(v.get("reason"), str))
+            and isinstance(v.get("tamper", False), bool) for v in arts.values()):
         return None, f"{path} 的形狀不對"
     return arts, None
 
@@ -294,8 +307,10 @@ def gate_problems(gates: dict, arts: dict | None, problem: str | None) -> dict[s
         for n in names:
             if n not in arts:
                 why.append(f"artifact 檢查沒有涵蓋 {n}，無法判定是否同名多份")
-            elif arts[n].get("reason") and arts[n]["reason"] not in why:   # 同一個原因（例如列不出）只寫一次
-                why.append(arts[n]["reason"])
+            elif arts[n].get("reason"):
+                r = (TAMPER_MARK + arts[n]["reason"]) if arts[n].get("tamper") is True else arts[n]["reason"]
+                if r not in why:   # 同一個原因（例如列不出）只寫一次
+                    why.append(r)
         if why:
             out[g] = why
     return out
@@ -401,6 +416,22 @@ def selftest() -> list[str]:
             fails.append(f"plan（digest）：相符給 ID、不符與 job 沒有傳出都不給 ID 並附原因（得到 {rc}、{ids}）")
         elif "digest 不符" not in got["b"]["reason"] or "沒有傳出" not in got["c"]["reason"]:
             fails.append(f"plan（digest）：原因要寫明（得到 {got['b']['reason']!r}、{got['c']['reason']!r}）")
+        tam = {n: e.get("tamper") for n, e in got.items()}
+        if rc == 0 and tam != {"a": None, "b": True, "c": True}:
+            fails.append(f"plan（digest）：剛好一份卻核對不過要標 tamper（#598），相符的不標（得到 {tam}）")
+        # 搶先上傳的訊號只限剛好一份（#598）：零份（缺席）、預期值格式不對、同名多份都不標
+        for label, count, exp, want in (("一份、預期空字串", 1, "", True), ("一份、合法 digest", 1, d1, True),
+                                        ("一份、預期值格式不對", 1, "xyz", False), ("零份、合法 digest", 0, d1, False),
+                                        ("零份、預期空字串", 0, "", False)):
+            if is_tamper(count, exp) is not want:
+                fails.append(f"is_tamper（{label}）應為 {want}")
+        dup = decide(["x"], [{"id": 1, "name": "x"}, {"id": 2, "name": "x"}], None, {"x": d1})
+        if dup["x"].get("tamper"):
+            fails.append("decide：同名多份（重跑單一 job）不標 tamper")
+        probs = gate_problems({"G1": ["a"], "G4": ["b"]}, {"a": {"id": None, "reason": "r1", "tamper": True},
+                                                            "b": {"id": None, "reason": "r2"}}, None)
+        if probs != {"G1": [TAMPER_MARK + "r1"], "G4": ["r2"]}:
+            fails.append(f"gate_problems：只有 tamper 的原因加 TAMPER_MARK（得到 {probs}）")
         with temp_policy_root() as root:
             rep = t / "reports"
             rep.mkdir()
@@ -413,8 +444,16 @@ def selftest() -> list[str]:
             g4 = json.loads((rep / "g4-gate.json").read_text(encoding="utf-8")) if (rep / "g4-gate.json").is_file() else {}
             if rc != 0 or g4.get("status") != "incomplete" or "有 2 份" not in (g4.get("status_reason") or ""):
                 fails.append(f"apply：受影響的 G4 應改寫成 incomplete 並寫明同名多份（得到 {rc}、{g4.get('status')}）")
+            if TAMPER_MARK in (g4.get("status_reason") or ""):
+                fails.append("apply：同名多份不是搶先上傳的訊號，不應加 TAMPER_MARK")
             if (rep / "g1-gate.json").read_text(encoding="utf-8") != "{}":
                 fails.append("apply：沒有受影響的 G1 不應改寫")
+            (t / "p3.json").write_text(json.dumps({"artifacts": {"c": got.get("c") or {}}}), encoding="utf-8")
+            rc = main(["apply", "--plan", str(t / "p3.json"), "--gate", "G2=c", "--reports-dir", str(rep),
+                       "--commit", "0" * 40], env={}, policy_root=root)
+            g2 = json.loads((rep / "g2-gate.json").read_text(encoding="utf-8")) if (rep / "g2-gate.json").is_file() else {}
+            if rc != 0 or g2.get("status") != "incomplete" or not (g2.get("status_reason") or "").startswith(TAMPER_MARK):
+                fails.append(f"apply：tamper 的閘門要記 incomplete，原因以 TAMPER_MARK 開頭（得到 {rc}、{g2.get('status_reason')!r}）")
     return fails
 
 
