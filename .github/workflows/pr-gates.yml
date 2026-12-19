@@ -407,14 +407,21 @@ jobs:
           args=()
           while IFS= read -r c; do args+=(--config "$c"); done <<< "$CONFIGS"
           # -j 4：與 CI runner 的 4 vCPU、scripts/g3_sast.py 的 SEMGREP_MAX_JOBS 一致（#344；核心數更多時預設平行數會偶發無訊息 exit 2）
+          # 原始 SARIF 寫在 $RUNNER_TEMP（不在 reports/）：semgrep 的 region.snippet 帶比對到的原文（含金鑰，#564 實測），
+          # 只有經受信任樹的 sarif_redact.py 改寫後的版本才放進 reports/、上傳 code scanning 與 artifact（AGENTS.md 規則 7）
+          RAW="$RUNNER_TEMP/semgrep.raw.sarif"
           semgrep ci --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
             --exclude _trusted \
-            --sarif --output reports/semgrep.sarif ${BASELINE} || true
-          # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets；寫不進去 → 刪掉 SARIF（看不出用了哪一版規則集 → incomplete）
-          if [ -s reports/semgrep.sarif ] && ! python3 -I _trusted/scripts/semgrep_registry.py annotate \
-              --sarif reports/semgrep.sarif --record reports/semgrep-rulesets.json; then
-            echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 刪除 SARIF，G3 incomplete"
-            rm -f reports/semgrep.sarif
+            --sarif --output "$RAW" ${BASELINE} || true
+          [ -s "$RAW" ] || exit 0   # 沒有輸出 → 沒有 SARIF → sarif_gate 記 G3 incomplete
+          # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets；寫不進去 → 不產生 SARIF（看不出用了哪一版規則集 → incomplete）
+          if ! python3 -I _trusted/scripts/semgrep_registry.py annotate --sarif "$RAW" --record reports/semgrep-rulesets.json; then
+            echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 不產生 SARIF，G3 incomplete"
+            exit 0
+          fi
+          # 移除 snippet／contextRegion、改寫祕密類 message；失敗 → 不產生 reports/semgrep.sarif（G3 incomplete；不改傳原始 SARIF）
+          if ! python3 -I _trusted/scripts/sarif_redact.py --in "$RAW" --out reports/semgrep.sarif; then
+            echo "::error::semgrep SARIF 遮罩失敗 → 不產生 SARIF，G3 incomplete"
           fi
 
       - name: Upload Semgrep SARIF
