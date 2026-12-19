@@ -1046,6 +1046,52 @@ def semgrep_baseline_env(wf: dict) -> list[str]:
             for m in out]
 
 
+SEMGREP_RUN = re.compile(r"\bsemgrep\s+(?:ci|scan)\b")
+SARIF_REDACT = "sarif_redact.py"
+
+
+def _expand_var(value: str, before: list[str]) -> str:
+    """value 若整個是 $NAME／${NAME}，換成 before 中最後一次 `NAME=…` 的值（去引號）；否則原樣。只展開一層。"""
+    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", value)
+    if not m:
+        return value
+    vals = [ln.split("=", 1)[1].strip().strip('"') for ln in before if re.match(rf"\s*(?:export\s+)?{m.group(1)}=", ln)]
+    return vals[-1] if vals else value
+
+
+def semgrep_sarif_redaction(wf: dict) -> list[str]:
+    """semgrep 的原始 SARIF 不得直接上傳（AGENTS.md 規則 7，#564）：region.snippet 帶比對到的原文（實測含完整金鑰）。
+    每個執行 `semgrep ci|scan` 的步驟：--output 必須寫在 $RUNNER_TEMP（工作區之外：上傳 reports/ 的 artifact、
+    upload-sarif 都拿不到），同一步驟之後要以 sarif_redact.py --in <同一個路徑> --out <報告路徑> 改寫；
+    --out 不得與 --in 相同。註解行不算。semgrep 沒有 --output 也回報（輸出位置無法確認）。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        for st in ((job or {}).get("steps") or []):
+            code = _code_lines(st)
+            lines = code.splitlines()
+            idx = [i for i, ln in enumerate(lines) if SEMGREP_RUN.search(ln)]
+            if not idx:
+                continue
+            label = f"{jname}「{st.get('name', '?')}」"
+            for i in idx:
+                raw = _flag_value_on_line(lines[i], "semgrep", "--output")
+                if raw is None:
+                    out.append(f"{label}：semgrep 沒有 --output，原始 SARIF 的位置無法確認")
+                    continue
+                where = _expand_var(raw, lines[:i])
+                if not where.startswith(("$RUNNER_TEMP/", "${RUNNER_TEMP}/")):
+                    out.append(f"{label}：semgrep 的 --output（{raw}）不在 $RUNNER_TEMP：原始 SARIF 帶 snippet 原文，不得放在會上傳的位置")
+                    continue
+                later = "\n".join(ln for ln in lines[i + 1:] if SARIF_REDACT in ln)
+                src = _flag_value_on_line(later, SARIF_REDACT, "--in")
+                dst = _flag_value_on_line(later, SARIF_REDACT, "--out")
+                if src != raw or not dst:
+                    out.append(f"{label}：semgrep 之後沒有以 {SARIF_REDACT} --in {raw} --out <報告路徑> 改寫原始 SARIF")
+                elif dst == src:
+                    out.append(f"{label}：{SARIF_REDACT} 的 --out 與 --in 相同（原始 SARIF 不得留在要上傳的位置）")
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -1882,6 +1928,7 @@ def selftest() -> list[str]:
     ext_paths = "reports/g5-gate.json\nreports/g6-gate.json\nreports/g5-api-probes.sarif\nreports/g6.sarif\nreports/blackbox-status.md\n"
     ext_if = "always() && steps.target.outputs.is_vulnapp != 'true'"
     art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
+    fails += _wiring_cases("semgrep_sarif_redaction", semgrep_sarif_redaction, _redaction_cases())
     fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
         ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
         ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
@@ -1896,6 +1943,29 @@ def selftest() -> list[str]:
     ])
     return fails
 
+
+
+def _redaction_cases() -> list:
+    def wf(run):
+        return {"jobs": {"g3": {"steps": [{"name": "Semgrep", "run": run}]}}}
+    ok = ('RAW="$RUNNER_TEMP/semgrep.raw.sarif"\nsemgrep ci --config x \\\n  --sarif --output "$RAW" || true\n'
+          'python3 -I _trusted/scripts/sarif_redact.py --in "$RAW" --out reports/semgrep.sarif\n')
+    return [
+        ("原始 SARIF 寫在 $RUNNER_TEMP、之後改寫進 reports/", wf(ok), False),
+        ("直接寫 $RUNNER_TEMP 路徑", wf('semgrep scan --sarif --output "$RUNNER_TEMP/r.sarif"\n'
+                                       'python3 scripts/sarif_redact.py --in "$RUNNER_TEMP/r.sarif" --out reports/s.sarif\n'), False),
+        ("沒有 semgrep 的步驟不檢查", wf("echo semgrep-ish\n"), False),
+        ("--output 在 reports/（#564 以前的寫法）", wf("semgrep ci --sarif --output reports/semgrep.sarif\n"), "不在 $RUNNER_TEMP"),
+        ("變數指到 reports/", wf('RAW=reports/x.sarif\nsemgrep ci --sarif --output "$RAW"\n'
+                                'python3 sarif_redact.py --in "$RAW" --out reports/y.sarif\n'), "不在 $RUNNER_TEMP"),
+        ("拿掉改寫步驟", wf(ok.rsplit("python3", 1)[0]), "沒有以 sarif_redact.py"),
+        ("改寫步驟只寫在註解", wf(ok.replace("python3 -I", "# python3 -I")), "沒有以 sarif_redact.py"),
+        ("改寫在 semgrep 之前", wf(ok.split("\n", 1)[0] + "\n" + ok.split("\n")[3] + "\nsemgrep ci --sarif --output \"$RAW\"\n"),
+         "沒有以 sarif_redact.py"),
+        ("改寫的 --in 不是 semgrep 的輸出", wf(ok.replace('--in "$RAW"', "--in other.sarif")), "沒有以 sarif_redact.py"),
+        ("--out 與 --in 相同", wf(ok.replace("--out reports/semgrep.sarif", '--out "$RAW"')), "--out 與 --in 相同"),
+        ("semgrep 沒有 --output", wf("semgrep ci --sarif > reports/s.sarif\n"), "沒有 --output"),
+    ]
 
 
 def _wiring_cases(label: str, check, cases) -> list[str]:

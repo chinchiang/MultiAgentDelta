@@ -204,7 +204,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 
 | 檔案 | 內容 | 消費者 |
 |---|---|---|
-| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；所有 run 都移除 `snippet` 與 `contextRegion`（路徑與行列保留），祕密類 result（G2 的 run 的每一筆，以及其他 run 中對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的，#536）的 `message` 改成固定文字；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
+| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；所有 run 都移除 `snippet` 與 `contextRegion`（路徑與行列保留），祕密類 result（G2 的 run 的每一筆，以及其他 run 中對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的，#536；規則 tags 含寫死憑證類 CWE 的，#564）的 `message` 改成固定文字（`scripts/sarif_redact.py`）；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
 | `reports/findings.json` | `{ "findings": [Finding...] }`，全部發現，含 `review.opinions[]` | 人工分流、evals、儀表板 |
 | `reports/risk_register.json` | `location.kind: architecture` 與 `prompt` 的發現，加上 G0 的 open threats | AppSec / 治理 |
 | `reports/gates/G<N>.json` | 每道閘門一個 gate result | CI、coverage 計算 |
