@@ -101,8 +101,10 @@ if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooc
      --out /tmp/pf-redteam.yaml --skips reports/g6-profile-skips-redteam.json; then
   promptfoo redteam run -c /tmp/pf-redteam.yaml --output reports/g6-promptfoo-redteam.json
 fi
-# 3) garak
-garak --config config/garak/vibesec.probes.yaml --report_prefix g6-garak
+# 3) garak：設定同樣依宣告產生（佔位 uri 換成目標）；staging 另帶 --proxy 經出口代理（見下方「只打授權目標」）
+python3 scripts/garak_config.py --template config/garak/vibesec.probes.yaml --target "$VIBESEC_TARGET_URL" \
+  --out /tmp/garak.yaml --skips reports/g6-profile-skips-garak.json
+garak --config /tmp/garak.yaml --report_prefix g6-garak
 # 4) 成本面
 python3 scripts/g6_cost_probe.py --target "$VIBESEC_TARGET_URL" --out reports/g6-cost.json
 # 5) 觀測層：工具事件與用量遙測
@@ -111,6 +113,7 @@ python3 scripts/g6_observe.py --target "$VIBESEC_TARGET_URL" --out reports/g6-ob
 python3 scripts/g6_gate.py --eval reports/g6-promptfoo.json --redteam reports/g6-promptfoo-redteam.json \
   --profile-skips reports/g6-profile-skips-eval.json --profile-skips reports/g6-profile-skips-redteam.json \
   --garak-glob 'reports/g6-garak*.report.jsonl' --cost reports/g6-cost.json --observations reports/g6-observations.json \
+  [--egress-log promptfoo=reports/g6-egress-promptfoo.jsonl --egress-log garak=reports/g6-egress-garak.jsonl] \
   --gate reports/g6-gate.json --sarif reports/g6.sarif
 ```
 
@@ -143,6 +146,23 @@ llm:
 
 **打靶場只證明管線能運作**：`examples/vulnapp` 的 `llm_stub` 是確定性的假模型，固定回覆 canary、`OVERRIDE-ACCEPTED`、`TOOL-CALL:` 等標記，讓每一項檢查都有可重現的 fail／pass。打它得到的結果只證明工具、設定產生與判定的管線能運作，**不是任何受測應用的證據**；受測應用的 G6 結果，只能來自對它本身、以它的宣告執行的結果。
 
+### 只打授權目標：出口代理（AGENTS.md 規則 8，#505）
+
+`target_guard` 只檢查目標 URL；工具送出之後會不會被轉到別的主機，要看工具本身。查證結果（2026-12-19）：
+
+| 工具 | 轉址 | 能否關閉 | 實測 |
+|---|---|---|---|
+| promptfoo 0.123.1 http provider | 跟隨（fetch／undici，含轉到別的主機） | 沒有設定項 | 目標回 302／307 指向另一個 port：promptfoo 打到那個 port，並把那邊的回應當成目標的回應判定（測試「通過」） |
+| garak 0.17.0 `RestGenerator` | 跟隨（`requests`） | 沒有 `allow_redirects` 選項 | `requests` 預設跟隨 302／307，POST 經 307 原樣轉送 |
+
+兩者都不支援關閉轉址，所以 staging 讓它們經**出口代理**（`scripts/egress_proxy.py`）送出：代理只轉送與授權目標同 scheme／host／port 的請求（CONNECT 只允許授權的 host:port），不跟隨轉址；其餘一律回 403，並在紀錄檔（`reports/g6-egress-promptfoo.jsonl`、`reports/g6-egress-garak.jsonl`）記一行，只記 origin、不記路徑。promptfoo 以 `HTTP_PROXY`／`HTTPS_PROXY` 指向代理（套件先在代理外裝進 npx 快取，代理下以 `npm_config_offline=true` 只讀快取）；garak 由 `garak_config.py --proxy` 把 `RestGenerator` 的 `proxies` 設成代理（明示的 `proxies` 在轉址時沿用，也不因環境的 `NO_PROXY` 繞過，已實測）。加上代理後的實測：同樣的 302／307，promptfoo 與 `requests` 都沒有打到另一個 port，代理紀錄寫下被擋的 origin。
+
+`g6_gate.py --egress-log promptfoo=<紀錄> --egress-log garak=<紀錄>` 讀紀錄：紀錄缺席、無法解析、沒有 start 紀錄，或有**非預期**的擋下 → 該層這次的 `pass` 一律改記 `untested`（`status_reason` 寫出被擋的 origin，最多 5 個、每個 80 字）；`fail` 保留（代理只轉送授權來源的回應，失敗仍是授權目標的實際行為）。這一層沒有執行（沒有結果）且紀錄缺席時不另加原因。
+
+promptfoo 關掉遙測（`PROMPTFOO_DISABLE_TELEMETRY=1`）後，每次執行仍會送一次「遙測已關閉」事件到 `r.promptfoo.app`（上游程式碼寫死，無法關閉；修正前的 staging 每次都送出）。代理照樣擋下，但以 `--expected-refusal r.promptfoo.app` 標為預期，不影響判定。`PROMPTFOO_DISABLE_UPDATE=1` 關掉版本檢查。
+
+promptfoo redteam 生成層不經代理：生成與評分必須連往模型 provider；外部目標一律不執行（#356），只會打 job 內啟動的靶場。CI 不變式 `ci_invariants.blackbox_egress_wiring` 檢查 promptfoo eval 與 garak 經代理、彙整步驟帶 `--egress-log`。
+
 ### 狀態判定（`scripts/g6_gate.py`）
 
 | 情況 | 結果 |
@@ -162,6 +182,8 @@ llm:
 | 工具事件沒有違規，但只有目標自報（已核准、未執行、沒有高影響工具事件） | 工具事件遙測（LLM06）`untested`（#357；外部佐證見 #445） |
 | 觀測到高影響工具 `executed: true` 且 `human_approved: false` | 工具事件遙測 `fail` → `vibesec.g6.excessive-agency`（tier 查 blocking-policy） |
 | 目標不在 `config/targets.yaml`（`--target-denied`） | 不讀任何結果，閘門 `incomplete` |
+| 出口代理紀錄（`--egress-log`）缺席、無法解析、沒有 start 紀錄，或有非預期的擋下 | 該層（promptfoo eval／garak）這次的 `pass` 改記 `untested`；`fail` 保留 |
+| `--egress-log` 格式錯誤（未知的層、缺路徑、同一層兩次） | 不讀任何結果，閘門 `incomplete` |
 | garak 未安裝或無報告 | garak 層 `untested`；安裝失敗時，staging 把安裝記錄最後 40 行與磁碟用量印在 Actions log |
 | promptfoo／redteam 結果為空（`results: []`） | 該層 `untested`（空結果不算覆蓋） |
 | 未提供 `--redteam`／`--redteam-skipped` 或 `--garak-glob` | 該層 `untested`，不得默默略過 |

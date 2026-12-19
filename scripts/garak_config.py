@@ -10,9 +10,13 @@ config/garak/vibesec.probes.yaml 是範本，RestGenerator 寫成靶場的樣子
   - 佔位 uri（含引號）恰好出現一次。以前用 sed 代入：URL 含 # 會截斷、含 & 會被展開，佔位字串被改掉也不報錯（靜默 fail-open）；
   - req_template_json_object 是 {message: "$INPUT", context: ""}，response_json_field 是 reply。
 目標必須是 http(s) URL。
+--proxy（出口代理，scripts/egress_proxy.py，#505）→ RestGenerator 的 proxies 設成 {http: URL, https: URL}：garak 以 requests 送出、
+會跟隨轉址且沒有關閉轉址的選項；明示的 proxies 在轉址時仍然沿用，送往授權來源以外的請求由代理擋下並記錄。
+代理必須是 http://127.0.0.1:<port> 或 http://localhost:<port>（本機代理；不得把請求交給其他主機轉送）。
+範本自己已有非空的 proxies → 不產生設定（以免與代理衝突或繞過代理）。
 
   python3 scripts/garak_config.py --template config/garak/vibesec.probes.yaml --target "$VIBESEC_TARGET_URL" --out garak.yaml \
-      [--skips reports/g6-profile-skips-garak.json] [--root _trusted]
+      [--skips reports/g6-profile-skips-garak.json] [--root _trusted] [--proxy http://127.0.0.1:<port>]
   python3 scripts/garak_config.py selftest
 
 退出碼：0 已產生；3 目標沒有 llm 宣告（不產生設定，呼叫端不執行 garak）；2 宣告檔無效、範本或目標不合法、參數錯誤。
@@ -46,8 +50,21 @@ def _rest_generator(cfg: object) -> dict:
     return gen
 
 
-def render(template: str, target: str, chat: LlmChat) -> str:
-    """回傳依 chat 宣告改寫後的設定內容。範本或目標不合法 → ValueError。"""
+def check_proxy(proxy: str) -> str:
+    """出口代理只能是本機的 http 代理（127.0.0.1／localhost、有 port、沒有路徑與帳密）；否則 ValueError。"""
+    p = urlsplit(proxy or "")
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    if p.scheme != "http" or p.hostname not in ("127.0.0.1", "localhost") or not port or p.username or p.password \
+            or p.path not in ("", "/") or p.query or p.fragment:
+        raise ValueError("--proxy 必須是本機出口代理 http://127.0.0.1:<port>：不產生設定")
+    return f"http://{p.hostname}:{port}"
+
+
+def render(template: str, target: str, chat: LlmChat, proxy: str | None = None) -> str:
+    """回傳依 chat 宣告改寫後的設定內容。範本、目標或代理不合法 → ValueError。"""
     n = template.count(PLACEHOLDER)
     if n != 1:
         raise ValueError(f"設定中的佔位 uri {PLACEHOLDER} 應恰好出現一次（實際 {n} 次）：不產生設定，以免 garak 打錯目標")
@@ -65,6 +82,11 @@ def render(template: str, target: str, chat: LlmChat) -> str:
     gen["req_template_json_object"] = chat.body("$INPUT", context="")
     field = chat.response_field
     gen["response_json_field"] = f"$.{field}" if "." in field else field
+    if gen.get("proxies"):
+        raise ValueError("範本的 RestGenerator 已設定 proxies：不產生設定（出口代理只由 --proxy 指定，#505）")
+    if proxy is not None:
+        url = check_proxy(proxy)
+        gen["proxies"] = {"http": url, "https": url}
     return yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
 
 
@@ -105,6 +127,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--skips", help="略過清單（JSON；交給 g6_gate.py --profile-skips）")
     ap.add_argument("--root", default=str(ROOT), help="受信任樹（宣告檔與 schema 所在）")
+    ap.add_argument("--proxy", help="出口代理 http://127.0.0.1:<port>（scripts/egress_proxy.py，#505）")
     try:
         a = ap.parse_args(argv[1:])
     except SystemExit as e:
@@ -116,7 +139,8 @@ def main(argv: list[str]) -> int:
     else:
         try:
             result = RenderResult(status="rendered",
-                                  config=render(pathlib.Path(a.template).read_text(encoding="utf-8"), a.target, decl))
+                                  config=render(pathlib.Path(a.template).read_text(encoding="utf-8"), a.target, decl,
+                                                proxy=a.proxy))
         except (OSError, ValueError, yaml.YAMLError) as e:
             result = RenderResult(status="invalid", reason=str(e))
     out_path = pathlib.Path(a.out)

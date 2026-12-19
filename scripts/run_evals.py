@@ -940,11 +940,11 @@ class VulnappRunner(Runner):
 
 class ZapRunner(Runner):
     """回應標頭案例（input.kind: config + input.headers）且預期規則由 ZAP 實作（cwe-map implemented_by: zap:<id>）：
-    在 127.0.0.1 起一個回傳案例標頭的 HTML stub，以 docker 跑 ZAP baseline（映像與 staging 的 zaproxy/action-baseline
-    預設相同；設定檔同為 config/zap/api-scan.conf），再以 scripts/g5_zap.py（staging 同一支）把警示對回 vibesec 規則。
+    在 127.0.0.1 起一個回傳案例標頭的 HTML stub，以 docker 跑 ZAP baseline（映像與 staging 的 ZAP 步驟相同；
+    設定檔同為 config/zap/api-scan.conf），再以 scripts/g5_zap.py（staging 同一支）把警示對回 vibesec 規則。
     只掃本機 stub（AGENTS.md #8）。本機沒有 docker 或 daemon 無法連線 → untested。"""
     name = "zap"
-    IMAGE = os.environ.get("VIBESEC_ZAP_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")   # = action-baseline 的 docker_name 預設值
+    IMAGE = os.environ.get("VIBESEC_ZAP_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")   # = staging-blackbox.yml 的 ZAP_IMAGE
 
     def __init__(self):
         self.docker = shutil.which("docker")
