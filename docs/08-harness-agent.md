@@ -188,7 +188,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 |---|---|---|
 | `0` | `mode: shadow`；靶場只報告（staging 目標為 `examples/vulnapp`）；或 `mode: enforce` 且無 blocking 發現、無 blocking 閘門 incomplete | 通過、影子模式或只報告 |
 | `1` | `mode: enforce` 且至少一個閘門有 blocking 發現（`policy_tier: blocking` 且 `validation_status != refuted`），或閘門狀態為 `fail` | 阻擋 PR / 部署 |
-| `2` | `mode: enforce` 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；或 mode／blocking-policy 無法載入 | 「不知道」也要擋。這是 incomplete ≠ pass 的 CI 落地 |
+| `2` | `mode: enforce` 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席（沒有以 `--gate` 傳入也算，除非呼叫端以 `--partial` 明示只判定部分閘門，#551）；或 mode／blocking-policy 無法載入 | 「不知道」也要擋。這是 incomplete ≠ pass 的 CI 落地 |
 
 判定一律由 `scripts/gate_verdict.py enforce` 執行（docs/10 §9.1、`GLOSSARY.md`「阻擋判定」）：`pr-gates.yml` 的 summary、`staging-blackbox.yml` 的 verdict 步驟與 harness 本機都用同一份規則，**`2` 優先於 `1`**。CI 以受信任樹（`_trusted/`）的這支程式執行；PR head 只提供 gate JSON，先以受信任的 schema 驗證，缺席、無法解析或不符 schema → 該閘門 `incomplete`。消費前先做最終判定：仍待併入（`coverage` 為 `pending`）或必須併入卻缺席的控制（G1 的 `VS-G1-SBOM`、`ASVS5-V15.2`）視同 `untested`；不採信閘門自報的 `status`，`coverage` 有 `untested`、或 `tools` 有 `missing`／`error`／`timeout`（含 G4 的審查 provider）時，閘門至少為 `incomplete`（#491）。`--mode` 只能把 shadow 升為 enforce，不能降級。`summary.md` 必須同時列出 blocking 與 incomplete 兩者。
 

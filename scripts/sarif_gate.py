@@ -626,7 +626,8 @@ def _envcheck_verdict_selftest() -> list[str]:
                 g = json.loads(g2.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as e:
                 fails.append(f".env 檢查的阻擋判定（{label}）：sarif_gate 沒寫出 G2 gate JSON（{type(e).__name__}）"); continue
-            v = py(tree / "scripts/gate_verdict.py", "enforce", "--trusted-root", tree, "--gate", f"G2={g2}")
+            v = py(tree / "scripts/gate_verdict.py", "enforce", "--trusted-root", tree, "--gate", f"G2={g2}",
+                   "--partial", "selftest：只判定 .env 檢查的 G2")   # 政策列出的 G1 沒傳入時算缺席（#551）
             if g["findings_count"]["blocking"] != want_blocking or v.returncode != want_rc:
                 fails.append(f".env 檢查的阻擋判定（{label}）：G2 blocking 應為 {want_blocking}、gate_verdict 應 exit {want_rc}"
                              f"（得到 {g['findings_count']}、exit {v.returncode}）")

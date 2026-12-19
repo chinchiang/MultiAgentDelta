@@ -31,7 +31,9 @@
 
 CLI（workflow 以受信任樹的這支執行；PR head 只提供 gate JSON）：
   python3 scripts/gate_verdict.py enforce --trusted-root _trusted --gate G1=reports/g1-gate.json … \\
-      [--mode enforce] [--report-only 理由] [--title 標題] [--markdown-out P] [--json-out P] [--github-output P]
+      [--mode enforce] [--report-only 理由] [--partial 理由] [--title 標題] [--markdown-out P] [--json-out P] [--github-output P]
+      政策列出（incomplete_gate_is_blocking_in_enforce）卻沒有以 --gate 傳入的閘門視為缺席（#551）；只判定部分閘門的呼叫端
+      （nightly、staging）以 --partial 寫明理由，這些閘門改列在附註。選項不接受縮寫。
       --gate 的閘門 ID 不分大小寫（g2 視為 G2）；不是 G0–G6、重複、或沒有路徑 → 用法錯誤 exit 2（#583）。
       --json-out：機器可讀的判定（to_json；報告彙整照抄，#318）。--markdown-out 的內容不變。
   python3 scripts/gate_verdict.py blackbox --trusted-root _trusted --gate G5=… --gate G6=… [--lab] \\
@@ -208,9 +210,15 @@ def finalize(gate):
         unfinished = bool(untested or not_ran)
         pend += [u for u in untested if u not in had] + not_ran
     # 自報 not_applicable 也一樣（#567）：宣告不適用卻有待併入、未實測的控制或沒跑完的工具 → incomplete
+    # 自報 pass／not_applicable 卻有 blocking 計數（#551）：與 blocks_by_count 一致，至少 fail。pending 帶 blocking 是
+    # 「待裁決的 blocking 發現」（GLOSSARY.md），維持 pending；incomplete／fail 本來就不乾淨
+    nb = (g.get("findings_count") or {}).get("blocking")
+    contradict = base in ("pass", "not_applicable") and isinstance(nb, int) and nb > 0
+    if contradict:
+        pend.insert(0, f"自報 {base} 卻有 blocking {nb}，視為 fail")
     if not (pend or unfinished):
         return g
-    final = max(base, "incomplete", key=RANK.__getitem__)
+    final = max(base, "fail" if contradict else "incomplete", key=RANK.__getitem__)
     g["status"] = final
     if pend:
         g["status_reason"] = _combine([(base, g.get("status_reason")), ("incomplete", "；".join(pend))], final)
@@ -259,9 +267,24 @@ def _row(gid, g) -> dict:
             "tools_ran": {t.get("name") for t in f.get("tools") or [] if t.get("state") == "ran"}, "valid": True}
 
 
+def with_policy_gates(gates, incomplete_blocking_gates, *, partial=None, report_only=None):
+    """CLI 的閘門清單補上政策列出、卻沒有以 --gate 傳入的閘門（缺席，#551）→ (gates, notes)。以前只判定有傳入的閘門：
+    政策日後在 incomplete_gate_is_blocking_in_enforce 加入閘門、呼叫端卻沒傳，收緊會悄悄不生效。
+    只判定部分閘門的呼叫端（nightly 的 G3／G4 全量、staging 的 G5／G6）以 partial（理由）明示，這些閘門改列在附註；
+    report_only（只報告、不判定）與政策讀不到（None：傳入的未完成閘門一律擋）時不補。"""
+    gates = dict(gates)
+    absent = sorted(set(incomplete_blocking_gates or ()) - set(gates)) if not report_only else []
+    if absent and partial:
+        return gates, [f"本次只判定 {'、'.join(gates) or '（無）'}（{partial}）；政策列出的 {'、'.join(absent)} 不在本次範圍"]
+    for gid in absent:
+        gates[gid] = None
+    return gates, []
+
+
 def enforce(gates, *, mode, incomplete_blocking_gates, report_only=None, title="VibeSec 閘門狀態", errors=(), notes=()):
     """阻擋判定。gates：{閘門 ID: gate dict | Invalid | None（缺席）}；mode 為 None 表示讀不到（視同 enforce）；
-    incomplete_blocking_gates 為 None 表示政策讀不到（未完成的閘門一律擋）。notes：附註（例如忽略的 --mode 降級），不影響判定。"""
+    incomplete_blocking_gates 為 None 表示政策讀不到（未完成的閘門一律擋）。notes：附註（例如忽略的 --mode 降級），不影響判定。
+    只判定傳入的閘門；CLI 先以 with_policy_gates 補上政策列出卻沒傳入的閘門（#551）。"""
     errors = list(errors)
     if mode not in MODES:
         errors.append(f"mode 無法取得（{mode!r}），視同 enforce")
@@ -353,10 +376,15 @@ def _judge(rows, incomplete_blocking_gates, errors) -> dict:
 
 def required_tools(cfg: dict) -> dict[str, list[str]]:
     """受信任 vibesec.yaml 的 G5／G6 tools 對應到 gate JSON 的工具名稱，加上一定要執行的工具。"""
-    gates = (cfg or {}).get("gates") or {}
+    gates = (cfg or {}).get("gates") if isinstance(cfg, dict) else None
     out = {}
     for gid, key in LAB_GATE_KEYS.items():
-        names = [TOOL_ALIASES.get(str(t), str(t)) for t in ((gates.get(key) or {}).get("tools") or [])]
+        tools = ((gates or {}).get(key) or {}).get("tools") if isinstance(gates, dict) and isinstance(gates.get(key) or {}, dict) else None
+        # 清單缺席或不是清單 → 不給這個閘門（blackbox_health 回報「無法取得必要工具清單」）。以前只剩 EXTRA_REQUIRED，
+        # G6 只要求成本探針就算驗收通過（#551）
+        if not isinstance(tools, list) or not tools:
+            continue
+        names = [TOOL_ALIASES.get(str(t), str(t)) for t in tools]
         out[gid] = list(dict.fromkeys(names + EXTRA_REQUIRED.get(gid, [])))
     return out
 
@@ -503,13 +531,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="VibeSec 閘門判定")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("enforce", "blackbox"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, allow_abbrev=False)   # 不接受縮寫（--part 不是 --partial），ci_invariants 才比對得到
         p.add_argument("--trusted-root", required=True, type=pathlib.Path)
         p.add_argument("--gate", action="append", default=[], required=True, help="G1=reports/g1-gate.json")
         p.add_argument("--github-output")
     e = sub.choices["enforce"]
     e.add_argument("--mode"); e.add_argument("--report-only"); e.add_argument("--title", default="VibeSec 閘門狀態")
     e.add_argument("--markdown-out"); e.add_argument("--json-out")
+    e.add_argument("--partial", help="只判定傳入的閘門（理由）；沒給時，政策列出卻沒傳入的閘門視為缺席（#551）")
     b = sub.choices["blackbox"]
     b.add_argument("--lab", action="store_true"); b.add_argument("--job-result", default="success")
     a = ap.parse_args(argv)
@@ -531,8 +560,11 @@ def _run(a) -> int:
     gates = _load_gates(a.gate, a.trusted_root)
     if a.cmd == "enforce":
         mode, inc, _, errs, notes = _read_settings(a.trusted_root, a.mode)
+        if a.partial is not None and not a.partial.strip():
+            raise ValueError("--partial 要寫明理由")
+        gates, scope_notes = with_policy_gates(gates, inc, partial=a.partial, report_only=a.report_only)
         d = enforce(gates, mode=mode, incomplete_blocking_gates=inc, report_only=a.report_only, title=a.title, errors=errs,
-                    notes=notes)
+                    notes=list(notes) + scope_notes)
         print(d["markdown"])
         if a.markdown_out:
             pathlib.Path(a.markdown_out).write_text(d["markdown"] + "\n", encoding="utf-8")
@@ -540,9 +572,11 @@ def _run(a) -> int:
             pathlib.Path(a.json_out).write_text(json.dumps(to_json(d), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         _write_outputs(a.github_output, d["outputs"])
         return d["code"]
-    cfg = _read_settings(a.trusted_root, None)[2]
+    _, _, cfg, errs, _ = _read_settings(a.trusted_root, None)
     problems = blackbox_health(gates, lab=a.lab, required_tools=required_tools(cfg) if a.lab else None,
                                job_result=a.job_result)
+    # 受信任的設定讀不到 → 黑箱不健康（#551：以前丟掉 errors，靶場驗收照樣可能通過）
+    problems += [f"受信任設定讀不到，無法確認黑箱閘門的判定依據：{e}" for e in errs]
     print(json.dumps(problems, ensure_ascii=False, indent=1))
     _write_outputs(a.github_output, {"blackbox_problems": json.dumps(problems, ensure_ascii=False)})
     return 0
@@ -891,7 +925,8 @@ def selftest() -> list[str]:
         out = D / "out.txt"
         import contextlib, io
         with contextlib.redirect_stdout(io.StringIO()):
-            rc = main(["enforce", "--trusted-root", str(ROOT), "--gate", "G3=" + str(D / "g3.json"), "--github-output", str(out)])
+            rc = main(["enforce", "--trusted-root", str(ROOT), "--gate", "G3=" + str(D / "g3.json"), "--github-output", str(out),
+                       "--partial", "selftest：只看 outputs"])   # repo 的 mode 可能是 enforce（ci_validate 的副本）：G1、G2 不補成缺席
         if rc != 0 or "g3_status=pass" not in out.read_text():
             fails.append(f"CLI enforce：exit 0 並寫出 outputs（得到 {rc}）")
         # #491 的重現：G2 自報 pass，但 gitleaks missing、ASVS5-V13.3 untested → enforce 下 exit 2（以前 exit 0、「沒有 blocking 發現」）
@@ -940,6 +975,81 @@ def selftest() -> list[str]:
     d = enforce({"G4": dict(pr_gate, findings_count={"blocking": 0, "advisory": 0})}, mode="enforce", incomplete_blocking_gates={"G1", "G2"})
     if d["code"] != 0 or "待裁決" in d["markdown"].split("| G4 |")[1].split("|")[1] or not any("依政策只報告" in n for n in d["notes"]):
         fails.append(f"pending 但計數為 0 → 不標待裁決、照舊依政策只報告（得到 {d['code']}、{d['notes']}）")
+    fails += _absent_and_contradiction_selftest()
+    return fails
+
+
+def _absent_and_contradiction_selftest() -> list[str]:
+    """#551：政策列出卻沒傳入的閘門視為缺席（--partial 明示例外）；自報 pass／not_applicable 卻有 blocking → fail；
+    黑箱驗收讀不到設定 → 不健康。"""
+    import contextlib, io, tempfile
+    from vibesec_policy import tree_copy
+    fails: list[str] = []
+    base = {"mode": "enforce", "scope": "full", "started_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:01:00Z",
+            "tools": [], "status_reason": None}
+    cover = lambda gid: [{"control_id": c, "state": "pass", "reason": None} for c in REQUIRED_CONTROLS[gid]]
+    g3 = {**base, "gate": "G3", "status": "pass", "findings_count": {"blocking": 0, "advisory": 0}, "coverage": cover("G3")}
+    # 純函式：補上的閘門、partial 改列附註、report_only 與政策讀不到不補
+    g, n = with_policy_gates({"G3": g3}, {"G1", "G2"})
+    if set(g) != {"G1", "G2", "G3"} or g["G1"] is not None or n:
+        fails.append(f"with_policy_gates：政策列出卻沒傳入的 G1、G2 應補成缺席（得到 {sorted(g)}、{n}）")
+    g, n = with_policy_gates({"G3": g3}, {"G1", "G2"}, partial="nightly")
+    if set(g) != {"G3"} or not n or "G1、G2 不在本次範圍" not in n[0] or "nightly" not in n[0]:
+        fails.append(f"with_policy_gates：--partial 時不補、改列附註並寫明理由（得到 {sorted(g)}、{n}）")
+    for label, kw, inc in (("report_only", {"report_only": "靶場只報告"}, {"G1"}), ("政策讀不到", {}, None)):
+        g, n = with_policy_gates({"G3": g3}, inc, **kw)
+        if set(g) != {"G3"} or n:
+            fails.append(f"with_policy_gates（{label}）：不補（得到 {sorted(g)}、{n}）")
+    # CLI：enforce 下只傳 G3（pass）→ 以前 exit 0；現在 G1、G2 缺席 → exit 2。--partial → exit 0 並附註
+    with tempfile.TemporaryDirectory() as d, tree_copy("mode: enforce") as tree:
+        D = pathlib.Path(d)
+        (D / "g3.json").write_text(json.dumps(g3))
+        for label, extra, code, want in (("沒有 --partial", [], 2, "G1 missing"), ("--partial", ["--partial", "nightly G3 全量"], 0,
+                                                                                  "不在本次範圍")):
+            out = D / "v.json"
+            out.unlink(missing_ok=True)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["enforce", "--trusted-root", str(tree), "--gate", "G3=" + str(D / "g3.json"), *extra,
+                           "--json-out", str(out)])
+            got = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else {}
+            if rc != code or want not in json.dumps(got, ensure_ascii=False):
+                fails.append(f"CLI enforce（{label}）：應為 exit {code} 且含「{want}」（得到 {rc}、{got.get('reason')}、{got.get('notes')}）")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = main(["enforce", "--trusted-root", str(tree), "--gate", "G3=" + str(D / "g3.json"), "--partial", " "])
+        if rc != 2:
+            fails.append(f"CLI enforce：--partial 沒寫理由 → exit 2（得到 {rc}）")
+    # 自報 pass／not_applicable 卻有 blocking → fail；pending 帶 blocking（待裁決）維持 pending
+    for st in ("pass", "not_applicable"):
+        bad = {**g3, "status": st, "findings_count": {"blocking": 2, "advisory": 0}}
+        f = finalize(bad)
+        if f["status"] != "fail" or "卻有 blocking 2" not in (f.get("status_reason") or "") or is_clean(bad):
+            fails.append(f"finalize：自報 {st} 卻有 blocking 2 → fail、不乾淨（得到 {f['status']}、{f.get('status_reason')!r}）")
+        if blackbox_health({"G5": {**bad, "gate": "G5"}}, lab=False, required_tools=None) == []:
+            fails.append(f"blackbox_health：外部目標自報 {st} 卻有 blocking → 不健康")
+    waiting = {**g3, "status": "pending", "status_reason": "待人工裁決", "findings_count": {"blocking": 1, "advisory": 0}}
+    if finalize(waiting)["status"] != "pending":
+        fails.append("finalize：pending 帶 blocking（待裁決）維持 pending")
+    if finalize(g3)["status"] != "pass":
+        fails.append("finalize：沒有 blocking 的 pass 不變")
+    # 靶場驗收的必要工具：清單缺席或不是清單 → 不給該閘門（回報無法取得），不退回只要求 EXTRA_REQUIRED
+    for label, cfg in (("cfg 讀不到", None), ("沒有 gates", {}), ("tools 缺席", {"gates": {"g6_ai_red_team": {}}}),
+                       ("tools 不是清單", {"gates": {"g6_ai_red_team": {"tools": "promptfoo"}}}),
+                       ("閘門不是 mapping", {"gates": {"g6_ai_red_team": ["promptfoo"]}})):
+        if "G6" in required_tools(cfg):
+            fails.append(f"required_tools（{label}）：不應給 G6（得到 {required_tools(cfg)}）")
+    rt = required_tools({"gates": {"g6_ai_red_team": {"tools": ["promptfoo"]}}})
+    if rt.get("G6") != ["promptfoo-eval", "vibesec-g6-cost-probe"]:
+        fails.append(f"required_tools：有清單時照舊加上 EXTRA_REQUIRED（得到 {rt}）")
+    # CLI blackbox：受信任的 vibesec.yaml 讀不到 → 問題清單寫明
+    with tempfile.TemporaryDirectory() as d:
+        D = pathlib.Path(d)
+        out = D / "out.txt"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            main(["blackbox", "--trusted-root", str(D), "--gate", "G5=" + str(D / "none.json"), "--lab", "--github-output", str(out)])
+        line = out.read_text(encoding="utf-8").strip() if out.is_file() else ""
+        probs = json.loads(line.split("=", 1)[1]) if line.startswith("blackbox_problems=") else []
+        if not any("受信任設定讀不到" in x for x in probs):
+            fails.append(f"CLI blackbox：受信任設定讀不到 → 問題清單寫明（得到 {probs}）")
     return fails
 
 
@@ -962,7 +1072,8 @@ def _json_out_selftest() -> list[str]:
          "blocking": None, "advisory": None},
     ]
     cases = [
-        ("shadow", 0, "shadow 只報告", {"exit_code": 1, "reason": "G2 fail（blocking 1）"}),
+        ("shadow", 0, "shadow 只報告；本次只判定 G3、G2、G4（selftest：只看 --json-out 的形狀）；政策列出的 G1 不在本次範圍",
+         {"exit_code": 1, "reason": "G2 fail（blocking 1）"}),
         ("enforce", 1, "G2 fail（blocking 1）", None),
     ]
     with tempfile.TemporaryDirectory() as d:
@@ -975,7 +1086,7 @@ def _json_out_selftest() -> list[str]:
                     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                         rc = main(["enforce", "--trusted-root", str(tree), "--gate", "G3=" + str(D / "g3.json"),
                                    "--gate", "G2=" + str(D / "g2.json"), "--gate", "G4=" + str(D / "none.json"),
-                                   "--json-out", str(out)])
+                                   "--partial", "selftest：只看 --json-out 的形狀", "--json-out", str(out)])
                 except SystemExit as e:
                     fails.append(f"--json-out（{mode}）：CLI 不接受（SystemExit {e.code}）"); continue
                 try:

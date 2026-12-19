@@ -130,7 +130,8 @@ class RequiredControlsTest(EnforceCliCase):
         for gate in ("G2", "G3"):
             with self.subTest(gate):
                 self.assertEqual(gate_verdict.finalize(gate_json(gate))["status"], "pass")
-        rc, _, _ = self.enforce(f"G2={self.write('g2.json', gate_json('G2'))}", f"G3={self.write('g3.json', gate_json('G3'))}")
+        rc, _, _ = self.enforce(f"G2={self.write('g2.json', gate_json('G2'))}", f"G3={self.write('g3.json', gate_json('G3'))}",
+                                f"G1={self.write('g1.json', gate_json('G1'))}")
         self.assertEqual(rc, 0)
 
     def test_fail_and_not_applicable_keep_their_status(self):
@@ -317,6 +318,48 @@ class UnexpectedErrorTest(EnforceCliCase):
         self.assertEqual(rc, 2)
 
 
+class PolicyGatesNotPassedTest(EnforceCliCase):
+    """#551：政策（incomplete_gate_is_blocking_in_enforce，G1、G2）列出、卻沒以 --gate 傳入的閘門視為缺席；
+    只判定部分閘門的呼叫端以 --partial 明示。"""
+
+    def test_policy_gates_not_passed_are_absent(self):
+        """以前 enforce 下只傳 G3（pass）→ exit 0，政策列出的 G1、G2 根本沒被看。"""
+        rc, verdict, _ = self.enforce(f"G3={self.write('g3.json', gate_json('G3'))}")
+        self.assertEqual(rc, 2)
+        self.assertEqual({r["gate"]: r["status"] for r in verdict["gates"]},
+                         {"G3": "pass", "G1": "incomplete", "G2": "incomplete"})
+        self.assertIn("G1 missing", verdict["reason"])
+
+    def test_partial_judges_only_the_gates_passed_and_says_so(self):
+        rc, verdict, _ = self.enforce(f"G3={self.write('g3.json', gate_json('G3'))}", extra=("--partial", "nightly G3 全量"))
+        self.assertEqual(rc, 0)
+        self.assertEqual([r["gate"] for r in verdict["gates"]], ["G3"])
+        self.assertTrue(any("G1、G2 不在本次範圍" in n and "nightly G3 全量" in n for n in verdict["notes"]), verdict["notes"])
+
+    def test_partial_needs_a_reason(self):
+        rc, _, _ = self.enforce(f"G3={self.write('g3.json', gate_json('G3'))}", extra=("--partial", "  "))
+        self.assertEqual(rc, 2)
+
+    def test_self_reported_pass_with_blocking_is_fail(self):
+        """自報 pass 卻有 blocking 計數：以前 is_clean 當成乾淨（nightly、外部目標通知漏報）。"""
+        g = gate_json("G3", findings_count={"blocking": 1, "advisory": 0})
+        self.assertEqual(gate_verdict.finalize(g)["status"], "fail")
+        self.assertFalse(gate_verdict.is_clean(g))
+        self.assertEqual(gate_verdict.blackbox_health({"G5": {**g, "gate": "G5"}}, lab=False, required_tools=None),
+                         ["G5 為 `fail`（blocking 1）"])
+
+    def test_lab_without_readable_settings_is_unhealthy(self):
+        p = self.write("g6.json", gate_json("G6"))
+        empty = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = self.dir / "gh.txt"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = gate_verdict.main(["blackbox", "--trusted-root", str(empty), "--gate", f"G6={p}", "--lab",
+                                    "--github-output", str(out)])
+        self.assertEqual(rc, 0)
+        problems = json.loads(out.read_text(encoding="utf-8").strip().split("=", 1)[1])
+        self.assertTrue(any("受信任設定讀不到" in x for x in problems), problems)
+
+
 class GateIdTest(EnforceCliCase):
     """(d) --gate 的閘門 ID：小寫正規化後照常判定；不合法或重複 → 用法錯誤 exit 2。"""
 
@@ -324,13 +367,13 @@ class GateIdTest(EnforceCliCase):
         """以前 g2 被當成另一個閘門：不在 incomplete_gate_is_blocking_in_enforce → enforce 下 exit 0。"""
         p = self.write("g2.json", gate_json("G2", coverage=[untested("ASVS5-V13.3", "gitleaks 缺席")], status="incomplete",
                                              status_reason="ASVS5-V13.3 未實測（gitleaks 缺席）"))
-        rc, verdict, _ = self.enforce(f"g2={p}")
+        rc, verdict, _ = self.enforce(f"g2={p}", extra=("--partial", "測試只判定傳入的閘門"))
         self.assertEqual(rc, 2)
         self.assertEqual([(r["gate"], r["status"]) for r in verdict["gates"]], [("G2", "incomplete")])
 
     def test_lowercase_gate_id_with_blocking_findings_exits_1(self):
         p = self.write("g3.json", gate_json("G3", status="fail", findings_count={"blocking": 1, "advisory": 0}))
-        rc, verdict, _ = self.enforce(f"g3={p}")
+        rc, verdict, _ = self.enforce(f"g3={p}", extra=("--partial", "測試只判定傳入的閘門"))
         self.assertEqual(rc, 1)
         self.assertEqual(verdict["gates"][0]["gate"], "G3")
 

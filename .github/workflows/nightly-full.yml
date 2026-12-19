@@ -734,7 +734,7 @@ jobs:
             --scope full --out reports/g3-full-gate.json
           rc=0
           python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title "G3 全量（nightly；以 enforce 的規則判定）" \
-            --gate G3=reports/g3-full-gate.json \
+            --gate G3=reports/g3-full-gate.json --partial "nightly 只判定 G3 全量" \
             --markdown-out reports/g3-full-status.md --json-out reports/g3-full-verdict.json || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/g3-full-status.md ]; then cat reports/g3-full-status.md >> "$GITHUB_STEP_SUMMARY"; fi
           case "$rc" in
@@ -810,7 +810,7 @@ jobs:
           if [ ! -f reports/g4-gate.json ]; then echo "::error::reports/g4-gate.json 缺席（G4 靜態檢查沒有跑完）→ incomplete"; missing=1; fi
           rc=0
           python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title "G4 靜態檢查全量（nightly；以 enforce 的規則判定）" \
-            --gate G4=reports/g4-gate.json \
+            --gate G4=reports/g4-gate.json --partial "nightly 只判定 G4 全量" \
             --markdown-out reports/g4-full-status.md --json-out reports/g4-full-verdict.json || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/g4-full-status.md ]; then cat reports/g4-full-status.md >> "$GITHUB_STEP_SUMMARY"; fi
           case "$rc" in
