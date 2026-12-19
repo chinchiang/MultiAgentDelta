@@ -23,7 +23,7 @@ g6_gate.py 不據此判定該層不採信。不能拿來放行任何主機。
 只用標準函式庫。只綁 127.0.0.1。
 """
 from __future__ import annotations
-import argparse, http.client, http.server, json, pathlib, re, select, socket, socketserver, sys, threading
+import argparse, http.client, http.server, json, pathlib, select, socket, socketserver, sys, threading
 from urllib.parse import urlsplit
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -56,7 +56,7 @@ class Log:
 
 def _header_safe(text) -> str:
     """去掉 CR、LF、NUL（標頭與狀態列不得含換行）。"""
-    return re.sub(r"[\r\n\x00]", "", str(text or ""))
+    return str(text or "").replace("\r", "").replace("\n", "").replace("\x00", "")
 
 
 def make_handler(allow: tuple[str, str, int], log: Log, expected: frozenset = frozenset()):
@@ -143,7 +143,7 @@ def make_handler(allow: tuple[str, str, int], log: Log, expected: frozenset = fr
                 # （response splitting）。含 CR／LF／NUL 的標頭整個丟掉
                 if k.lower() in HOP_BY_HOP or k.lower() == "content-length" or _header_safe(k + v) != k + v:
                     continue
-                self.send_header(k, v)
+                self.send_header(_header_safe(k), _header_safe(v))   # 上面已丟掉含換行者；再清一次，讓靜態分析看得出已清理
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if self.command != "HEAD":
