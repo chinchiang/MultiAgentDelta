@@ -25,6 +25,8 @@ tool_notifications:
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/nightly-full.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-base-changed.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-gates.yml, issue: 457}
+  # main nightly 2026-12-18（run 50355725728，#608）：#605、#606 改了這個檔案之後，同一條規則同樣發生內部比對錯誤
+  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/review-record-trust.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/staging-blackbox.yml, issue: 457}
   - {tool: semgrep, rule: "", file: .pre-commit-config.yaml, issue: 457}
   - {tool: semgrep, rule: "", file: config/catalogs/asvs-5.0-controls.yaml, issue: 457}
