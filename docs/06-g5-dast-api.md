@@ -82,7 +82,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$VIBESEC_TARGET_URL/api/admin/users" \
 
 判定：`alg:none` 被接受 → `vibesec.g5.jwt-alg-none`；公鑰簽的 HS256 被接受 → `vibesec.g5.jwt-alg-confusion`（皆 blocking，CWE-347，E3）。白箱對應 `vibesec.g3.jwt-alg-*`。
 
-CI 的 api-probes 只對受測服務宣告的 `jwt_paths`（兩項 JWT 檢查共用）送偽造 token：帳號 A 的合法 token 在該路徑拿到 200，才送偽造的 token；接受（200）→ `fail`，明確 401／403 → `pass`，其餘 → `untested`。判定前依序檢查：宣告為不適用 → `not_applicable`（宣告的理由）；缺帳號 A 的 token → `untested`；token 不是三段格式 → `not_applicable`（「提供的 token 不是 JWT」）；沒有宣告 `jwt_paths` → `untested`（未宣告）。
+CI 的 api-probes 只對受測服務宣告的 `jwt_paths`（兩項 JWT 檢查共用）送偽造 token，**每一條路徑分別判定**（#552）：帳號 A 的合法 token 在該路徑拿到 200、偽造 token 回 401／403 → 這條路徑拒絕；偽造 token 回 200 → 接受；合法 token 拿不到 200，或偽造 token 回 500、302、請求失敗 → 這條路徑無法驗證。任一條接受 → `fail`；否則任一條無法驗證 → `untested`（原因列出這些路徑）；每一條都拒絕 → `pass`。所以 `jwt_paths` 只列真的受 JWT 保護的路徑。`alg:none` 依序試 `none`、`None`、`NONE` 三種寫法（有些函式庫只擋小寫）：任一種被接受 → 接受，三種都 401／403 才算這條路徑拒絕。判定前依序檢查：宣告為不適用 → `not_applicable`（宣告的理由）；缺帳號 A 的 token → `untested`；token 不是三段格式 → `not_applicable`（「提供的 token 不是 JWT」）；沒有宣告 `jwt_paths` → `untested`（未宣告）。
 
 `jwt_alg_confusion` 的四種狀態（incomplete ≠ pass）：探針讀登入 token 的 header `alg` →
 - 對稱演算法（`HS*`）：無公鑰可混淆 → `not_applicable`（附理由）。
@@ -104,10 +104,10 @@ for u in \
   curl -s -X POST "$VIBESEC_TARGET_URL/api/import" -H "$A" -H 'Content-Type: application/json' \
        -d "{\"url\":\"$u\"}" | tee -a reports/g5/ssrf.log
 done
-# 回應含角色名 / AccessKeyId / token = vibesec.g5.ssrf-metadata（advisory，CWE-918，E3；同一端點若能抓到 loopback canary，另記 blocking 的 vibesec.g5.ssrf-internal-fetch）
+# 回應含角色名 / AccessKeyId / token = vibesec.g5.ssrf-metadata（advisory，CWE-918，E3；同一端點若能抓到內部位址 canary，另記 blocking 的 vibesec.g5.ssrf-internal-fetch）
 ```
 
-CI 的 api-probes 只測受測服務宣告的候選端點（`ssrf_metadata.candidates`：`path`、`method`（GET 放 query、POST 放 JSON body）、帶 URL 的參數名稱），每一筆送 metadata URL、loopback canary 與無關參數各一次。判定：任一筆讀到 metadata 或抓到 loopback canary → `fail`；**每一筆**都以 400／403 拒絕 metadata URL、且改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`，原因寫出驗過幾筆；其餘 `untested` 並列出沒驗過的候選端點。
+CI 的 api-probes 只測受測服務宣告的候選端點（`ssrf_metadata.candidates`：`path`、`method`（GET 放 query、POST 放 JSON body）、帶 URL 的參數名稱），每一筆送 metadata URL、內部位址 canary 與無關參數各一次。canary 預設是 `http://127.0.0.1:<目標的外部 port>/openapi.json`、標記字串 `openapi`；目標在反向代理後（外部 443、應用 8000）或該位址沒有 openapi 時打不中，可在宣告的 `ssrf_metadata.canary` 指定 `url` 與 `marker`（回應含 marker 才算抓到）。判定：任一筆讀到 metadata 或抓到 canary → `fail`；**每一筆**都以 400／403 拒絕 metadata URL **與 canary**、且改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`，原因寫出驗過幾筆；其餘 `untested` 並列出沒驗過的候選端點。只看 metadata 的話，只用 denylist 擋 169.254、其他內網位址照抓的端點會記 `pass`（#552），所以 metadata 被拒、canary 卻沒有被明確拒絕也沒確認抓到時記 `untested`，原因提示可宣告 canary。
 
 此處與 G3 `vibesec.g3.imdsv1-allowed` 直接呼應：IaC 未強制 IMDSv2 的白箱發現，由此黑箱證實是否真能取到憑證。
 
@@ -127,7 +127,7 @@ curl -s "$VIBESEC_TARGET_URL/api/todos/not-an-int" -H "$A" | grep -Eqi 'Tracebac
 
 CI 的 api-probes 只打受測服務宣告的路徑：
 
-- `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；每一條都有回應、沒有 200 → `pass`；有一條請求失敗 → `untested`。
+- `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；有一條請求失敗或回 5xx（伺服器錯誤不代表文件沒有暴露，#552）→ `untested`；每一條都有非 5xx 的回應、沒有 200 → `pass`。
 - `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記 → `vibesec.g5.debug-stacktrace`；每一條都有回應、沒有外洩 → `pass`；有一條請求失敗（逾時、斷線）→ `untested`。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
 - `graphql_introspection`：只 POST 宣告的 GraphQL 路徑。
 
@@ -146,7 +146,7 @@ done | sort | uniq -c)
 echo "$code" | grep -q 429 || echo "FAIL: no rate limit on login"   # vibesec.g5.missing-rate-limit
 ```
 
-CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 → `fail`；全部請求失敗，或全部回 404／405 → `untested`。
+CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 429 時，有任一次請求失敗、5xx 或 404／405（含全部失敗、全部 500、失敗與 404 混雜）→ `untested`（沒看到 429 不代表沒有限制，#552）；其餘 → `fail`。
 
 缺速率限制 / Captcha → `vibesec.g5.missing-rate-limit`（advisory，CWE-770）。與 G6 的 Denial of Wallet 同源但不同層：G5 看 HTTP 層節流，G6 看 LLM token 配額。
 
@@ -232,7 +232,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 |---|---|
 | `bola_idor` | `checks.bola_idor.resources`：`path`、`owner: account_a`、選填的 `owner_marker` |
 | `session_check` | `checks.session_check.protected_paths` |
-| `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param` |
+| `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param`；選填 `checks.ssrf_metadata.canary`：`url`、`marker`（內部位址 canary，預設打目標自己的 `/openapi.json`） |
 | `rate_limit` | `checks.rate_limit`：`path`、`method`、`format`、`username_field`、`password_field` |
 | `graphql_introspection` | `checks.graphql_introspection.path` |
 | `swagger_exposed` | `checks.swagger_exposed.doc_paths` |

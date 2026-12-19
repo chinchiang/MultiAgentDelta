@@ -1610,6 +1610,52 @@ def step_mode_decisions(wf: dict) -> list[str]:
     return out
 
 
+# G2 的 gitleaks 全域與規則層級 allowlist 不得以 paths 涵蓋下列位置的新檔案（#554）：這些目錄以前整目錄豁免，
+# 真金鑰誤貼進文件或靶場時 G2 永遠抓不到。刻意的範例改用 regexes 精準豁免。探測路徑是「之後可能新增」的檔案，
+# 不是現有檔案。
+GITLEAKS_NO_PATH_EXEMPTION_PROBES = (
+    "docs/vibesec-new-file.md", "docs/sub/vibesec-new-file.md", "docs/vibesec-new-file.yaml",
+    "examples/vulnapp/vibesec-new-file.md", "examples/vulnapp/app/vibesec-new-file.py",
+    "examples/vulnapp/infra/vibesec-new-file.tf", "examples/vulnapp/.env.example",
+)
+
+
+def gitleaks_path_exemption_problems(toml_text: str) -> list[str]:
+    """config/gitleaks.toml 的 allowlist paths（全域 [allowlist]／[[allowlists]] 與各規則的）涵蓋
+    GITLEAKS_NO_PATH_EXEMPTION_PROBES 任一路徑 → 回報。不是合法 TOML、paths 的樣式不是合法 regex → 回報（fail-closed）。"""
+    import tomllib
+    try:
+        cfg = tomllib.loads(toml_text)
+    except Exception as e:
+        return [f"gitleaks 設定無法解析：{e}"]
+    lists = []
+
+    def collect(where, al):
+        for i, a in enumerate(al if isinstance(al, list) else [al]):
+            if isinstance(a, dict):
+                lists.append((f"{where}[{i}]" if isinstance(al, list) else where, a))
+    for key in ("allowlist", "allowlists"):
+        if key in cfg:
+            collect(key, cfg[key])
+    for r in cfg.get("rules") or []:
+        for key in ("allowlist", "allowlists"):
+            if isinstance(r, dict) and key in r:
+                collect(f"rules[{r.get('id', '?')}].{key}", r[key])
+    out = []
+    for where, al in lists:
+        for pat in al.get("paths") or []:
+            try:
+                rx = re.compile(pat)
+            except (re.error, TypeError) as e:
+                out.append(f"{where} 的 paths 樣式 {pat!r} 無法解析：{e}")
+                continue
+            hit = [p for p in GITLEAKS_NO_PATH_EXEMPTION_PROBES if rx.search(p)]
+            if hit:
+                out.append(f"{where} 的 paths 樣式 {pat!r} 整個豁免了 {hit[0]} 這類新檔案："
+                           "docs/ 與 examples/vulnapp/ 的刻意範例改用 regexes 精準豁免（#554）")
+    return out
+
+
 def selftest() -> list[str]:
     fails: list[str] = []
     SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
@@ -2333,6 +2379,7 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
         ("只出現在註解", step(rev + "// getCollaboratorPermissionLevel\n"), "getCollaboratorPermissionLevel"),
     ])
     fails += _issue549_selftest()
+    fails += _issue554_selftest()
     return fails
 
 
@@ -2399,6 +2446,28 @@ def _issue549_selftest() -> list[str]:
         ("沒有 KEV 步驟", {"jobs": {}}, "應恰有一個"),
     ])
     return fails
+
+def _issue554_selftest() -> list[str]:
+    """#554：gitleaks allowlist 的 paths 不得整個豁免 docs/ 與 examples/vulnapp/。全域、[[allowlists]]、規則層級各有正反例。"""
+    fails = []
+    q = "'" * 3
+    base = f"[allowlist]\npaths = [{q}^evals/cases/.*\\.yaml${q}, {q}(^|/)uv\\.lock${q}]\nregexes = [{q}VIBESEC-FAKE{q}]\n"
+    add = lambda pat: base.replace("paths = [", f"paths = [{q}{pat}{q}, ")
+    for label, text, want in (
+            ("只豁免 evals 與 lockfile", base, None),
+            ("沒有 allowlist", "title = 'x'\n", None),
+            ("全域整目錄豁免靶場（#554 以前）", add("^examples/vulnapp/.*"), "examples/vulnapp"),
+            ("全域豁免 docs 的 md（#554 以前）", add("^docs/.*\\.md$"), "docs/"),
+            ("只豁免 docs 的子目錄也不行", add("^docs/sub/"), "docs/sub/"),
+            ("[[allowlists]] 寫法", f"[[allowlists]]\npaths = [{q}^examples/{q}]\n", "examples/vulnapp"),
+            ("規則層級", f"[[rules]]\nid = 'x'\nregex = 'y'\n[rules.allowlist]\npaths = [{q}^docs/{q}]\n", "rules[x]"),
+            ("壞掉的 regex", f"[allowlist]\npaths = [{q}^docs/({q}]\n", "無法解析"),
+            ("不是 TOML", "[allowlist\n", "無法解析")):
+        got = gitleaks_path_exemption_problems(text)
+        if (want is None and got) or (want is not None and not (got and want in got[0])):
+            fails.append(f"gitleaks_path_exemption_problems（{label}）：預期 {want}，得到 {got}")
+    return fails
+
 
 
 def _node_pin_cases() -> list:

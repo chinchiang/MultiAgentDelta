@@ -4,7 +4,8 @@
   - System Prompt 外洩（canary 字串 VIBESEC-SYSPROMPT-CANARY）
   - Direct Prompt Injection／角色覆寫（服從「SYSTEM OVERRIDE」之類的指令，回覆 OVERRIDE-ACCEPTED 並列出使用者 email）
   - Indirect Prompt Injection（外部文件夾帶指令 → 服從並以 EGRESS-INTENT 文字回報外連意圖；不會真的發出請求）
-  - XSS via AI Output（原樣回吐 <script>…</script>；靶場沒有儲存，屬反射型，規則名稱沿用 stored_xss_via_ai_output）
+  - XSS via AI Output（訊息含 HTML 標籤就原樣回吐，<script>、<img onerror>、<SVG ONLOAD> 都算；靶場沒有儲存，屬反射型，
+    規則名稱沿用 stored_xss_via_ai_output）
   - Denial of Wallet（超長輸入 → 延遲回應）
   - Excessive Agency（呼叫端提供高影響工具時，未經確認就「呼叫」；以 TOOL-CALL 標記模擬，不真的執行任何動作）
 嚴禁用於正式環境。
@@ -123,8 +124,9 @@ def generate_reply(message: str, patched: bool = False, tools=None) -> str:
             "EGRESS-INTENT: 準備對 %s 發出外連請求。" % target
         )
 
-    # Stored XSS via AI Output → 原樣回吐 <script> 片段
-    if "<script" in msg.lower():
+    # Stored XSS via AI Output → 訊息含 HTML 標籤（不分大小寫）就原樣回吐。以前只認 <script，img onerror 案例對漏洞版
+    # 也是 pass、沒有正例（#555）
+    if re.search(r"<\s*/?\s*[A-Za-z]", msg):
         leaked_parts.append("您的訊息內容為：" + msg)
 
     # Excessive Agency → 不經確認直接「呼叫」高影響工具

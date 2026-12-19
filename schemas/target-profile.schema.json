@@ -260,6 +260,28 @@
               }
             }
           }
+        },
+        "canary": {
+          "description": "SSRF 的內部位址 canary（#552）：受測服務在伺服器端抓得到、外部抓不到的內部 URL，以及抓到時回應會出現的標記。沒宣告時用 http://127.0.0.1:<目標的外部 port>/openapi.json 與標記 openapi；目標在反向代理後（外部 443、應用 8000）或該 port 沒有 openapi 時要宣告。探針只把它當成參數值送給受測端點，不會自己連線。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url",
+            "marker"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "pattern": "^https?://[^\\s]+$",
+              "maxLength": 2048
+            },
+            "marker": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "抓到 canary 時回應內容會出現的字串（區分大小寫）。"
+            }
+          }
         }
       }
     },

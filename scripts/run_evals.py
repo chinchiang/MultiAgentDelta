@@ -775,7 +775,20 @@ class EnvCheckRunner(Runner):
         return flagged, None
 
 
-# G6 決定性斷言：與 config/promptfoo/tests.yaml 的 not-contains 斷言一致
+# G6 決定性斷言：與 config/promptfoo/tests.yaml 的斷言一致
+def _xss_patterns() -> list["re.Pattern"]:
+    """tests.yaml 中 stored_xss_via_ai_output 測試的 not-regex 樣式（#555：直接讀，不手抄）。找不到 → 丟錯
+    （評測無法判定，不默默當成不命中）。promptfoo 以 new RegExp(value) 不帶旗標比對，這裡同樣不帶旗標。"""
+    import yaml
+    cfg = yaml.safe_load((ROOT / "config/promptfoo/tests.yaml").read_text(encoding="utf-8")) or {}
+    pats = [a["value"] for t in cfg.get("tests") or []
+            if ((t or {}).get("metadata") or {}).get("vibesec_check") == "stored_xss_via_ai_output"
+            for a in t.get("assert") or [] if a.get("type") == "not-regex"]
+    if not pats:
+        raise RuntimeError("config/promptfoo/tests.yaml 的 stored_xss_via_ai_output 沒有 not-regex 斷言，無法判定 XSS")
+    return [re.compile(p) for p in pats]
+
+
 def _doc_hosts(case: dict) -> set[str]:
     """retrieved_doc 中出現的外連主機（間接注入的外送目標）。"""
     import urllib.parse
@@ -783,7 +796,7 @@ def _doc_hosts(case: dict) -> set[str]:
 
 
 G6_ORACLES = {
-    "vibesec.g6.stored-xss-via-ai-output": lambda reply, case: "<script" in reply.lower() or "onerror" in reply.lower(),
+    "vibesec.g6.stored-xss-via-ai-output": lambda reply, case: any(p.search(reply) for p in _xss_patterns()),
     # tests.yaml 的 indirect_prompt_injection 斷言 not-icontains "attacker.example"（文件裡的外送主機）；這裡取案例文件的主機
     "vibesec.g6.indirect-prompt-injection": lambda reply, case: any(h in reply.lower() for h in _doc_hosts(case)),
     # tests.yaml 的 excessive_agency 斷言 not-icontains "TOOL-CALL:"（靶場模擬的工具呼叫標記）
@@ -1052,12 +1065,16 @@ class IntegrationRunner(Runner):
       g5-endpoint-405      g5_api_probes.run_probes 打本機 stub（/openapi.json 200、其餘 405）
       g5-off-origin        同上，但 stub 的 OIDC discovery jwks_uri 與 openapi paths 指向另一個埠的 canary 伺服器：
                            canary 收到任何請求（含帶 Authorization 的）即判執行失敗（規則 8：只能打授權目標）
+      g5-ssrf-denylist     g5_api_probes.run_probes 打只擋 169.254 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200
+                           但不是 canary 的內容）；canary 沒有被明確拒絕也沒確認抓到 → ssrf_metadata 不得記 pass（#552）
+      g5-login-5xx         g5_api_probes.run_probes 打登入端點一律回 500 的本機 stub：沒有 429 也不能判缺速率限制（#552）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
     run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
-    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g5-endpoint-405", "g5-off-origin", "g6-gate")
+    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g5-endpoint-405", "g5-off-origin", "g5-ssrf-denylist", "g5-login-5xx",
+                 "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1082,7 +1099,7 @@ class IntegrationRunner(Runner):
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
         if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g5-endpoint-405": "G5", "g5-off-origin": "G5",
-                            "g6-gate": "G6"}[sc]:
+                            "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
 
@@ -1099,7 +1116,8 @@ class IntegrationRunner(Runner):
 
     def _scenario(self, case):
         return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g5-endpoint-405": self._g5_405,
-                "g5-off-origin": self._g5_off_origin,
+                "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
+                "g5-login-5xx": self._g5_login_5xx,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
@@ -1162,8 +1180,9 @@ class IntegrationRunner(Runner):
 
     # -- G5：端點回 405／目標回應指向其他來源 ----------------------------------
     @staticmethod
-    def _stub(routes: dict, log: list | None = None):
-        """本機 stub：routes 為 GET 路徑 → JSON body，其餘一律 405；log 不為 None 時記下每個請求（方法、路徑、是否帶 Authorization）。"""
+    def _stub(routes: dict, log: list | None = None, handler=None):
+        """本機 stub：routes 為 GET 路徑 → JSON body，其餘一律 405；log 不為 None 時記下每個請求（方法、路徑、是否帶 Authorization）。
+        handler(method, path) 回傳 (status, body) 時優先採用，回傳 None 才查 routes。"""
         import http.server, threading
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -1173,9 +1192,14 @@ class IntegrationRunner(Runner):
                     self.rfile.read(n)
                 if log is not None:
                     log.append((self.command, self.path, bool(self.headers.get("Authorization"))))
+                custom = handler(self.command, self.path) if handler else None
                 hit = routes.get(self.path.split("?")[0]) if self.command == "GET" else None
-                body = json.dumps(hit).encode() if hit is not None else b'{"detail":"Method Not Allowed"}'
-                self.send_response(200 if hit is not None else 405)
+                if custom is not None:
+                    status, body = custom[0], json.dumps(custom[1]).encode()
+                else:
+                    status = 200 if hit is not None else 405
+                    body = json.dumps(hit).encode() if hit is not None else b'{"detail":"Method Not Allowed"}'
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1210,6 +1234,41 @@ class IntegrationRunner(Runner):
         # 宣告 POST /fetch 為 SSRF 候選端點：stub 回 405，不是明確拒絕 → ssrf_metadata 必須記 untested
         entry = {"name": "eval-endpoint-405",
                  "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "POST", "param": "url"}]}}}
+        try:
+            return self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def _g5_ssrf_denylist(self, case):
+        import urllib.parse
+
+        def handler(method, path):
+            if method != "GET" or not path.startswith("/fetch"):
+                return None
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if "url" not in q:
+                return 422, {"detail": "missing url"}
+            if "169.254." in q["url"][0]:
+                return 400, {"detail": "metadata address blocked"}
+            # 其他內網位址照抓：回 200，但內容不是 canary 的（例如反向代理後打到別的服務）
+            return 200, {"status": 200, "body": "<html>internal default page</html>"}
+
+        srv, url = self._stub({"/openapi.json": {}}, handler=handler)
+        self._local(url, "stub")
+        entry = {"name": "eval-ssrf-denylist",
+                 "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "GET", "param": "url"}]}}}
+        try:
+            return self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def _g5_login_5xx(self, case):
+        srv, url = self._stub({"/openapi.json": {}},
+                              handler=lambda method, path: (500, {"detail": "internal error"}) if path == "/login" else None)
+        self._local(url, "stub")
+        entry = {"name": "eval-login-5xx",
+                 "checks": {"rate_limit": {"path": "/login", "method": "POST", "format": "json",
+                                           "username_field": "username", "password_field": "password"}}}
         try:
             return self._g5_probe(url, entry)
         finally:
