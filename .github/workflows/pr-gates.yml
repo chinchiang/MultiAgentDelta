@@ -355,8 +355,8 @@ jobs:
     outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
       reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     container:
-      # 釘選版本（與 evals 的 semgrep==1.179.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.179.0
+      # 釘選版本（與 evals 的 semgrep==1.187.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
+      image: semgrep/semgrep:1.187.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
