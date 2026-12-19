@@ -96,7 +96,10 @@ def run_gitleaks(binary: str | None, target: pathlib.Path, sarif: pathlib.Path, 
                 empty.mkdir()
             cmd = [binary, "git", str(source), "--config", str(config),
                    "--report-format", "sarif", "--report-path", str(sarif),
-                   "--redact", "--no-banner", "--log-level", "warn", "--exit-code", "0"]
+                   "--redact", "--no-banner", "--log-level", "warn", "--exit-code", "0",
+                   # 與 nightly 相同：--text 不受 .gitattributes 的 binary／-diff 影響；--diff-merges=remerge 才看得到只出現在
+                   # merge commit 的內容（evil merge，#548）。給了 --log-opts 就不套用 gitleaks 預設的 --full-history --all，要自己帶
+                   "--log-opts=--text --all --full-history --diff-merges=remerge"]
             if external:
                 cmd += ["--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(empty)]
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(1, deadline - time.monotonic()))

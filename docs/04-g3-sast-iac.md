@@ -158,7 +158,7 @@ registry 規則集（`p/owasp-top-ten`、`p/security-audit`）由 `scripts/semgr
 
 semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；`os.cpu_count()` 讀不到時用 1），本 repo 與外部專案、full 與 diff 模式都一樣（#344）。semgrep 1.179.0 的預設平行數是全部核心；在 32 核心的機器上掃多個檔案時，約一半的執行會無訊息 `exit 2`（G3 記 `incomplete`），`-j` 不大於 8 時實測不會發生。上限取 4，與 CI runner 的 4 vCPU 一致。CI 的 `pr-gates.yml`、`nightly-full.yml` 也帶 `-j 4`（#374），由 `ci_invariants` 確認它跟 `SEMGREP_MAX_JOBS` 一致。
 
-外部專案也不套用本 repo blocking-policy 的 `exceptions`；`checkov:skip=`、`trivy:ignore` 行內註解工具一定會採信 → 列進 `status_reason`。`config/checkov/.checkov.yaml` 的 `skip-path`（含本 repo 靶場路徑）對所有目標相同。
+外部專案也不套用本 repo blocking-policy 的 `exceptions`；`checkov:skip=`／`bridgecrew:skip=`、`trivy:ignore`／`tfsec:ignore` 行內註解工具一定會採信 → 列進 `status_reason`。`config/checkov/.checkov.yaml` 的 `skip-path`（`node_modules`、`.venv`、`venv`、`dist`、`build` 這幾個完整目錄名，錨定的 regex，#548）對所有目標相同。
 
 工作流對應：`pr-gates.yml`（`semgrep ci` 加 `--baseline-commit`，再加 Checkov 與 Trivy config）、`nightly-full.yml`（全量）；CodeQL 由 Code scanning default setup 執行。所有 SARIF 由 harness 合併進 `reports/vibesec.sarif`，`rule_id` 對 `config/catalogs/cwe-map.yaml` 補 CWE / control_id。
 

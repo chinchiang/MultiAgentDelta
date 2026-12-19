@@ -1,6 +1,7 @@
 """pr-gates 與 nightly 的「停用行內抑制註解」步驟（#507）：直接取出 workflow 裡的 run 腳本，在暫存 git 庫執行。
 受測方用 .gitattributes 把檔案標成二進位（*.tf -diff）、或檔案本身含 NUL 位元組時，checkov:skip／trivy:ignore 仍要被改寫；
-一般文字檔照舊改寫、沒有標記的檔案不動；git grep 失敗（exit > 1）中止。預期值寫成字面值。"""
+一般文字檔照舊改寫、沒有標記的檔案不動；git grep 失敗（exit > 1）中止。舊寫法 bridgecrew:skip（checkov）、
+tfsec:ignore（trivy）工具也採信，同樣要改寫（#548）。預期值寫成字面值。"""
 from __future__ import annotations
 
 import pathlib
@@ -17,8 +18,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 from gitrepo import TempRepo, clean_environ  # noqa: E402
 
 STEPS = {
-    "pr-gates": (".github/workflows/pr-gates.yml", "g3-iac", "停用受測方的行內抑制註解（checkov:skip／trivy:ignore）"),
-    "nightly": (".github/workflows/nightly-full.yml", "g3-iac-full", "停用行內抑制註解（checkov:skip／trivy:ignore）"),
+    "pr-gates": (".github/workflows/pr-gates.yml", "g3-iac", "停用受測方的行內抑制註解（checkov:skip／trivy:ignore 等）"),
+    "nightly": (".github/workflows/nightly-full.yml", "g3-iac-full", "停用行內抑制註解（checkov:skip／trivy:ignore 等）"),
 }
 TF = b'resource "aws_s3_bucket" "b" {\n  # checkov:skip=CKV_AWS_18: \xe4\xb8\x8d\xe9\x9c\x80\xe8\xa6\x81\n  bucket = "x"\n}\n'
 TF_DONE = TF.replace(b"checkov:skip", b"checkov-skip-disabled-by-vibesec")
@@ -83,6 +84,33 @@ class InlineSuppressionStepTests(unittest.TestCase):
                              "FROM x\n# trivy-ignore-disabled-by-vibesec:AVD-DS-0002\nUSER root\n")
             self.assertEqual((repo.dir / "clean.tf").read_text(encoding="utf-8"), 'resource "x" "y" {}\n')
             self.assertEqual((repo.dir / "reports/_neutralized-suppressions.txt").read_text(encoding="utf-8"), "Dockerfile\n")
+
+    def test_legacy_markers_rewritten(self):
+        """bridgecrew:skip（checkov 3.4.11 實測仍採信）與 tfsec:ignore（trivy 相容 tfsec）也要改寫（#548）。"""
+        for which, repo in self.both():
+            (repo.dir / "Dockerfile").write_text("FROM x\n# bridgecrew:skip=CKV_DOCKER_2: ok\n", encoding="utf-8")
+            (repo.dir / "main.tf").write_text('resource "aws_s3_bucket" "b" { #tfsec:ignore:aws-s3-enable-logging\n}\n',
+                                              encoding="utf-8")
+            repo.git("add", "-A")
+            repo.git("commit", "-qm", "x")
+            p = self.run_step(which, repo)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+            self.assertEqual((repo.dir / "Dockerfile").read_text(encoding="utf-8"),
+                             "FROM x\n# bridgecrew-skip-disabled-by-vibesec=CKV_DOCKER_2: ok\n")
+            self.assertEqual((repo.dir / "main.tf").read_text(encoding="utf-8"),
+                             'resource "aws_s3_bucket" "b" { #tfsec-ignore-disabled-by-vibesec:aws-s3-enable-logging\n}\n')
+            self.assertEqual(sorted((repo.dir / "reports/_neutralized-suppressions.txt").read_text(encoding="utf-8").split()),
+                             ["Dockerfile", "main.tf"])
+
+    def test_legacy_marker_left_after_rewrite_aborts(self):
+        """改寫後的複查也要找舊寫法：sed 什麼都不做時，只有 tfsec:ignore 的檔案也要中止。"""
+        for which, repo in self.both():
+            repo.write("main.tf", "# tfsec:ignore:aws-s3-enable-logging\n")
+            repo.git("add", "-A")
+            repo.git("commit", "-qm", "x")
+            p = self.run_step(which, repo, prelude="sed() { return 0; }\n")
+            self.assertNotEqual(p.returncode, 0, "改寫後仍有 tfsec:ignore 必須中止")
+            self.assertIn("改寫後仍有", p.stdout.decode("utf-8", "replace"))
 
     def test_no_markers_is_a_clean_pass(self):
         for which, repo in self.both():
