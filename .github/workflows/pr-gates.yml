@@ -273,11 +273,14 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
           # PR：base..HEAD（HEAD 是 PR 的 merge commit，含 merge 帶入的 commit）；手動觸發沒有 base → 只掃 HEAD 這個 commit
+          # --diff-merges=remerge：git log -p 預設不印 merge commit 的差異，只出現在 merge commit 的內容（evil merge：
+          #   解衝突時順手加的金鑰）gitleaks 看不到（實測 0 筆）。remerge 印「重做一次自動合併」與實際結果的差異：
+          #   evil merge 抓得到、乾淨的 merge 沒有差異，不會重複回報同一筆（first-parent 會，指紋也跟著換，#548）
           if [ -n "${BASE_SHA}" ]; then RANGE="${BASE_SHA}..HEAD"; else RANGE="-1 HEAD"; fi
           # --exit-code 0：有命中也回 0，由 sarif_gate.py 判定；非 0 = 工具錯誤 → 不留不完整的 SARIF，G2 記 incomplete
           set +e
           "$RUNNER_TEMP/gitleaks" git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
-            --ignore-gitleaks-allow --log-opts="--text ${RANGE}" \
+            --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" \
             --redact --no-banner --exit-code 0 --report-format sarif --report-path results.sarif 2>&1 | tail -5
           code=${PIPESTATUS[0]}
           set -e
@@ -467,25 +470,27 @@ jobs:
       # 行內抑制（checkov:skip=…、trivy:ignore:…）寫在受測的 IaC 裡、不受 CODEOWNERS 把關，checkov／trivy 一定採信
       # （實測 Dockerfile 加兩行 checkov:skip，發現 3 筆變 1 筆），兩者也都沒有關閉的選項。工作區只是被掃描的資料：
       # 掃描前把標記改寫成無效字串，作法同 semgrep 的 --disable-nosem（例外只能經 blocking-policy 核准）。
-      - name: 停用受測方的行內抑制註解（checkov:skip／trivy:ignore）
+      # 舊寫法也採信：bridgecrew:skip（checkov 3.4.11 實測）、tfsec:ignore（trivy 相容 tfsec）。標記清單以
+      # scripts/ci_invariants.py 的 INLINE_SUPPRESSION_MARKERS 為準，validate 核對這裡與 nightly 一致（#548）。
+      - name: 停用受測方的行內抑制註解（checkov:skip／trivy:ignore 等）
         shell: bash
         run: |
           # git grep：0 = 有命中、1 = 沒有命中、其他 = 錯誤 → 中止（不能確認就不掃，G3 IaC 記 incomplete；不吞錯）
           set +e
           # -a、不加 -I：受測方可用 .gitattributes（*.tf -diff、binary）或 NUL 位元組讓 git 把檔案當二進位，-I 就會略過、
           # 抑制註解照樣被 checkov／trivy 採信（#507）。二進位檔裡的標記也改寫（工具會讀它就要處理）
-          git grep -lzaE 'checkov:skip|trivy:ignore' -- . ':(exclude)_trusted' > "$RUNNER_TEMP/vibesec-suppressions.lst"
+          git grep -lzaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- . ':(exclude)_trusted' > "$RUNNER_TEMP/vibesec-suppressions.lst"
           rc=$?
           set -e
           if [ "$rc" -gt 1 ]; then echo "::error::git grep 失敗（exit $rc），無法確認行內抑制註解 → 不執行 IaC 掃描"; exit 1; fi
           while IFS= read -r -d '' f; do
-            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
-            echo "::warning file=$f::已停用行內抑制註解（checkov:skip／trivy:ignore 不採信；例外只能經 blocking-policy 核准）"
+            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/bridgecrew:skip/bridgecrew-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g; s/tfsec:ignore/tfsec-ignore-disabled-by-vibesec/g' -- "$f"
+            echo "::warning file=$f::已停用行內抑制註解（checkov:skip／bridgecrew:skip／trivy:ignore／tfsec:ignore 不採信；例外只能經 blocking-policy 核准）"
             printf '%s\n' "$f" >> reports/_neutralized-suppressions.txt
           done < "$RUNNER_TEMP/vibesec-suppressions.lst"
           # 改寫後再找一次：還有標記（sed 沒改到、檔名讀錯）或 git grep 失敗 → 中止（不能確認就不掃）
           set +e
-          git grep -qaE 'checkov:skip|trivy:ignore' -- . ':(exclude)_trusted'
+          git grep -qaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- . ':(exclude)_trusted'
           rc=$?
           set -e
           if [ "$rc" != 1 ]; then echo "::error::改寫後仍有行內抑制註解或 git grep 失敗（exit $rc）→ 不執行 IaC 掃描"; exit 1; fi
@@ -800,6 +805,15 @@ jobs:
               print(f"::{level}::{b}" + ("（VIBESEC_SINGLE_MAINTAINER=true：單一維護者，無法職責分離，僅警告）" if single else ""))
           sys.exit(1 if bad and not single else 0)
           PY
+
+      # Node.js 由 setup-node 釘到修補過的版本，不用 runner image 內建的：內建版本隨 image 更新漂移，2026-12-13 的
+      # staging 跑在 image 20261129，早於 Node 24.24.0／22.24.0 的安全更新（2026-12-09，#613）。不開套件快取
+      # （package-manager-cache: false）：快取跨 PR 共用，不讓受測方的內容進到之後的執行
+      - name: Setup Node.js（釘選版本，#613）
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
 
       - name: 通知腳本單元測試（node --test）
         run: |

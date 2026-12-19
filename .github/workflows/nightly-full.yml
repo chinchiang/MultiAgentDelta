@@ -490,9 +490,10 @@ jobs:
           # --ignore-gitleaks-allow：程式碼裡的 `# gitleaks:allow` 是受測方自己寫的，不採信（例外只能經 blocking-policy）
           # --log-opts --text：.gitattributes 設 binary／-diff 時 git log -p 只印 "Binary files differ"，gitleaks 完全看不到
           #   內容（實測 0 筆）；--text 強制以文字比對。--all --full-history 與 gitleaks 預設相同（掃所有 ref）
+          # --diff-merges=remerge：只出現在 merge commit 的內容（evil merge）預設看不到；作法與理由同 pr-gates（#548）
           set +e
           "$RUNNER_TEMP/gitleaks" git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
-            --ignore-gitleaks-allow --log-opts="--text --all --full-history" \
+            --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" \
             --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif . 2>&1 | tail -5
           code=${PIPESTATUS[0]}
           set -e
@@ -557,25 +558,26 @@ jobs:
       - name: 建立 reports/（runner 擁有）
         run: mkdir -p reports
 
-      # 行內抑制（checkov:skip=…、trivy:ignore:…）不採信，作法同 pr-gates：掃描前把標記改寫成無效字串（例外只能經 blocking-policy）
-      - name: 停用行內抑制註解（checkov:skip／trivy:ignore）
+      # 行內抑制（checkov:skip=…、bridgecrew:skip=…、trivy:ignore:…、tfsec:ignore:…）不採信，作法同 pr-gates：掃描前把標記
+      # 改寫成無效字串（例外只能經 blocking-policy）。標記清單以 ci_invariants.INLINE_SUPPRESSION_MARKERS 為準（#548）
+      - name: 停用行內抑制註解（checkov:skip／trivy:ignore 等）
         shell: bash
         run: |
           # git grep：0 = 有命中、1 = 沒有命中、其他 = 錯誤 → 中止（不能確認就不掃；不吞錯）
           set +e
           # -a、不加 -I：受測方可用 .gitattributes（*.tf -diff、binary）或 NUL 位元組讓 git 把檔案當二進位，-I 就會略過、
           # 抑制註解照樣被 checkov／trivy 採信（#507）。二進位檔裡的標記也改寫（工具會讀它就要處理）
-          git grep -lzaE 'checkov:skip|trivy:ignore' -- . > "$RUNNER_TEMP/vibesec-suppressions.lst"
+          git grep -lzaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- . > "$RUNNER_TEMP/vibesec-suppressions.lst"
           rc=$?
           set -e
           if [ "$rc" -gt 1 ]; then echo "::error::git grep 失敗（exit $rc），無法確認行內抑制註解 → 不執行 IaC 掃描"; exit 1; fi
           while IFS= read -r -d '' f; do
-            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
+            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/bridgecrew:skip/bridgecrew-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g; s/tfsec:ignore/tfsec-ignore-disabled-by-vibesec/g' -- "$f"
             printf '%s\n' "$f" >> reports/_neutralized-suppressions.txt
           done < "$RUNNER_TEMP/vibesec-suppressions.lst"
           # 改寫後再找一次：還有標記（sed 沒改到、檔名讀錯）或 git grep 失敗 → 中止（不能確認就不掃）
           set +e
-          git grep -qaE 'checkov:skip|trivy:ignore' -- .
+          git grep -qaE 'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore' -- .
           rc=$?
           set -e
           if [ "$rc" != 1 ]; then echo "::error::改寫後仍有行內抑制註解或 git grep 失敗（exit $rc）→ 不執行 IaC 掃描"; exit 1; fi

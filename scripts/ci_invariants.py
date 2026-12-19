@@ -1092,6 +1092,146 @@ def semgrep_sarif_redaction(wf: dict) -> list[str]:
     return out
 
 
+GITLEAKS_GIT_RUN = re.compile(r"gitleaks[\"']?\s+git(?=\s|$)")
+GITLEAKS_LOG_OPTS = ("--text", "--diff-merges=remerge")
+_LOG_OPTS_ARG = re.compile(r"(?<![\w-])--log-opts(?:=|\s+)(\"[^\"]*\"|'[^']*'|\S+)")
+
+
+def _log_opts_problems(command: str) -> list[str]:
+    """一段 gitleaks git 指令（已接起續行）的 --log-opts 缺哪些必要參數；沒有 --log-opts 也算缺。"""
+    m = _LOG_OPTS_ARG.search(command)
+    if not m:
+        return ["沒有 --log-opts（gitleaks 預設的 git log 不印 merge commit 的差異）"]
+    tokens = m.group(1).strip("\"'").split()
+    missing = [o for o in GITLEAKS_LOG_OPTS if o not in tokens]
+    return [f"--log-opts 少了 {'、'.join(missing)}"] if missing else []
+
+
+def gitleaks_log_opts(wf: dict) -> list[str]:
+    """每個執行 `gitleaks git` 的步驟，--log-opts 都要帶 --text 與 --diff-merges=remerge（#548）。
+    --text：.gitattributes 設 binary／-diff 時 git log -p 只印 Binary files differ；--diff-merges=remerge：git log -p
+    預設不印 merge commit 的差異，只出現在 merge commit 的內容（evil merge）gitleaks 看不到（實測 8.28.0 為 0 筆）。
+    remerge 而不是 first-parent／-m：乾淨的 merge 沒有差異，不會以 merge commit 的 ID 重複回報同一筆（指紋會換）。
+    註解行不算；以反斜線續行的指令先接起來。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        for st in ((job or {}).get("steps") or []):
+            for ln in _code_lines(st).splitlines():
+                if GITLEAKS_GIT_RUN.search(ln):
+                    out += [f"{jname}「{st.get('name', '?')}」：gitleaks git 的 {m}" for m in _log_opts_problems(ln)]
+    return out
+
+
+# 行內抑制註解：checkov／trivy 一定採信、也沒有關閉選項 → 掃描前改寫成無效字串（#507）。bridgecrew:skip 是 checkov 的
+# 舊名（3.4.11 實測仍採信）、tfsec:ignore 是 trivy 為了相容 tfsec 保留的寫法（#548）。清單只在這裡；兩個 workflow 的
+# 改寫步驟由 inline_suppression_wiring 核對，g3_sast.py 對外部專案的提示也由 validate 核對與這份一致
+INLINE_SUPPRESSION_MARKERS = ("checkov:skip", "bridgecrew:skip", "trivy:ignore", "tfsec:ignore")
+INLINE_SUPPRESSION_STEPS = {
+    "pr-gates.yml": ("g3-iac", "停用受測方的行內抑制註解（checkov:skip／trivy:ignore 等）"),
+    "nightly-full.yml": ("g3-iac-full", "停用行內抑制註解（checkov:skip／trivy:ignore 等）"),
+}
+_GIT_GREP_PATTERN = re.compile(r"\bgit\s+grep\s+(?:-\w+\s+)*'([^']*)'")
+_SED_SCRIPT = re.compile(r"\bsed\s+(?:-[\w-]+\s+)*'([^']*)'")
+_SED_SUB = re.compile(r"s/([^/]*)/([^/]*)/g")
+
+
+def inline_suppression_wiring(wf: dict, job: str, name: str) -> list[str]:
+    """改寫行內抑制註解的步驟（#507、#548）：每個 `git grep -E '<樣式>'`（改寫前找檔、改寫後再確認，至少兩個）的樣式
+    都要含 INLINE_SUPPRESSION_MARKERS 的每一個；sed 要把每一個標記換成不含冒號的字串（改寫後不再是標記）。
+    找不到步驟、git grep 少於兩個或沒有 sed → 回報（無法確認，不是通過）。註解行不算。"""
+    steps = [st for st in ((((wf.get("jobs") or {}).get(job) or {}).get("steps")) or []) if st.get("name") == name]
+    if len(steps) != 1:
+        return [f"{job} 應恰有一個「{name}」步驟（得到 {len(steps)} 個）"]
+    code = _code_lines(steps[0])
+    out = []
+    greps = _GIT_GREP_PATTERN.findall(code)
+    if len(greps) < 2:
+        out.append(f"「{name}」應有改寫前、改寫後各一個 git grep -E '<樣式>'（得到 {len(greps)} 個）")
+    for pat in greps:
+        missing = [m for m in INLINE_SUPPRESSION_MARKERS if m not in pat.split("|")]
+        if missing:
+            out.append(f"「{name}」的 git grep 樣式（{pat}）少了 {'、'.join(missing)}")
+    seds = _SED_SCRIPT.findall(code)
+    if not seds:
+        out.append(f"「{name}」沒有 sed 改寫")
+    subs = {src: dst for script in seds for src, dst in _SED_SUB.findall(script)}
+    for m in INLINE_SUPPRESSION_MARKERS:
+        if m not in subs:
+            out.append(f"「{name}」的 sed 沒有改寫 {m}")
+        elif ":" in subs[m]:
+            out.append(f"「{name}」的 sed 把 {m} 換成 {subs[m]}：改寫後的字串不得含冒號（仍可能是抑制標記）")
+    return out
+
+
+_G3_INLINE = re.compile(r'^INLINE_SUPPRESSIONS\s*=\s*r?"([^"]*)"', re.M)
+
+
+def g3_inline_marker_drift(g3_sast_src: str) -> list[str]:
+    """scripts/g3_sast.py 的 INLINE_SUPPRESSIONS（對外部專案列出行內抑制註解）要涵蓋 INLINE_SUPPRESSION_MARKERS 的每一個，
+    也不得多出清單外的標記（清單只有一份，#548）。各項可帶結尾的 =（checkov:skip=）。找不到常數 → 回報。"""
+    m = _G3_INLINE.search(g3_sast_src)
+    if not m:
+        return ["scripts/g3_sast.py 找不到 INLINE_SUPPRESSIONS：無法核對行內抑制標記"]
+    have = {alt.rstrip("=") for alt in m.group(1).split("|")}
+    out = [f"scripts/g3_sast.py 的 INLINE_SUPPRESSIONS 少了 {x}" for x in INLINE_SUPPRESSION_MARKERS if x not in have]
+    out += [f"scripts/g3_sast.py 的 INLINE_SUPPRESSIONS 有清單外的 {x}（先加進 ci_invariants.INLINE_SUPPRESSION_MARKERS）"
+            for x in sorted(have - set(INLINE_SUPPRESSION_MARKERS))]
+    return out
+
+
+_ANCHORED_DIR = re.compile(r"^\(\^\|/\)(?:[A-Za-z0-9_-]|\\\.)+\(/\|\$\)$")
+
+
+def checkov_skip_paths(cfg: dict) -> list[str]:
+    """config/checkov/.checkov.yaml 的 skip-path 每一項都要是錨定的完整目錄名 (^|/)名稱(/|$)（. 要跳脫）：checkov 拿它做
+    regex 子字串搜尋，寫成 dist 會連 distribution/ 一起跳過（3.4.11 實測，#548）。不是清單 → 回報。"""
+    paths = cfg.get("skip-path", [])
+    if not isinstance(paths, list):
+        return [f"skip-path 應是清單（得到 {type(paths).__name__}）"]
+    return [f"skip-path 的 {p!r} 不是錨定的完整目錄名（寫成 '(^|/)名稱(/|$)'，. 要寫成 \\.）"
+            for p in paths if not (isinstance(p, str) and _ANCHORED_DIR.match(p))]
+
+
+SETUP_NODE_ACTION = "actions/setup-node@"
+# 指令位置：行首或 ; & | ( $( 之後，可帶 if／then／!／timeout N 等前置字與 VAR=… 前綴（echo node 不算）
+_NODE_CMD = re.compile(r"(?:^|[;&|(]|\$\()\s*(?:(?:if|then|else|do|!|time|exec|timeout\s+\S+)\s+)*"
+                       r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(node|npx|npm)(?=\s|$)")
+_SHA_PIN = re.compile(r"@[0-9a-f]{40}$")
+_EXACT_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def node_runtime_pinned(wf: dict) -> list[str]:
+    """執行 node／npx／npm 的 job，第一個這種步驟之前要有 actions/setup-node@<40 碼 SHA>，node-version 寫成完整版本號
+    （x.y.z）、package-manager-cache: false（#613）：runner image 內建的 Node 隨 image 更新漂移，可能落後安全更新；
+    快取跨 PR 共用。指令位置的 node／npx／npm 才算（見 _NODE_CMD），註解行不算。"""
+    out = []
+    for jname, job in (wf.get("jobs") or {}).items():
+        setup_ok, problems = False, []
+        for st in ((job or {}).get("steps") or []):
+            uses = str(st.get("uses") or "")
+            if uses.startswith(SETUP_NODE_ACTION):
+                w = st.get("with") or {}
+                ver = str(w.get("node-version", ""))
+                problems = []
+                if not _SHA_PIN.search(uses):
+                    problems.append(f"{uses} 沒有釘到 40 碼 commit SHA")
+                if not _EXACT_VERSION.match(ver):
+                    problems.append(f"node-version（{ver or '未設定'}）不是完整版本號 x.y.z")
+                if w.get("package-manager-cache") is not False:
+                    problems.append("沒有設 package-manager-cache: false")
+                setup_ok = not problems
+                continue
+            m = next((m for ln in _code_lines(st).splitlines() for m in [_NODE_CMD.search(ln)] if m), None)
+            if m:
+                where = f"{jname}「{st.get('name', '?')}」執行 {m.group(1)}"
+                if problems:
+                    out += [f"{where}，但之前的 setup-node：{x}" for x in problems]
+                elif not setup_ok:
+                    out.append(f"{where}，之前沒有 {SETUP_NODE_ACTION}<SHA> 釘選 Node.js 版本（會用 runner image 內建的）")
+                break   # 每個 job 只看第一個執行 Node 的步驟
+    return out
+
+
 def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
     """workflow.md「本機 gitleaks」步驟（中英兩段）的指令與 PR CI 的 G2（pr-gates.yml 的 id: gitleaks）都必須帶三個掃描旗標
     （--config、--gitleaks-ignore-path、--ignore-gitleaks-allow）。以前本機步驟沒帶 config/gitleaks.toml，本機 no leaks found、
@@ -1126,6 +1266,8 @@ def local_gitleaks_flag_drift(pr_gates: dict, workflow_md: str) -> list[str]:
         missing = [f for f in GITLEAKS_SCAN_FLAGS if not _has_flag(command, f)]
         if missing:
             out.append(f"docs/agents/workflow.md「{head}」的指令少了 PR CI G2 用到的旗標：{'、'.join(missing)}")
+        out += [f"docs/agents/workflow.md「{head}」的 gitleaks {m}（#548）"
+                for m in _log_opts_problems(re.sub(r"\\\n\s*", " ", command))]
     return out
 
 
@@ -1710,16 +1852,20 @@ def selftest() -> list[str]:
 
     # #366：workflow.md 第 7 步（中英兩段）的本機 gitleaks 必須帶 PR CI G2 用到的掃描旗標
     ci_run = ('"$RUNNER_TEMP/gitleaks" git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore \\\n'
-              '  --ignore-gitleaks-allow --log-opts="--text ${RANGE}" --redact --no-banner --exit-code 0\n')
+              '  --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" --redact --no-banner --exit-code 0\n')
     pr_wf = lambda run: {"jobs": {"g2": {"steps": [{"id": "gitleaks", "name": "Gitleaks", "run": run}]}}}
     local = ('"$(python3 -I scripts/fetch_gitleaks.py)" git --config /tmp/wt-main/config/gitleaks.toml \\\n'
              '     --gitleaks-ignore-path /tmp/wt-main/.gitleaksignore --ignore-gitleaks-allow \\\n'
-             '     --log-opts="--text origin/main..HEAD" --no-banner --redact .')
+             '     --log-opts="--text --diff-merges=remerge origin/main..HEAD" --no-banner --redact .')
     md = lambda zh, en: (f"6. **code review**：…\n7. **本機 gitleaks**：\n   ```bash\n   {zh}\n   ```\n   必須沒有發現。\n8. **開 PR**：…\n"
                          f"\n6. **Code review**: …\n7. **Local gitleaks**:\n   ```bash\n   {en}\n   ```\n   must find nothing.\n8. **Open the PR**: …\n")
     drift = globals().get("local_gitleaks_flag_drift")
     for label, wf, text, want_bad in [
         ("中英兩段都帶三個旗標", pr_wf(ci_run), md(local, local), False),
+        ("中文段的 log-opts 少 --diff-merges=remerge（#548 以前）", pr_wf(ci_run),
+         md(local.replace(" --diff-merges=remerge", ""), local), "本機 gitleaks**」的 gitleaks --log-opts 少了 --diff-merges=remerge"),
+        ("英文段沒有 --log-opts", pr_wf(ci_run),
+         md(local, local.replace(' \\\n     --log-opts="--text --diff-merges=remerge origin/main..HEAD"', "")), "Local gitleaks**」的 gitleaks 沒有 --log-opts"),
         ("中文段少 --config", pr_wf(ci_run), md(local.replace("--config /tmp/wt-main/config/gitleaks.toml ", ""), local), "本機 gitleaks"),
         ("英文段少 --ignore-gitleaks-allow", pr_wf(ci_run), md(local, local.replace("--ignore-gitleaks-allow ", "")), "Local gitleaks"),
         ("第 8 步的旗標不算第 7 步的", pr_wf(ci_run),
@@ -1929,6 +2075,7 @@ def selftest() -> list[str]:
     ext_if = "always() && steps.target.outputs.is_vulnapp != 'true'"
     art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
     fails += _wiring_cases("semgrep_sarif_redaction", semgrep_sarif_redaction, _redaction_cases())
+    fails += _merge_diff_and_suppression_selftest()
     fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
         ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
         ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
@@ -1943,6 +2090,87 @@ def selftest() -> list[str]:
     ])
     return fails
 
+
+
+def _merge_diff_and_suppression_selftest() -> list[str]:
+    """#548：gitleaks 的 --log-opts、行內抑制標記清單、g3_sast.py 的標記、checkov skip-path。"""
+    gl = lambda run: {"jobs": {"g2": {"steps": [{"name": "Gitleaks", "run": run}]}}}
+    ok = ('"$RUNNER_TEMP/gitleaks" git . --config c.toml \\\n'
+          '  --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" \\\n  --redact --exit-code 0\n')
+    fails = _wiring_cases("gitleaks_log_opts", gitleaks_log_opts, [
+        ("帶 --text 與 --diff-merges=remerge", gl(ok), False),
+        ("nightly 的全歷史寫法", gl('"$RUNNER_TEMP/gitleaks" git --log-opts="--text --all --full-history --diff-merges=remerge" .\n'), False),
+        ("下載 gitleaks 的步驟不算", gl('curl -o "$RUNNER_TEMP/gitleaks.tgz" https://x/gitleaks/gitleaks/releases\n'), False),
+        ("少 --diff-merges=remerge（#548 以前）", gl(ok.replace(" --diff-merges=remerge", "")), "少了 --diff-merges=remerge"),
+        ("少 --text", gl(ok.replace("--text ", "")), "少了 --text"),
+        ("first-parent 不算", gl(ok.replace("remerge", "first-parent")), "少了 --diff-merges=remerge"),
+        ("沒有 --log-opts", gl('"$RUNNER_TEMP/gitleaks" git . --config c.toml --redact\n'), "沒有 --log-opts"),
+        ("--log-opts 只寫在註解", gl('# --log-opts="--text --diff-merges=remerge"\n"$RUNNER_TEMP/gitleaks" git . --redact\n'), "沒有 --log-opts"),
+        ("PATH 上的 gitleaks 也檢查", gl("gitleaks git --log-opts=--text .\n"), "少了 --diff-merges=remerge"),
+    ])
+    sed = ("LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/bridgecrew:skip/bridgecrew-skip-x/g; "
+           "s/trivy:ignore/trivy-ignore-x/g; s/tfsec:ignore/tfsec-ignore-x/g' -- \"$f\"\n")
+    pat = "'checkov:skip|bridgecrew:skip|trivy:ignore|tfsec:ignore'"
+    good = (f"git grep -lzaE {pat} -- . > \"$L\"\nwhile read f; do\n  {sed}done < \"$L\"\n"
+            f"git grep -qaE {pat} -- .\n")
+    sup = lambda run, name="S": {"jobs": {"j": {"steps": [{"name": name, "run": run}]}}}
+    check = lambda wf: inline_suppression_wiring(wf, "j", "S")
+    fails += _wiring_cases("inline_suppression_wiring", check, [
+        ("四個標記都找、都改寫", sup(good), False),
+        ("找不到步驟", sup(good, name="其他"), "應恰有一個「S」步驟"),
+        ("改寫前的 git grep 少 tfsec:ignore", sup(good.replace("|tfsec:ignore'", "'", 1)), "少了 tfsec:ignore"),
+        ("改寫後的複查少 bridgecrew:skip", sup(good[::-1].replace("|bridgecrew:skip"[::-1], "", 1)[::-1]), "少了 bridgecrew:skip"),
+        ("只有兩個標記（#548 以前）", sup(good.replace("|bridgecrew:skip", "").replace("|tfsec:ignore", "")), "少了 bridgecrew:skip、tfsec:ignore"),
+        ("沒有改寫後的複查", sup(good.rsplit("git grep", 1)[0]), "各一個 git grep"),
+        ("sed 沒有改寫 bridgecrew:skip", sup(good.replace(" s/bridgecrew:skip/bridgecrew-skip-x/g;", "")), "sed 沒有改寫 bridgecrew:skip"),
+        ("改寫成仍含冒號的字串", sup(good.replace("tfsec-ignore-x", "tfsec:ignore-x")), "不得含冒號"),
+        ("sed 只寫在註解", sup(good.replace("  LC_ALL", "  # LC_ALL")), "沒有 sed 改寫"),
+    ])
+    src = lambda v: f'# 說明\nINLINE_SUPPRESSIONS = r"{v}"\n'
+    fails += _wiring_cases("g3_inline_marker_drift", g3_inline_marker_drift, [
+        ("與清單一致", src("checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore"), False),
+        ("少兩個舊寫法（#548 以前）", src("checkov:skip=|trivy:ignore"), "少了 bridgecrew:skip"),
+        ("多出清單外的標記", src("checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore|kics-scan ignore"), "清單外"),
+        ("找不到常數", "X = 1\n", "找不到 INLINE_SUPPRESSIONS"),
+    ])
+    fails += _wiring_cases("checkov_skip_paths", checkov_skip_paths, [
+        ("錨定的目錄名", {"skip-path": ["(^|/)dist(/|$)", "(^|/)\\.venv(/|$)", "(^|/)node_modules(/|$)"]}, False),
+        ("沒有 skip-path", {}, False),
+        ("子字串（#548 以前）", {"skip-path": ["dist"]}, "'dist' 不是錨定"),
+        ("只錨定開頭", {"skip-path": ["(^|/)build"]}, "不是錨定"),
+        (". 沒跳脫", {"skip-path": ["(^|/).venv(/|$)"]}, "不是錨定"),
+        ("多層路徑", {"skip-path": ["(^|/)examples/vulnapp/infra(/|$)"]}, "不是錨定"),
+        ("不是清單", {"skip-path": "dist"}, "應是清單"),
+    ])
+    fails += _wiring_cases("node_runtime_pinned", node_runtime_pinned, _node_pin_cases())
+    return fails
+
+
+def _node_pin_cases() -> list:
+    sha = "actions/setup-node@" + "0" * 40
+    setup = lambda **w: {"name": "Setup Node.js", "uses": sha,
+                         "with": {"node-version": "24.24.0", "package-manager-cache": False, **w}}
+    run = lambda code, name="跑 Node": {"name": name, "run": code}
+    wf = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
+    return [
+        ("先 setup-node 再 node --test", wf(setup(), run("node --version\nnode --test a.test.js\n")), False),
+        ("沒有 Node 的 job 不需要", wf(run("python3 -I x.py\necho node\n")), False),
+        ("名稱只是含 node 的字", wf(run("cat nodes.txt; ./node_modules/.bin/x --flag\n")), False),
+        ("github-script 不算", wf({"uses": "actions/github-script@" + "0" * 40, "with": {"script": "node"}}), False),
+        ("沒有 setup-node（#613 以前）", wf(run("node --test a.test.js\n")), "之前沒有 actions/setup-node"),
+        ("setup-node 在之後", wf(run("node --test a.test.js\n"), setup()), "之前沒有 actions/setup-node"),
+        ("VAR=… 前綴的 npx", wf(run('npm_config_offline=true npx --yes "p@1" eval\n')), "執行 npx"),
+        ("if ! npx", wf(run("if ! npx --yes -p p@1 true; then exit 1; fi\n")), "執行 npx"),
+        ("timeout 前置的 npx", wf(run("timeout 1800 npx --yes p@1 redteam run\n")), "執行 npx"),
+        ("&& 之後的 node", wf(run("cd x && node y.js\n")), "執行 node"),
+        ("註解裡的 npm 不算", wf(run("# npm ci\necho ok\n")), False),
+        ("tag 而不是 SHA", wf({**setup(), "uses": "actions/setup-node@v7"}, run("node x.js\n")), "沒有釘到 40 碼 commit SHA"),
+        ("版本只寫主版號", wf(setup(**{"node-version": "24"}), run("node x.js\n")), "不是完整版本號"),
+        ("lts/* 不算釘選", wf(setup(**{"node-version": "lts/*"}), run("node x.js\n")), "不是完整版本號"),
+        ("沒關套件快取", wf({**setup(), "with": {"node-version": "24.24.0"}}, run("npm ci\n")), "package-manager-cache: false"),
+        ("另一個 job 的 setup-node 不算", {"jobs": {"a": {"steps": [setup()]}, "b": {"steps": [run("node x.js\n")]}}},
+         "b「跑 Node」執行 node"),
+    ]
 
 
 def _redaction_cases() -> list:

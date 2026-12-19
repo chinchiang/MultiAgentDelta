@@ -198,6 +198,8 @@ promptfoo redteam 生成層不經代理：生成與評分必須連往模型 prov
 | 無失敗但有任何 `untested` | 閘門 `incomplete`（incomplete ≠ pass） |
 | 全部層都實際執行且無失敗 | 閘門 `pass`（目前不會發生：工具事件遙測沒有違規時只有目標自報、記 `untested`，所以 G6 最多是 `incomplete`，#357；外部佐證見 #445） |
 
+promptfoo 在 staging 以 `npx` 執行，Node.js 由 SHA 釘選的 `actions/setup-node` 固定為完整版本號（目前 24.24.0），不用 runner image 內建的版本：內建版本隨 image 更新漂移，可能落後 Node.js 的安全更新（#613）。job 先印出 `node --version`；升版時照 Node.js 的安全公告挑修補過的版本。`validate.py` 檢查每個執行 node／npx／npm 的 job 都先經過這樣的 setup-node（`ci_invariants.node_runtime_pinned`）。
+
 garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版 torch（`TORCH_VERSION`），再裝 `GARAK_VERSION`。PyPI 預設的 torch 會連帶裝 CUDA 函式庫（整個環境約 9.6 GB、約 3 分鐘），而這個 job 沒有 GPU；CPU 版約 2 GB、約 70 秒。兩個版本都要發布滿 `cooldown_days`（14 天），升版請手動確認發布日。
 
 ### Provider 金鑰設定（redteam 生成層）

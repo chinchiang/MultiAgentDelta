@@ -976,6 +976,31 @@ def _check_ci_invariants():
             continue
         for _m in _ci.semgrep_sarif_redaction(yaml.safe_load(_wf[_name]) or {}):
             err(f".github/workflows/{_name}：{_m}（規則 7，#564）"); _n_ci += 1
+    # gitleaks 要看得到只出現在 merge commit 的內容（evil merge）：每個 gitleaks git 的 --log-opts 都帶 --text 與
+    # --diff-merges=remerge（#548）。所有 workflow
+    for _name, _text in sorted(_wf.items()):
+        for _m in _ci.gitleaks_log_opts(yaml.safe_load(_text) or {}):
+            err(f".github/workflows/{_name}：{_m}（#548）"); _n_ci += 1
+    # 執行 node／npx／npm 的 job 要先以 SHA 釘選的 setup-node 固定 Node.js 版本（#613）。所有 workflow
+    for _name, _text in sorted(_wf.items()):
+        for _m in _ci.node_runtime_pinned(yaml.safe_load(_text) or {}):
+            err(f".github/workflows/{_name}：{_m}（#613）"); _n_ci += 1
+    # 行內抑制註解：兩個 workflow 的改寫步驟、g3_sast.py 對外部專案的提示都要涵蓋同一份標記清單（#507、#548）
+    for _name, (_job, _step) in sorted(_ci.INLINE_SUPPRESSION_STEPS.items()):
+        if _name not in _wf:
+            err(f".github/workflows/{_name} 不存在：無法檢查行內抑制註解的改寫（#548）"); _n_ci += 1
+            continue
+        for _m in _ci.inline_suppression_wiring(yaml.safe_load(_wf[_name]) or {}, _job, _step):
+            err(f".github/workflows/{_name}：{_m}（#548）"); _n_ci += 1
+    for _m in _ci.g3_inline_marker_drift(_g3_src.read_text(encoding="utf-8") if _g3_src.is_file() else ""):
+        err(f"{_m}（#548）"); _n_ci += 1
+    # checkov 的 skip-path 是 regex 子字串搜尋：每一項都要錨定成完整目錄名（#548）
+    _ck = ROOT / "config/checkov/.checkov.yaml"
+    if not _ck.is_file():
+        err("config/checkov/.checkov.yaml 不存在：無法檢查 skip-path（#548）"); _n_ci += 1
+    else:
+        for _m in _ci.checkov_skip_paths(yaml.safe_load(_ck.read_text(encoding="utf-8")) or {}):
+            err(f"config/checkov/.checkov.yaml：{_m}（#548）"); _n_ci += 1
     # artifact 下載要先檢查同名份數（#478）：nightly 從 main 自己的 checkout 執行 artifact_guard.py
     if "nightly-full.yml" not in _wf:
         err(".github/workflows/nightly-full.yml 不存在：無法檢查 artifact 下載的 CI 不變式（#478）"); _n_ci += 1
@@ -1021,7 +1046,7 @@ def _check_ci_invariants():
                                                 _wf_md.read_text(encoding="utf-8") if _wf_md.is_file() else ""):
             err(f"{_m}（本機第 7 步與 PR CI 的 G2 不一致，#366）"); _n_ci += 1
     if not _n_ci:
-        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定")
+        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
 _check_ci_invariants()
 
 # 通過細項靜音；僅印摘要與警告/錯誤

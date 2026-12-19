@@ -20,7 +20,7 @@ custom 檢查）；trivy config；gate JSON 由 scripts/sarif_gate.py 的 derive
     所以掃的是目標「追蹤中檔案」的暫存副本（去掉 .checkov.yaml／.checkov.yml 與 symlink），工作目錄為空的暫存目錄。
   - trivy：只從工作目錄讀 .trivyignore／trivy.yaml，以空的暫存目錄執行。
   - 本 repo blocking-policy 的 exceptions 只核准給本 repo 路徑，不套用。
-  - 目標裡的 `checkov:skip=`、`trivy:ignore` 行內註解工具一定會採信 → status_reason 列出檔案，需人工確認。
+  - 目標裡的 `checkov:skip=`／`bridgecrew:skip=`、`trivy:ignore`／`tfsec:ignore` 行內註解工具一定會採信 → status_reason 列出檔案，需人工確認。
 --base <ref>：semgrep diff-aware（--baseline-commit，只報相對 base 新增的發現；scope: diff）；checkov／trivy 仍全量。
 原則（AGENTS.md #2）：任一工具缺席／逾時／失敗、目標不是 git repo 根目錄 → incomplete，絕不視為通過。
 
@@ -39,7 +39,9 @@ import semgrep_registry  # noqa: E402  registry 規則集下載一次、記 SHA-
 
 TOOLS = ("semgrep", "checkov", "trivy")
 CHECKOV_CONFIGS = (".checkov.yaml", ".checkov.yml")
-INLINE_SUPPRESSIONS = r"checkov:skip=|trivy:ignore"
+# 與 ci_invariants.INLINE_SUPPRESSION_MARKERS 同一份標記（validate 核對）：bridgecrew:skip 是 checkov 的舊名、tfsec:ignore 是 trivy
+# 為相容 tfsec 保留的寫法，工具都採信（#548）
+INLINE_SUPPRESSIONS = r"checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore"
 # semgrep 1.179.0 的預設平行數是全部核心；32 核心的機器上掃多檔約一半會無訊息 exit 2，-j ≤ 8 實測不會（#344）。
 # 上限取 4：與 CI runner（4 vCPU）一致
 SEMGREP_MAX_JOBS = 4
@@ -315,7 +317,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
             notes.append(f"{project.note}；# nosemgrep 不採信；checkov 掃描已去除目標的 .checkov.yaml")
             inline = [printable(f) for f in (_git_z(target, "grep", "-l", "-z", "-E", INLINE_SUPPRESSIONS) or [])]
             if inline:
-                notes.append(f"目標專案有 {len(inline)} 個檔案含 checkov:skip／trivy:ignore 行內註解，工具會採信（需人工確認）："
+                notes.append(f"目標專案有 {len(inline)} 個檔案含 checkov:skip／trivy:ignore 等行內註解，工具會採信（需人工確認）："
                              + "、".join(inline[:5]) + (" …" if len(inline) > 5 else ""))
         deadline = time.monotonic() + timeout
         cmd = ["scan"]   # --config 在暫存目錄建好、registry 規則集下載後才加（#374）
