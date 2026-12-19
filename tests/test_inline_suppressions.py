@@ -3,7 +3,6 @@
 一般文字檔照舊改寫、沒有標記的檔案不動；git grep 失敗（exit > 1）中止。預期值寫成字面值。"""
 from __future__ import annotations
 
-import os
 import pathlib
 import shutil
 import subprocess
@@ -35,14 +34,13 @@ def step_script(which: str) -> str:
 
 
 class InlineSuppressionStepTests(unittest.TestCase):
-    def run_step(self, which: str, repo: TempRepo, path_prefix: str | None = None) -> subprocess.CompletedProcess:
+    def run_step(self, which: str, repo: TempRepo, prelude: str = "") -> subprocess.CompletedProcess:
+        """prelude：接在步驟腳本前面的 bash 函式（用來替換 git／sed；不建可執行檔、不改檔案權限）。"""
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         (repo.dir / "reports").mkdir(exist_ok=True)
         env = {**clean_environ(), "RUNNER_TEMP": tmp, "LC_ALL": "C.UTF-8"}
-        if path_prefix:
-            env["PATH"] = path_prefix + os.pathsep + env.get("PATH", "")
-        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step_script(which)], cwd=repo.dir, env=env,
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", prelude + step_script(which)], cwd=repo.dir, env=env,
                               capture_output=True, timeout=60)
 
     def both(self):
@@ -96,31 +94,22 @@ class InlineSuppressionStepTests(unittest.TestCase):
             self.assertFalse((repo.dir / "reports/_neutralized-suppressions.txt").exists())
 
     def test_git_grep_error_aborts(self):
-        fake = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, fake, True)
-        real = shutil.which("git")
-        (pathlib.Path(fake) / "git").write_text(
-            f'#!/bin/sh\nif [ "$1" = grep ]; then echo "fatal: boom" >&2; exit 128; fi\nexec {real} "$@"\n', encoding="utf-8")
-        os.chmod(pathlib.Path(fake) / "git", 0o700)   # 只有擁有者能執行（測試用的假 git／sed）
+        fake_git = 'git() { if [ "$1" = grep ]; then echo "fatal: boom" >&2; return 128; fi; command git "$@"; }\n'
         for which, repo in self.both():
             repo.write("main.tf", TF.decode("utf-8"))
             repo.git("add", "-A")
             repo.git("commit", "-qm", "x")
-            p = self.run_step(which, repo, path_prefix=fake)
+            p = self.run_step(which, repo, prelude=fake_git)
             self.assertNotEqual(p.returncode, 0, "git grep exit 128 必須中止，不得當成沒有抑制註解")
             self.assertIn("無法確認行內抑制註解", p.stdout.decode("utf-8", "replace"))   # 第一次搜尋就中止，不是靠改寫後的複查
 
     def test_marker_left_after_rewrite_aborts(self):
-        """改寫後再找一次：sed 沒改到（這裡以不做事的假 sed 模擬）→ 中止，不得帶著抑制註解進 IaC 掃描。"""
-        fake = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, fake, True)
-        (pathlib.Path(fake) / "sed").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(pathlib.Path(fake) / "sed", 0o700)   # 只有擁有者能執行（測試用的假 git／sed）
+        """改寫後再找一次：sed 沒改到（這裡以不做事的 sed 函式模擬）→ 中止，不得帶著抑制註解進 IaC 掃描。"""
         for which, repo in self.both():
             repo.write("main.tf", TF.decode("utf-8"))
             repo.git("add", "-A")
             repo.git("commit", "-qm", "x")
-            p = self.run_step(which, repo, path_prefix=fake)
+            p = self.run_step(which, repo, prelude="sed() { return 0; }\n")
             self.assertNotEqual(p.returncode, 0, "改寫後仍有 checkov:skip 必須中止")
             self.assertIn("改寫後仍有", p.stdout.decode("utf-8", "replace"))
 
