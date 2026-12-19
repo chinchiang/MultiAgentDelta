@@ -62,8 +62,23 @@ jobs:
             const pr = context.payload.pull_request;
             const reviews = await github.paginate(github.rest.pulls.listReviews,
               {owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100});
-            const keep = reviews.map(r => ({user: {login: r.user ? r.user.login : ''}, state: r.state,
-              commit_id: r.commit_id, author_association: r.author_association}));
+            // 核准者的權限與帳號類型（#547、#604）：g4_review.py 只採計 write 以上、類型是 User 的 approve。
+            // 只查有 APPROVED 的帳號；查詢失敗 → permission 為 null → 不採計（fail closed）
+            const perms = new Map();
+            for (const r of reviews) {
+              if (!r.user || r.state !== 'APPROVED' || perms.has(r.user.login)) continue;
+              try {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel(
+                  {owner: context.repo.owner, repo: context.repo.repo, username: r.user.login});
+                perms.set(r.user.login, data.permission);
+              } catch (e) {
+                perms.set(r.user.login, null);
+                core.warning(`無法查詢 @${r.user.login} 的權限（HTTP ${e.status || '?'}），approve 不採計`);
+              }
+            }
+            const keep = reviews.map(r => ({user: {login: r.user ? r.user.login : '', type: r.user ? r.user.type : ''},
+              state: r.state, commit_id: r.commit_id, author_association: r.author_association,
+              permission: r.user ? (perms.get(r.user.login) ?? null) : null}));
             fs.writeFileSync(`${process.env.RUNNER_TEMP}/reviews.json`, JSON.stringify(keep));
             core.info(`${keep.length} 筆 review`);
             // PR 內 commit 的作者與提交者（#603）：他們的 approve 不算數，也不能當 recorded_by／decided_by。

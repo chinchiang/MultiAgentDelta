@@ -151,15 +151,18 @@ class G1PackageAnchorTest(CollisionTestCase):
                          ["package-lock.json#pkg:npm/a@1.0.0", "package-lock.json#pkg:npm/b@2.0.0"])
 
     def test_policy_exception_still_matches_the_manifest_path(self):
-        """錨點只加在發現的 location.path；政策例外仍以清單檔的路徑比對（sarif_gate.to_findings 不變）。"""
+        """錨點只加在發現的 location.path；政策例外仍以清單檔的路徑比對（sarif_gate.to_findings 不變）。
+        #550 之後 tier 採閘門宣告的值：g1_kev 以不含例外的 policy.tier 寫 blocking（閘門也以 blocking 計數），報告跟著是
+        blocking；例外照樣以清單檔的路徑比對到（notes 寫明「重算為 advisory」），只是不採用、不帶進發現。"""
         with mode_policy_root("mode: shadow") as root:
             from vibesec_policy import write_exceptions
             write_exceptions(root, [{"rule_id": KEV_RULE, "path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01"}])
             policy, _ = load_policy(root, project_root=None)
             ctx = build_reports.context(policy, project_root=root, scope="full")
             entry = self.kev_entry([kev_hit("lodash", "4.17.20", IN_CATALOG[0], uri="lab/package-lock.json")])
-            [f] = build_reports.build({"gates": {"G1": gate_json("G1", advisory=1)}, "sarif": [entry]}, ctx)["findings"]["findings"]
-        self.assertEqual((f["policy_tier"], f["exception"]["path_glob"]), ("advisory", "lab/**"))
+            [f] = build_reports.build({"gates": {"G1": gate_json("G1", blocking=1)}, "sarif": [entry]}, ctx)["findings"]["findings"]
+        self.assertEqual((f["policy_tier"], f.get("exception")), ("blocking", None))
+        self.assertIn("報告彙整依政策重算為 advisory", f.get("notes") or "")   # 例外仍以 lab/package-lock.json 比對到
 
     def test_g1_result_without_package_keeps_the_plain_path(self):
         """g1_sbom、g1_provenance 的結果沒有套件：路徑不加錨點（和以前相同）。"""

@@ -588,14 +588,19 @@ def trust_cap(changed_in_pr: bool, handle: str, pr_author: str | None, approvers
     return None
 
 
-# 只採計有 repo 寫入關係者的核准：公開 repo 上任何帳號都能 approve（與 pr-gates.yml「取得目前 head 上的非作者 approve」相同）
+# 只採計有寫入權的人類帳號的核准（與 pr-gates.yml「取得目前 head 上的非作者 approve」相同）：公開 repo 上任何帳號都能
+# approve；author_association 的 COLLABORATOR 包含只有 read／triage 權限的協作者、MEMBER 也不保證有寫入權（#547、#604）。
+# review-record-trust.yml 以權限 API 查出 permission（maintain 回報為 write），帳號類型取自 user.type；沒有這兩個欄位
+# （查詢失敗、舊格式）→ 不採計（fail closed）
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+WRITE_PERMISSIONS = {"admin", "write"}
 
 
 def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str,
                       contributors: set[str] | frozenset = frozenset()) -> list[str]:
     """GitHub pulls.listReviews 的結果 → 在 head_sha 上 approve、且不是 PR 作者的帳號（小寫）。
     每人只看最後一次非 COMMENTED／PENDING 的 review：之後的 CHANGES_REQUESTED、DISMISSED 會取消先前的 approve。
+    只採計 author_association 為 OWNER／MEMBER／COLLABORATOR、user.type 為 User、permission 為 admin／write 者（#547、#604）。
     名稱不用 trusted：CodeQL 的「secret」名稱規則包含 trusted，會把回傳的帳號清單當成機密（#230，比照 #208、#229）。"""
     last: dict[str, dict] = {}
     for r in reviews:
@@ -607,7 +612,8 @@ def approvers_on_head(reviews: list[dict], pr_author: str, head_sha: str,
     pushers = {x.lstrip("@").strip().lower() for x in contributors}   # PR 內 commit 的作者／提交者（#603）
     return sorted(login for login, r in last.items()
                   if login != author and login not in pushers and r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
-                  and r.get("author_association") in TRUSTED_ASSOCIATIONS)
+                  and r.get("author_association") in TRUSTED_ASSOCIATIONS
+                  and (r.get("user") or {}).get("type") == "User" and r.get("permission") in WRITE_PERMISSIONS)
 
 
 def external_trust(records: dict[str, dict | None], pr_author: str, approvers: list[str],
@@ -1089,13 +1095,21 @@ def _selftest() -> list[str]:
         fails.append("留言應列出狀態與發現")
     # 核准者：與 pr-gates.yml 的 approve 擷取規則相同
     head = "a" * 40
-    rv = lambda login, state, commit=head, assoc="COLLABORATOR": {"user": {"login": login}, "state": state,
-                                                                    "commit_id": commit, "author_association": assoc}
+    rv = lambda login, state, commit=head, assoc="COLLABORATOR", perm="write", kind="User": {
+        "user": {"login": login, "type": kind}, "state": state, "commit_id": commit, "author_association": assoc,
+        "permission": perm}
     cases = [
         ([rv("Reviewer", "APPROVED")], ["reviewer"], "非作者在 head 上 approve → 採計（小寫）"),
         ([rv("author", "APPROVED")], [], "PR 作者自己 approve → 不採計"),
         ([rv("reviewer", "APPROVED", "b" * 40)], [], "approve 在舊 commit 上 → 不採計"),
         ([rv("reviewer", "APPROVED", assoc="NONE")], [], "沒有 repo 寫入關係 → 不採計"),
+        ([rv("reviewer", "APPROVED", perm="read")], [], "read 權限的 COLLABORATOR → 不採計（#547）"),
+        ([rv("reviewer", "APPROVED", perm="triage")], [], "triage 權限 → 不採計"),
+        ([rv("reviewer", "APPROVED", perm=None)], [], "權限查詢失敗（null）→ 不採計（fail closed）"),
+        ([{k: v for k, v in rv("reviewer", "APPROVED").items() if k != "permission"}], [], "沒有 permission 欄位（舊格式）→ 不採計"),
+        ([rv("reviewer", "APPROVED", perm="admin")], ["reviewer"], "admin → 採計"),
+        ([rv("ci-helper", "APPROVED", kind="Bot")], [], "Bot 帳號即使有 write → 不採計（#604）"),
+        ([rv("reviewer", "APPROVED", kind=None)], [], "沒有帳號類型 → 不採計"),
         ([rv("reviewer", "APPROVED"), rv("reviewer", "CHANGES_REQUESTED")], [], "approve 後 request changes → 取消"),
         ([rv("reviewer", "APPROVED"), rv("reviewer", "DISMISSED")], [], "approve 被 dismiss → 取消"),
         ([rv("reviewer", "APPROVED"), rv("reviewer", "COMMENTED")], ["reviewer"], "approve 後只留言 → 仍採計"),

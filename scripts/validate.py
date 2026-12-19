@@ -910,7 +910,12 @@ def _check_ci_invariants():
     # workflow 層級只給唯讀、寫入權限按 job 宣告
     for _name, _t in _wf.items():
         for _p in _ci.workflow_write_permissions(_t):
-            err(f".github/workflows/{_name}: workflow 層級 permissions 有 {_p}（寫入權限須在 job 層級宣告）"); _n_ci += 1
+            err(f".github/workflows/{_name}: workflow 層級 permissions {_p}（寫入權限須在 job 層級宣告，#549）"); _n_ci += 1
+        for _s in _ci.unpinned_uses(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（#549）"); _n_ci += 1
+        # PR 觸發的 workflow：只有 PR_CODE_JOBS 執行本分支的 scripts/（#549；以前只檢查 staging-blackbox.yml）
+        for _s in _ci.pr_workflow_script_runs(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（#549）"); _n_ci += 1
         for _s in _ci.pip_install_without_setup_python(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s} 用 vibesec-pip-install，但之前沒有一定會執行的 actions/setup-python"
                 f"（python3 -I -m pip 不能裝進 runner 系統的 python，#533）"); _n_ci += 1
@@ -936,6 +941,9 @@ def _check_ci_invariants():
             err(f".github/actions/vibesec-trusted/action.yml: {_p}（#569）"); _n_ci += 1
     else:
         err("缺 .github/actions/vibesec-trusted/action.yml：無法確認受信任設定 action 讀 mode 的方式"); _n_ci += 1
+    for _f in sorted(glob.glob(str(ROOT / ".github/actions/*/action.y*ml"))):
+        for _s in _ci.unpinned_uses(yaml.safe_load(pathlib.Path(_f).read_text(encoding="utf-8")) or {}):
+            err(f"{pathlib.Path(_f).relative_to(ROOT)}: {_s}（#549）"); _n_ci += 1
     for _f in sorted(set(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.js"), recursive=True))):
         for _i in _ci.unpaginated_list_comments(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: issues.listComments 未經 github.paginate（只會拿到第一頁 30 則）"); _n_ci += 1
@@ -945,6 +953,9 @@ def _check_ci_invariants():
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"
     _semgrep_rules = (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules") or []
+    if _pc.is_file():
+        for _s in _ci.precommit_unpinned_revs(_pc.read_text(encoding="utf-8")):
+            err(f".pre-commit-config.yaml：{_s}（tag 可以被移動，#549）"); _n_ci += 1
     if _pc.is_file() and _semgrep_rules:
         _miss, _extra = _ci.precommit_semgrep_drift(_pc.read_text(encoding="utf-8"), _semgrep_rules)
         if _miss or _extra:
@@ -981,12 +992,12 @@ def _check_ci_invariants():
         for _m in _ci.semgrep_baseline_env(yaml.safe_load(_text) or {}):
             err(f".github/workflows/{_name}：{_m}（#480）"); _n_ci += 1
     # semgrep 的原始 SARIF 帶 snippet 原文：寫在 $RUNNER_TEMP、經 sarif_redact.py 改寫後才進 reports/（規則 7，#564）。
-    # 先套用 nightly：pr-gates 呼叫的是 _trusted/（main）的腳本，sarif_redact.py 合進 main 之後再接上（#207 版本錯開）
-    for _name in ("nightly-full.yml",):
+    # 檢查每個 workflow（執行 semgrep 的步驟才有內容）；pr-gates 與 nightly 一定要在（少了就無從確認）
+    for _name in ("nightly-full.yml", "pr-gates.yml"):
         if _name not in _wf:
             err(f".github/workflows/{_name} 不存在：無法檢查 semgrep SARIF 的遮罩（#564）"); _n_ci += 1
-            continue
-        for _m in _ci.semgrep_sarif_redaction(yaml.safe_load(_wf[_name]) or {}):
+    for _name, _text in sorted(_wf.items()):
+        for _m in _ci.semgrep_sarif_redaction(yaml.safe_load(_text) or {}):
             err(f".github/workflows/{_name}：{_m}（規則 7，#564）"); _n_ci += 1
     # gitleaks 要看得到只出現在 merge commit 的內容（evil merge）：每個 gitleaks git 的 --log-opts 都帶 --text 與
     # --diff-merges=remerge（#548）。所有 workflow
@@ -1042,6 +1053,15 @@ def _check_ci_invariants():
         # summary 以各閘門 job 傳出的 digest 核對 artifact，不只憑名稱（#579）
         for _m in _ci.artifact_digest_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#579）"); _n_ci += 1
+        # pr-gates 只由 pull_request 觸發；讀 review 的步驟以權限 API 核對核准者（#547、#604）
+        for _m in _ci.pr_gates_triggers(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#547）"); _n_ci += 1
+        for _wn in ("pr-gates.yml", "review-record-trust.yml"):
+            for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
+                err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
+        # KEV feed 不沿用快取、寫在工作區之外（#549）
+        for _m in _ci.kev_feed_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#549）"); _n_ci += 1
         # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
         for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1

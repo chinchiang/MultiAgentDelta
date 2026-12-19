@@ -125,7 +125,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 
 - `0`：`mode: shadow`；靶場只報告（staging 目標為 `examples/vulnapp`）；或 enforce 且無 blocking 發現、沒有閘門 `fail`、無 blocking 閘門 incomplete。
 - `1`：enforce 且存在 `policy_tier: blocking` 且 `validation_status != refuted` 的發現，或閘門狀態為 `fail`。
-- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；或 mode／blocking-policy 無法載入。
+- `2`：enforce 且 `incomplete_gate_is_blocking_in_enforce` 內的閘門 `incomplete`、`pending` 或缺席；任一閘門因 artifact 完整性失敗而 `incomplete`（不看政策清單，#598）；或 mode／blocking-policy 無法載入。
 - 同時符合 1 與 2 → 回 2，summary 兩者都列。harness 本機與 CI 都交給 `scripts/gate_verdict.py enforce` 判定，同一份規則（docs/08 §8）。
 
 ## 9. 硬性禁止

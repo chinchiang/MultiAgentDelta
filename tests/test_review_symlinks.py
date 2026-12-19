@@ -67,8 +67,8 @@ class ExternalTrustSeesTypechanges(unittest.TestCase):
             os.makedirs(r.dir / "reviews/g4/external", exist_ok=True)
             os.symlink("../../../notes/forged.yaml", r.dir / self.rel)
             head = r.commit("add")
-            reviews = [{"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": head,
-                        "author_association": "COLLABORATOR"}]
+            reviews = [{"user": {"login": "reviewer", "type": "User"}, "state": "APPROVED", "commit_id": head,
+                        "author_association": "COLLABORATOR", "permission": "write"}]
             with tempfile.TemporaryDirectory() as d:
                 p = pathlib.Path(d) / "reviews.json"; p.write_text(json.dumps(reviews), encoding="utf-8")
                 out = io.StringIO()

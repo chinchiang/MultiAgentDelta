@@ -9,7 +9,9 @@ on:
     # 目標分支改變仍會讓 diff／過期判斷用的 base 失效：由 pr-base-changed.yml 以 fail 的「目標分支一致性」check 提醒，
     # 要人 close 再 reopen（或 push 新 commit）重跑。scripts/ci_invariants.py base_change_wiring 擋下加回 edited。
     types: [opened, synchronize, reopened]
-  workflow_dispatch:
+  # 不提供 workflow_dispatch（#547）：手動觸發沒有 base，G1／G2 只看最後一個 commit、人工裁決檢查整步略過，產生的
+  # 「VibeSec Summary」「倉庫驗證」等 check 卻與 PR 觸發的同名、掛在同一個 head SHA 上，可以蓋掉較嚴的那次結果。
+  # scripts/ci_invariants.py pr_gates_triggers 擋下加回其他觸發。
 
 # 最小權限：workflow 層級只給 read；寫入權限由需要的 job 各自宣告（job 層級會整組取代這裡）。
 # 同 repo 分支的 PR 會拿到可寫的 GITHUB_TOKEN，所以不讓每個 job（含第三方 action）都繼承寫入權。
@@ -167,23 +169,16 @@ jobs:
           sarif_file: reports/grype.sarif
           category: vibesec-g1-grype
 
-      # KEV feed：先取 nightly 在 main 留下的快取，再以 fetch_kev.py 下載最新版（官網 → cisagov/kev-data 鏡像）；
-      # 下載失敗就沿用快取（reports/kev-source.json 與 g1_kev.py 摘要記錄來源與 feed 發布時間，看得出是否用了舊資料）。
-      # 皆無 → 不寫出 feed，KEV 檢查 incomplete、G1 的 KEV 控制記 untested（incomplete ≠ pass）。
-      - name: Restore KEV 快取（nightly 富化快取）
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache
-          key: vibesec-enrich-pr-${{ github.run_id }}
-          restore-keys: |
-            vibesec-enrich-
-
+      # KEV feed：以 fetch_kev.py 下載最新版（官網 → cisagov/kev-data 鏡像），寫在工作區之外（$RUNNER_TEMP）。
+      # 不沿用快取（#549）：工作區的 .cache/ 是 PR 可以提交的檔案；Actions cache 也不採用，因為同一個 PR 裡執行 PR 程式的
+      # job 不需要任何權限就能存入快取，存在 PR 的 scope、restore 時先被找到（前綴後備與完全相符的 key 都一樣），
+      # 換掉的 feed 可以拿掉條目、藏住 KEV 命中。兩個來源都失敗 → 不寫出 feed，KEV 檢查 incomplete、G1 的 KEV 控制記 untested。
+      # scripts/ci_invariants.py kev_feed_wiring 檢查。
       - name: 下載 CISA KEV feed
         continue-on-error: true
         run: |
-          mkdir -p .cache reports
-          python3 _trusted/scripts/fetch_kev.py --out .cache/kev.json --meta reports/kev-source.json
+          mkdir -p "$RUNNER_TEMP/vibesec-kev" reports
+          python3 _trusted/scripts/fetch_kev.py --out "$RUNNER_TEMP/vibesec-kev/kev.json" --meta reports/kev-source.json
 
       # KEV 命中 → vibesec.g1.kev-hit（blocking），結果併入 g1-gate.json，由 summary 依 mode 決定是否阻擋。
       # 與 slopcheck 相同：shadow 模式下不讓 job 變紅；enforce 模式下命中（exit 1）或 incomplete（exit 2）都會擋。
@@ -191,7 +186,7 @@ jobs:
         id: kev
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         run: |
-          python3 _trusted/scripts/g1_kev.py --grype reports/grype.json --kev-feed .cache/kev.json \
+          python3 _trusted/scripts/g1_kev.py --grype reports/grype.json --kev-feed "$RUNNER_TEMP/vibesec-kev/kev.json" \
             --sarif reports/g1-kev.sarif --json reports/g1-kev.json --merge-gate reports/g1-gate.json \
             --kev-source reports/kev-source.json
 
@@ -272,7 +267,7 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
-          # PR：base..HEAD（HEAD 是 PR 的 merge commit，含 merge 帶入的 commit）；手動觸發沒有 base → 只掃 HEAD 這個 commit
+          # PR：base..HEAD（HEAD 是 PR 的 merge commit，含 merge 帶入的 commit）；沒有 base（只由 pull_request 觸發，不應發生）→ 只掃 HEAD
           # --diff-merges=remerge：git log -p 預設不印 merge commit 的差異，只出現在 merge commit 的內容（evil merge：
           #   解衝突時順手加的金鑰）gitleaks 看不到（實測 0 筆）。remerge 印「重做一次自動合併」與實際結果的差異：
           #   evil merge 抓得到、乾淨的 merge 沒有差異，不會重複回報同一筆（first-parent 會，指紋也跟著換，#548）
@@ -375,7 +370,7 @@ jobs:
       - name: Semgrep（vibesec 規則 + OWASP Top Ten + security-audit，diff-aware）
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         shell: bash
-        # baseline 只由下面有保護的 --baseline-commit 傳入：PR 為 origin/<base>（diff-aware），workflow_dispatch 沒有 base_ref
+        # baseline 只由下面有保護的 --baseline-commit 傳入：PR 為 origin/<base>（diff-aware）；沒有 base_ref 時（不應發生，#547）全量
         # → 不設 baseline、全量掃描（#480）。不得在 env 設 SEMGREP_BASELINE_REF／SEMGREP_BASELINE_COMMIT：semgrep 會把它們當成
         # --baseline-commit，沒有 base_ref 時值是 origin/，semgrep 失敗、G3 incomplete（ci_invariants.semgrep_baseline_env）。
         # 全量掃描時 G3 的 scope 仍標 diff：pr_scope_wiring（#163）不允許 pr-gates 傳其他 --scope；diff 不套用路徑型例外，較嚴。
@@ -407,14 +402,21 @@ jobs:
           args=()
           while IFS= read -r c; do args+=(--config "$c"); done <<< "$CONFIGS"
           # -j 4：與 CI runner 的 4 vCPU、scripts/g3_sast.py 的 SEMGREP_MAX_JOBS 一致（#344；核心數更多時預設平行數會偶發無訊息 exit 2）
+          # 原始 SARIF 寫在 $RUNNER_TEMP（不在 reports/）：semgrep 的 region.snippet 帶比對到的原文（含金鑰，#564 實測），
+          # 只有經受信任樹的 sarif_redact.py 改寫後的版本才放進 reports/、上傳 code scanning 與 artifact（AGENTS.md 規則 7）
+          RAW="$RUNNER_TEMP/semgrep.raw.sarif"
           semgrep ci --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
             --exclude _trusted \
-            --sarif --output reports/semgrep.sarif ${BASELINE} || true
-          # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets；寫不進去 → 刪掉 SARIF（看不出用了哪一版規則集 → incomplete）
-          if [ -s reports/semgrep.sarif ] && ! python3 -I _trusted/scripts/semgrep_registry.py annotate \
-              --sarif reports/semgrep.sarif --record reports/semgrep-rulesets.json; then
-            echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 刪除 SARIF，G3 incomplete"
-            rm -f reports/semgrep.sarif
+            --sarif --output "$RAW" ${BASELINE} || true
+          [ -s "$RAW" ] || exit 0   # 沒有輸出 → 沒有 SARIF → sarif_gate 記 G3 incomplete
+          # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets；寫不進去 → 不產生 SARIF（看不出用了哪一版規則集 → incomplete）
+          if ! python3 -I _trusted/scripts/semgrep_registry.py annotate --sarif "$RAW" --record reports/semgrep-rulesets.json; then
+            echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 不產生 SARIF，G3 incomplete"
+            exit 0
+          fi
+          # 移除 snippet／contextRegion、改寫祕密類 message；失敗 → 不產生 reports/semgrep.sarif（G3 incomplete；不改傳原始 SARIF）
+          if ! python3 -I _trusted/scripts/sarif_redact.py --in "$RAW" --out reports/semgrep.sarif; then
+            echo "::error::semgrep SARIF 遮罩失敗 → 不產生 SARIF，G3 incomplete"
           fi
 
       - name: Upload Semgrep SARIF
@@ -613,12 +615,24 @@ jobs:
               last.set(r.user.login.toLowerCase(), r);
             }
             const author = pr.user.login.toLowerCase();
-            // 只採計有 repo 寫入關係者的核准：公開 repo 上任何帳號都能 approve（第三次 harness 審查 N2）
+            // 只採計有寫入權的人類帳號（#547、#604）：公開 repo 上任何帳號都能 approve（第三次 harness 審查 N2），而
+            // author_association 的 COLLABORATOR 包含只有 read／triage 權限的協作者、MEMBER 也不保證有寫入權。逐一以權限 API
+            // 核對 write 以上（maintain 回報為 write），帳號類型必須是 User（排除 Bot）。查詢失敗 → 不採計（fail closed）
             const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-            const ok = [...last.entries()]
-              .filter(([login, r]) => login !== author && r.state === 'APPROVED' && r.commit_id === pr.head.sha
-                && TRUSTED.has(r.author_association))
-              .map(([login]) => login);
+            const WRITE = new Set(['admin', 'write']);
+            const ok = [];
+            for (const [login, r] of last.entries()) {
+              if (login === author || r.state !== 'APPROVED' || r.commit_id !== pr.head.sha) continue;
+              if (!TRUSTED.has(r.author_association) || r.user.type !== 'User') continue;
+              try {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel(
+                  {owner: context.repo.owner, repo: context.repo.repo, username: r.user.login});
+                if (WRITE.has(data.permission)) ok.push(login);
+                else core.info(`@${login} 的權限是 ${data.permission}（需要 write 以上），approve 不採計`);
+              } catch (e) {
+                core.warning(`無法查詢 @${login} 的權限（HTTP ${e.status || '?'}），approve 不採計`);
+              }
+            }
             core.info(`head ${pr.head.sha} 上的非作者 approve：${ok.join(', ') || '（無）'}`);
             core.setOutput('approvers', ok.join(','));
             // PR 內 commit 的作者與提交者（#603）：他們的 approve 不算數，也不能當 recorded_by／decided_by。
@@ -701,7 +715,9 @@ jobs:
   repo-validate:
     name: 倉庫驗證（validate.py）
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # validate.py 跑三次（PR 版、default branch 版、enforce 副本）各約 3 分鐘，加上 node 測試；10 分鐘在 #616 被逾時取消
+    # （三次 validate 共 9 分 54 秒）。逾時 → job cancelled → 「倉庫驗證」不是 success，PR 不會被誤放行，只是要重跑。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -903,7 +919,7 @@ jobs:
           python-version: "3.11"
 
       # 取法與 G1 的「偵測變更的 manifest 檔」相同（-z、兩個 git diff 都失敗時步驟失敗，不變成空清單）。
-      # 手動觸發沒有 base_ref：不比對，下一步以 --all 檢查全部鎖定檔。
+      # 沒有 base_ref（只由 pull_request 觸發，不應發生，#547）：不比對，下一步以 --all 檢查全部鎖定檔。
       - name: 偵測變更的檔案
         id: lock-diff
         shell: bash
