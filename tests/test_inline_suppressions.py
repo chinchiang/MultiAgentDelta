@@ -101,7 +101,7 @@ class InlineSuppressionStepTests(unittest.TestCase):
         real = shutil.which("git")
         (pathlib.Path(fake) / "git").write_text(
             f'#!/bin/sh\nif [ "$1" = grep ]; then echo "fatal: boom" >&2; exit 128; fi\nexec {real} "$@"\n', encoding="utf-8")
-        os.chmod(pathlib.Path(fake) / "git", 0o755)
+        os.chmod(pathlib.Path(fake) / "git", 0o700)   # 只有擁有者能執行（測試用的假 git／sed）
         for which, repo in self.both():
             repo.write("main.tf", TF.decode("utf-8"))
             repo.git("add", "-A")
@@ -115,7 +115,7 @@ class InlineSuppressionStepTests(unittest.TestCase):
         fake = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, fake, True)
         (pathlib.Path(fake) / "sed").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(pathlib.Path(fake) / "sed", 0o755)
+        os.chmod(pathlib.Path(fake) / "sed", 0o700)   # 只有擁有者能執行（測試用的假 git／sed）
         for which, repo in self.both():
             repo.write("main.tf", TF.decode("utf-8"))
             repo.git("add", "-A")
