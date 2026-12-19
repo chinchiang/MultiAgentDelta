@@ -518,7 +518,9 @@ jobs:
             echo 'blackbox_problems=["gate_verdict blackbox 執行失敗，無法確認黑箱閘門狀態"]' >> "$GITHUB_OUTPUT"
           fi
           rc=0
+          # 只判定 G5／G6：政策列出的其他閘門（G1、G2）不在黑箱範圍，以 --partial 明示（#551；沒給就算缺席 → exit 2）
           python3 _trusted/scripts/gate_verdict.py enforce --trusted-root _trusted "${gates[@]}" "${report[@]}" \
+            --partial "黑箱只判定 G5／G6" \
             --title "VibeSec 黑箱閘門狀態（G5 / G6；目標：${where}）" --markdown-out reports/blackbox-status.md \
             --github-output "$GITHUB_OUTPUT" || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/blackbox-status.md ]; then

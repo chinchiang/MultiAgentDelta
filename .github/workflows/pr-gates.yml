@@ -169,23 +169,16 @@ jobs:
           sarif_file: reports/grype.sarif
           category: vibesec-g1-grype
 
-      # KEV feed：先取 nightly 在 main 留下的快取，再以 fetch_kev.py 下載最新版（官網 → cisagov/kev-data 鏡像）；
-      # 下載失敗就沿用快取（reports/kev-source.json 與 g1_kev.py 摘要記錄來源與 feed 發布時間，看得出是否用了舊資料）。
-      # 皆無 → 不寫出 feed，KEV 檢查 incomplete、G1 的 KEV 控制記 untested（incomplete ≠ pass）。
-      - name: Restore KEV 快取（nightly 富化快取）
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache
-          key: vibesec-enrich-pr-${{ github.run_id }}
-          restore-keys: |
-            vibesec-enrich-
-
+      # KEV feed：以 fetch_kev.py 下載最新版（官網 → cisagov/kev-data 鏡像），寫在工作區之外（$RUNNER_TEMP）。
+      # 不沿用快取（#549）：工作區的 .cache/ 是 PR 可以提交的檔案；Actions cache 也不採用，因為同一個 PR 裡執行 PR 程式的
+      # job 不需要任何權限就能存入快取，存在 PR 的 scope、restore 時先被找到（前綴後備與完全相符的 key 都一樣），
+      # 換掉的 feed 可以拿掉條目、藏住 KEV 命中。兩個來源都失敗 → 不寫出 feed，KEV 檢查 incomplete、G1 的 KEV 控制記 untested。
+      # scripts/ci_invariants.py kev_feed_wiring 檢查。
       - name: 下載 CISA KEV feed
         continue-on-error: true
         run: |
-          mkdir -p .cache reports
-          python3 _trusted/scripts/fetch_kev.py --out .cache/kev.json --meta reports/kev-source.json
+          mkdir -p "$RUNNER_TEMP/vibesec-kev" reports
+          python3 _trusted/scripts/fetch_kev.py --out "$RUNNER_TEMP/vibesec-kev/kev.json" --meta reports/kev-source.json
 
       # KEV 命中 → vibesec.g1.kev-hit（blocking），結果併入 g1-gate.json，由 summary 依 mode 決定是否阻擋。
       # 與 slopcheck 相同：shadow 模式下不讓 job 變紅；enforce 模式下命中（exit 1）或 incomplete（exit 2）都會擋。
@@ -193,7 +186,7 @@ jobs:
         id: kev
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
         run: |
-          python3 _trusted/scripts/g1_kev.py --grype reports/grype.json --kev-feed .cache/kev.json \
+          python3 _trusted/scripts/g1_kev.py --grype reports/grype.json --kev-feed "$RUNNER_TEMP/vibesec-kev/kev.json" \
             --sarif reports/g1-kev.sarif --json reports/g1-kev.json --merge-gate reports/g1-gate.json \
             --kev-source reports/kev-source.json
 

@@ -201,6 +201,40 @@ class TierAndExceptionTest(ReportsTestCase):
                                  "full": ("vibesec.g2.hardcoded-secret", "advisory", True)})
 
 
+class DeclaredTierTest(ReportsTestCase):
+    """#550：findings.json 的 tier 與閘門計數同源：閘門在 SARIF 的 properties.policy_tier 宣告了 tier 就採用它，
+    不一致時 notes 寫明。以前一律以 to_findings 重算：G1 允許清單降為 advisory 的發現在報告變回 blocking。"""
+
+    def build_one(self, tier, rule="vibesec.g1.hallucinated-package"):
+        r = sarif_result(rule, "package.json", 1)
+        if tier is not None:
+            r["properties"] = {"policy_tier": tier}
+        inputs = {"gates": {"G1": gate_json("G1", findings_count=counted(1))},
+                  "sarif": [{"gate": "G1", "tool": "vibesec-g1-slopcheck", "path": "reports/slopcheck.sarif", "version": "1",
+                             "results": [r], "error": None}]}
+        fs = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
+        self.assertEqual(len(fs), 1, fs)
+        return fs[0]
+
+    def test_allowlisted_g1_finding_stays_advisory(self):
+        f = self.build_one("advisory")
+        self.assertEqual(f["policy_tier"], "advisory")
+        self.assertIn("policy_tier 採閘門宣告的 advisory", f.get("notes") or "")
+        self.assertNotIn("exception", f)
+        self.assertEqual([e.message for e in gate_result._finding_validator().iter_errors(f)], [])
+
+    def test_declared_blocking_is_kept_even_if_recomputed_advisory(self):
+        self.assertEqual(build_reports.reconcile_tier(
+            {"policy_tier": "advisory", "exception": {"path_glob": "x"}}, "blocking"),
+            ("blocking", None, "policy_tier 採閘門宣告的 blocking（與閘門計數同源）；報告彙整依政策重算為 advisory"))
+
+    def test_without_declaration_or_same_tier_nothing_changes(self):
+        self.assertEqual(self.build_one(None)["policy_tier"], "blocking")
+        f = self.build_one("blocking")
+        self.assertEqual(f["policy_tier"], "blocking")
+        self.assertNotIn("policy_tier 採閘門宣告", f.get("notes") or "")
+        self.assertEqual(self.build_one("bogus")["policy_tier"], "blocking")   # 不合法的宣告值不採用
+
 
 SECRET_TEXT = "AKIA-FAKE-REDACTED-SNIPPET"   # 測試用的假字串（不是金鑰格式）：用來確認原文沒有被複製
 
@@ -917,6 +951,22 @@ class SummaryMdTest(ReportsTestCase):
         v["gates"][3]["status_reason"] = None
         got = [x for x in md_section(self.build(verdict=v), 2) if x.startswith(("- G5", "- G6"))]
         self.assertEqual(got, ["- G5：本次執行未納入", "- G6：incomplete（判定 JSON 沒有 status\\_reason）"])
+
+    def test_without_verdict_incomplete_lists_gates_by_their_final_status(self):
+        """#550：判定 JSON 缺席時，自報 incomplete 的 G2、自報 pass 但工具 missing 的 G3（最終判定為 incomplete）都要列出；
+        以前只列彙整層的原因。"""
+        md = self.build(verdict=None, gates={"G2": gate_json("G2", status="incomplete", status_reason="gitleaks 逾時"),
+                                             "G3": gate_json("G3", tools=[{"name": "trivy", "version": None, "state": "missing"}])})
+        got = md_section(md, 2)
+        self.assertTrue(any(x.startswith("- G2：gitleaks 逾時") for x in got), got)
+        self.assertTrue(any(x.startswith("- G3：") and "trivy missing" in x for x in got), got)
+
+    def test_with_verdict_incomplete_does_not_recompute(self):
+        """有判定 JSON 時照抄判定，不用 gate JSON 另算（gate JSON 自報 incomplete、判定沒列 → 不列）。"""
+        v = {**verdict_doc(), "gates": []}
+        gates = {g: gate_json(g) for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+        gates["G2"] = gate_json("G2", status="incomplete", status_reason="gitleaks 逾時")
+        self.assertEqual(md_section(self.build(gates=gates, verdict=v), 2), ["無"])
 
     def test_incomplete_none(self):
         v = {**verdict_doc(), "gates": []}

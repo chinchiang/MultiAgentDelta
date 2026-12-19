@@ -1,6 +1,7 @@
 # VibeSec pre-commit — 本機第一道白箱閘門（G1 快篩、G2 祕密、G3 Semgrep）。
 # 安裝：pipx install pre-commit && pre-commit install
 # 這些 hook 與 .github/workflows/pr-gates.yml 對齊；本機擋下、CI 再驗一次（不可繞過）。
+# rev 釘 commit SHA、註解保留版本（#549；tag 可以被移動）。升版時以 git ls-remote <repo> refs/tags/<tag>^{} 取得 SHA。
 # 跳過單一 hook 僅限緊急：SKIP=<id> git commit；政策要求在 PR 說明記錄原因。
 minimum_pre_commit_version: "3.5.0"
 default_stages: [pre-commit]
@@ -8,7 +9,7 @@ default_stages: [pre-commit]
 repos:
   # G2 機密與金鑰：只掃本次 staged 變更，命中即阻擋 commit
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.28.0   # 與 CI（pr-gates、nightly g2-history／evals）同版
+    rev: 4fb43823ef3d152d239e92d7d5cb04783b548062   # v8.28.0；與 CI（pr-gates、nightly g2-history／evals）同版
     hooks:
       - id: gitleaks
         name: "G2 gitleaks protect --staged（祕密掃描）"
@@ -18,7 +19,7 @@ repos:
 
   # G3 SAST：Semgrep 以 vibesec 自訂規則 + OWASP Top Ten 快掃變更檔
   - repo: https://github.com/semgrep/semgrep
-    rev: v1.179.0   # 與 CI（pr-gates、nightly 的 semgrep/semgrep:1.179.0、evals 的 semgrep==1.179.0）同版
+    rev: fed96460fd67f504ea59342eba8f921f4d74fe17   # v1.179.0；與 CI（pr-gates、nightly 的 semgrep/semgrep:1.179.0、evals 的 semgrep==1.179.0）同版
     hooks:
       - id: semgrep
         name: "G3 semgrep（vibesec 規則，SAST 快篩）"
@@ -34,7 +35,7 @@ repos:
 
   # 本機小工具
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b   # v5.0.0
     hooks:
       - id: detect-private-key
         name: "偵測私鑰"

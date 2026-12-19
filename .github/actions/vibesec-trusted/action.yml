@@ -97,5 +97,6 @@ runs:
             case "$f" in ./.semgrepignore|./.gitleaksignore|./.trivyignore) continue ;; esac
             rm -f -- "$f"; printf '::warning::移除受測方的工具設定 %q（設定只採用 default branch 的版本）\n' "$f"
           done
-        rm -rf reports results.sarif
+        # .cache/ 也是受測方可以提交的目錄：以前 KEV feed 讀 .cache/kev.json，下載失敗就沿用 PR 提交的版本（#549）
+        rm -rf reports results.sarif .cache
         mkdir -p reports
