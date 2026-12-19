@@ -472,15 +472,23 @@ jobs:
         run: |
           # git grep：0 = 有命中、1 = 沒有命中、其他 = 錯誤 → 中止（不能確認就不掃，G3 IaC 記 incomplete；不吞錯）
           set +e
-          git grep -lzIE 'checkov:skip|trivy:ignore' -- . ':(exclude)_trusted' > "$RUNNER_TEMP/vibesec-suppressions.lst"
+          # -a、不加 -I：受測方可用 .gitattributes（*.tf -diff、binary）或 NUL 位元組讓 git 把檔案當二進位，-I 就會略過、
+          # 抑制註解照樣被 checkov／trivy 採信（#507）。二進位檔裡的標記也改寫（工具會讀它就要處理）
+          git grep -lzaE 'checkov:skip|trivy:ignore' -- . ':(exclude)_trusted' > "$RUNNER_TEMP/vibesec-suppressions.lst"
           rc=$?
           set -e
           if [ "$rc" -gt 1 ]; then echo "::error::git grep 失敗（exit $rc），無法確認行內抑制註解 → 不執行 IaC 掃描"; exit 1; fi
           while IFS= read -r -d '' f; do
-            sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
+            LC_ALL=C sed -i -E 's/checkov:skip/checkov-skip-disabled-by-vibesec/g; s/trivy:ignore/trivy-ignore-disabled-by-vibesec/g' -- "$f"
             echo "::warning file=$f::已停用行內抑制註解（checkov:skip／trivy:ignore 不採信；例外只能經 blocking-policy 核准）"
             printf '%s\n' "$f" >> reports/_neutralized-suppressions.txt
           done < "$RUNNER_TEMP/vibesec-suppressions.lst"
+          # 改寫後再找一次：還有標記（sed 沒改到、檔名讀錯）或 git grep 失敗 → 中止（不能確認就不掃）
+          set +e
+          git grep -qaE 'checkov:skip|trivy:ignore' -- . ':(exclude)_trusted'
+          rc=$?
+          set -e
+          if [ "$rc" != 1 ]; then echo "::error::改寫後仍有行內抑制註解或 git grep 失敗（exit $rc）→ 不執行 IaC 掃描"; exit 1; fi
 
       - name: Checkov（IaC → SARIF）
         continue-on-error: true

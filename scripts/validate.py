@@ -968,6 +968,14 @@ def _check_ci_invariants():
     for _name, _text in sorted(_wf.items()):
         for _m in _ci.semgrep_baseline_env(yaml.safe_load(_text) or {}):
             err(f".github/workflows/{_name}：{_m}（#480）"); _n_ci += 1
+    # semgrep 的原始 SARIF 帶 snippet 原文：寫在 $RUNNER_TEMP、經 sarif_redact.py 改寫後才進 reports/（規則 7，#564）。
+    # 先套用 nightly：pr-gates 呼叫的是 _trusted/（main）的腳本，sarif_redact.py 合進 main 之後再接上（#207 版本錯開）
+    for _name in ("nightly-full.yml",):
+        if _name not in _wf:
+            err(f".github/workflows/{_name} 不存在：無法檢查 semgrep SARIF 的遮罩（#564）"); _n_ci += 1
+            continue
+        for _m in _ci.semgrep_sarif_redaction(yaml.safe_load(_wf[_name]) or {}):
+            err(f".github/workflows/{_name}：{_m}（規則 7，#564）"); _n_ci += 1
     # artifact 下載要先檢查同名份數（#478）：nightly 從 main 自己的 checkout 執行 artifact_guard.py
     if "nightly-full.yml" not in _wf:
         err(".github/workflows/nightly-full.yml 不存在：無法檢查 artifact 下載的 CI 不變式（#478）"); _n_ci += 1

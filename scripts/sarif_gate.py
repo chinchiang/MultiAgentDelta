@@ -48,6 +48,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from vibesec_policy import Policy, ProjectPolicy, load_policy  # noqa: E402  tier 的唯一來源
 from gate_result import SCOPES, GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#180）
 import sarif_notifications  # noqa: E402  哪些執行通知算未完成（#456；nightly 也直接呼叫它的 CLI）
+# 規則 ID 的解析與祕密遮罩共用一份（只用標準函式庫，semgrep 容器裡的 sarif_redact.py 也用，#564）
+from sarif_redact import declared_rule_id, reported_rule_id, run_rules  # noqa: E402,F401
 
 # 政策讀不到時閘門自己的 tool 列名稱：正常路徑只列外部工具（gitleaks、semgrep…），這一列代表產出結果的本程式
 SELF_TOOL = "vibesec-sarif-gate"
@@ -74,49 +76,6 @@ def load_context(policy: Policy) -> dict:
     return {"mode": policy.mode, "risk_tier": tier, "blocking": blocking, "policy": policy,
             "default_tier": policy.default_tier, "impl": impl, "controls": controls,
             "semgrep_aliases": load_semgrep_aliases()}   # 政策例外不在這裡：呼叫端以 Policy.for_project(受驗樹) 傳入
-
-
-def run_rules(run) -> list[dict]:
-    """run 的 tool.driver.rules（只留 dict；形狀不對時為空清單）。"""
-    tool = run.get("tool") if isinstance(run, dict) else None
-    rules = ((tool.get("driver") or {}).get("rules") if isinstance(tool, dict) and isinstance(tool.get("driver"), dict) else None)
-    return [x for x in rules if isinstance(x, dict)] if isinstance(rules, list) else []
-
-
-def _referenced_rule(result: dict, rules: list[dict]) -> dict:
-    """result 指到的 tool.driver.rules 條目：依 ruleId／rule.id 比對 id，否則依 ruleIndex／rule.index 取位置
-    （SARIF 2.1.0 §3.27.5–§3.27.7：三種寫法擇一即可）；找不到 → {}。"""
-    ref = result.get("rule") if isinstance(result.get("rule"), dict) else {}
-    by_id = {x.get("id"): x for x in rules if isinstance(x.get("id"), str) and x.get("id")}
-    for rid in (result.get("ruleId"), ref.get("id")):
-        if isinstance(rid, str) and rid in by_id:
-            return by_id[rid]
-    for idx in (result.get("ruleIndex"), ref.get("index")):
-        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(rules):
-            return rules[idx]
-    return {}
-
-
-def reported_rule_id(result: dict, rules: list[dict]) -> str:
-    """result 的工具規則 ID：ruleId，否則 rule.id，否則 ruleIndex／rule.index 指到的 tool.driver.rules 條目的 id（#584：
-    以前只讀 ruleId，只帶 ruleIndex 的結果被歸成「<tool>:」→ advisory）。都解析不出來 → 空字串（read_sarif 記為未完成）。"""
-    ref = result.get("rule") if isinstance(result.get("rule"), dict) else {}
-    for rid in (result.get("ruleId"), ref.get("id"), _referenced_rule(result, rules).get("id")):
-        if isinstance(rid, str) and rid:
-            return rid
-    return ""
-
-
-def declared_rule_id(result: dict, rules: list[dict]) -> str | None:
-    """result 自帶的 vibesec 規則 ID：result 或它的 rule（_referenced_rule）的 properties.vibesec_rule_id
-    （或 properties.metadata.vibesec_rule_id）。rules 是 run_rules(run)。read_sarif 與報告彙整的遮罩共用這一份。"""
-    rule = _referenced_rule(result, rules)
-    vid = None
-    for props in (result.get("properties"), rule.get("properties")):
-        if isinstance(props, dict):
-            md = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
-            vid = vid or props.get("vibesec_rule_id") or md.get("vibesec_rule_id")
-    return vid if isinstance(vid, str) else None
 
 
 def result_rule_ids(tool: str, result: dict, pol: dict, declared: str | None, rules: list[dict] | None = None) -> list[str]:

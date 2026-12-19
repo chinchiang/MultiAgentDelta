@@ -340,6 +340,17 @@ class SecretResultsInOtherRunsTest(ReportsTestCase):
         self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
         self.assertEqual([f["rule_id"] for f in out["findings"]["findings"]], ["vibesec.g2.hardcoded-llm-key"])
 
+    def test_hardcoded_credential_cwe_tag_is_redacted(self):
+        """#564：registry 規則（例如 p/security-audit 的 generic.secrets.*）對不到 cwe-map，但 semgrep SARIF 的 rule tags
+        帶 CWE-798 → 一樣遮 message（與上傳前改寫原始 SARIF 的 sarif_redact.py 同一份判斷）。沒有這類 tag → message 原樣。"""
+        rid = "generic.secrets.security.detected-generic-api-key"
+        out = self.build(located_result(rid, SECRET_TEXT),
+                         driver_rules=[{"id": rid, "properties": {"tags": ["CWE-798: Use of Hard-coded Credentials", "security"]}}])
+        self.assertNotIn(SECRET_TEXT, json.dumps(out.get("sarif"), ensure_ascii=False))
+        plain = self.build(located_result(rid, SECRET_TEXT), driver_rules=[{"id": rid, "properties": {"tags": ["CWE-95"]}}])
+        [r] = self.results_of(plain)
+        self.assertEqual(r["message"], {"text": "found " + SECRET_TEXT})
+
     def test_each_secret_rule_criterion_alone_is_enough(self):
         """三個判準各自足夠：vibesec.g2. 前綴（cwe-map 沒有這條時）；cwe-map 的 gate: G2；gitleaks: 前綴（cwe-map 沒有 gitleaks:* 時）。"""
         no_entry = dataclasses.replace(self.ctx, rules={k: v for k, v in self.ctx.rules.items() if k != "vibesec.g2.hardcoded-llm-key"})
