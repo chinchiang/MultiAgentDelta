@@ -954,6 +954,8 @@ def main(argv: typing.Sequence[str] = ()) -> int:
     )
     sarif_path = reports / "g5-api-probes.sarif"
     gate_path = reports / "g5-gate.json"
+    # 證據摘錄上限（#510）：寫檔前截短，外部目標的回應不整段進入 artifact 與 Code Scanning
+    gate_result.cap_excerpts(outcome.gate, outcome.sarif)
     if outcome.sarif is None:
         gate_result.remove_stale(sarif_path)
         gate_path.write_text(json.dumps(outcome.gate, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1034,6 +1036,25 @@ def selftest() -> list[str]:
             gate_file = pathlib.Path(d) / "reports/g5-gate.json"
             if rc != 0 or stale.exists() or not gate_file.is_file():
                 fails.append(f"CLI 缺目標時應 exit 0、刪舊 SARIF 並寫出 g5-gate.json（rc={rc}, stale={stale.exists()}）")
+            # #510：寫檔前截短證據摘錄（目標回應不得整段進入 artifact 與 Code Scanning）。以替身的 _execute_probes
+            # 回傳超長的 reason／message，確認寫出的兩個檔案都截短
+            long_ = "R" * (gate_result.EXCERPT_LIMIT * 5)
+            fake_gate = {"status": "fail", "status_reason": long_, "findings_count": {"blocking": 1, "advisory": 0},
+                         "coverage": [{"control_id": "ASVS5-V8.2", "state": "fail", "reason": long_}]}
+            fake_sarif = gate_result.sarif({"name": "t", "version": "1"}, [], [{"ruleId": "r", "message": {"text": long_}}])
+            real = globals()["_execute_probes"]
+            globals()["_execute_probes"] = lambda *a, **k: (G5Outcome(fake_gate, fake_sarif, (), {}), {})
+            try:
+                os.environ["VIBESEC_TARGET_URL"] = "http://127.0.0.1:8000"
+                main()
+            finally:
+                globals()["_execute_probes"] = real
+            g = json.loads(gate_file.read_text(encoding="utf-8"))
+            sr = json.loads((pathlib.Path(d) / "reports/g5-api-probes.sarif").read_text(encoding="utf-8"))
+            lens = (len(g["coverage"][0]["reason"]), len(sr["runs"][0]["results"][0]["message"]["text"]), len(g["status_reason"]))
+            if lens[0] > gate_result.EXCERPT_LIMIT + 30 or lens[1] > gate_result.EXCERPT_LIMIT + 30 \
+                    or lens[2] > 4 * gate_result.EXCERPT_LIMIT + 30:
+                fails.append(f"CLI 寫出的 g5-gate.json／SARIF 應截短證據摘錄（#510；長度 {lens}）")
     finally:
         os.chdir(cwd0)
         os.environ.clear()

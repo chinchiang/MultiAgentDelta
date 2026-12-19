@@ -163,9 +163,9 @@ CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在
 ### 6. ZAP 掃描
 
 ```bash
-# API scan（以 OpenAPI 為範圍；主動注入掃描）
+# API scan（以 OpenAPI 為範圍；主動注入掃描）。-O 必帶：沒有 -O 時 ZAP 匯入 OpenAPI 會改打 spec 的 servers（#505）
 docker run --rm -v "$PWD:/zap/wrk:rw" -t ghcr.io/zaproxy/zaproxy:stable \
-  zap-api-scan.py -t "$VIBESEC_TARGET_URL/openapi.json" -f openapi \
+  zap-api-scan.py -t "$VIBESEC_TARGET_URL/openapi.json" -f openapi -O "$VIBESEC_TARGET_URL" \
   -c config/zap/api-scan.conf -r reports/zap-api.html -J reports/zap-api.json
 
 # Baseline（被動 + spider；快速設定外溢與標頭）
@@ -173,6 +173,18 @@ docker run --rm -v "$PWD:/zap/wrk:rw" -t ghcr.io/zaproxy/zaproxy:stable \
   zap-baseline.py -t "$VIBESEC_TARGET_URL" \
   -c config/zap/api-scan.conf -r reports/zap-baseline.html -J reports/zap-baseline.json
 ```
+
+**只打授權目標（AGENTS.md 規則 8，#505）**：`target_guard` 只檢查目標 URL；ZAP 匯入 OpenAPI 時，沒給 `-O` 會改用 spec 的 `servers`，staging 的 spec 常把正式環境列在那裡。`-O <授權 URL>` 讓匯入與主動掃描都只送往授權目標（可含路徑前綴，例如 `https://staging.example.com/app`）。實測（ZAP 2.17.0，官方發行檔與同版 `zap-api-scan.py`；spec 的 `servers` 指向另一個本機 port）：
+
+| 參數 | 授權目標收到的請求 | `servers` 主機收到的請求 | 報告的 site |
+|---|---|---|---|
+| 沒有 `-O`（修正前的 staging） | 137 | 2（匯入時的 `GET /items?q=q`、`GET /orders/10`） | 兩者都有 |
+| `-O http://127.0.0.1:18001` | 417（API 端點也被主動掃描） | 0 | 只有授權目標 |
+| `-O http://127.0.0.1:18001/app`（路徑前綴） | 472（`/app/items`、`/app/orders/…`） | 0 | — |
+
+`scripts/g5_zap.py` 只採計與授權目標同 origin 的 site，是事後的第二道防線；請求本身由 `-O` 限制。CI 不變式 `ci_invariants.blackbox_egress_wiring` 檢查 staging 的 API Scan 帶 `-O`。
+
+staging 直接以 `docker run` 執行 ZAP 官方映像（`ghcr.io/zaproxy/zaproxy:stable`，與原本 `zaproxy/action-*` 的預設映像相同），不用 `zaproxy/action-api-scan`／`action-baseline`：那兩個 action 一律把完整報告（含 request／response 證據）另外上傳成 artifact，`artifact_name` 留空也會改回 `zap_scan`，無法關閉（#510，見下方「自動化作法」）。容器只掛載 runner 暫存的空目錄（放一份規則檔），讀不到工作區。
 
 `config/zap/api-scan.conf` 把 SQL / command / SSTI / XSS / CORS / Cloud Metadata 設 FAIL，資訊外溢與標頭設 WARN，timestamp / user-agent fuzzer 設 IGNORE；api-scan 與 baseline 共用這一份。**ZAP 不涵蓋 Prompt Injection**（交 G6）。
 
@@ -196,10 +208,11 @@ ZAP 的 JSON 報告由 `scripts/g5_zap.py` 轉成 G5 的覆蓋（`zap_api_scan`�
 1. 以 `.github/actions/vibesec-trusted` 取出 default branch 的判定程式、政策與 `mode`（`_trusted/`）。
 2. 決定目標（`vars.VIBESEC_TARGET_URL`，未設定則啟動本機靶場），以 `scripts/target_guard.py` 比對 `config/targets.yaml`；被拒 → 之後打目標的步驟全部略過，G5／G6 `incomplete`。
 3. 取得雙帳號 token（缺 → `incomplete`；已有 blocking 發現則 `fail`）。
-4. 依序：ZAP api-scan → ZAP baseline（各自把 `report_json.json` 搬到 `reports/zap-*.json`）→ `scripts/g5_zap.py` → `api-probes`（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit；腳本內再查一次授權，並合併 `reports/g5-zap.json`）。`api-probes` 的 mode 取自受信任政策（`VIBESEC_CONFIG` 所在的受信任樹的 `vibesec.yaml`，ADR 0002）：mode 缺席或不是 `shadow`／`enforce` → 政策讀不到，照樣寫出 `incomplete` 的 `reports/g5-gate.json`（mode 記 `enforce`、未送出任何探針）。`api-probes` 不讀環境變數 `VIBESEC_MODE`（#203 移除；以前必填，#186）。
+4. 依序：ZAP api-scan（帶 `-O <授權 URL>`）→ ZAP baseline（以 `docker run` 執行，各自把 `report_json.json` 搬到 `reports/zap-*.json`）→ `scripts/g5_zap.py` → `api-probes`（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit；腳本內再查一次授權，並合併 `reports/g5-zap.json`）。`api-probes` 的 mode 取自受信任政策（`VIBESEC_CONFIG` 所在的受信任樹的 `vibesec.yaml`，ADR 0002）：mode 缺席或不是 `shadow`／`enforce` → 政策讀不到，照樣寫出 `incomplete` 的 `reports/g5-gate.json`（mode 記 `enforce`、未送出任何探針）。`api-probes` 不讀環境變數 `VIBESEC_MODE`（#203 移除；以前必填，#186）。
 5. 產出 `reports/g5-gate.json` 與 `reports/g5-api-probes.sarif`。
 6. 「黑箱彙整與判定」：shadow 或目標是靶場 → 只報告；enforce 且外部目標 → G5／G6 有 blocking 發現（或政策列為 enforce 下 incomplete 也擋的閘門 incomplete）就讓 job 失敗。
-7. harness 把每筆黑箱發現嘗試回填白箱位置（docs/00 §4）。
+7. 判定之後上傳 artifact（`vibesec-blackbox-reports`）。**外部目標只上傳閘門結果**（AGENTS.md 規則 7，#510）：`reports/g5-gate.json`、`reports/g6-gate.json`、`reports/g5-api-probes.sarif`、`reports/g6.sarif`、`reports/blackbox-status.md`；ZAP／promptfoo／garak 的原始輸出、log 與出口代理紀錄都不上傳（公開 repo 的 artifact 任何登入的 GitHub 使用者都下載得到，外部目標的回應是未分類資料）。打 job 內啟動的靶場時維持完整上傳 `reports/`。目標步驟沒有寫出 `is_vulnapp` 時當成外部目標。閘門 JSON 與自產 SARIF 的證據摘錄有長度上限（`gate_result.cap_excerpts`：`coverage[].reason`、SARIF `message.text` 各 1000 字，`status_reason` 4000 字，超過的部分換成「…（已截短，原長 N 字）」）。CI 不變式 `ci_invariants.blackbox_artifact_scope` 檢查外部目標的上傳路徑只有這五個檔案。
+8. harness 把每筆黑箱發現嘗試回填白箱位置（docs/00 §4）。
 
 ### 受測服務宣告（target profile）
 

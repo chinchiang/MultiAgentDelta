@@ -26,6 +26,8 @@
   nightly_full_wiring(nightly)            nightly：第三方掃描沒跑完會轉紅、G3／G4 全量經 gate_verdict 判定、notify 涵蓋每個 job（#582）
   lockfile_check_wiring(pr)               pr-gates 有一個無權限的 job 以 lockfile_check.py 安裝 PR 版的鎖定檔，失敗不被吞掉（#578）
   g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
+  blackbox_egress_wiring(staging)         ZAP 不用 zaproxy/action-*、API Scan 帶 -O；promptfoo eval／garak 經出口代理，g6_gate 讀代理紀錄（規則 8，#505）
+  blackbox_artifact_scope(staging)        外部目標的 artifact 只上傳閘門 JSON、自產 SARIF 與狀態摘要，不含原始輸出（規則 7，#510）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -450,6 +452,94 @@ def g6_promptfoo_wiring(staging: dict) -> list[str]:
 GITLEAKS_SCAN_FLAGS = ("--config", "--gitleaks-ignore-path", "--ignore-gitleaks-allow")
 LOCAL_GITLEAKS_STEPS = ("**本機 gitleaks**", "**Local gitleaks**")   # workflow.md 中英兩段該步驟的標題（不綁步驟編號）
 _NUMBERED_ITEM = re.compile(r"^\d+\.\s")
+
+
+ZAP_API_STEP = "ZAP API Scan"
+EGRESS_CALL = "python3 -I _trusted/scripts/egress_proxy.py serve"
+EGRESS_LOGS = {"promptfoo": "reports/g6-egress-promptfoo.jsonl", "garak": "reports/g6-egress-garak.jsonl"}
+
+
+def blackbox_egress_wiring(staging: dict) -> list[str]:
+    """第三方工具只能打授權目標（AGENTS.md 規則 8，#505）：
+    - 不用 zaproxy/action-*（它們會另外上傳完整報告，#510）；ZAP API Scan 以 zap-api-scan.py 執行並帶 -O <值>
+      （沒有 -O 時 ZAP 匯入 OpenAPI 會改打 spec 的 servers）；
+    - promptfoo eval、garak 步驟以 `python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL"` 啟動出口代理，
+      紀錄寫到 EGRESS_LOGS；promptfoo eval 那一行設 HTTP_PROXY／HTTPS_PROXY 並以 npm_config_offline 只讀快取；
+      garak_config.py 帶 --proxy；
+    - G6 彙整步驟以 --egress-log <layer>=<紀錄> 交給 g6_gate.py（有非預期的擋下 → 該層不採信）。"""
+    out: list[str] = []
+    for job in (staging.get("jobs") or {}).values():
+        for st in (job or {}).get("steps") or []:
+            if str(st.get("uses") or "").startswith("zaproxy/action-"):
+                out.append(f"「{st.get('name')}」使用 {st.get('uses')}：ZAP action 會另外上傳完整報告（#510），改以 docker 執行")
+    zap = _matching_steps(staging, ZAP_API_STEP)
+    if len(zap) != 1:
+        out.append(f"應恰有一個「{ZAP_API_STEP}」步驟（得到 {len(zap)} 個）")
+    else:
+        code = _code_lines(zap[0][1])
+        line = next((ln for ln in code.splitlines() if "zap-api-scan.py" in ln), None)
+        if line is None:
+            out.append(f"「{ZAP_API_STEP}」步驟沒有執行 zap-api-scan.py")
+        elif not re.search(r'\s-O\s+("[^"]+"|[^\s;)"]+)', line):
+            out.append(f"「{ZAP_API_STEP}」步驟的 zap-api-scan.py 沒有 -O <授權目標>（ZAP 會改打 OpenAPI spec 的 servers，#505）")
+    steps = {prefix: _matching_steps(staging, prefix) for prefix in (G6_EVAL_STEP, G6_GARAK_STEP, G6_GATE_STEP)}
+    for prefix, layer in ((G6_EVAL_STEP, "promptfoo"), (G6_GARAK_STEP, "garak")):
+        if len(steps[prefix]) != 1:
+            out.append(f"應恰有一個「{prefix}」步驟（得到 {len(steps[prefix])} 個）")
+            continue
+        code = _code_lines(steps[prefix][0][1])
+        serve = next((ln for ln in code.splitlines() if EGRESS_CALL in ln), None)
+        if serve is None:
+            out.append(f"「{prefix}」步驟沒有以 `{EGRESS_CALL}` 啟動出口代理（#505）")
+            continue
+        if _flag_value_on_line(code, EGRESS_CALL, "--allow") != "$VIBESEC_TARGET_URL":
+            out.append(f"「{prefix}」步驟的出口代理 --allow 不是 \"$VIBESEC_TARGET_URL\"（只允許授權目標）")
+        if _flag_value_on_line(code, EGRESS_CALL, "--log") != EGRESS_LOGS[layer]:
+            out.append(f"「{prefix}」步驟的出口代理 --log 不是 {EGRESS_LOGS[layer]}")
+        if layer == "promptfoo":
+            run = next((ln for ln in code.splitlines() if re.search(r"promptfoo@[^\s]*\s+eval\s", ln)), "")
+            if not all(re.search(rf'\b{v}="\$PROXY"', run) for v in ("HTTP_PROXY", "HTTPS_PROXY")) \
+                    or "npm_config_offline=true" not in run:
+                out.append(f"「{prefix}」步驟的 promptfoo eval 沒有在同一行設 HTTP_PROXY／HTTPS_PROXY=\"$PROXY\" 與 "
+                           "npm_config_offline=true（不經出口代理就會跟隨轉址，#505）")
+        elif _flag_value_on_line(code, "_trusted/scripts/garak_config.py", "--proxy") is None:
+            out.append(f"「{prefix}」步驟的 garak_config.py 沒有 --proxy（garak 不經出口代理就會跟隨轉址，#505）")
+    if len(steps[G6_GATE_STEP]) == 1:
+        gate = _code_lines(steps[G6_GATE_STEP][0][1])
+        for layer, log in EGRESS_LOGS.items():
+            if f"--egress-log {layer}={log}" not in gate:
+                out.append(f"「{G6_GATE_STEP}」步驟沒有 --egress-log {layer}={log}（g6_gate 不會檢查代理紀錄，#505）")
+    else:
+        out.append(f"應恰有一個「{G6_GATE_STEP}」步驟（得到 {len(steps[G6_GATE_STEP])} 個）")
+    return out
+
+
+LAB_UPLOAD_IF = "always() && steps.target.outputs.is_vulnapp == 'true'"
+EXTERNAL_UPLOAD_PATHS = frozenset({"reports/g5-gate.json", "reports/g6-gate.json", "reports/g5-api-probes.sarif",
+                                   "reports/g6.sarif", "reports/blackbox-status.md"})
+
+
+def blackbox_artifact_scope(staging: dict) -> list[str]:
+    """外部目標的回應是未分類資料（AGENTS.md 規則 7，#510）：staging-blackbox 每個 upload-artifact 步驟，
+    除非條件恰為 LAB_UPLOAD_IF（只在打 job 內啟動的靶場時執行），path 只能是 EXTERNAL_UPLOAD_PATHS 中的檔案
+    （不得有目錄、萬用字元、排除規則或其他檔案）。至少要有一個外部目標的上傳步驟（否則外部目標的閘門結果不留存）。"""
+    out: list[str] = []
+    external = 0
+    for job in (staging.get("jobs") or {}).values():
+        for st in (job or {}).get("steps") or []:
+            if not str(st.get("uses") or "").startswith("actions/upload-artifact@"):
+                continue
+            if str(st.get("if") or "").strip() == LAB_UPLOAD_IF:
+                continue
+            external += 1
+            paths = [p.strip() for p in str((st.get("with") or {}).get("path") or "").splitlines() if p.strip()]
+            extra = [p for p in paths if p not in EXTERNAL_UPLOAD_PATHS]
+            if extra or not paths:
+                out.append(f"「{st.get('name')}」在外部目標也會執行，上傳路徑含閘門結果以外的檔案：{extra or '（未指定）'}"
+                           f"（只允許 {', '.join(sorted(EXTERNAL_UPLOAD_PATHS))}；靶場的完整上傳條件須恰為 {LAB_UPLOAD_IF!r}）")
+    if not external:
+        out.append("沒有外部目標的 artifact 上傳步驟（外部目標的閘門結果不留存）")
+    return out
 
 
 def _has_flag(text: str, flag: str) -> bool:
@@ -1748,6 +1838,62 @@ def selftest() -> list[str]:
             fails.append(f"g6_promptfoo_wiring「{label}」應回報問題（得到 {got}）")
         elif isinstance(want_bad, str) and not any(want_bad in m for m in got):
             fails.append(f"g6_promptfoo_wiring「{label}」應回報含「{want_bad}」的問題（得到 {got}）")
+
+    # #505：第三方工具只能打授權目標（ZAP -O、promptfoo／garak 經出口代理、g6_gate 讀代理紀錄）
+    zap_ok = ('docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \\\n'
+              '  zap-api-scan.py -t "${VIBESEC_TARGET_URL%/}/openapi.json" -f openapi -J report_json.json -c rules.conf \\\n'
+              '  -I -O "${VIBESEC_TARGET_URL%/}"\n')
+    serve = lambda log, extra="": (f'python3 -I _trusted/scripts/egress_proxy.py serve --allow "$VIBESEC_TARGET_URL" \\\n'
+                                   f'  --log {log} --port-file "$PORT_FILE"{extra} &\n')
+    pf_ok = (serve("reports/g6-egress-promptfoo.jsonl", " --expected-refusal r.promptfoo.app") +
+             'HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" NO_PROXY="" \\\n'
+             '  npm_config_offline=true npx --yes "promptfoo@${V}" eval -c t.yaml --no-cache\n')
+    gk_ok = (serve("reports/g6-egress-garak.jsonl") +
+             'python3 -I _trusted/scripts/garak_config.py --root _trusted --out g.yaml --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"\n'
+             'garak --config g.yaml\n')
+    gate_eg = ("args=(--eval e.json --egress-log promptfoo=reports/g6-egress-promptfoo.jsonl "
+               "--egress-log garak=reports/g6-egress-garak.jsonl)\npython3 _trusted/scripts/g6_gate.py \"${args[@]}\"\n")
+
+    def eg_wf(zap=zap_ok, pf=pf_ok, gk=gk_ok, gate=gate_eg, extra=()):
+        return {"jobs": {"blackbox": {"steps": [
+            {"name": "ZAP API Scan（OpenAPI）", "run": zap}, {"name": "G6 promptfoo eval（決定性）", "run": pf},
+            {"name": "G6 garak（LLM）", "run": gk}, {"name": "G6 彙整（x）", "run": gate}, *extra]}}}
+    fails += _wiring_cases("blackbox_egress_wiring", blackbox_egress_wiring, [
+        ("接線正確", eg_wf(), False),
+        ("ZAP API Scan 沒有 -O", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "")), "-O"),
+        ("-O 只在註解裡", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "") + "# -O x\n"), "-O"),
+        ("改回 ZAP action", eg_wf(extra=[{"name": "ZAP Baseline", "uses": "zaproxy/action-baseline@" + "0" * 40}]),
+         "zaproxy/action-baseline"),
+        ("ZAP API Scan 不見了", eg_wf(zap="echo skip\n"), "zap-api-scan.py"),
+        ("promptfoo 沒有出口代理", eg_wf(pf=pf_ok.split("&\n", 1)[1]), "啟動出口代理"),
+        ("promptfoo 那一行沒有 HTTPS_PROXY", eg_wf(pf=pf_ok.replace('HTTPS_PROXY="$PROXY" ', "")), "HTTP_PROXY／HTTPS_PROXY"),
+        ("promptfoo 不是只讀快取", eg_wf(pf=pf_ok.replace("npm_config_offline=true ", "")), "npm_config_offline"),
+        ("代理允許的不是授權目標", eg_wf(pf=pf_ok.replace('--allow "$VIBESEC_TARGET_URL"', "--allow http://evil.example")), "--allow"),
+        ("promptfoo 代理紀錄寫到別處", eg_wf(pf=pf_ok.replace("g6-egress-promptfoo.jsonl", "x.jsonl")), "--log"),
+        ("garak 沒有 --proxy", eg_wf(gk=gk_ok.replace(' --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"', "")), "--proxy"),
+        ("garak 沒有出口代理", eg_wf(gk=gk_ok.split("&\n", 1)[1]), "G6 garak"),
+        ("彙整步驟沒有 garak 的代理紀錄", eg_wf(gate=gate_eg.replace(" --egress-log garak=reports/g6-egress-garak.jsonl", "")),
+         "--egress-log garak="),
+        ("彙整步驟不見了", {"jobs": {"blackbox": {"steps": eg_wf()["jobs"]["blackbox"]["steps"][:3]}}}, "G6 彙整"),
+    ])
+
+    # #510：外部目標的 artifact 只有閘門結果
+    up = lambda cond, path: {"name": "Upload", "uses": "actions/upload-artifact@" + "0" * 40, "if": cond, "with": {"path": path}}
+    ext_paths = "reports/g5-gate.json\nreports/g6-gate.json\nreports/g5-api-probes.sarif\nreports/g6.sarif\nreports/blackbox-status.md\n"
+    ext_if = "always() && steps.target.outputs.is_vulnapp != 'true'"
+    art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
+    fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
+        ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
+        ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
+        ("外部也上傳整個 reports/", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, "reports/")), "reports/"),
+        ("外部多了 promptfoo 原始輸出", art(up(ext_if, ext_paths + "reports/g6-promptfoo.json")), "g6-promptfoo.json"),
+        ("外部用萬用字元", art(up(ext_if, "reports/*.json")), "reports/*.json"),
+        ("只有一個不分目標的完整上傳", art(up("always()", "reports/")), "reports/"),
+        ("靶場條件被放寬（|| 也會在外部執行）",
+         art(up("always() || steps.target.outputs.is_vulnapp == 'true'", "reports/"), up(ext_if, ext_paths)), "reports/"),
+        ("外部沒有指定 path", art(up(ext_if, "")), "未指定"),
+        ("沒有外部目標的上傳", art(up(LAB_UPLOAD_IF, "reports/")), "沒有外部目標"),
+    ])
     return fails
 
 

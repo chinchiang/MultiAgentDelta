@@ -949,6 +949,10 @@ def _check_ci_invariants():
             err(f".github/workflows/staging-blackbox.yml：{_m}（規則 7，#356）"); _n_ci += 1
         for _m in _ci.g6_promptfoo_wiring(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
             err(f".github/workflows/staging-blackbox.yml：{_m}（受測服務宣告，#320）"); _n_ci += 1
+        for _m in _ci.blackbox_egress_wiring(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
+            err(f".github/workflows/staging-blackbox.yml：{_m}（規則 8，#505）"); _n_ci += 1
+        for _m in _ci.blackbox_artifact_scope(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
+            err(f".github/workflows/staging-blackbox.yml：{_m}（規則 7，#510）"); _n_ci += 1
     # workflow 的 semgrep 經 semgrep_registry.py 取得 registry 規則集、帶 -j SEMGREP_MAX_JOBS（#374）。
     # -j 的期望值取自 scripts/g3_sast.py（同一個常數；讀不到 → 報錯，不用寫死的數字代替）
     _g3_src = ROOT / "scripts/g3_sast.py"

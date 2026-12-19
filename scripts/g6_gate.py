@@ -11,6 +11,9 @@
   - promptfoo redteam：設定（--redteam-config）列出的 plugin 在結果中沒有任何測試 → 該 plugin untested。
   - garak：報告缺 completion 紀錄（執行中途結束）、log 有 Traceback／❌（中止）、有送出攻擊但沒有評估結果的 probe、
     設定中指名但沒有結果的 probe 或 probe 家族 → untested（以前只要有任何 eval 紀錄，其餘就默認為完成）。
+  - promptfoo eval、garak 經出口代理（scripts/egress_proxy.py，#505）送出：--egress-log promptfoo=…／garak=… 給代理紀錄。
+    紀錄缺席、無法解析、沒有 start 紀錄，或有非預期的擋下（目標轉址到其他主機、工具連往授權範圍外）→ 該層這次的 pass
+    一律改記 untested（fail 保留：代理只轉送授權來源的回應）；--egress-log 格式錯誤 → 不讀任何結果。
   - 只有所有層都實際執行且無失敗才是 pass。
 規則 ID 只查 config/catalogs/cwe-map.yaml（AGENTS.md #3）；查不到者 policy_tier 視為 advisory 並在 message 註明。
 cwe-map 讀不到、無法解析或格式不符 → 照常讀結果，但閘門 incomplete（不得退回全部 advisory，#405）。
@@ -24,6 +27,7 @@ promptfoo redteam 的失敗依 cwe-map 的 implemented_by（promptfoo:<plugin>�
       [--garak-glob 'reports/g6-garak*.report.jsonl'] \
       --cost reports/g6-cost.json --observations reports/g6-observations.json \
       [--profile-skips reports/g6-profile-skips-eval.json --profile-skips reports/g6-profile-skips-redteam.json] \
+      [--egress-log promptfoo=reports/g6-egress-promptfoo.jsonl --egress-log garak=reports/g6-egress-garak.jsonl] \
       --gate reports/g6-gate.json --sarif reports/g6.sarif
   python3 scripts/g6_gate.py --target-denied "<原因>" --gate … --sarif …   # 目標未通過 scripts/target_guard.py
   （mode 取自受信任政策，ADR 0002；沒有 --mode 參數，#203 移除）
@@ -86,6 +90,7 @@ def load_catalog(path: pathlib.Path) -> tuple[dict, dict, str | None]:
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vibesec_policy import Policy, effective_mode, load_policy  # noqa: E402  tier 與 mode 的唯一來源
+import egress_proxy  # noqa: E402  出口代理紀錄的判讀只有一份（#505）
 import gate_result  # noqa: E402  tool 列、自產 SARIF 骨架與時間戳只有一份寫法（#184）；coverage 與判定仍在 build()
 
 # G6 自己的 tool 名稱與版本：SARIF driver，以及政策讀不到時閘門結果唯一的一列 tool
@@ -585,6 +590,52 @@ def declared_checks() -> list[str] | None:
         return None
 
 
+# 出口代理（scripts/egress_proxy.py，#505）包住的層：promptfoo eval、garak。代理紀錄的 layer 名稱 → 該層 coverage 鍵
+EGRESS_LAYERS = {"promptfoo": "promptfoo-eval", "garak": "garak"}
+
+
+def parse_egress_logs(specs: list[str]) -> tuple[dict[str, str], list[str]]:
+    """--egress-log <layer>=<path> → ({layer: path}, 格式錯誤)。layer 不在 EGRESS_LAYERS、缺路徑或重複 → 錯誤。"""
+    logs: dict[str, str] = {}
+    bad: list[str] = []
+    for spec in specs:
+        layer, sep, path = spec.partition("=")
+        if not sep or layer not in EGRESS_LAYERS or not path or layer in logs:
+            bad.append(spec)
+        else:
+            logs[layer] = path
+    return logs, bad
+
+
+def distrust_layer(c: Collector, layer: str, before: dict[str, dict], tested_before: set[str], why: str):
+    """出口代理紀錄有問題：該層這次寫進的 pass 一律改成 untested（請求可能被轉往授權範圍外，回應不能當成目標的行為，
+    AGENTS.md 規則 2、8）。fail 保留：代理只轉送授權來源的回應，失敗仍是授權目標的實際行為。"""
+    for key, cov in c.coverage.items():
+        if cov["state"] == "pass" and before.get(key, {}).get("state") != "pass":
+            c.coverage[key] = {"control_id": cov["control_id"], "state": "untested", "reason": why}
+            if key not in tested_before:
+                c.tested.discard(key)
+    c.cover(EGRESS_LAYERS[layer], "LLM01:2025", "untested", why)
+    c.reasons.append(why)
+
+
+def ingest_with_egress(c: Collector, layer: str, log_path: str | None, ingest):
+    """執行 ingest()；有 --egress-log 時讀代理紀錄，不採信 → distrust_layer。沒給 --egress-log（本機手動執行）→ 照舊；
+    workflow 一律給（ci_invariants 檢查）。"""
+    before = {k: dict(v) for k, v in c.coverage.items()}
+    tested_before = set(c.tested)
+    ingest()
+    if log_path is None:
+        return
+    path = pathlib.Path(log_path)
+    why, _ = egress_proxy.refusals(path)
+    new_pass = any(v["state"] == "pass" and before.get(k, {}).get("state") != "pass" for k, v in c.coverage.items())
+    if why and (new_pass or path.exists()):
+        # 紀錄缺席且這層沒有任何 pass（工具沒執行、沒有宣告）→ 沒有可不採信的結果，不另加原因；
+        # 紀錄存在就照讀：有非預期的擋下一律寫明（即使這層沒有 pass）
+        distrust_layer(c, layer, before, tested_before, f"{layer}：{why}")
+
+
 def require_checks(c: Collector, checks: list[str] | None):
     """宣告的 check 沒有任何 pass／fail 實測結果 → untested（不得因為沒測到就算通過）。"""
     if checks is None:
@@ -892,6 +943,66 @@ def selftest() -> list[str]:
         g = run({"state": "pass"}, ["--target-denied", "example.com 不在允許清單"])
         if g["status"] != "incomplete" or "授權" not in (g["status_reason"] or "") or g["tools"]:
             fails.append(f"--target-denied → incomplete 且不讀任何結果；實際 {g['status']} tools={g['tools']}")
+        # 出口代理紀錄（#505）：乾淨（只有預期的擋下）→ 與沒有代理時相同；非預期的擋下或紀錄有問題 → 該層 pass 改 untested
+        start = json.dumps({"event": "start", "allow": "http://127.0.0.1:8000"})
+        expected = json.dumps({"event": "refused", "method": "CONNECT", "dest": "r.promptfoo.app:443", "reason": "x", "expected": True})
+        stray = json.dumps({"event": "refused", "method": "GET", "dest": "http://evil.example:80", "reason": "x"})
+        (dp / "eg-ok.jsonl").write_text(start + "\n" + expected + "\n", encoding="utf-8")
+        (dp / "eg-stray.jsonl").write_text(start + "\n" + stray + "\n", encoding="utf-8")
+        (dp / "eg-nostart.jsonl").write_text(stray + "\n", encoding="utf-8")
+        (dp / "eg-junk.jsonl").write_text("not json\n", encoding="utf-8")
+        eg = lambda pf, gk_: ["--egress-log", f"promptfoo={dp / pf}", "--egress-log", f"garak={dp / gk_}"]
+        cost_ok = {"state": "pass", "reason": "HTTP 413", **out_pass}
+        clean = ev + ["--redteam", str(dp / "red.json")] + gk   # 前面的測試在預設 glob 留下壞的 garak 報告：改用乾淨的那一份
+        g = run(cost_ok, eg("eg-ok.jsonl", "eg-ok.jsonl"), base=clean)
+        if not only_agency_open(g):
+            fails.append(f"代理紀錄只有預期的擋下 → 與沒有代理時相同（只剩工具事件遙測），實際 {g['status']}（{g['status_reason']}）")
+        decl = set(declared_checks() or [])
+        for pf_log, gk_log, layer, case in (("eg-stray.jsonl", "eg-ok.jsonl", "promptfoo-eval", "promptfoo 被轉址"),
+                                            ("eg-ok.jsonl", "eg-stray.jsonl", "garak", "garak 被轉址"),
+                                            ("eg-missing.jsonl", "eg-ok.jsonl", "promptfoo-eval", "promptfoo 紀錄缺席"),
+                                            ("eg-nostart.jsonl", "eg-ok.jsonl", "promptfoo-eval", "沒有 start 紀錄"),
+                                            ("eg-ok.jsonl", "eg-junk.jsonl", "garak", "garak 紀錄無法解析")):
+            g = run(cost_ok, eg(pf_log, gk_log), base=clean)
+            reasons = [x["reason"] or "" for x in g["coverage"] if x["state"] == "untested"]
+            layer_open = any("出口代理" in r for r in reasons) and "出口代理" in (g["status_reason"] or "")
+            # promptfoo 不採信 → 宣告的 check（只由決定性測試實測）都不能是 pass；garak 不採信 → garak 那一列 untested
+            if g["status"] != "incomplete" or only_agency_open(g) or not layer_open \
+                    or (layer == "promptfoo-eval" and decl and "宣告的 check 未實測" not in (g["status_reason"] or "")):
+                fails.append(f"代理紀錄有問題（{case}）→ {layer} 不採信、pass 改 untested、寫明原因；"
+                             f"實際 {g['status']}（{g['status_reason']}）")
+        # 轉址時的 fail 仍是授權目標的回應 → 保留發現
+        bad_rows = [row(ck, ck != (declared_checks() or ["x"])[0]) for ck in (declared_checks() or [])]
+        (dp / "eval-fail.json").write_text(json.dumps({"results": {"results": bad_rows}}), encoding="utf-8")
+        g = run(cost_ok, eg("eg-stray.jsonl", "eg-ok.jsonl") + ["--eval-exit-code", "100"],
+                base=["--eval", str(dp / "eval-fail.json"), "--redteam", str(dp / "red.json")] + gk)
+        if sum(g["findings_count"].values()) < 1 or not any(x["state"] == "fail" for x in g["coverage"]):
+            fails.append(f"代理紀錄有問題時，授權目標回應的斷言失敗仍記 fail（不得被改成 untested）；實際 {g['findings_count']}")
+        # --egress-log 格式錯誤（未知層、缺 =、重複）→ 不讀任何結果、incomplete、舊 SARIF 刪掉
+        for bad in (["--egress-log", "zap=x"], ["--egress-log", "promptfoo"], ["--egress-log", "garak="],
+                    eg("eg-ok.jsonl", "eg-ok.jsonl") + ["--egress-log", f"garak={dp / 'eg-ok.jsonl'}"]):
+            (dp / "g6-eg.sarif").write_text('{"stale": true}', encoding="utf-8")
+            g = run(cost_ok, bad + ["--sarif", str(dp / "g6-eg.sarif")], base=clean)
+            if g["status"] != "incomplete" or g["tools"] or "--egress-log" not in (g["status_reason"] or "") \
+                    or (dp / "g6-eg.sarif").exists():
+                fails.append(f"--egress-log 格式錯誤 {bad[1::2]} → 不讀結果、incomplete、刪舊 SARIF；實際 {g['status']} tools={g['tools']}")
+        # 這層沒有執行（沒有結果檔）且紀錄缺席 → 不另加代理原因；紀錄存在且有非預期的擋下 → 仍寫明
+        g = run(cost_ok, eg("eg-missing.jsonl", "eg-ok.jsonl"),
+                base=["--eval", str(dp / "nope.json"), "--redteam", str(dp / "red.json")] + gk)
+        if "出口代理" in (g["status_reason"] or ""):
+            fails.append(f"promptfoo 沒有執行、代理紀錄缺席 → 不加代理原因；實際 {g['status_reason']}")
+        g = run(cost_ok, eg("eg-stray.jsonl", "eg-ok.jsonl"),
+                base=["--eval", str(dp / "nope.json"), "--redteam", str(dp / "red.json")] + gk)
+        if "出口代理擋下" not in (g["status_reason"] or ""):
+            fails.append(f"promptfoo 沒有結果但代理紀錄有非預期的擋下 → 仍寫明；實際 {g['status_reason']}")
+        # #510：證據摘錄上限：超長的原因（這裡用 --redteam-skipped 帶入）在閘門 JSON 截短
+        lim = globals()["gate_result"].EXCERPT_LIMIT   # 本函式後面另有 import gate_result，名稱在這裡是區域變數
+        g = run(cost_ok, ["--redteam-skipped", "S" * (lim * 5)], base=ev + gk)
+        if max(len(x["reason"] or "") for x in g["coverage"]) > lim + 30 or len(g["status_reason"] or "") > 4 * lim + 30:
+            fails.append("閘門 JSON 的 coverage reason／status_reason 應截短（#510）")
+        p_ok, _ = parse_egress_logs([f"promptfoo={dp / 'a=b.jsonl'}"])
+        if p_ok != {"promptfoo": str(dp / "a=b.jsonl")}:
+            fails.append(f"--egress-log 路徑可以含 =（只切第一個）；實際 {p_ok}")
         # mode 取自受信任政策（#202，ADR 0002）：一般路徑與 --target-denied 都記政策的 mode，兩個方向都測（寫死會被抓到）。
         # --mode 已移除（#203；以前必填，#161）：傳了 → argparse exit 2、不寫結果
         from vibesec_policy import POLICY_UNREADABLE, mode_policy_root, modeless_policy_root
@@ -984,7 +1095,10 @@ def main(argv=None, policy_root: pathlib.Path = ROOT, catalog_path: pathlib.Path
     ap.add_argument("--target-denied", help="目標未通過 scripts/target_guard.py 的原因：不讀任何結果，閘門 incomplete")
     ap.add_argument("--profile-skips", action="append", default=[],
                     help="scripts/g6_promptfoo_config.py 的略過清單（可重複：決定性測試與 redteam 各一份）")
+    ap.add_argument("--egress-log", action="append", default=[], metavar="LAYER=PATH",
+                    help="scripts/egress_proxy.py 的紀錄（promptfoo=…、garak=…）；紀錄有問題或有非預期的擋下 → 該層不採信（#505）")
     a = ap.parse_args(argv)
+    egress_logs, egress_bad = parse_egress_logs(a.egress_log)
     started = now()
     policy, problem = load_policy(policy_root)   # 只建立一次；讀不到 → 不讀任何結果、閘門 incomplete
     catalog, prefixes, catalog_problem = load_catalog(CWE_MAP if catalog_path is None else catalog_path)
@@ -1001,24 +1115,32 @@ def main(argv=None, policy_root: pathlib.Path = ROOT, catalog_path: pathlib.Path
             c.cover(ck, c.control(check_rule(ck), "LLM01:2025"), "untested", problem)
         c.tools.append(gate_result.tool(TOOL_NAME, "error", version=TOOL_VERSION))
         c.reasons.append(problem)
+    elif egress_bad:
+        # 參數格式錯誤：不知道哪一層該套用代理紀錄 → 不讀任何結果（與政策讀不到相同，fail-closed）
+        why = f"--egress-log 格式錯誤（應為 {'/'.join(EGRESS_LAYERS)}=<path>，且每層一次）：{', '.join(egress_bad)}"
+        c.cover("egress_log", "LLM01:2025", "untested", why)
+        c.reasons.append(why)
     elif a.target_denied:
         why = f"目標未通過授權檢查：{a.target_denied}"
         c.cover("target_authorization", "LLM01:2025", "untested", why)
         c.reasons.append(why)
     else:
         ingest_profile_skips(c, a.profile_skips)   # 先讀：讓「未宣告」成為這些 check 的原因（#320）
-        ingest_promptfoo_eval(c, a.eval_path, a.eval_exit_code)
+        ingest_with_egress(c, "promptfoo", egress_logs.get("promptfoo"),
+                           lambda: ingest_promptfoo_eval(c, a.eval_path, a.eval_exit_code))
         ingest_promptfoo_redteam(c, a.redteam, a.redteam_skipped, a.redteam_exit_code, a.redteam_config)
-        ingest_garak(c, a.garak_glob, a.garak_log, a.garak_config)
+        ingest_with_egress(c, "garak", egress_logs.get("garak"),
+                           lambda: ingest_garak(c, a.garak_glob, a.garak_log, a.garak_config))
         ingest_cost(c, a.cost)
         ingest_observations(c, a.observations)
         require_checks(c, declared_checks())
     # mode 取自受信任政策（#202；以前取必填的 --mode，#161）。政策讀不到（含 mode 缺席或不合法）→ mode 不明，記 enforce
     gate, sarif = build(c, effective_mode(policy), started)
+    gate_result.cap_excerpts(gate, sarif)   # 證據摘錄上限（#510）：目標回應不整段進入 artifact 與 Code Scanning
     pathlib.Path(a.gate).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.gate).write_text(json.dumps(gate, ensure_ascii=False, indent=2), encoding="utf-8")
     if a.sarif:
-        if problem or a.target_denied:
+        if problem or a.target_denied or egress_bad:
             # 沒有讀任何結果：刪掉上一次的 SARIF、不寫新檔（以前寫空檔，看起來像「測過、沒有發現」；上傳步驟以 hashFiles 略過，#184）
             gate_result.remove_stale(a.sarif)
         else:
