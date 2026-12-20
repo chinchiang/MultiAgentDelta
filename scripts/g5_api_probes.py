@@ -49,6 +49,19 @@ RATE_LIMIT_ATTEMPTS: typing.Final[int] = 25
 # debug_stacktrace 對每條 api_path POST 的型別混淆 JSON
 STACKTRACE_PROBE_BODY: typing.Final[typing.Mapping[str, int]] = types.MappingProxyType(
     {"query": 0, "message": 0, "input": 0, "id": 0})
+
+
+# 逐條路徑檢查採計的狀態碼（#492）：只有這些回應代表輸入到達了 handler，可以當成「沒有命中」的證據
+def CORS_COUNTED(st: int) -> bool:   # noqa: N802
+    return 200 <= st < 300
+
+
+def STACKTRACE_COUNTED(st: int) -> bool:   # noqa: N802
+    # 500 代表輸入進了應用程式、在處理時出錯：這正是 stack trace 會外洩的地方，乾淨的 500 是「沒有外洩」的直接證據。
+    # 501–599（閘道錯誤、過載、未實作）可能來自代理或在到達 handler 之前就回了，不採計
+    return 200 <= st < 300 or st in (400, 422, 500)
+
+
 # 探針的 check（同 vibesec.yaml gates.g5_dast_api.checks，selftest 核對）；政策檔讀不到時與 ZAP 掃描一起記 untested
 CHECKS: typing.Final[tuple[str, ...]] = (
     "bola_idor",
@@ -390,19 +403,34 @@ class _ProbeSession:
 
     def _swept(self, cid: str, label: str, results: list[tuple[str, int | None]], hits: list[str], *,
                rule_id: str, level: str, finding: str, clean: str,
-               undetermined: typing.Callable[[int | None], bool] = lambda st: st is None) -> None:
+               undetermined: typing.Callable[[int | None], bool] = lambda st: st is None,
+               counted: typing.Callable[[int], bool] | None = None, counted_desc: str = "") -> None:
         """逐條宣告路徑的檢查（swagger、cors、debug）共用的判定：有命中 → fail，記一筆發現（訊息是 finding 加上命中的路徑）；
-        有路徑請求失敗（undetermined 為真，預設是沒有回應）→ untested；每一條都有回應、沒有命中 → pass，原因寫出條數與 clean。"""
+        有路徑請求失敗（undetermined 為真，預設是沒有回應）→ untested；每一條都有回應、沒有命中 → pass，原因寫出條數與 clean。
+        counted（#492）：只有這些狀態碼的回應算「輸入到達了 handler」、可以當成沒有命中的證據（例如 404 代表路徑不存在，
+        不能證明沒有反射 Origin）。沒有一條採計 → untested，原因列出路徑與狀態碼；部分採計時依採計的條數判定 pass，
+        原因寫出被排除的條數與路徑。命中不受 counted 限制（404 頁面上反射 Origin 仍是命中）。"""
         failed = [p if st is None else f"{p}（HTTP {st}）" for p, st in results if undetermined(st)]
+        rest = [(p, st) for p, st in results if not undetermined(st)]
+        excluded = [f"{p}（HTTP {st}）" for p, st in rest if counted is not None and not counted(st)]
+        kept = len(rest) - len(excluded)
         if hits:
             self.add(rule_id, level, f"{finding}：{'、'.join(hits)}")
             self.coverage[cid] = "fail"
         elif failed:
             self.coverage[cid] = "untested"
             self.coverage_reasons[cid] = f"宣告的 {label} 有 {len(failed)} 條請求失敗，無法判定：{'、'.join(failed)}"
+        elif not kept:
+            self.coverage[cid] = "untested"
+            self.coverage_reasons[cid] = (f"宣告的 {len(results)} 條 {label} 沒有一條回{counted_desc}，輸入沒有到達 handler，"
+                                          f"無法判定：{'、'.join(excluded)}")
         else:
             self.coverage[cid] = "pass"
-            self.coverage_reasons[cid] = f"{len(results)} 條宣告的 {label} 皆有回應、{clean}"
+            if excluded:
+                self.coverage_reasons[cid] = (f"{kept} 條宣告的 {label} 回{counted_desc}、{clean}；另有 {len(excluded)} 條"
+                                              f"不採計：{'、'.join(excluded)}")
+            else:
+                self.coverage_reasons[cid] = f"{len(results)} 條宣告的 {label} 皆有回應、{clean}"
 
     def check_swagger(self, auth: AuthorizedTarget) -> None:
         paths = self.profile.for_check("swagger_exposed")
@@ -457,7 +485,9 @@ class _ProbeSession:
         self._swept("cors_reflect_origin", "api_paths", results, reflected,
                     rule_id="vibesec.g5.cors-reflect-origin", level="error",
                     finding="CORS 反射任意 Origin 且 Access-Control-Allow-Credentials: true",
-                    clean="沒有反射 Origin（或未同時帶 Allow-Credentials: true）")
+                    clean="沒有反射 Origin（或未同時帶 Allow-Credentials: true）",
+                    # 只有 2xx 代表請求到達了 handler、CORS 標頭是它的真實回應（#492）
+                    counted=CORS_COUNTED, counted_desc=" 2xx")
 
     def check_stacktrace(self, auth: AuthorizedTarget) -> None:
         paths = self.profile.for_check("debug_stacktrace")
@@ -474,7 +504,10 @@ class _ProbeSession:
         self._swept("debug_stacktrace", "api_paths", results, leaked,
                     rule_id="vibesec.g5.debug-stacktrace", level="warning",
                     finding="錯誤回應洩漏 stack trace（Debug Mode 外溢）",
-                    clean="型別混淆的輸入沒有讓錯誤回應洩漏 stack trace")
+                    clean="型別混淆的輸入沒有讓錯誤回應洩漏 stack trace",
+                    # 2xx、輸入驗證錯誤（400、422）與 500 代表型別混淆的輸入到達 handler；404、405、401／403、501–599
+                    # 等沒有 stack trace 的回應不採計（#492）。有 stack trace 不論狀態碼都是命中
+                    counted=STACKTRACE_COUNTED, counted_desc=" 2xx、400、422 或 500")
 
     def jwt_preflight(self, cid: str) -> tuple[str, ...] | None:
         """jwt_* 的前置判斷，順序：宣告不適用 → 缺 token（untested）→ token 不是 JWT（not_applicable）→ 未宣告（untested）。
@@ -1044,6 +1077,25 @@ def selftest() -> list[str]:
             fails.append("_spki_pem 應為最高位元為 1 的 modulus 補 0x00")
     except Exception as ex:
         fails.append(f"_spki_pem 應可產生合法 DER：{ex}")
+
+    # 逐條路徑檢查的採計（#492）：全部 404 → untested；全部 200 且乾淨 → pass；5xx 但有 stack trace → fail
+    for cid, pred, desc in (("cors_reflect_origin", CORS_COUNTED, " 2xx"),
+                            ("debug_stacktrace", STACKTRACE_COUNTED, " 2xx、400、422 或 500")):
+        for label, results, hits, want in (("全部 404", [("/a", 404), ("/b", 404)], [], "untested"),
+                                           ("全部 200 且乾淨", [("/a", 200), ("/b", 200)], [], "pass"),
+                                           ("200 與 404 混合", [("/a", 200), ("/b", 404)], [], "pass"),
+                                           ("5xx 有命中", [("/a", 502), ("/b", 404)], ["/a"], "fail"),
+                                           ("502／503 不採計", [("/a", 502), ("/b", 503)], [], "untested")):
+            sess = object.__new__(_ProbeSession)
+            sess.coverage, sess.coverage_reasons, sess.findings = {}, {}, []
+            sess.add = lambda *a, s=sess: s.findings.append(a)
+            sess._swept(cid, "api_paths", results, hits, rule_id="x", level="warning", finding="f", clean="c",
+                        counted=pred, counted_desc=desc)
+            if sess.coverage.get(cid) != want:
+                fails.append(f"{cid}：{label} 應記 {want}（得到 {sess.coverage.get(cid)}）")
+    # 乾淨的 500：stack trace 採計（輸入進了應用程式、出錯也沒外洩），CORS 不採計（錯誤頁的標頭不是 handler 的回應）
+    if not STACKTRACE_COUNTED(500) or CORS_COUNTED(500):
+        fails.append("乾淨的 500 應採計為 debug_stacktrace 的證據、不採計為 cors_reflect_origin 的證據")
 
     if sorted(EXEC_ORDER) != sorted((*CHECKS, *ZAP_SCANS)) or len(set(EXEC_ORDER)) != len(EXEC_ORDER):
         fails.append(f"EXEC_ORDER 應與 CHECKS＋ZAP_SCANS 是同一組控制（得到 {EXEC_ORDER}）")

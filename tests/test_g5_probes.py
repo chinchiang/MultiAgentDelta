@@ -373,12 +373,25 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
         self.assertGreaterEqual(fail_out.gate["findings_count"]["blocking"], 1)
         self.assertIn("另有未完成項目", fail_out.gate["status_reason"])
 
-        pass_out, _ = self._probe({"/me": (401, {})})
+        # 只有 2xx 採計（#492）：/me 回 200、沒有反射 → pass；其餘 11 條回 404，不採計並寫進原因
+        pass_out, _ = self._probe({"/me": (200, {"id": 1})})
         self.assertEqual(pass_out.coverage["cors_reflect_origin"], "pass")
+        reason = pass_out.control("cors_reflect_origin")["reason"] or ""
+        self.assertIn("1 條", reason)
+        self.assertIn("另有 11 條不採計", reason)
+        self.assertIn("/api/me（HTTP 404）", reason)
 
-        self.assertIn("12 條", pass_out.control("cors_reflect_origin")["reason"] or "")
-        all_404, _ = self._probe({"/": (404, {})})   # 404 也是回應：宣告的路徑都有回應、沒有反射 → pass
-        self.assertEqual(all_404.coverage["cors_reflect_origin"], "pass")
+        # 以前 404、401 也算回應、記 pass；輸入沒有到達 handler，不能證明沒有反射 → untested，原因列出路徑與狀態碼
+        for label, routes in (("all_404", {"/": (404, {})}), ("401_and_404", {"/me": (401, {})}),
+                              ("5xx", {p: (502, {}) for p in ("/me", "/", "/users")})):
+            with self.subTest(case=label):
+                out, _ = self._probe(routes)
+                self.assertEqual(out.coverage["cors_reflect_origin"], "untested")
+                self.assertIn("沒有一條回 2xx", out.control("cors_reflect_origin")["reason"])
+                self.assertIn("/me（HTTP", out.control("cors_reflect_origin")["reason"])
+        # 命中不受採計限制：404 頁面上反射 Origin 且帶 credentials 仍是 fail
+        hit_404, _ = self._probe({"/api/me": (404, {}, reflect_hdrs)})
+        self.assertEqual(hit_404.coverage["cors_reflect_origin"], "fail")
 
         untested_out, _ = self._probe({"/chat": tg.TransportError(url="x", reason="請求失敗（TimeoutError）")})
         self.assertEqual(untested_out.coverage["cors_reflect_origin"], "untested")
@@ -409,9 +422,28 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
         self.assertEqual(json.loads(chat_posts[0].body), {"query": 0, "message": 0, "input": 0, "id": 0})
         self.assertFalse(any("__vibesec_nonexistent__" in c.url for c in transport.calls))
 
-        pass_out, _ = self._probe({"/chat": post_only((500, {"error": "internal error"}))})
-        self.assertEqual(pass_out.coverage["debug_stacktrace"], "pass")
-        self.assertIn("12 條", pass_out.control("debug_stacktrace")["reason"] or "")
+        # 2xx、400、422、500 採計（#492）：/chat 回 422 驗證錯誤或通用的 500、沒有 stack trace → pass；其餘 11 條回 404，不採計
+        # （修補過的靶場就是這樣：型別混淆讓 /chat 出錯，只回 {"error": "internal error"}）
+        for status in (200, 400, 422, 500):
+            with self.subTest(counted=status):
+                pass_out, _ = self._probe({"/chat": post_only((status, {"detail": "invalid type"}))})
+                self.assertEqual(pass_out.coverage["debug_stacktrace"], "pass")
+                reason = pass_out.control("debug_stacktrace")["reason"] or ""
+                self.assertIn("另有 11 條不採計", reason)
+
+        # 以前 502／503（沒有 stack trace）與 404 都算回應、記 pass → 現在沒有一條採計，untested
+        for label, routes in (("502_no_trace", {"/chat": post_only((502, {"error": "bad gateway"}))}),
+                              ("503_no_trace", {"/chat": post_only((503, {}))}),
+                              ("all_404", {}), ("401", {"/chat": post_only((401, {}))}),
+                              ("405", {"/chat": post_only((405, {}))})):
+            with self.subTest(case=label):
+                out, _ = self._probe(routes)
+                self.assertEqual(out.coverage["debug_stacktrace"], "untested")
+                self.assertIn("沒有一條回 2xx、400、422 或 500", out.control("debug_stacktrace")["reason"])
+                self.assertNotIn("vibesec.g5.debug-stacktrace", {f.rule_id for f in out.findings})
+        # 有 stack trace 不論狀態碼都是命中（例如 400 的錯誤頁也帶 traceback）
+        trace400, _ = self._probe({"/chat": post_only((400, b'File "/app/main.py", line 3'))})
+        self.assertEqual(trace400.coverage["debug_stacktrace"], "fail")
 
         drop = tg.TransportError(url="x", reason="請求失敗（ConnectionResetError）")
         drop_out, _ = self._probe({"/chat": lambda req: drop if req.method == "POST" else (404, {})})
