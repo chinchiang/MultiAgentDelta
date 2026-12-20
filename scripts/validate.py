@@ -1051,6 +1051,12 @@ def _check_ci_invariants():
         for _wn in ("pr-gates.yml", "review-record-trust.yml"):
             for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
                 err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
+        # gitleaks allowlist 不得整個豁免 docs/ 與 examples/vulnapp/（#554）
+        if (ROOT / "config/gitleaks.toml").exists():
+            for _m in _ci.gitleaks_path_exemption_problems((ROOT / "config/gitleaks.toml").read_text(encoding="utf-8")):
+                err(f"config/gitleaks.toml：{_m}"); _n_ci += 1
+        else:
+            err("缺 config/gitleaks.toml（#554 的 allowlist 檢查無法執行）"); _n_ci += 1
         # KEV feed 不沿用快取、寫在工作區之外（#549）
         for _m in _ci.kev_feed_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#549）"); _n_ci += 1

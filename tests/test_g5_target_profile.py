@@ -57,7 +57,8 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(lab.for_check("rate_limit"),
                          tp.LoginEndpoint(path="/login", method="POST", format="json",
                                           username_field="username", password_field="password"))
-        self.assertEqual(lab.for_check("jwt_alg_none"), ("/me", "/api/me", "/profile", "/users/me", "/account"))
+        # 每條 jwt_paths 分別判定（#552）：靶場只列真的受 JWT 保護的 /me
+        self.assertEqual(lab.for_check("jwt_alg_none"), ("/me",))
         self.assertEqual(lab.for_check("jwt_alg_confusion"), lab.for_check("jwt_alg_none"))
         api = lab.for_check("cors_reflect_origin")
         self.assertEqual(api, lab.for_check("debug_stacktrace"))
@@ -105,7 +106,8 @@ class LoaderTests(unittest.TestCase):
                 "checks": {
                     "debug_stacktrace": {"not_applicable": "錯誤頁由閘道統一處理"},
                     "jwt_alg_confusion": {"not_applicable": "只用 HS256"},
-                    "ssrf_metadata": {"candidates": [{"path": "/f", "method": "POST", "param": "src"}]},
+                    "ssrf_metadata": {"candidates": [{"path": "/f", "method": "POST", "param": "src"}],
+                                      "canary": {"url": "http://10.0.0.5:8080/health", "marker": "INTERNAL-OK"}},
                     "rate_limit": {"path": "/auth", "method": "POST", "format": "form",
                                    "username_field": "user", "password_field": "pw"},
                     "graphql_introspection": {"path": "/gql"},
@@ -119,7 +121,9 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual(prof.for_check("debug_stacktrace"), tp.NotApplicable("錯誤頁由閘道統一處理"))
             self.assertEqual(prof.for_check("jwt_alg_none"), ("/me",))
             self.assertEqual(prof.for_check("jwt_alg_confusion"), tp.NotApplicable("只用 HS256"))
-            self.assertEqual(prof.for_check("ssrf_metadata"), (tp.SsrfCandidate("/f", "POST", "src"),))
+            # 宣告的 canary（#552）帶進每個候選端點；沒宣告時兩欄是 None（探針改用預設的 127.0.0.1:<port>/openapi.json）
+            self.assertEqual(prof.for_check("ssrf_metadata"),
+                             (tp.SsrfCandidate("/f", "POST", "src", "http://10.0.0.5:8080/health", "INTERNAL-OK"),))
             self.assertEqual(prof.for_check("rate_limit"), tp.LoginEndpoint("/auth", "POST", "form", "user", "pw"))
             self.assertEqual(prof.for_check("graphql_introspection"), "/gql")
             self.assertEqual(prof.for_check("swagger_exposed"), ("/api-docs",))
@@ -168,6 +172,15 @@ class LoaderTests(unittest.TestCase):
             "off_origin_api_path": {LAB: {"name": "t", "api_paths": ["//evil.example/x"], "checks": {}}},
             "ssrf_no_candidates": one_target({"ssrf_metadata": {"candidates": []}}),
             "ssrf_bad_method": one_target({"ssrf_metadata": {"candidates": [{"path": "/f", "method": "DELETE", "param": "u"}]}}),
+            "ssrf_canary_no_marker": one_target({"ssrf_metadata": {
+                "candidates": [{"path": "/f", "method": "GET", "param": "u"}], "canary": {"url": "http://10.0.0.5/"}}}),
+            "ssrf_canary_empty_marker": one_target({"ssrf_metadata": {
+                "candidates": [{"path": "/f", "method": "GET", "param": "u"}], "canary": {"url": "http://10.0.0.5/", "marker": ""}}}),
+            "ssrf_canary_not_http": one_target({"ssrf_metadata": {
+                "candidates": [{"path": "/f", "method": "GET", "param": "u"}], "canary": {"url": "file:///etc/passwd", "marker": "root"}}}),
+            "ssrf_canary_extra_key": one_target({"ssrf_metadata": {
+                "candidates": [{"path": "/f", "method": "GET", "param": "u"}],
+                "canary": {"url": "http://10.0.0.5/", "marker": "x", "port": 8000}}}),
             "ssrf_param_with_space": one_target({"ssrf_metadata": {"candidates": [{"path": "/f", "method": "GET", "param": "u rl"}]}}),
             "rate_limit_bad_format": one_target({"rate_limit": {"path": "/l", "method": "POST", "format": "xml",
                                                                 "username_field": "u", "password_field": "p"}}),

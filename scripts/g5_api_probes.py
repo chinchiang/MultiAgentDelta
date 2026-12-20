@@ -318,29 +318,36 @@ class _ProbeSession:
         return outcome.status, outcome.text
 
     def probe_forged_jwt(
-        self, auth: AuthorizedTarget, paths: tuple[str, ...], tok_a: str, forged: str
-    ) -> tuple[str | None, bool, list[str]]:
-        accepted: str | None = None
-        rejected = False
-        probed: list[str] = []
+        self, auth: AuthorizedTarget, paths: tuple[str, ...], tok_a: str, forged: str | typing.Sequence[str]
+    ) -> tuple[str | None, list[str], list[str]]:
+        """每條宣告的 jwt_paths 分別判定（#552）：合法 token 回 200、每個偽造 token 都回 401／403 才算這條路徑拒絕。
+        回傳 (接受偽造 token 的路徑或 None, 拒絕的紀錄, 無法驗證的紀錄)。合法 token 拿不到 200、偽造 token 回 500／302、
+        請求失敗的路徑都是無法驗證：以前靜默跳過，只要另一條路徑回 401 就記 pass。"""
+        forged_list = [forged] if isinstance(forged, str) else list(forged)
+        rejected: list[str] = []
+        unverified: list[str] = []
         for p in paths:
             s_auth, _ = self.send(auth, p, token=tok_a)
             if s_auth != 200:
+                unverified.append(f"{p}（合法 token→{s_auth if s_auth is not None else '請求失敗'}）")
                 continue
-            s_forged, _ = self.send(auth, p, token=forged)
-            probed.append(f"{p}→{s_forged}")
-            if s_forged == 200:
-                accepted = p
-                break
-            if s_forged in (401, 403):
-                rejected = True
-        return accepted, rejected, probed
+            codes: list[int | None] = []
+            for tok in forged_list:
+                s_forged, _ = self.send(auth, p, token=tok)
+                codes.append(s_forged)
+                if s_forged == 200:
+                    return p, rejected, unverified
+            shown = "/".join("請求失敗" if c is None else str(c) for c in codes)
+            if all(c in (401, 403) for c in codes):
+                rejected.append(f"{p}→{shown}")
+            else:
+                unverified.append(f"{p}（偽造 token→{shown}）")
+        return None, rejected, unverified
 
     @staticmethod
-    def _jwt_untested_reason(paths: tuple[str, ...], probed: list[str]) -> str:
-        if probed:
-            return f"偽造 token 未得到明確 401/403（{'、'.join(probed)}）"
-        return f"宣告的 jwt_paths 沒有一條對合法 token 回 200（{'、'.join(paths)}），找不到受保護端點可測"
+    def _jwt_untested_reason(unverified: list[str]) -> str:
+        return f"宣告的 jwt_paths 有 {len(unverified)} 條無法驗證（合法 token 拿不到 200，或偽造 token 沒有得到明確 401／403）：" \
+               + "、".join(unverified)
 
     def fetch_pem(self, auth: AuthorizedTarget) -> bytes | None:
         tok_a = self.tokens.token_a or ""
@@ -382,10 +389,11 @@ class _ProbeSession:
         return None
 
     def _swept(self, cid: str, label: str, results: list[tuple[str, int | None]], hits: list[str], *,
-               rule_id: str, level: str, finding: str, clean: str) -> None:
+               rule_id: str, level: str, finding: str, clean: str,
+               undetermined: typing.Callable[[int | None], bool] = lambda st: st is None) -> None:
         """逐條宣告路徑的檢查（swagger、cors、debug）共用的判定：有命中 → fail，記一筆發現（訊息是 finding 加上命中的路徑）；
-        有路徑請求失敗 → untested；每一條都有回應、沒有命中 → pass，原因寫出條數與 clean。"""
-        failed = [p for p, st in results if st is None]
+        有路徑請求失敗（undetermined 為真，預設是沒有回應）→ untested；每一條都有回應、沒有命中 → pass，原因寫出條數與 clean。"""
+        failed = [p if st is None else f"{p}（HTTP {st}）" for p, st in results if undetermined(st)]
         if hits:
             self.add(rule_id, level, f"{finding}：{'、'.join(hits)}")
             self.coverage[cid] = "fail"
@@ -404,7 +412,9 @@ class _ProbeSession:
         self._swept("swagger_exposed", "doc_paths", results, [p for p, st in results if st == 200],
                     rule_id="vibesec.g5.swagger-exposed", level="warning",
                     finding="API 文件/schema 對外暴露（開發便利設定外溢）",
-                    clean="沒有一條回 200（文件未對外暴露）")
+                    clean="沒有一條回 200（文件未對外暴露）",
+                    # 5xx 是伺服器錯誤，不代表文件沒有對外暴露（#552）
+                    undetermined=lambda st: st is None or st >= 500)
 
     def check_graphql(self, auth: AuthorizedTarget) -> None:
         path = self.profile.for_check("graphql_introspection")
@@ -491,18 +501,20 @@ class _ProbeSession:
         try:
             _, payload_b64, _ = tok_a.split(".")
             payload = json.loads(_b64u_dec(payload_b64))
-            header = {"alg": "none", "typ": "JWT"}
-            forged = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(payload).encode())}."
-            accepted, rejected, probed = self.probe_forged_jwt(auth, paths, tok_a, forged)
+            # 大小寫變體都試（#552）：有些函式庫只擋小寫的 none
+            forged = [f"{b64url(json.dumps({'alg': alg, 'typ': 'JWT'}).encode())}.{b64url(json.dumps(payload).encode())}."
+                      for alg in ("none", "None", "NONE")]
+            accepted, rejected, unverified = self.probe_forged_jwt(auth, paths, tok_a, forged)
             if accepted:
                 self.add("vibesec.g5.jwt-alg-none", "error", f"受保護端點 {accepted} 接受 alg:none 偽造 JWT（授權繞過）")
                 self.coverage["jwt_alg_none"] = "fail"
-            elif rejected:
-                self.coverage["jwt_alg_none"] = "pass"
-                self.coverage_reasons["jwt_alg_none"] = f"alg:none 偽造 token 被拒（{'、'.join(probed)}）"
-            else:
+            elif unverified:
                 self.coverage["jwt_alg_none"] = "untested"
-                self.coverage_reasons["jwt_alg_none"] = self._jwt_untested_reason(paths, probed)
+                self.coverage_reasons["jwt_alg_none"] = self._jwt_untested_reason(unverified)
+            else:
+                self.coverage["jwt_alg_none"] = "pass"
+                self.coverage_reasons["jwt_alg_none"] = (f"{len(rejected)} 條宣告的 jwt_paths 都拒絕 alg:none／None／NONE 的偽造 token"
+                                                         f"（{'、'.join(rejected)}）")
         except Exception:
             self.coverage["jwt_alg_none"] = "untested"
 
@@ -533,7 +545,7 @@ class _ProbeSession:
             new_h = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
             sig = b64url(hmac.new(pem, f"{new_h}.{p_b64}".encode(), hashlib.sha256).digest())
             forged = f"{new_h}.{p_b64}.{sig}"
-            accepted, rejected, probed = self.probe_forged_jwt(auth, paths, tok_a, forged)
+            accepted, rejected, unverified = self.probe_forged_jwt(auth, paths, tok_a, forged)
             if accepted:
                 self.add(
                     "vibesec.g5.jwt-alg-confusion",
@@ -541,12 +553,13 @@ class _ProbeSession:
                     f"受保護端點 {accepted} 接受以公鑰 PEM 當 HMAC 金鑰的 HS256 偽造 JWT（RS256→HS256 混淆）",
                 )
                 self.coverage["jwt_alg_confusion"] = "fail"
-            elif rejected:
-                self.coverage["jwt_alg_confusion"] = "pass"
-                self.coverage_reasons["jwt_alg_confusion"] = f"HS256 混淆的偽造 token 被拒（{'、'.join(probed)}）"
-            else:
+            elif unverified:
                 self.coverage["jwt_alg_confusion"] = "untested"
-                self.coverage_reasons["jwt_alg_confusion"] = self._jwt_untested_reason(paths, probed)
+                self.coverage_reasons["jwt_alg_confusion"] = self._jwt_untested_reason(unverified)
+            else:
+                self.coverage["jwt_alg_confusion"] = "pass"
+                self.coverage_reasons["jwt_alg_confusion"] = (f"{len(rejected)} 條宣告的 jwt_paths 都拒絕 HS256 混淆的偽造 token"
+                                                              f"（{'、'.join(rejected)}）")
         except Exception:
             self.coverage["jwt_alg_confusion"] = "untested"
 
@@ -607,7 +620,6 @@ class _ProbeSession:
         if not self.declared("ssrf_metadata", candidates):
             return
         meta = "http://169.254.169.254/latest/meta-data/"
-        canary = f"http://127.0.0.1:{auth.origin.port}/openapi.json"
         tok_a = self.tokens.token_a
         meta_markers = ("ami-id", "instance-id", "iam/security-credentials", '"compute"')
 
@@ -624,15 +636,25 @@ class _ProbeSession:
             body_meta = (body_meta or "").replace(meta, "")
             if s_meta == 200 and any(ind in body_meta for ind in meta_markers):
                 hits.setdefault("vibesec.g5.ssrf-metadata", f"SSRF：端點 {where} 可讀取雲端 metadata 169.254.169.254")
+            # 內部位址 canary：宣告的（ssrf_metadata.canary）優先，否則打目標自己的 openapi（#552）
+            canary = c.canary_url or f"http://127.0.0.1:{auth.origin.port}/openapi.json"
+            marker = c.canary_marker or "openapi"
             s_can, body_can = ssrf_try(c, {c.param: canary})
-            if s_can == 200 and "openapi" in (body_can or "").replace(canary, ""):
+            if s_can == 200 and marker in (body_can or "").replace(canary, ""):
                 hits.setdefault("vibesec.g5.ssrf-internal-fetch",
                                 f"SSRF：端點 {where} 會替使用者抓取內部位址 127.0.0.1（loopback canary 命中）")
             if hits:
                 continue
-            # 明確拒絕：metadata URL 得到 400／403，而且與無關參數的回應不同（避免把「本來就 400」當成拒絕）
+            # 明確拒絕：metadata URL 與內部位址 canary 都得到 400／403，而且與無關參數的回應不同（避免把「本來就 400」
+            # 當成拒絕）。只看 metadata 的話，只用 denylist 擋 169.254、其他內網位址照抓的端點會記 pass（#552）
             s_base, _ = ssrf_try(c, {"vibesec_unrelated": "x"})
-            if s_meta in (400, 403) and s_base != s_meta:
+            refused = lambda st: st in (400, 403) and s_base != st
+            if refused(s_meta) and refused(s_can):
+                continue
+            if refused(s_meta):
+                unverified.append(f"{where}→metadata 被拒，但內部位址 canary {canary}→"
+                                  f"{s_can if s_can is not None else '請求失敗'}，既沒有被明確拒絕、也沒確認抓到（canary 可能打不到："
+                                  "目標在反向代理後、或該位址沒有標記；可在受測服務宣告 ssrf_metadata.canary 指定）")
                 continue
             unverified.append(f"{where}→{s_meta if s_meta is not None else '請求失敗'}"
                               + ("（接受了內部 URL 但未見 metadata 內容）" if s_meta == 200 else ""))
@@ -643,12 +665,12 @@ class _ProbeSession:
         elif unverified:
             self.coverage["ssrf_metadata"] = "untested"
             self.coverage_reasons["ssrf_metadata"] = (f"宣告的 {len(candidates)} 個候選端點中有 {len(unverified)} 個沒有明確拒絕"
-                                                      "內部位址（400／403 且與無關參數的回應不同），無法判定："
+                                                      "內部位址（metadata 與 canary 都 400／403 且與無關參數的回應不同），無法判定："
                                                       + "；".join(unverified))
         else:
             self.coverage["ssrf_metadata"] = "pass"
-            self.coverage_reasons["ssrf_metadata"] = (f"驗過 {len(candidates)} 個宣告的候選端點：metadata URL 皆被明確拒絕，"
-                                                      "loopback canary 也未命中")
+            self.coverage_reasons["ssrf_metadata"] = (f"驗過 {len(candidates)} 個宣告的候選端點：metadata URL 與內部位址 canary "
+                                                      "皆被明確拒絕")
 
     def check_session(self, auth: AuthorizedTarget) -> None:
         protected = self.profile.for_check("session_check")
@@ -697,19 +719,27 @@ class _ProbeSession:
                 codes.append(outcome.status if isinstance(outcome, HttpResponse) else None)
             else:
                 codes.append(self.send(auth, login.path, login.method, data=creds)[0])
-        if all(c is None for c in codes):
+        # 出現 429 才是速率限制的證據；請求失敗、5xx、404／405 混在其中時，沒看到 429 不代表沒有限制（#552：以前只有
+        # 全部失敗或全部 404／405 才記 untested，全部 500 或失敗與 404 混雜會誤報缺速率限制）
+        odd = [c for c in codes if c is None or c >= 500 or c in (404, 405)]
+        shown = "、".join("請求失敗" if c is None else str(c) for c in codes)
+        if 429 in codes:
+            self.coverage["rate_limit"] = "pass"
+            self.coverage_reasons["rate_limit"] = f"{where} 連續 {RATE_LIMIT_ATTEMPTS} 次失敗的登入內出現 429"
+        elif all(c is None for c in codes):
             self.coverage["rate_limit"] = "untested"
             self.coverage_reasons["rate_limit"] = f"{where} 的請求全部失敗"
         elif all(c in (404, 405) for c in codes):
             self.coverage["rate_limit"] = "untested"
             self.coverage_reasons["rate_limit"] = f"宣告的登入端點 {where} 回 HTTP {codes[0]}，沒有可測的登入端點"
-        elif 429 not in codes:
+        elif odd:
+            self.coverage["rate_limit"] = "untested"
+            self.coverage_reasons["rate_limit"] = (f"{where} 的 {RATE_LIMIT_ATTEMPTS} 次請求有 {len(odd)} 次請求失敗、5xx 或 404／405"
+                                                   f"（{shown}），沒有 429 也無法判定缺速率限制")
+        else:
             self.add("vibesec.g5.missing-rate-limit", "warning",
                      f"登入端點 {where} {RATE_LIMIT_ATTEMPTS} 次連續請求未見 429（缺 Rate Limiting / Captcha）")
             self.coverage["rate_limit"] = "fail"
-        else:
-            self.coverage["rate_limit"] = "pass"
-            self.coverage_reasons["rate_limit"] = f"{where} 連續 {RATE_LIMIT_ATTEMPTS} 次失敗的登入內出現 429"
 
     def merge_zap(self) -> None:
         zap = self.request.zap

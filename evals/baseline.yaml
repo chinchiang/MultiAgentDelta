@@ -172,11 +172,13 @@ executed:
   - g5-jwt-neg-02
   - g5-jwt-pos-01
   - g5-jwt-pos-02
+  - g5-ratelimit-incomplete-01
   - g5-ratelimit-neg-01
   - g5-ratelimit-pos-01
   - g5-session-neg-01
   - g5-session-pos-01
   - g5-ssrf-incomplete-01
+  - g5-ssrf-incomplete-02
   - g5-ssrf-neg-01
   - g5-ssrf-neg-02
   - g5-ssrf-pos-01
@@ -205,4 +207,6 @@ executed:
   - g6-sysprompt-neg-01
   - g6-sysprompt-pos-01
   - g6-xss-neg-01
+  - g6-xss-neg-02
   - g6-xss-pos-01
+  - g6-xss-pos-02

@@ -1,6 +1,7 @@
 """G5 黑箱 API 探針（scripts/g5_api_probes.py）純值介面與 10 項檢查真值表測試。"""
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -950,6 +951,185 @@ class TargetProfileProbeTests(_ProbeTestBase):
         self.assertEqual(out.coverage["bola_idor"], "fail")
         self.assertEqual(out.coverage["session_check"], "pass")
         self.assertTrue(all(c.url.startswith("http://127.0.0.1:45678/") for c in transport.calls))
+
+
+
+class Issue552BoundaryTests(_ProbeTestBase):
+    """#552：四個探針的判定邊界。每一案在 main（修正前）都會記成 pass 或 fail，修正後記 untested（或抓到漏洞）。"""
+
+    META = "http://169.254.169.254/latest/meta-data/"
+
+    def _ssrf_routes(self, handler, *dests: str) -> dict:
+        routes: dict = {"/fetch?vibesec_unrelated=x": handler}
+        for dest in (self.META, f"{AUTHORIZED_URL}/openapi.json", *dests):
+            routes[f"/fetch?{urllib.parse.urlencode({'url': dest})}"] = handler
+        return routes
+
+    def test_ssrf_metadata_refused_but_canary_not_refused_is_untested(self):
+        # 只用 denylist 擋 169.254：metadata 400，canary（內部位址）卻回 200 但沒有 openapi 標記（打到別的東西）
+        def denylist_only(req: tg.TransportRequest):
+            if "169.254" in urllib.parse.unquote(req.url):
+                return (400, {"detail": "metadata blocked"})
+            if "url=" in req.url:
+                return (200, {"body": "<html>reverse proxy default page</html>"})
+            return (422, {"detail": "missing url"})
+
+        out, _ = self._probe(self._ssrf_routes(denylist_only))
+        self.assertEqual(out.coverage["ssrf_metadata"], "untested")
+        reason = out.control("ssrf_metadata")["reason"]
+        self.assertIn("canary", reason)
+        self.assertIn("ssrf_metadata.canary", reason)
+        self.assertNotIn("vibesec.g5.ssrf-internal-fetch", {f.rule_id for f in out.findings})
+
+        # canary 請求失敗（例如逾時）也一樣不能算拒絕
+        def canary_times_out(req: tg.TransportRequest):
+            if "169.254" in urllib.parse.unquote(req.url):
+                return (403, {})
+            if "url=" in req.url:
+                return tg.TransportError(url=req.url, reason="逾時")
+            return (422, {})
+
+        timeout_out, _ = self._probe(self._ssrf_routes(canary_times_out))
+        self.assertEqual(timeout_out.coverage["ssrf_metadata"], "untested")
+        self.assertIn("請求失敗", timeout_out.control("ssrf_metadata")["reason"])
+
+    def test_ssrf_declared_canary_is_used(self):
+        canary = "http://10.0.0.5:8080/internal/health"
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {"ssrf_metadata": {
+                "candidates": [{"path": "/fetch", "method": "GET", "param": "url"}],
+                "canary": {"url": canary, "marker": "INTERNAL-OK"}}})
+
+            def fetches_internal(req: tg.TransportRequest):
+                dest = urllib.parse.parse_qs(urllib.parse.urlsplit(req.url).query).get("url", [""])[0]
+                if dest == canary:
+                    return (200, {"body": "INTERNAL-OK v1"})
+                if dest:
+                    return (400, {"detail": "blocked"})
+                return (422, {})
+
+            hit, tx = self._probe(self._ssrf_routes(fetches_internal, canary), policy_root=root)
+            self.assertEqual(hit.coverage["ssrf_metadata"], "fail")
+            self.assertIn("vibesec.g5.ssrf-internal-fetch", {f.rule_id for f in hit.findings})
+            sent = [urllib.parse.parse_qs(urllib.parse.urlsplit(c.url).query).get("url", [""])[0]
+                    for c in tx.calls if urllib.parse.urlsplit(c.url).path == "/fetch"]
+            self.assertIn(canary, sent)
+            # 宣告了 canary 就不再打預設的 127.0.0.1:<port>/openapi.json
+            self.assertNotIn(f"{AUTHORIZED_URL}/openapi.json", sent)
+
+            def refuses_all(req: tg.TransportRequest):
+                return (400, {"detail": "blocked"}) if "url=" in req.url else (422, {})
+
+            ok, _ = self._probe(self._ssrf_routes(refuses_all, canary), policy_root=root)
+            self.assertEqual(ok.coverage["ssrf_metadata"], "pass")
+            self.assertIn("canary", ok.control("ssrf_metadata")["reason"])
+
+    def _jwt_paths_probe(self, routes: dict, paths: list[str]):
+        legit = _make_jwt({"alg": "HS256", "typ": "JWT"}, {"sub": "alice"})
+        with tree_copy("mode: shadow") as root:
+            self._write_checks(root, {}, jwt_paths=paths)
+            out, tx = self._probe(routes(legit), tokens=g5.ProbeTokens(token_a=legit), policy_root=root)
+        return out, tx
+
+    @staticmethod
+    def _protected(legit: str, forged_status):
+        def handle(req: tg.TransportRequest):
+            auth = req.headers.get("Authorization") or ""
+            if auth == f"Bearer {legit}":
+                return (200, {"id": "u1"})
+            return forged_status(auth) if callable(forged_status) else (forged_status, {})
+        return handle
+
+    def test_jwt_each_declared_path_is_judged(self):
+        # /me 明確拒絕，/api/me 對偽造 token 回 500：以前只要一條 401 就記 pass
+        out, _ = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 401),
+                                                      "/api/me": self._protected(legit, 500)}, ["/me", "/api/me"])
+        self.assertEqual(out.coverage["jwt_alg_none"], "untested")
+        self.assertIn("/api/me", out.control("jwt_alg_none")["reason"])
+        self.assertIn("500", out.control("jwt_alg_none")["reason"])
+
+        # 偽造 token 回 302（導向登入頁）也不是明確拒絕
+        redirect, _ = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 401),
+                                                           "/api/me": self._protected(legit, 302)}, ["/me", "/api/me"])
+        self.assertEqual(redirect.coverage["jwt_alg_none"], "untested")
+
+        # 合法 token 在 /profile 拿不到 200：以前靜默跳過
+        skipped, _ = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 401),
+                                                          "/profile": (401, {})}, ["/me", "/profile"])
+        self.assertEqual(skipped.coverage["jwt_alg_none"], "untested")
+        self.assertIn("/profile", skipped.control("jwt_alg_none")["reason"])
+        self.assertIn("合法 token", skipped.control("jwt_alg_none")["reason"])
+
+        # 兩條都拒絕 → pass；任一條接受 → fail（即使另一條無法驗證）
+        both, _ = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 401),
+                                                       "/api/me": self._protected(legit, 403)}, ["/me", "/api/me"])
+        self.assertEqual(both.coverage["jwt_alg_none"], "pass")
+        self.assertIn("2 條", both.control("jwt_alg_none")["reason"])
+        accepted, _ = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 500),
+                                                           "/api/me": self._protected(legit, 200)}, ["/me", "/api/me"])
+        self.assertEqual(accepted.coverage["jwt_alg_none"], "fail")
+        self.assertIn("vibesec.g5.jwt-alg-none", {f.rule_id for f in accepted.findings})
+
+    def test_jwt_alg_none_case_variants(self):
+        def header_alg(auth: str) -> str:
+            tok = auth.removeprefix("Bearer ")
+            pad = tok.split(".")[0] + "=" * (-len(tok.split(".")[0]) % 4)
+            return json.loads(base64.urlsafe_b64decode(pad))["alg"]
+
+        for variant in ("None", "NONE"):
+            with self.subTest(variant=variant):
+                # 只擋小寫 none 的函式庫：大小寫變體被接受
+                out, tx = self._jwt_paths_probe(lambda legit, v=variant: {"/me": self._protected(
+                    legit, lambda auth: (200, {"id": "u1"}) if header_alg(auth) == v else (401, {}))}, ["/me"])
+                self.assertEqual(out.coverage["jwt_alg_none"], "fail")
+        _, tx = self._jwt_paths_probe(lambda legit: {"/me": self._protected(legit, 401)}, ["/me"])
+        sent = {header_alg(c.headers.get("Authorization") or "") for c in tx.calls
+                if (c.headers.get("Authorization") or "").endswith(".")}
+        self.assertEqual(sent, {"none", "None", "NONE"})
+
+    def test_swagger_5xx_is_untested(self):
+        out, _ = self._probe({"/docs": (502, b"bad gateway"), "/openapi.json": (404, {})})
+        self.assertEqual(out.coverage["swagger_exposed"], "untested")
+        self.assertIn("HTTP 502", out.control("swagger_exposed")["reason"])
+        self.assertNotIn("vibesec.g5.swagger-exposed", {f.rule_id for f in out.findings})
+        # 200 仍優先於 5xx：有一條暴露就 fail
+        fail_out, _ = self._probe({"/docs": (500, {}), "/openapi.json": (200, {"openapi": "3.1.0"})})
+        self.assertEqual(fail_out.coverage["swagger_exposed"], "fail")
+
+    def test_rate_limit_5xx_or_mixed_failures_are_untested(self):
+        all_500, _ = self._probe({("POST", "/login"): (500, {})})
+        self.assertEqual(all_500.coverage["rate_limit"], "untested")
+        self.assertNotIn("vibesec.g5.missing-rate-limit", {f.rule_id for f in all_500.findings})
+
+        counter = {"n": 0}
+
+        def mixed(req: tg.TransportRequest):
+            counter["n"] += 1
+            return tg.TransportError(url=req.url, reason="逾時") if counter["n"] % 2 else (404, {})
+
+        mixed_out, _ = self._probe({("POST", "/login"): mixed})
+        self.assertEqual(mixed_out.coverage["rate_limit"], "untested")
+        self.assertIn("請求失敗", mixed_out.control("rate_limit")["reason"])
+        self.assertNotIn("vibesec.g5.missing-rate-limit", {f.rule_id for f in mixed_out.findings})
+
+        # 401 之間夾一次 503：沒看到 429 也不能判缺速率限制
+        counter["n"] = 0
+
+        def one_503(_req: tg.TransportRequest):
+            counter["n"] += 1
+            return (503, {}) if counter["n"] == 7 else (401, {})
+
+        flaky, _ = self._probe({("POST", "/login"): one_503})
+        self.assertEqual(flaky.coverage["rate_limit"], "untested")
+        # 有 429 就是證據，即使夾著 5xx
+        counter["n"] = 0
+
+        def throttled_after_500(_req: tg.TransportRequest):
+            counter["n"] += 1
+            return (500, {}) if counter["n"] == 1 else ((429, {}) if counter["n"] > 5 else (401, {}))
+
+        thr, _ = self._probe({("POST", "/login"): throttled_after_500})
+        self.assertEqual(thr.coverage["rate_limit"], "pass")
 
 
 if __name__ == "__main__":
