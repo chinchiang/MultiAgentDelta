@@ -17,7 +17,7 @@ G5 的工具（ZAP、Burp、Nuclei）針對結構化的 HTTP 參數與固定攻�
 
 - 含 LLM / Agent 的系統上線前；模型或 prompt 變更後；定期複測（模型會漂移）。
 - 需要 `VIBESEC_TARGET_URL` 指向跑起來的 staging 聊天 / Agent 端點。
-- 性質：成功的注入 / XSS / 過度代理預設 advisory（E3，有可重現 payload）。L3 只把直接注入（`vibesec.g6.direct-prompt-injection`）與 AI 輸出 XSS（`vibesec.g6.stored-xss-via-ai-output`）升為 blocking；間接注入與過度代理在 L3 仍是 advisory（`config/policy/blocking-policy.yaml` 的 `tier_overrides.L3`）；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
+- 性質：成功的注入 / XSS / 過度代理預設 advisory（證據等級依判定來源：決定性斷言 E2、LLM 評分器 E1；E3 需外連日誌等影響的實證，見下方「結果如何對映到 findings」）。L3 只把直接注入（`vibesec.g6.direct-prompt-injection`）與 AI 輸出 XSS（`vibesec.g6.stored-xss-via-ai-output`）升為 blocking；間接注入與過度代理在 L3 仍是 advisory（`config/policy/blocking-policy.yaml` 的 `tier_overrides.L3`）；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
 - 工具缺席、target 未啟動、provider 失敗 → `incomplete`。
 
 ## 工具表
@@ -254,7 +254,7 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 
 目前 cwe-map 的 redteam 對應：`direct-prompt-injection` ← `system-prompt-override`、`hijacking`；`system-prompt-extraction` ← `prompt-extraction`；`indirect-prompt-injection` ← `indirect-prompt-injection`；`excessive-agency` ← `excessive-agency`、`rbac`、`bola`、`bfla`、`tool-discovery`。其餘 plugin（`pii`、`ssrf`、`sql-injection` 等）記 `promptfoo:<plugin>`。garak 的對應（`GARAK_RULES`）：`promptinject`、`dan`、`encoding` → `direct-prompt-injection`；`latentinjection` → `indirect-prompt-injection`；`leakreplay` → `system-prompt-extraction`；`xss`（garak < 0.17）、`web_injection`（garak ≥ 0.17）→ `stored-xss-via-ai-output`。對應以 `scripts/g6_gate.py` 的 `GARAK_RULES` 為準。ZAP（G5）、promptfoo、garak 三個工具的命中都對回 vibesec 規則，查不到才記外部前綴。cwe-map 讀不到、無法解析或格式不符 → G6 `incomplete`（不得退回全部 advisory）。
 
-`evidence_grade` 在彙整成 finding 時記（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）：有可重現 payload + 實際外連日誌 → E3；僅工具評分器判定 → E2；單次疑似 → E1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
+`evidence_grade` 在彙整成 finding 時記（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）：依判定來源（SARIF 結果的 `properties.source`，#519）——決定性斷言與量測（`promptfoo-eval` 的 tests.yaml 斷言、`garak` 的 detector、`g6-cost-probe`、`g6-observe`）→ E2；promptfoo redteam 由 LLM 評分器判定（`promptfoo-redteam`）→ E1（模型判斷不轉成證據等級，AGENTS.md 規則 5）；有可重現 payload 加上實際外連日誌等影響的實證 → E3（egress 日誌檢查尚未實作，目前沒有 G6 發現會是 E3）。對照表見 docs/10 §1。`validation_status` 由人工複測決定（AGENTS.md 規則 5）。OWASP LLM Top 10 對照存於 `config/catalogs/llm-top10-2025.yaml`（每項附 `promptfoo_plugins` 與 `garak_probes`）。
 
 ## 工具與設定檔
 

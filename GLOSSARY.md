@@ -41,8 +41,8 @@ _避免_：檢查清單、checklist
 _避免_：略過、skipped
 
 **待併入（coverage pending）**：
-控制的結果要由後續步驟補上，尚未補上；到最終判定時仍待併入，視同未實測。
-_避免_：與「待人工裁決」混用
+控制的結果要由後續步驟補上，尚未補上；到最終判定時仍待併入，視同未實測。「已測、結論待人工」不用它表達，改用閘門狀態 pending 或發現的 `validation_status: pending`（docs/10 §9）。
+_避免_：與「待人工裁決」混用；當成「已測、結論待驗證」
 
 **未完成原因（problem）**：
 讓閘門無法完整判定的工具或環境問題，例如工具缺席、registry 逾時、缺帳號 token。
@@ -236,8 +236,8 @@ A control that got no evidence this run (tool missing, timeout, unreadable). Use
 _Avoid_: skipped
 
 **Coverage pending**:
-A control whose result is to be supplied by a later step and has not been yet; still pending at finalization, it counts as untested.
-_Avoid_: confusing it with "awaiting human"
+A control whose result is to be supplied by a later step and has not been yet; still pending at finalization, it counts as untested. "Tested, conclusion awaiting a human" is not expressed with it but with the gate status pending or a finding's `validation_status: pending` (docs/10 §9).
+_Avoid_: confusing it with "awaiting human"; using it for "tested, conclusion pending validation"
 
 **Problem**:
 A tool or environment issue that prevents a complete verdict, such as a missing tool, a registry timeout, or a missing account token.
