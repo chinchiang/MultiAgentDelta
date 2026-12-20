@@ -65,8 +65,8 @@
 |---|---|---|
 | 存在性 | `GET https://registry.npmjs.org/<pkg>` / `GET https://pypi.org/pypi/<pkg>/json` 回 404 | **block**：`vibesec.g1.hallucinated-package` |
 | 週下載 | `GET https://api.npmjs.org/downloads/point/last-week/<pkg>` → `downloads`；PyPI 用 `https://pypistats.org/api/packages/<pkg>/recent` → `data.last_week` | `< min_weekly_downloads (1000)` → advisory `vibesec.g1.low-download-package`（目前永遠 advisory，升 blocking 的邏輯尚未實作） |
-| 首次發布 | npm `time.created`；PyPI 最早 `upload_time_iso_8601` | `< min_age_days (30)` → block（全新套件需人工審查）。**尚未實作**：`g1_slopcheck.py` 未讀取 `min_age_days` |
-| 版本數 / 維護者 | `versions` 長度、`maintainers` 變更 | `< min_versions (2)` 或 30 天內維護者變更 → high risk 標記。**尚未實作**：`min_versions`、`max_maintainer_change_days` 未被讀取 |
+| 首次發布 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `time.created`、PyPI 最早的 `upload_time_iso_8601` | —（目前不檢查） |
+| 版本數 / 維護者 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `versions` 長度與 `maintainers`；PyPI 沒有維護者變更紀錄 | —（目前不檢查） |
 
 可選工具：SlopCheck、DevSentinel、Socket（行為分析與幻覺套件偵測）；它們的結果以 `rule_id` 前綴保留原名。
 
