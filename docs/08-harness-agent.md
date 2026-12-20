@@ -166,7 +166,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
-**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested` 或 `pending`，不得標 `pass`。
+**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested`（結果要由後續步驟補上的才標 `pending`＝待併入，GLOSSARY.md；最終判定時仍待併入的視同 `untested`，docs/10 §9），不得標 `pass`。
 
 | 情境 | 工具 `state` | 閘門 `status` | `status_reason` 範例 | 備註 |
 |---|---|---|---|---|
@@ -178,7 +178,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 | 威脅模型缺席 | — | G0 `incomplete` | `docs/templates/threat-model.yaml not found` | 其他閘門照跑；`risk_tier` 標「未核對」 |
 | Provider 全部不可用 | — | G4 `incomplete`；其他閘門中需審查的發現 `validation_status: pending` | `no provider reachable; 0/2 families for high-risk controls` | 確定性發現不受影響 |
 | 靶場啟動失敗（本地 `uvicorn` 起不來） | — | G5 / G6 `incomplete` | `target failed to start: port 8000 refused` | — |
-| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null` | 在 `notes` 記 `catalogs_dir missing` | 不算 `incomplete`，但 coverage 全為 `pending`（無法對應控制） |
+| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null`；最終判定至少 `incomplete` | 在 `notes` 記 `catalogs_dir missing` | coverage 無法對應控制，不得標 `pass`；標 `pending`（待併入）的控制在最終判定視同未實測，閘門因此至少 `incomplete`（#518：以前寫「不算 incomplete」，與最終判定矛盾） |
 
 `not_applicable` 只用於**依設計本來就不適用**的情況，且必須有 `status_reason`：例如 `project.contains_llm: false` → G6 `not_applicable`，`status_reason: "project.contains_llm is false"`；專案不使用 GitHub → G1 的 GitHub Actions 控制 `not_applicable`，理由寫明實際 CI 平台。「沒跑」永遠不是 `not_applicable`。
 

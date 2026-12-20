@@ -289,14 +289,22 @@ KIND_BY_GATE = {"G1": "dependency", "G5": "http", "G6": "prompt"}
 KIND_BY_TOOL = {("G3", "checkov"): "config", ("G3", "trivy"): "config"}
 
 
-# evidence_grade（#318 第六切片的決定、#403）：程式不自動升級，只依來源決定。G5 的 api-probes 是可重現的實證（docs/06）→ E3；
-# ZAP 是掃描器的啟發式告警 → E1；G6 拿不到外連日誌，最高只能算工具評分器判定（docs/07）→ E2；其他 E1
+# evidence_grade（#318 第六切片的決定、#403、#519）：程式不自動升級，只依來源決定（docs/10 §1）。
+# - G5 的 api-probes：實際請求與回應以決定性條件直接證明影響成立（B 的 token 讀到 A 的資料）→ E3（可重現的自動實證）；
+#   ZAP 是掃描器的啟發式告警 → E1。
+# - G6 依 SARIF 結果的 properties.source（g6_gate.Collector.finding 寫入）區分判定來源（#519）：決定性斷言與量測
+#   （promptfoo eval 的 tests.yaml 斷言、garak 的 detector、成本探針、工具事件遙測）只證明輸出或用量，拿不到外連日誌等
+#   影響的實證 → E2；promptfoo redteam 由 LLM 評分器判定，相當於單一模型的意見 → E1（模型判斷不轉成證據等級，
+#   AGENTS.md 規則 5）。來源不明 → E1（不推高）。
+# - 其他 E1。
 GRADE_BY_TOOL = {("G5", "vibesec-g5-api-probes"): "E3"}
-GRADE_BY_GATE = {"G6": "E2"}
+GRADE_BY_SOURCE = {"G6": {"promptfoo-eval": "E2", "garak": "E2", "g6-cost-probe": "E2", "g6-observe": "E2",
+                          "promptfoo-redteam": "E1"}}
 
 
-def evidence_grade(gate: str, tool: str) -> str:
-    return GRADE_BY_TOOL.get((gate, tool)) or GRADE_BY_GATE.get(gate) or "E1"
+def evidence_grade(gate: str, tool: str, source: object = None) -> str:
+    """source：SARIF 結果的 properties.source（只有 G6 用到）。"""
+    return GRADE_BY_TOOL.get((gate, tool)) or (GRADE_BY_SOURCE.get(gate) or {}).get(source) or "E1"
 
 
 def location_kind(gate: str, tool: str) -> str:
@@ -426,7 +434,7 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
             out.append(_finding_or_reject(
                 _where(f["rule_id"], loc), reject,
                 gate=entry["gate"], rule_id=f["rule_id"], title=meta.get("title") or f["rule_id"],
-                evidence_grade=evidence_grade(entry["gate"], entry["tool"]),
+                evidence_grade=evidence_grade(entry["gate"], entry["tool"], (r.get("properties") or {}).get("source")),
                 policy_tier=tier, sources={"tool": entry["tool"], "tool_version": entry.get("version")},
                 location=loc,
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=cwe, severity=severity,
@@ -1006,6 +1014,12 @@ def selftest() -> list[str]:
     import contextlib, io, tempfile
     from vibesec_policy import temp_policy_root
     fails = []
+    # 證據等級依判定來源（#519）：G6 的 LLM 評分器 → E1、決定性斷言 → E2、來源不明 → E1；G5 api-probes → E3
+    for args, want in ((("G6", "vibesec-g6", "promptfoo-redteam"), "E1"), (("G6", "vibesec-g6", "promptfoo-eval"), "E2"),
+                       (("G6", "vibesec-g6", "garak"), "E2"), (("G6", "vibesec-g6", None), "E1"),
+                       (("G5", "vibesec-g5-api-probes", None), "E3"), (("G5", "zap", None), "E1")):
+        if evidence_grade(*args) != want:
+            fails.append(f"evidence_grade{args} 應為 {want}（#519；得到 {evidence_grade(*args)}）")
     gate = {"gate": "G3", "status": "pass", "status_reason": None, "mode": "shadow", "risk_tier": "L3", "scope": "diff",
             "diff_base": None, "commit": "0" * 40, "started_at": "2026-12-03T04:00:00+00:00",
             "finished_at": "2026-12-03T04:05:06+00:00", "tools": [], "findings_count": {"blocking": 0, "advisory": 1},
