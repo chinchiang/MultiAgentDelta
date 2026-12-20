@@ -62,7 +62,7 @@ git -C "$TARGET" diff --name-only <base>...HEAD -- package.json package-lock.jso
 
 對新增 / 升版的每個套件（以 lockfile 為準）：
 - 查 registry（`curl -s https://registry.npmjs.org/<pkg>`、`https://pypi.org/pypi/<pkg>/json`）：不存在 → `vibesec.g1.hallucinated-package`；版本發布日距今 < `cooldown_days` → `vibesec.g1.cooldown-violation`；週下載 < `min_weekly_downloads` → `vibesec.g1.low-download-package`。查詢失敗 → G1 `incomplete`。
-- 對 `popular_lists` 做字串距離（PyPI 名稱先依 PEP 503 正規化；編輯距離 ≤ 2 且不相等，相鄰易位算 1、≤ 5 字元的名稱只認 1；鎖定檔的間接相依只查黑名單）→ `vibesec.g1.hallucinated-package`；命中 `blacklist` → `hallucinated-package`。`allowlist` 不跳過檢查：只把條目 `bypass` 列出的檢查（registry_health / low_download / cooldown / blacklist / similarity）在版本相符且未過期時降為 advisory，安裝 hook 不可放行（docs/02「套件例外」）。
+- 對熱門套件名單（`config/slopsquat/popular-npm.txt`、`popular-pypi.txt`）做字串距離（PyPI 名稱先依 PEP 503 正規化；編輯距離 ≤ 2 且不相等，相鄰易位算 1、≤ 5 字元的名稱只認 1；鎖定檔的間接相依只查黑名單）→ `vibesec.g1.hallucinated-package`；命中黑名單（`config/slopsquat/blacklist.yaml`）→ `hallucinated-package`。允許清單（`config/slopsquat/allowlist.yaml`）不跳過檢查：只把條目 `bypass` 列出的檢查（registry_health / low_download / cooldown / blacklist / similarity）在版本相符且未過期時降為 advisory，安裝 hook 不可放行（docs/02「套件例外」）。
 - 掃 `scan_agent_rule_files` 中出現的套件名（`.cursorrules`、`AGENTS.md`、`SKILL.md`、`*.md`）同上處理；`-r`、`-e`、`--index-url` 這類帶值旗標的值不是套件名。
 - 讀 `package.json scripts.postinstall|preinstall|install` 與 `setup.py`：含 `curl|wget|fetch|http`、`process.env`、`~/.aws|~/.npmrc|~/.ssh|keychain`、`claude|gemini|codex` CLI 呼叫 → `vibesec.g1.postinstall-egress`。
 - 每個 CVE 查 EPSS（`https://api.first.org/data/v1/epss?cve=`）與 KEV（`https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`）；查不到填 `null` + `notes`；KEV 命中且版本在範圍 → `vibesec.g1.kev-hit`。
@@ -95,7 +95,7 @@ python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/
 python3 scripts/g4_access.py --target "$TARGET" --out-dir reports/raw/G4 --gate reports/gates/G4.json
 ```
 
-六項靜態檢查（`static_checks`）中，上面的腳本涵蓋五項；`owner_binding` 部分由 G3 的 semgrep 規則 `vibesec.g4.missing-owner-filter`（`config/semgrep/vibesec-rules.yaml`，經 `g3_sast.py` 執行）涵蓋：只對 Python 有裝飾器的路由函式與 supabase-js，且給 `--base` 時 semgrep 只報新增的發現。下列各項在腳本與規則之外的細節，以 Grep / Read 在 `$TARGET` 內檢查：
+六項靜態檢查（docs/05「設定」列）中，上面的腳本涵蓋五項；`owner_binding` 部分由 G3 的 semgrep 規則 `vibesec.g4.missing-owner-filter`（`config/semgrep/vibesec-rules.yaml`，經 `g3_sast.py` 執行）涵蓋：只對 Python 有裝飾器的路由函式與 supabase-js，且給 `--base` 時 semgrep 只報新增的發現。下列各項在腳本與規則之外的細節，以 Grep / Read 在 `$TARGET` 內檢查：
 - `owner_binding`：ORM / SQL 查詢含 `id = ` 但同函式無 `owner_id|user_id|tenant_id` 綁定 → `vibesec.g4.missing-owner-filter`（G3 semgrep 沒涵蓋的語言與框架，以及 diff 掃描時的既有程式碼，都要以 Grep / Read 檢查）。
 - `supabase_rls`：`supabase/migrations/**` 有 `create table` 但無 `enable row level security` → `vibesec.g4.supabase-rls-disabled`。
 - `single_middleware_authz`：Next.js 有 `middleware.ts`，或 FastAPI 的 app middleware 做授權而沒有任何路由／router 授權依賴（`Depends`／`Security`）→ `vibesec.g4.single-middleware-authz`（腳本已涵蓋這兩種；其他框架以 Grep／Read 檢查）。

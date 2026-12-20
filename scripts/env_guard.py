@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""G2 .env 防護 — 確保機密檔不入版控。對應 vibesec.yaml g2_secrets.require_env_in_gitignore。
+"""G2 .env 防護 — 確保機密檔不入版控。一律執行，不可關閉（docs/03「.env 檢查」）。
 
 檢查：(1) 無已追蹤的 .env / .env.* 檔（.env.example / .env.sample 除外）；
       (2) .gitignore 含 .env 規則。

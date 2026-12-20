@@ -1151,6 +1151,124 @@ def job_timeouts(workflows: dict, vibesec: dict) -> list[str]:
     return out
 
 
+_FETCH_CALL = re.compile(r"semgrep_registry\.py\s+fetch\b(?P<args>[^)\n;|&]*)")
+_FETCH_VALUE_OPTS = ("--out", "--record")
+
+
+def semgrep_fetch_rulesets(wf: dict) -> list[tuple[str, list[str]]]:
+    """workflow 中每一次 `semgrep_registry.py fetch` 的 (step 名稱, 規則集)。行尾 \\ 的續行先接起來；註解行略過；
+    `--out`／`--record` 與它們的值不是規則集；`_trusted/` 前綴去掉（受信任副本與 repo 內路徑同一份）。"""
+    out = []
+    for job in (wf.get("jobs") or {}).values():
+        for st in ((job or {}).get("steps") or []):
+            code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
+            code = re.sub(r"\\\n\s*", " ", code)
+            for m in _FETCH_CALL.finditer(code):
+                toks, rules, skip = m.group("args").split(), [], False
+                for tok in toks:
+                    if skip:
+                        skip = False; continue
+                    if tok in _FETCH_VALUE_OPTS:
+                        skip = True; continue
+                    if tok.startswith("--"):
+                        continue
+                    tok = tok.strip("\"'")
+                    rules.append(tok[len("_trusted/"):] if tok.startswith("_trusted/") else tok)
+                out.append((str(st.get("name") or st.get("id") or "（未命名 step）"), rules))
+    return out
+
+
+def semgrep_ruleset_drift(workflows: dict, rules: list) -> list[str]:
+    """workflow 傳給 semgrep_registry.py fetch 的規則集要跟 vibesec.yaml gates.g3_sast_iac.semgrep_rules 相同（#387）。
+    workflows：{檔名: 解析後的 workflow}。以集合比對：semgrep 合併所有 --config 的規則，順序不影響結果；重複的項目
+    另外報錯。沒有任何 workflow 呼叫 fetch → 報錯（不能靜默通過）。semgrep_rules 讀不到或不是清單 → 報錯。"""
+    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) for r in rules):
+        return [f"vibesec.yaml gates.g3_sast_iac.semgrep_rules 不是非空的字串清單（得到 {rules!r}），無法比對 workflow 的規則集"]
+    want, out, n = set(rules), [], 0
+    for wf_name, wf in sorted(workflows.items()):
+        for step, got in semgrep_fetch_rulesets(wf or {}):
+            n += 1
+            miss, extra = sorted(want - set(got)), sorted(set(got) - want)
+            dup = sorted({r for r in got if got.count(r) > 1})
+            if miss or extra or dup:
+                out.append(f"{wf_name}「{step}」：semgrep_registry.py fetch 的規則集與 vibesec.yaml semgrep_rules 不一致"
+                           f"（少：{miss or '無'}；多：{extra or '無'}；重複：{dup or '無'}）")
+    if not n:
+        out.append("沒有任何 workflow 呼叫 semgrep_registry.py fetch：無法確認 CI 的 semgrep 規則集與 semgrep_rules 一致")
+    return out
+
+
+# pr-gates 中不是閘門的 job，不要求依賴 G1：repo-validate 跑 PR 版的 validate 與測試；lockfile-check 在 permissions: {}、
+# 不持有祕密的 job 以 --require-hashes 安裝 PR 的鎖定檔（#578）。兩者都刻意執行 PR head，與閘門順序無關
+G1_ORDER_EXEMPT_JOBS = ("repo-validate", "lockfile-check")
+
+
+def g1_first(pr_gates: dict) -> list[str]:
+    """pr-gates 的閘門 job 都要經由 needs 直接或間接依賴 g1-supply-chain（#387，落實 vibesec.yaml 的鎖定值 order: first）：
+    惡意 postinstall 在安裝瞬間執行，G1 沒跑完就安裝相依的 job 等於繞過 G1。豁免清單以外、沒有依賴 G1 的 job → 報錯。"""
+    jobs = (pr_gates or {}).get("jobs") or {}
+    if "g1-supply-chain" not in jobs:
+        return ["pr-gates.yml 沒有 g1-supply-chain job：無法確認 G1 最先執行"]
+    def needs(name):
+        n = (jobs.get(name) or {}).get("needs") or []
+        return [n] if isinstance(n, str) else list(n)
+    out = []
+    for name in jobs:
+        if name == "g1-supply-chain" or name in G1_ORDER_EXEMPT_JOBS:
+            continue
+        seen, stack = set(), [name]
+        while stack:
+            cur = stack.pop()
+            for dep in needs(cur):
+                if dep not in seen:
+                    seen.add(dep); stack.append(dep)
+        if "g1-supply-chain" not in seen:
+            out.append(f"pr-gates.yml：job {name} 沒有經由 needs 依賴 g1-supply-chain（G1 必須最先執行；"
+                       f"不是閘門的 job 要列在 G1_ORDER_EXEMPT_JOBS）")
+    return out
+
+
+def _semgrep_and_order_selftest() -> list[str]:
+    fails = []
+    rules = ["config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten", "p/security-audit"]
+    def fetch(*cfg, name="s"):
+        return {"jobs": {"j": {"steps": [{"name": name, "run": "set +e\n# python3 x/semgrep_registry.py fetch p/old\n"
+                 "CONFIGS=$(python3 -I _trusted/scripts/semgrep_registry.py fetch --out \"$RUNNER_TEMP/r\" \\\n"
+                 "  --record reports/r.json \\\n  " + " ".join(cfg) + "); rc=$?\n"}]}}}
+    same = fetch("_trusted/config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten", "p/security-audit")
+    for label, wfs, want_n in [
+        ("規則集相同（含 _trusted/ 前綴、續行、註解行）", {"a.yml": same}, 0),
+        ("順序不同不算漂移", {"a.yml": fetch("p/security-audit", "config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten")}, 0),
+        ("少一個規則集", {"a.yml": fetch("config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten")}, 1),
+        ("多一個規則集", {"a.yml": fetch(*rules, "p/xss")}, 1),
+        ("重複的規則集（集合相同）", {"a.yml": fetch(*rules, "p/owasp-top-ten")}, 1),
+        ("兩個 workflow 其中一個漂移", {"a.yml": same, "b.yml": fetch("p/owasp-top-ten")}, 1),
+        ("沒有任何 fetch", {"a.yml": {"jobs": {"j": {"steps": [{"run": "semgrep scan"}]}}}}, 1),
+    ]:
+        got = semgrep_ruleset_drift(wfs, rules)
+        if len(got) != want_n:
+            fails.append(f"semgrep_ruleset_drift：{label} → 預期 {want_n} 則，得到 {got}")
+    if not semgrep_ruleset_drift({"a.yml": same}, None):
+        fails.append("semgrep_ruleset_drift：semgrep_rules 缺席應報錯")
+    chain = lambda **extra: {"jobs": {"g1-supply-chain": {}, "g2-secrets": {"needs": "g1-supply-chain"},
+                                      "g3-sast-iac": {"needs": "g2-secrets"}, "g3-iac": {"needs": ["g2-secrets"]},
+                                      "g4-access-control": {"needs": "g3-sast-iac"}, "repo-validate": {},
+                                      "summary": {"needs": ["g1-supply-chain", "g4-access-control"]}, **extra}}
+    ok = chain()
+    no3 = chain(); no3["jobs"]["g3-sast-iac"] = {}
+    for label, wf, want_n in [
+        ("間接依賴（G4→G3→G2→G1）", ok, 0),
+        ("G3 拿掉 needs（G3 與依賴它的 G4 都報）", no3, 2),
+        ("新增沒有 needs 的閘門 job", chain(**{"g7-new": {}}), 1),
+        ("needs 指向不存在的 job", chain(**{"g7-new": {"needs": "nope"}}), 1),
+        ("沒有 g1-supply-chain", {"jobs": {"g2-secrets": {}}}, 1),
+    ]:
+        got = g1_first(wf)
+        if len(got) != want_n:
+            fails.append(f"g1_first：{label} → 預期 {want_n} 則，得到 {got}")
+    return fails
+
+
 def _job_timeouts_selftest() -> list[str]:
     fails = []
     vb = {"gates": {"g1_supply_chain": {"timeout_seconds": 600}, "g2_secrets": {"timeout_seconds": 300},
@@ -1815,6 +1933,7 @@ def selftest() -> list[str]:
     fails += _artifact_digest_selftest()
     fails += _nightly_full_selftest()
     fails += _job_timeouts_selftest()
+    fails += _semgrep_and_order_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [

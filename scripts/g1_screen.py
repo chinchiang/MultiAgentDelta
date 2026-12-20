@@ -359,18 +359,51 @@ def config_problems(env):
             p.read_text(encoding="utf-8")
         except Exception as e:
             out.append(f"G1 設定 {shown(p)} " + ("缺席" if isinstance(e, FileNotFoundError) else f"無法讀取（{type(e).__name__}）"))
-    return out
+    return out + threshold_problems(env)
+
+
+# G1 門檻只有一個來源：vibesec.yaml gates.g1_supply_chain（#388）。以前同一個門檻有三個來源（vibesec.yaml、
+# cooldown.yaml 的 thresholds、寫死的 14／1000），刪掉 vibesec.yaml 的鍵會悄悄改用別的來源。
+# 缺席、不是整數或超出範圍 → threshold_problems 回報、G1 記 incomplete；cfg 給 None，該項不判定，不退回預設值
+THRESHOLD_RANGES = {"cooldown_days": (7, 14), "min_weekly_downloads": (1, None)}
+
+
+def _g1_section(env):
+    g = (read_vibesec(env).get("gates") or {})
+    g1 = g.get("g1_supply_chain") if isinstance(g, dict) else None
+    return g1 if isinstance(g1, dict) else {}
+
+
+def _threshold(g1, key):
+    """(值, 問題)。值只在合法時給，問題寫明是哪個鍵、哪裡有問題。"""
+    lo, hi = THRESHOLD_RANGES[key]
+    where = f"vibesec.yaml gates.g1_supply_chain.{key}"
+    if key not in g1:
+        return None, f"{where} 缺席，無法判定（門檻只取自 vibesec.yaml，不退回預設值，#388）"
+    v = g1[key]
+    if not isinstance(v, int) or isinstance(v, bool):
+        return None, f"{where} 不是整數（得到 {v!r}），無法判定"
+    if v < lo or (hi is not None and v > hi):
+        rng = f"{lo}–{hi}" if hi is not None else f"≥ {lo}"
+        return None, f"{where} 超出允許範圍 {rng}（得到 {v}），無法判定"
+    return v, None
+
+
+def threshold_problems(env):
+    vb = read_vibesec(env)
+    if not vb:
+        return []     # vibesec.yaml 缺席或壞掉已由 config_problems 回報
+    return [p for k in THRESHOLD_RANGES for p in [_threshold(_g1_section(env), k)[1]] if p]
 
 
 def cfg(env):
-    """vibesec.yaml 優先，cooldown.yaml 補細節。"""
+    """門檻取自 vibesec.yaml（不合法 → None，見 threshold_problems）；相似度細節取自 cooldown.yaml。"""
     c = mapping(load_yaml(env.config_dir / "cooldown.yaml"))
-    th, sim = c.get("thresholds") or {}, c.get("similarity") or {}
-    vb = read_vibesec(env)
-    g1 = ((vb.get("gates") or {}).get("g1_supply_chain") or {})
+    sim = c.get("similarity") or {}
+    g1 = _g1_section(env)
     return {
-        "cooldown_days": g1.get("cooldown_days", th.get("cooldown_days", 14)),
-        "min_weekly_downloads": g1.get("min_weekly_downloads", th.get("min_weekly_downloads", 1000)),
+        "cooldown_days": _threshold(g1, "cooldown_days")[0],
+        "min_weekly_downloads": _threshold(g1, "min_weekly_downloads")[0],
         "similarity": sim.get("difflib_ratio_min", 0.85),
         "levenshtein_max": sim.get("levenshtein_max", 2),
         "min_name_length": sim.get("min_name_length", 4),
@@ -459,7 +492,7 @@ def _judge_npm(env, pkg, f, c):
     dl = f.weekly_downloads
     if not isinstance(dl, int):
         gaps.append(f"週下載量（{dl.why if isinstance(dl, Unknown) else type(dl).__name__}）")
-    elif dl < c["min_weekly_downloads"]:
+    elif c["min_weekly_downloads"] is not None and dl < c["min_weekly_downloads"]:
         findings.append(fnd(env, "vibesec.g1.low-download-package", pkg, "npm", f.version,
                             f"週下載量 {dl} < {c['min_weekly_downloads']}，信譽不足，需人工判斷", "advisory"))
     if gaps:
@@ -503,8 +536,8 @@ def requirements_indirect(env, path, requires=None):
 
 
 def _cooldown_finding(env, pkg, eco, ver, age, c):
-    """發布天數未滿冷卻期 → blocking；天數未知（None）不判定。"""
-    if age is None or age >= c["cooldown_days"]:
+    """發布天數未滿冷卻期 → blocking；天數未知（None）或門檻不合法（None，G1 已記 incomplete）不判定。"""
+    if age is None or c["cooldown_days"] is None or age >= c["cooldown_days"]:
         return None
     return fnd(env, "vibesec.g1.cooldown-violation", pkg, eco, ver,
                f"版本發布僅 {age} 天，未滿冷卻期 {c['cooldown_days']} 天", "blocking")
