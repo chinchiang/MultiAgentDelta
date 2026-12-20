@@ -51,7 +51,7 @@
 │   動態（規劃，尚未實作）：無網路沙箱安裝並以 strace / 代理觀察外連                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 第 4 層  新套件 / 新版本 7–14 天冷卻期                                           │
-│   發布時間距今 < cooldown_days（預設 14）→ CI 拒絕建置或要求安全團隊人工審查          │
+│   發布時間距今 < cooldown_days（本 repo 14）→ CI 拒絕建置或要求安全團隊人工審查        │
 │   例外只能走 allowlist.yaml（需 approved_by + expires）                           │
 └──────────────────────────────────────────────────────────────────────────────┘
           │ 全數通過
@@ -125,7 +125,7 @@ publish_time = npm: time[<version>] | pypi: releases[<version>][0].upload_time_i
 if now - publish_time < cooldown_days(14):  → vibesec.g1.cooldown-violation (blocking)
 ```
 
-- 允許範圍 7–14 天，預設取上限 14（`vibesec.yaml` 的 `cooldown_days: 14`）。
+- 允許範圍 7–14 天，本 repo 取上限 14。門檻只由 `vibesec.yaml` 的 `gates.g1_supply_chain.cooldown_days` 與 `min_weekly_downloads`（≥ 1）設定，沒有預設值，`cooldown.yaml` 也不再有 `thresholds`：缺席、不是整數或超出範圍 → G1 `incomplete`，`status_reason` 寫明是哪個鍵、哪裡有問題（AGENTS.md 規則 2，#388，**行為變嚴**：外部專案或測試用的樹缺這兩個鍵時，G1 從 pass 變成 `incomplete`）。
 - 緊急安全修補走 `allowlist.yaml`（`bypass: [cooldown]`、`expires` ≤ 14 天、`approved_by` 為 AppSec）。
 - 冷卻期對「既有套件的新版本」同樣適用；lockfile 鎖版本是前提（沒有 lockfile 時的 `fail` 判定尚未實作）。
 

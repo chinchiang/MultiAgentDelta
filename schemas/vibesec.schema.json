@@ -132,7 +132,10 @@
               "type": "integer",
               "x-vibesec-readers": [
                 "scripts/g1_screen.py"
-              ]
+              ],
+              "minimum": 7,
+              "maximum": 14,
+              "description": "新版本發布未滿此天數 → vibesec.g1.cooldown-violation。允許範圍 7–14；唯一來源（cooldown.yaml 沒有退路），缺席或不合法時 G1 記 incomplete（#388）"
             },
             "unmaintained_days": {
               "type": "integer",
@@ -144,7 +147,9 @@
               "type": "integer",
               "x-vibesec-readers": [
                 "scripts/g1_screen.py"
-              ]
+              ],
+              "minimum": 1,
+              "description": "npm 週下載低於此值 → vibesec.g1.low-download-package（advisory；PyPI 沒有這項資料）。唯一來源，缺席或不合法時 G1 記 incomplete（#388）"
             },
             "scan_agent_rule_files": {
               "type": "array",
