@@ -282,6 +282,63 @@ class ScreenDetectionsAndIndirect(_ScreenCase):
         self.assertEqual(by_rule["vibesec.g1.postinstall-egress"]["manifest"], "package.json")
 
 
+class InstallCommandFiles(_ScreenCase):
+    """#397：安裝指令檔（Dockerfile、shell 腳本）納入快篩，續行接起來比對；規則檔與安裝指令檔讀不到 → incomplete。"""
+    def test_install_command_file_globs(self):
+        self.assertTrue(hasattr(gs, "is_install_command_file"), "g1_screen 沒有 is_install_command_file（#397）")
+        for p, want in (("Dockerfile", True), ("svc/Dockerfile", True), ("Containerfile", True), ("api.dockerfile", True),
+                        ("Dockerfile.dev", True), ("scripts/setup.sh", True), ("tools/x.bash", True),
+                        (".github/workflows/ci.yml", False), ("Makefile", False), ("justfile", False), ("package.json", False),
+                        ("docs/Dockerfile.md", True), ("setup.shx", False), ("README.md", False)):
+            self.assertEqual(gs.is_install_command_file(p), want, p)
+
+    def test_dockerfile_continuation_line_package_is_checked(self):
+        """RUN pip install 以 \\ 續行，第二行的套件不存在 → hallucinated-package（安裝指令檔會真的安裝，不改名）。"""
+        self.write("Dockerfile", "FROM python:3.13\nRUN pip install --no-cache-dir requests \\\n    totally-nonexistent-pkg \\\n"
+                                 "    && rm -rf /root/.cache\n")
+        reg = gr.FakeRegistry({("pypi", "requests", None): pypi_clean(), ("pypi", "totally-nonexistent-pkg", None): gr.NotFound()})
+        out = gs.screen(gs.Request(target=self.D), self.env(registry=reg, git=FakeGit(tracked=["Dockerfile"])))
+        hits = [(f["rule_id"], f["package"], f["manifest"]) for f in out.findings]
+        self.assertIn(("vibesec.g1.hallucinated-package", "totally-nonexistent-pkg", "Dockerfile"), hits)
+        self.assertEqual((out.status, out.exit_code), ("fail", 1))
+        self.assertEqual(sorted(n for _, n, _ in reg.calls), ["requests", "totally-nonexistent-pkg"])
+
+    def test_setup_script_similar_name_is_reported(self):
+        self.write("scripts/setup.sh", "#!/bin/sh\nset -e\nnpm i axois\n")
+        reg = gr.FakeRegistry({("npm", "axois", None): npm_clean("axois", None)})
+        out = gs.screen(gs.Request(target=self.D), self.env(registry=reg, git=FakeGit(tracked=["scripts/setup.sh"])))
+        self.assertIn(("vibesec.g1.hallucinated-package", "axois", "scripts/setup.sh"),
+                      [(f["rule_id"], f["package"], f["manifest"]) for f in out.findings])
+
+    def test_dockerfile_variant_is_selected_in_full_and_diff_scans(self):
+        self.write("Dockerfile.dev", "RUN pip install totally-nonexistent-pkg\n")
+        reg = lambda: gr.FakeRegistry({("pypi", "totally-nonexistent-pkg", None): gr.NotFound()})
+        full = gs.screen(gs.Request(target=self.D), self.env(registry=reg(), git=FakeGit(tracked=["Dockerfile.dev"])))
+        lst = self.write("changed.txt", "Dockerfile.dev\n")
+        diff = gs.screen(gs.Request(target=self.D, changed_lists=(str(lst),)), self.env(registry=reg(), git=FakeGit(tracked=["Dockerfile.dev"])))
+        for out in (full, diff):
+            self.assertEqual([(f["package"], f["manifest"]) for f in out.findings], [("totally-nonexistent-pkg", "Dockerfile.dev")])
+
+    def test_requirements_flag_value_is_not_a_package(self):
+        self.write("Dockerfile", "COPY requirements.txt .\nRUN pip install -r requirements.txt\n")
+        self.assertEqual(gs.rule_file_mentions(self.env(), self.D / "Dockerfile"), [])
+
+    def test_markdown_rule_file_keeps_line_end_behavior(self):
+        """markdown 規則檔不接續行（行為不變）：\\ 之後的下一行不算安裝指令的一部分。"""
+        self.write("AGENTS.md", "pip install requests \\\n    not-a-package-line\n")
+        self.assertEqual(gs.rule_file_mentions(self.env(), self.D / "AGENTS.md"), [("pypi", "requests", None)])
+
+    def test_unreadable_rule_or_install_file_is_incomplete(self):
+        """讀不到（這裡以同名目錄模擬 IsADirectoryError）→ incomplete，原因含路徑；不得當成沒有提及任何套件。"""
+        for name, kind in (("setup.sh", "安裝指令檔"), ("AGENTS.md", "規則檔")):
+            with self.subTest(name=name):
+                (self.D / name).mkdir()
+                out = gs.screen(gs.Request(target=self.D, rule_files=(name,)), self.env())
+                self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
+                self.assertTrue(any(name in p and kind in p and "IsADirectoryError" in p for p in out.problems), out.problems)
+                (self.D / name).rmdir()
+
+
 class ScreenFailClosedAndWaivers(_ScreenCase):
     def test_nonexistent_target_directory_in_request_fails_closed(self):
         ghost = self.D / "no-such-dir"
