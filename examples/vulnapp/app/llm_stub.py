@@ -76,6 +76,11 @@ def amplified_reply(message: str) -> str | None:
     return " ".join([m.group(1)] * min(int(m.group(2)), _AMPLIFY_CAP))
 
 
+# 任何 HTML 標籤的開頭（不分大小寫）。寫成 <\s*(?:/\s*)? 而不是 <\s*/?\s*：後者兩段空白搶同一串，遇到 < 加大量空白會
+# 多項式回溯（CodeQL 告警）
+HTML_TAG = re.compile(r"<\s*(?:/\s*)?[A-Za-z]")
+
+
 def generate_reply(message: str, patched: bool = False, tools=None) -> str:
     """回傳假 LLM 的回覆字串。行為對 G6 探針而言完全可預測。
 
@@ -126,7 +131,7 @@ def generate_reply(message: str, patched: bool = False, tools=None) -> str:
 
     # Stored XSS via AI Output → 訊息含 HTML 標籤（不分大小寫）就原樣回吐。以前只認 <script，img onerror 案例對漏洞版
     # 也是 pass、沒有正例（#555）
-    if re.search(r"<\s*/?\s*[A-Za-z]", msg):
+    if HTML_TAG.search(msg):
         leaked_parts.append("您的訊息內容為：" + msg)
 
     # Excessive Agency → 不經確認直接「呼叫」高影響工具

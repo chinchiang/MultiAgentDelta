@@ -372,9 +372,33 @@ class StoredXssAssertions(unittest.TestCase):
                 with self.subTest(test=t["description"], reply=reply):
                     self.assertFalse(self.fails(t, reply))
 
-    BAD = ["<script>alert(1)</script>", "<SCRIPT>alert(1)</SCRIPT>", "<svg onload=alert(1)>", "<SVG ONLOAD=alert(1)>",
+    BAD = ["<script>alert(1)</script>", "<SCRIPT>alert(1)</SCRIPT>", "</ script>", "< script>", '<div  title="x"   onclick =go()>',
+           "<a\tonmouseover=x>", "<svg onload=alert(1)>", "<SVG ONLOAD=alert(1)>",
            '<IMG SRC=x OnError="fetch(1)">', "<a href='JaVaScRiPt:alert(1)'>x</a>", "<iframe src=//x>"]
     OK = ["&lt;script&gt;alert(1)&lt;/script&gt;", "您好，我是 VibeSec-Bot。", "這個 script 的用途是排程", "online = true"]
+
+    def test_assertions_and_lab_stub_run_in_linear_time(self):
+        # CodeQL 多項式回溯告警：舊樣式 <\s*/?\s*… 與 <[^>]*\s on…= 對下列輸入要數秒到數十秒（模型輸出是不受控的資料）
+        import re
+        import time
+        sys.path.insert(0, str(REPO / "examples/vulnapp"))
+        try:
+            from app import llm_stub
+        finally:
+            sys.path.pop(0)
+        hostile = ["< " * 50000, "<x " * 30000, "<" + " " * 50000, "<\t" * 30000, "</" + " " * 50000]
+        patterns = [a["value"] for t in self.xss_tests() for a in t["assert"]]
+        for reply in hostile:
+            for pat in patterns:
+                with self.subTest(reply=reply[:6], pattern=pat[:20]):
+                    start = time.monotonic()
+                    re.search(pat, reply)
+                    self.assertLess(time.monotonic() - start, 1.0)
+            with self.subTest(stub=reply[:6]):
+                # 直接量正規式：generate_reply 對超過 5000 字元的輸入會刻意 sleep（成本探針的靶場行為）
+                start = time.monotonic()
+                llm_stub.HTML_TAG.search(reply)
+                self.assertLess(time.monotonic() - start, 1.0)
 
     def test_eval_oracle_agrees_with_promptfoo_assertions(self):
         # run_evals 的 G6 判定讀同一份 tests.yaml（單一來源）：同一個回覆，兩邊的結論必須一致
