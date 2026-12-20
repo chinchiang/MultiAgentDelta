@@ -220,6 +220,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 - 可重現：同一組輸入，輸出逐位元組相同；發現的 `created_at` 取所屬閘門 gate JSON 的 `finished_at`，不用執行當下的時間。
 - 發現 ID 相同（規則、路徑、行號、commit 都相同）的結果只輸出一筆。同一個檔案上同一條規則會有多筆的來源，在 `location.path` 加錨點區分：G0 是 `#agent:<id>`／`#threat:<id>`，G1 的相依套件是 `#pkg:<套件>@<版本>`（有漏洞識別碼時再接 `;vuln:<識別碼>`），並填 `location.package`／`version`、`cve`（只限 `config/catalogs/cve-references.yaml` 有的，其餘寫在 `notes`）、`kev`、`kev_date`（#576）。其餘仍然撞 ID 的（例如同一行兩筆同規則的 gitleaks 命中）會合併。
 - 發現數和 gate JSON 的 `findings_count`（blocking＋advisory）不一致的閘門，在 INCOMPLETE 節寫明兩邊的筆數與被合併的發現 ID（#576）；被 refute 的審查發現不算。這只是報告的說明，不改變判定。
+- 政策例外依各閘門 JSON 的 `scope` 判定（#532），與閘門自己的分類一致：工具 SARIF 用所屬閘門的 `scope`，缺漏或不合法當成 `diff`；分不出閘門的規則（`trivy:`）要所屬閘門與 G1、G2 都是 `full` 才套用。`--scope`（預設 `diff`）只是後備，用於沒有提供 gate JSON 的 G1／G2，不放寬閘門 JSON 寫明的範圍。
 - 程式決定不了的欄位（架構類發現的 `description`）省略，並在 `notes` 標「待 harness 補」；harness 只補有這個標記的欄位，補完刪掉那段標記。
 - 退出碼：四份都寫出就是 `0`（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema（寫檔前以受信任的 schema 驗證每一筆，四份都不寫出）、寫檔失敗是 `2`；不使用 `1`（`selftest` 子命令失敗除外，與其他腳本相同）。
 
