@@ -6,6 +6,9 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
   python3 scripts/build_reports.py --gate G3=reports/g3-gate.json --sarif G3:semgrep=semgrep.sarif \\
       [--g0-findings g0-findings.json] [--review-findings G4=g4-review-findings.json] [--verdict verdict.json] \\
       [--threat-model docs/threat-model.yaml] [--not-included-reason 文字] [--scope diff|full] --out-dir reports/
+  政策例外依各閘門 JSON 的 scope 判定（#532）：每份工具 SARIF 用所屬閘門 JSON 的 scope；scope 缺漏或不合法 → diff（fail closed）。
+  分不出閘門的規則（trivy:）只在該閘門與 DIFF_UNEXEMPT_GATES（G1、G2）都是 full 時才套用例外。--scope 只是後備：
+  沒有提供 G1／G2 的 gate JSON 時，以它當作那個閘門的範圍（預設 diff）；不會放寬任何閘門 JSON 寫明的 scope。
   python3 scripts/build_reports.py selftest
   退出碼：四份檔案都寫出 → 0（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema（四份都不寫出）、寫檔失敗 → 2；
   不使用 1（不做判定；selftest 子命令失敗除外）。政策例外綁定受信任樹（與 sarif_gate 的命令列相同）。tier 與 gate JSON 的計數同源（#550）：閘門在 SARIF 的
@@ -13,7 +16,8 @@ findings.json、risk_register.json、vibesec.sarif、summary.md。不做判定�
 
 公開入口（interface）：
   context(policy, *, project_root, scope) -> Context
-      外層：讀受信任樹的目錄與政策脈絡（sarif_gate.load_context、cwe-map、CWE 目錄、啟用的閘門），綁定受驗樹的政策例外。
+      外層：讀受信任樹的目錄與政策脈絡（sarif_gate.load_context、cwe-map、CWE 目錄、啟用的閘門），綁定受驗樹的政策例外
+      （diff、full 各一份）；scope 是 --scope 的後備範圍（見上）。
   build(inputs, ctx) -> {"findings": findings.json 的內容, ...}
       純函式：不讀檔、不碰 git、不取執行當下的時間（可重現：同一組輸入，輸出相同）。
       inputs：
@@ -46,6 +50,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 
 import sarif_redact  # noqa: E402  遮罩（snippet／contextRegion、祕密類 message）與上傳前的原始 SARIF 共用一份（#564）
 import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生（ID 與欄位檢查只有一份）
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
+import vibesec_policy  # noqa: E402  rule_gate、DIFF_UNEXEMPT_GATES：政策例外依閘門範圍判定（#532）
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
 from gate_verdict import _cell, _load_gates, finalize  # noqa: E402  Markdown 跳脫、gate JSON 的 schema 驗證與最終判定只有一份
 
@@ -60,7 +65,8 @@ class Context:
     """build() 需要的政策與目錄（context() 建立）。"""
     pol: dict                 # sarif_gate.load_context：to_findings 的規則對應與 tier
     project_name: str | None  # vibesec.yaml 的 project.name（risk_register.json 的 project）
-    project: object           # Policy.for_project：受驗樹的政策例外（ProjectPolicy）
+    projects: dict            # {scope: Policy.for_project(受驗樹, scope=scope)}：diff、full 各一份政策例外（ProjectPolicy，#532）
+    scope: str                # --scope：沒有提供 G1／G2 的 gate JSON 時，那個閘門的後備範圍（#532）
     rules: dict               # cwe-map 的 rules（規則 → title、cwe、control_ids）
     cwes: frozenset           # CWE 目錄（config/catalogs/）
     cves: frozenset           # CVE 目錄（config/catalogs/cve-references.yaml）
@@ -72,11 +78,14 @@ class Context:
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
-    """policy：vibesec_policy.load_policy 的結果（受信任樹）；project_root：受驗樹（政策例外）；scope：diff／full。"""
+    """policy：vibesec_policy.load_policy 的結果（受信任樹）；project_root：受驗樹（政策例外）；scope：diff／full（後備範圍）。"""
+    if scope not in sarif_gate.SCOPES:
+        raise ValueError(f"scope 不合法：{scope!r}")
     rules = (sarif_gate._yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules") or {})
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
     return Context(pol=sarif_gate.load_context(policy),
-                   project_name=(((cfg or {}).get("project") or {}).get("name") or None), project=policy.for_project(project_root, scope=scope),
+                   project_name=(((cfg or {}).get("project") or {}).get("name") or None),
+                   projects={s: policy.for_project(project_root, scope=s) for s in sarif_gate.SCOPES}, scope=scope,
                    rules=rules, cwes=frozenset(gate_result.known_cwes()), cves=frozenset(gate_result.known_cves()), mode=policy.mode, risk_tier=policy.risk_tier,
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
                    min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2))
@@ -401,8 +410,36 @@ def reconcile_tier(computed: dict, declared: str | None) -> tuple[str, dict | No
     return declared, (exc if declared == "advisory" else None), note
 
 
-def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]:
+def gate_scope(gates: dict, gate: str, fallback: str) -> str:
+    """政策例外用的範圍（#532）：有這個閘門的 gate JSON → 它的 scope，缺漏或不合法 → diff（AGENTS.md 規則 2，fail closed）；
+    沒有提供 gate JSON → fallback（--scope）。"""
+    if gate not in gates:
+        return fallback
+    scope = (gates.get(gate) or {}).get("scope")
+    return scope if scope in sarif_gate.SCOPES else "diff"
+
+
+class _GateScopedPolicy:
+    """一份工具 SARIF 的政策例外（#532）：有閘門的規則用所屬閘門 JSON 的範圍；分不出閘門的規則（rule_gate 為 None，
+    例如 trivy:）可能屬於任一 DIFF_UNEXEMPT_GATES，只在本閘門與那些閘門都是 full 時才用 full（fail closed）。"""
+    def __init__(self, gated, ungated):
+        self._gated, self._ungated = gated, ungated
+
+    def classify(self, rule_id, path, *args, **kwargs):
+        pp = self._ungated if vibesec_policy.rule_gate(rule_id) is None else self._gated
+        return pp.classify(rule_id, path, *args, **kwargs)
+
+
+def entry_policy(entry_gate: str, gates: dict, ctx: Context) -> _GateScopedPolicy:
+    scope = gate_scope(gates, entry_gate, ctx.scope)
+    ungated = "full" if scope == "full" and all(gate_scope(gates, g, ctx.scope) == "full"
+                                                for g in vibesec_policy.DIFF_UNEXEMPT_GATES) else "diff"
+    return _GateScopedPolicy(ctx.projects[scope], ctx.projects[ungated])
+
+
+def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject, gates: dict) -> list[dict]:
     out = []
+    project = entry_policy(entry["gate"], gates, ctx)   # gates[entry["gate"]] 就是 gate
     rules = _rules_by_id(entry.get("doc"))
     kind = location_kind(entry["gate"], entry["tool"])
     for r in entry.get("results") or []:
@@ -410,7 +447,7 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject) -> list[dict]
         dep = dependency_fields(r, ctx.cves) if kind == "dependency" else None
         tool_rule = rules.get(r.get("_rule_id") or r.get("ruleId"))   # _rule_id：read_sarif 解析的工具規則 ID（含 ruleIndex，#584）
         severity = _severity(r, tool_rule)
-        for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, ctx.project):
+        for f in sarif_gate.to_findings(entry["tool"], [r], ctx.pol, project):
             meta = ctx.rules.get(f["rule_id"]) or {}
             control_id, control_notes = _control_fields(meta)
             tier, exception, tier_note = reconcile_tier(f, declared_tier(r))
@@ -800,7 +837,7 @@ def build(inputs: dict, ctx: Context) -> dict:
         if gate is None:   # 發現的 created_at 取 gate JSON 的 finished_at：沒有就無法決定，不輸出（不猜時間）
             add(entry["gate"], f"缺 gate JSON，無法決定 created_at：{entry['tool']} 的 SARIF 發現不輸出")
             continue
-        findings += _sarif_findings(entry, gate, ctx, lambda why, g=entry["gate"]: add(g, why))
+        findings += _sarif_findings(entry, gate, ctx, lambda why, g=entry["gate"]: add(g, why), gates)
     g0 = inputs.get("g0_findings")
     if g0 is not None:
         if gates.get("G0") is None:
@@ -861,7 +898,8 @@ def _parse_args(argv):
     ap.add_argument("--verdict", help="gate_verdict enforce --json-out 的輸出")
     ap.add_argument("--threat-model")
     ap.add_argument("--not-included-reason")
-    ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff")
+    ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff",
+                    help="後備範圍：只用於沒有提供 gate JSON 的 G1／G2；政策例外依各閘門 JSON 的 scope 判定（#532）")
     ap.add_argument("--out-dir", required=True)
     try:
         a = ap.parse_args(argv)
