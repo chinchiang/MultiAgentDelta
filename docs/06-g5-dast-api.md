@@ -128,7 +128,7 @@ curl -s "$VIBESEC_TARGET_URL/api/todos/not-an-int" -H "$A" | grep -Eqi 'Tracebac
 CI 的 api-probes 只打受測服務宣告的路徑：
 
 - `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；有一條請求失敗或回 5xx（伺服器錯誤不代表文件沒有暴露，#552）→ `untested`；每一條都有非 5xx 的回應、沒有 200 → `pass`。
-- `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記 → `vibesec.g5.debug-stacktrace`；每一條都有回應、沒有外洩 → `pass`；有一條請求失敗（逾時、斷線）→ `untested`。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
+- `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記（不論狀態碼）→ `vibesec.g5.debug-stacktrace`；有一條請求失敗（逾時、斷線）→ `untested`。只有 2xx、輸入驗證錯誤（400、422）與 500 採計為「沒有外洩」的證據：500 代表輸入進了應用程式、處理時出錯，正是 stack trace 會外洩的情況，乾淨的 500 是直接的證據；404、405、401／403、501–599（可能來自代理或過載，輸入未必到達 handler）等沒有 stack trace 的回應不採計（#492）。沒有一條採計 → `untested`，原因列出路徑與狀態碼；有採計的 → 依採計的條數記 `pass`，原因寫出被排除的條數與路徑。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
 - `graphql_introspection`：只 POST 宣告的 GraphQL 路徑。
 
 GraphQL：回應含 `__schema` → `fail`；回 404／405 → `untested`（宣告了路徑卻沒有 GraphQL 端點；#319 之前推斷為 `not_applicable`，沒有 GraphQL 的服務請宣告不適用）；回 200／400 且是 GraphQL 格式（JSON 有 `errors` 或 `data`）但沒有 `__schema` → `pass`；401／403（需登入才看得到 schema）、3xx、5xx、非 GraphQL 格式的 200（例如 SPA 首頁）→ `untested`。
@@ -158,7 +158,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），逐條 GET 受測服務宣告的 `api_paths`（與 `debug_stacktrace` 共用；CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；每一條都有回應（404 也算）、沒有反射 → `pass`；有一條請求失敗 → `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），逐條 GET 受測服務宣告的 `api_paths`（與 `debug_stacktrace` 共用；CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；有一條請求失敗 → `untested`。只有 2xx 回應採計為「沒有反射」的證據：404、405、401／403、5xx 代表請求沒有到達 handler，CORS 標頭不是它的真實回應，不採計（#492；以前 404 也算回應，`api_paths` 打錯時會記 `pass`）。沒有一條回 2xx → `untested`，原因列出路徑與狀態碼；有回 2xx 的、都沒有反射 → `pass`，原因寫出被排除的條數與路徑。反射不受採計限制：404 頁面上反射 Origin 並帶 credentials 仍是 `fail`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
