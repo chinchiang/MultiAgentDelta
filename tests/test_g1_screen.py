@@ -626,6 +626,20 @@ class MovedSelftestUnits(unittest.TestCase):
             al.write_text(yaml.safe_dump({"packages": [entries[0]]}), encoding="utf-8")
             self.assertEqual([e["package"] for e in gs.load_allowlist(env_day, al)[0]], ["ok-range"])
 
+            # expires 不加引號寫成日期時間 → YAML 解析成 datetime：以前在 exp < today 拋 TypeError（#497）。
+            # 現在列入 ignored、寫明須為 YYYY-MM-DD，其他條目照常採用
+            for text in ("2099-01-10 00:00:00", "2099-01-10T00:00:00"):
+                with self.subTest(expires=text):
+                    al.write_text("entries:\n"
+                                  "  - {package: dt-pkg, approved_by: a@x, reason: r, bypass: [cooldown], expires: " + text + "}\n"
+                                  "  - {package: ok-pkg, approved_by: a@x, reason: r, bypass: [cooldown], expires: 2099-01-10}\n",
+                                  encoding="utf-8")
+                    valid, ignored = gs.load_allowlist(env_day, al)
+                    self.assertEqual([e["package"] for e in valid], ["ok-pkg"])
+                    self.assertEqual(len(ignored), 1)
+                    self.assertIn("dt-pkg：expires 格式無效", ignored[0])
+                    self.assertIn("須為 YYYY-MM-DD", ignored[0])
+
         for sp, ver, want in [(None, None, True), ("2.32.5", "2.32.5", True), ("==2.32.5", "2.32.6", False),
                               (">=2.0.0 <3.0.0", "2.5.1", True), (">= 2.0, < 3", "3.0.0", False), (">=2.0.0", None, False),
                               (">=2.0.0 <3.0.0", "2.5.0-beta.1", False), ("1.2.3", "v1.2.3", True)]:

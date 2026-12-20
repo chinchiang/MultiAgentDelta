@@ -224,9 +224,22 @@ def semgrep_tree(target: pathlib.Path, dst: pathlib.Path, base: str | None, dead
     return removed, sha, None
 
 
-def _relativize_sarif(path: pathlib.Path, copy: pathlib.Path) -> None:
-    """checkov 掃副本時回報的路徑帶副本目錄前綴；改成相對受驗樹根目錄，與 semgrep／trivy 一致。"""
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _relativize_sarif(path: pathlib.Path, copy: pathlib.Path) -> str | None:
+    """checkov 掃副本時回報的路徑帶副本目錄前綴；改成相對受驗樹根目錄，與 semgrep／trivy 一致。
+    回傳 None；SARIF 讀不到、是空的、被截斷或結構不對 → 回傳原因（呼叫端把該工具記 error，閘門 incomplete，#496）。
+    以前直接 json.loads，空檔或截斷的 SARIF 讓 G3 traceback。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("runs") or [], list):
+            raise ValueError("最外層不是含 runs 清單的 SARIF 物件")
+        _relativize_runs(data, copy)
+    except (OSError, ValueError, TypeError, AttributeError) as e:   # json.JSONDecodeError 是 ValueError
+        return f"{path.name} 無法解析（{type(e).__name__}：{str(e)[:200]}），結果不可採信"
+    path.write_text(json.dumps(printable(data), ensure_ascii=False), encoding="utf-8")
+    return None
+
+
+def _relativize_runs(data: dict, copy: pathlib.Path) -> None:
     for run in data.get("runs") or []:
         for r in run.get("results") or []:
             for loc in r.get("locations") or []:
@@ -238,7 +251,6 @@ def _relativize_sarif(path: pathlib.Path, copy: pathlib.Path) -> None:
                         break
                 if "uri" in art:
                     art["uri"] = sarif_uri(uri)
-    path.write_text(json.dumps(printable(data), ensure_ascii=False), encoding="utf-8")
 
 
 def _version(binary: str, tool: str) -> str | None:
@@ -366,7 +378,9 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
                         cmd += ["--baseline-commit", sha]
                     rows["semgrep"] = _run("semgrep", bins.get("semgrep"), cmd + ["."], sg_dir, sarifs["semgrep"], deadline)
                     if rows["semgrep"]["state"] == "ran":
-                        _relativize_sarif(sarifs["semgrep"], sg_dir)
+                        bad = _relativize_sarif(sarifs["semgrep"], sg_dir)
+                        if bad:   # 空的或截斷的 SARIF → semgrep error、G3 incomplete（#496）
+                            rows["semgrep"] = {**rows["semgrep"], "state": "error", "reason": f"semgrep：{bad}"}
             # SARIF 也帶規則集紀錄（#374）：寫不進去 → semgrep error（看不到它用了哪一版規則集）
             if rows["semgrep"]["state"] == "ran":
                 why = semgrep_registry.annotate_sarif(sarifs["semgrep"], rules_record)
@@ -388,7 +402,9 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
                                        cwd, ck_out / "results_sarif.sarif", deadline)
                 if rows["checkov"]["state"] == "ran":
                     shutil.copy2(ck_out / "results_sarif.sarif", sarifs["checkov"])
-                    _relativize_sarif(sarifs["checkov"], copy)
+                    bad = _relativize_sarif(sarifs["checkov"], copy)
+                    if bad:   # checkov exit 0 但 SARIF 是空的或截斷 → checkov error、G3 incomplete（#496）
+                        rows["checkov"] = {**rows["checkov"], "state": "error", "reason": f"checkov：{bad}"}
                 rows["checkov"]["output_ref"] = str(sarifs["checkov"])
             rows["trivy"] = _run("trivy", bins.get("trivy"),
                                  ["config", "--format", "sarif", "--output", str(sarifs["trivy"]), "--quiet", str(target)],
@@ -435,7 +451,8 @@ else:
 res = [{"ruleId": r, "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
        for r in json.loads(os.environ.get(f"FAKE_{tool.upper()}_RULES") or "[]")]
 out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text(json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool}}, "results": res}]}))
+raw = os.environ.get(f"FAKE_{tool.upper()}_SARIF")   # #496：exit 0 但寫出空的或截斷的 SARIF
+out.write_text(raw if raw is not None else json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": tool}}, "results": res}]}))
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(log) + "\n")
 '''
@@ -637,6 +654,16 @@ def _selftest() -> list[str]:
         crow = next(t for t in g["tools"] if t["name"] == "checkov")
         if g["status"] != "incomplete" or crow["state"] != "error" or crow["exit_code"] != 2:
             fails.append("checkov 非零結束 → incomplete（state error、記 exit_code）")
+        # #496：checkov／semgrep（外部受驗樹的副本）exit 0 但 SARIF 是空的或被截斷 → 該工具 error、G3 incomplete，不得 traceback
+        for tool in ("checkov", "semgrep"):
+            for label, body in (("空的", ""), ("截斷", '{"version": "2.1.0", "runs": [{"results": [')):
+                try:
+                    g, _ = run(repo, env={f"FAKE_{tool.upper()}_SARIF": body})
+                    row = next(t for t in g["tools"] if t["name"] == tool)
+                    if g["status"] != "incomplete" or row["state"] != "error" or "無法解析" not in (g["status_reason"] or ""):
+                        fails.append(f"{tool} SARIF {label} → {tool} error、G3 incomplete、寫明無法解析（得到 {g['status']}、{row}）")
+                except Exception as e:   # noqa: BLE001
+                    fails.append(f"{tool} SARIF {label} 不得讓 G3 崩潰（{type(e).__name__}: {e}）")
         (repo / ".semgrepignore").write_text("app/\n")
         (repo / "app/.semgrepignore").write_text("*\n")
         (repo / "infra/skip.tf").write_text("# checkov:skip=CKV_AWS_79: target says ok\n")
@@ -753,6 +780,8 @@ def _selftest() -> list[str]:
             g = scan(pathlib.Path(d), pathlib.Path(d, "out"), {}, policy_root=pr, registry_get=registry_ok)
             if g["mode"] != m or POLICY_UNREADABLE in (g["status_reason"] or ""):
                 fails.append(f"G3：閘門結果的 mode 取自政策（{m}）（得到 {g['mode']}：{g['status_reason']}）")
+    # #496：舊 gate 檔是 pass、scan 崩潰 → main 退出碼 2、舊檔被 incomplete 覆寫（scan 被替換，不會連網）
+    fails += sarif_gate.stale_gate_selftest(sys.modules[__name__], "G3")
     if leaked:
         fails.append(f"selftest 不得連網：沒有注入 registry_get 的 scan 呼叫連到了 {leaked}")
     return fails
@@ -778,11 +807,12 @@ def main(argv=None) -> int:
     except (OSError, ValueError):
         timeout = 900
     bins = {t: os.environ.get(f"VIBESEC_{t.upper()}") or shutil.which(t) for t in TOOLS}
-    g = scan(target, pathlib.Path(a.out_dir), bins, a.base, timeout)
-    pathlib.Path(a.gate).parent.mkdir(parents=True, exist_ok=True)
-    pathlib.Path(a.gate).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 先刪舊 gate 檔、未預期的例外收成 incomplete（#496）
+    g, crashed = sarif_gate.run_scan("G3", pathlib.Path(a.gate), lambda: scan(target, pathlib.Path(a.out_dir), bins, a.base, timeout))
     print(f"G3 {g['status']}（{printable(str(target.resolve()))}）：blocking={g['findings_count']['blocking']} "
           f"advisory={g['findings_count']['advisory']}" + (f"；{g['status_reason']}" if g["status_reason"] else ""))
+    if crashed:
+        return 2
     if g["findings_count"]["blocking"]:
         return 1
     return 2 if g["status"] == "incomplete" else 0

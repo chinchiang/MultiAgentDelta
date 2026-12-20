@@ -692,10 +692,10 @@ def load_allowlist(env, path=None):
         if bad:
             ignored.append(f"{name}：bypass 不可為 {', '.join(map(str, bad))}（只能放行 {', '.join(BYPASSABLE)}）")
             continue
-        try:
-            exp = it["expires"] if isinstance(it["expires"], date) else date.fromisoformat(str(it["expires"]))
-        except ValueError:
-            ignored.append(f"{name}：expires 格式無效（{it['expires']}）")
+        from policy_dates import EXPIRES_FORMAT, parse_expires   # 不依賴 PyYAML；與政策例外同一份解析（#497）
+        exp = parse_expires(it["expires"])
+        if exp is None:   # datetime（不加引號的 2027-01-10 00:00:00）以前在 exp < today 拋 TypeError
+            ignored.append(f"{name}：expires 格式無效（{it['expires']}），須為 {EXPIRES_FORMAT}")
             continue
         if exp < today:
             ignored.append(f"{name}：已於 {exp} 過期")
@@ -1001,7 +1001,7 @@ class _EmptyScopeView:
 @dataclass(frozen=True)
 class _ScannedView:
     mode: str = "shadow"
-    risk_tier: object = "L2"
+    risk_tier: object = None   # 一律由呼叫端給 policy.risk_tier（#495：以前預設 L2）
     base: str | None = None
     external_project_path: str | None = None
     ignored_exceptions: tuple = ()
@@ -1068,7 +1068,7 @@ class Outcome:
             exit_code=EXIT_CODE_OF["incomplete"],
             _view=_UnreadableView(
                 base=request.base,
-                risk_tier=vb.get("risk_tier", "L2"),
+                risk_tier=vb.get("risk_tier"),   # 政策讀不到時只做紀錄；缺席或不合法 → GateRun 省略此欄（#495）
                 message=f"⚠️ G1 無法完成檢查：{problem} → incomplete。",
             ),
         )
@@ -1094,7 +1094,7 @@ class Outcome:
 def screen(request: Request, env: Env) -> Outcome:
     """純計算快篩主流程：Request＋Env → Outcome，不寫檔、不印輸出、預期失敗不丟例外。"""
     root, base, scope = request.root, request.base, request.kind
-    risk_tier = read_vibesec(env).get("risk_tier", "L2")
+    risk_tier = env.policy.risk_tier   # 只取政策（#495）：以前自己讀 vibesec.yaml、缺席時預設 L2
     scoped = resolve_scope(request, env)
     if scoped.failure:
         problems = (scoped.failure.problem,)

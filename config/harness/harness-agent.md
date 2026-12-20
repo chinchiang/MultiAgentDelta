@@ -32,7 +32,7 @@ role: harness
 
 1. **Init**：記錄 `commit`（`git rev-parse HEAD`）、時間、執行情境（claude-code / actions / cli）。建立 `reports/`、`reports/raw/`、`reports/gates/`。
 2. **LoadConfig**：讀四個設定檔並驗 YAML；驗 `vibesec.yaml` 必要鍵（`mode`、`risk_tier`、`gates`、`review`、`scoring`、`output`）。任一失敗 → 寫 `summary.md` 說明後 exit 2。
-3. **ResolveTier**：讀威脅模型，驗 `schemas/threat-model.schema.json`；`risk_tier` 不一致以威脅模型為準並記錄。計算每個 agent 的致命三要素。
+3. **ResolveTier**：讀威脅模型，驗 `schemas/threat-model.schema.json`。tier 一律以 `vibesec.yaml` 的 `risk_tier` 為準（沒有預設值；缺席 → 政策讀不到，各閘門 `incomplete`）；威脅模型宣告值或決策樹推導值高於 `vibesec.yaml` → `validate.py` 報錯、G0 `fail`，不得自行調高或改用威脅模型的值（調整 `vibesec.yaml` 須由人類在獨立 PR 決定，AGENTS.md 規則 1；#495）。計算每個 agent 的致命三要素。
 4. **SelectGates**：依事件挑閘門（PR → G1,G2,G3,G4；staging → G5,G6；design → G0），交集 `--gate` 參數與 `enabled: true`。`risk_tier` 不會跳過閘門：L1 下 G1、G2 以外閘門的規則在 ApplyPolicy 依 `applies_only_to_gates` 降為 advisory，發現保留。`project.contains_llm: false` → G6 `not_applicable`，理由 `project.contains_llm is false`。
 5. **對每個閘門（固定順序 G1→G2→G3→G4 / G5→G6 / G0）**：
    a. 記 `started_at`。

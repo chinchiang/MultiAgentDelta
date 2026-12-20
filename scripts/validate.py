@@ -626,16 +626,12 @@ def _check_threat_model():
                             err(f"{_tm_rel}：{f['rule_id']}（blocking）— {blocking_reason(f, _g0_project)}")
                         else:   # blocking-policy 例外（已接受風險、有到期日）：不擋，但每次都看得到
                             warn(f"{_tm_rel}：{f['rule_id']}（advisory，例外）— {f['reason']}")
-                    _order = {"L1": 1, "L2": 2, "L3": 3}
-                    _decl, _model = _vb.get("risk_tier"), _d.get("risk_tier")
-                    if _decl != _model:
-                        # docs/01：兩者應一致，且推導值不得高於宣告值。改 vibesec.yaml risk_tier 是政策決定（AGENTS.md 規則 1），
-                        # 由人類在獨立 PR 決定；在那之前以警告呈現，G0 會照實標出差異。
-                        _msg = f"risk_tier 不一致：vibesec.yaml {_decl}、威脅模型 {_model}"
-                        if _order.get(_model, 0) > _order.get(_decl, 0):
-                            warn(_msg + "（模型推導較高；調整 vibesec.yaml 須由人類在獨立 PR 決定）")
-                        else:
-                            warn(_msg)
+                    # docs/01：兩者應一致，且推導值不得高於宣告值（#495：推導值較高改為 error，以前只 warn）。
+                    # 推導值取威脅模型宣告值與決策樹推導值（含 LLM 依 vibesec.yaml project.contains_llm）
+                    from g0_threat_model import derive_tier, vibesec_tier_problems
+                    _derived, _ = derive_tier(_d, bool((_vb.get("project") or {}).get("contains_llm")))
+                    for _lvl, _msg in vibesec_tier_problems(_vb.get("risk_tier"), _d.get("risk_tier"), _derived):
+                        (err if _lvl == "error" else warn)(_msg)
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
