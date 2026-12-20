@@ -185,6 +185,7 @@
 - **diff 範圍的 G1、G2**（PR、`--staged`、`--base`、`--changed-files`）：只掃本次變更，每筆發現都是本次引入的，路徑型例外不套用，發現維持原本的 tier；`status_reason` 註明「N 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）」並列出規則與路徑。full 範圍（nightly、只給 `--target` 的全量掃描）照常套用。
 - **G0**：例外綁定的 agent 條目，要與政策所在樹同一路徑威脅模型的同一條目完全相同才套用。CI 的受信任版 validate 比對 `_trusted/`（default branch）的版本；本機 harness 的政策樹就是受驗樹，所以一定相同。條目不同、該樹沒有這個 agent，或讀不到該樹的威脅模型 → 不套用，`status_reason` 註明「例外未套用：…：原因」。
 - 掃描範圍由判定程式依自己的參數決定（`Policy.for_project(受驗樹, scope=…)`），PR CI 的判定程式取自受信任樹；`scripts/ci_invariants.py` 的 `pr_scope_wiring` 擋下 `pr-gates.yml` 以 full 範圍判定 G1、G2。
+- 報告彙整（`scripts/build_reports.py`）沿用各閘門 JSON 的 `scope`（#532），所以 `findings.json` 的 `policy_tier`、`exception` 與閘門一致；`scope` 缺漏或不合法當成 `diff`（fail closed），分不出閘門的 `trivy:` 要所屬閘門與 G1、G2 都是 full 才套用例外。
 
 ## 7. SARIF 2.1.0 對映
 

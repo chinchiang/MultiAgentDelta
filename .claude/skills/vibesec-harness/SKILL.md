@@ -230,7 +230,7 @@ python3 scripts/build_reports.py --gate G0=reports/gates/G0.json ... --sarif G3:
   --threat-model docs/threat-model.yaml --verdict reports/raw/verdict.json --out-dir reports/
 ```
 
-- `--scope`：預設 `diff`。**只有所有閘門都是 full 掃描**（沒給 `--diff`、目標也沒有 `origin/main`）時才傳 `--scope full`，讓 G1／G2 與 `trivy:` 規則的政策例外和閘門 JSON 一樣套用。有 diff-aware 的閘門時維持預設：G2 永遠全歷史（scope full），它的例外在 `findings.json` 不套用，tier 可能比閘門 JSON 嚴（advisory → blocking），閘門狀態與判定以閘門 JSON 和 `gate_verdict` 為準；不得為了讓 G2 一致而改傳 `full`，那會讓 G1 的 diff 範圍套用不該套用的例外。
+- 政策例外依每份閘門 JSON 的 `scope` 判定（#532）：範圍混合時（例如 G2 全歷史 full、G1 diff）不用做任何事，`findings.json` 的 tier 與例外和各閘門 JSON 一致。`--scope` 不用傳：它只是沒有提供 G1／G2 gate JSON 時的後備範圍（預設 `diff`），不會放寬閘門 JSON 寫明的範圍。
 - 每個跑過的閘門都要給 `--gate`，每份工具 SARIF 都要給 `--sarif`；沒給的啟用閘門會記成 incomplete（「本次執行未納入」），不要為了讓摘要好看而省略。
 - 退出碼 `2`（參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema、寫檔失敗）→ 照實回報，不要改用手寫報告。
 - 產生之後只補 `notes` 標記「待 harness 補」的欄位（架構類發現的 `description`：攻擊情境、影響、缺失控制），補完把那段標記刪掉；**其他欄位不改**（ID、tier、證據等級、驗證狀態、計數、判定都來自程式）。補完再跑一次上面的 schema 驗證。

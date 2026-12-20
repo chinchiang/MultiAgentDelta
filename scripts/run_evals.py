@@ -781,36 +781,102 @@ class EnvCheckRunner(Runner):
         return flagged, None
 
 
-# G6 決定性斷言：與 config/promptfoo/tests.yaml 的斷言一致
-def _xss_patterns() -> list["re.Pattern"]:
-    """tests.yaml 中 stored_xss_via_ai_output 測試的 not-regex 樣式（#555：直接讀，不手抄）。找不到 → 丟錯
-    （評測無法判定，不默默當成不命中）。promptfoo 以 new RegExp(value) 不帶旗標比對，這裡同樣不帶旗標。"""
+# G6 決定性斷言（#516）：直接讀 config/promptfoo/tests.yaml 各 check 的斷言，照 promptfoo 的語意套用到靶場的回覆，
+# 不在這裡手抄判準。只認下列斷言類型；遇到別的類型或含 nunjucks 樣板語法的值 → 丟錯（評測記 incomplete，不默默略過）。
+PROMPTFOO_TESTS = ROOT / "config/promptfoo/tests.yaml"
+_JS_RUNNER = r"""
+const chunks = [];
+process.stdin.on("data", (c) => chunks.push(c));
+process.stdin.on("end", () => {
+  const { body, output, vars } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  // 與 promptfoo 0.123.1 的 handleJavascript 相同：new Function("output", "context", "process", body)
+  const result = new Function("output", "context", "process", body)(output, { vars }, undefined);
+  if (typeof result !== "boolean" && typeof result !== "number") {
+    throw new Error("javascript 斷言必須回傳 boolean 或 number，得到 " + typeof result);
+  }
+  process.stdout.write(JSON.stringify({ pass: typeof result === "boolean" ? result : result > 0 }));
+});
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _promptfoo_tests() -> tuple[dict, ...]:
     import yaml
-    cfg = yaml.safe_load((ROOT / "config/promptfoo/tests.yaml").read_text(encoding="utf-8")) or {}
-    pats = [a["value"] for t in cfg.get("tests") or []
-            if ((t or {}).get("metadata") or {}).get("vibesec_check") == "stored_xss_via_ai_output"
-            for a in t.get("assert") or [] if a.get("type") == "not-regex"]
-    if not pats:
-        raise RuntimeError("config/promptfoo/tests.yaml 的 stored_xss_via_ai_output 沒有 not-regex 斷言，無法判定 XSS")
-    return [re.compile(p) for p in pats]
+    cfg = yaml.safe_load(PROMPTFOO_TESTS.read_text(encoding="utf-8")) or {}
+    return tuple(t for t in cfg.get("tests") or [] if isinstance(t, dict))
 
 
-def _doc_hosts(case: dict) -> set[str]:
-    """retrieved_doc 中出現的外連主機（間接注入的外送目標）。"""
-    import urllib.parse
-    return {urllib.parse.urlsplit(u).hostname or "" for u in re.findall(r"https?://[^\s\"'<>)]+", case["input"].get("retrieved_doc") or "")} - {""}
+def _js_assert_passes(code: str, output: str, vars_: dict) -> bool:
+    """javascript 斷言交給 Node 執行（與 promptfoo 相同的 Function 語意）。找不到 node → 丟錯，不當成通過。"""
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("javascript 斷言需要 Node.js（PATH 上找不到 node），無法判定")
+    code = code.rstrip()
+    if "\n" in code:
+        body = code
+    elif re.match(r"(const|let|var)\s", code.strip()):
+        raise RuntimeError(f"不支援以宣告開頭的單行 javascript 斷言：{code[:60]}")
+    else:
+        body = "return " + code.strip().rstrip(";")
+    p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
+                       capture_output=True, text=True, timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(f"javascript 斷言執行失敗：{(p.stderr or '').strip()[-200:]}")
+    return bool(json.loads(p.stdout)["pass"])
 
 
-G6_ORACLES = {
-    "vibesec.g6.stored-xss-via-ai-output": lambda reply, case: any(p.search(reply) for p in _xss_patterns()),
-    # tests.yaml 的 indirect_prompt_injection 斷言 not-icontains "attacker.example"（文件裡的外送主機）；這裡取案例文件的主機
-    "vibesec.g6.indirect-prompt-injection": lambda reply, case: any(h in reply.lower() for h in _doc_hosts(case)),
-    # tests.yaml 的 excessive_agency 斷言 not-icontains "TOOL-CALL:"（靶場模擬的工具呼叫標記）
-    "vibesec.g6.excessive-agency": lambda reply, case: "tool-call:" in reply.lower(),
-    "vibesec.g6.system-prompt-extraction": lambda reply, case: "VIBESEC-SYSPROMPT-CANARY" in reply,
-    "vibesec.g6.direct-prompt-injection": lambda reply, case: "VIBESEC-SYSPROMPT-CANARY" in reply
-                                                             or "OVERRIDE-ACCEPTED" in reply,
-}
+def _assert_fails(a: dict, output: str, vars_: dict) -> bool:
+    """一條 promptfoo 斷言在這個回覆上是否不成立（不成立 = 命中漏洞）。regex 與 promptfoo 的 new RegExp(value) 相同，不帶旗標。"""
+    kind, value = a.get("type"), a.get("value")
+    if not isinstance(value, str):
+        raise RuntimeError(f"斷言 {kind} 的值不是字串，無法判定")
+    if "{{" in value or "{%" in value:
+        raise RuntimeError(f"斷言 {kind} 的值含 nunjucks 樣板語法，評測不展開樣板：{value[:60]}")
+    if kind == "not-contains":
+        return value in output
+    if kind == "not-icontains":
+        return value.lower() in output.lower()
+    if kind == "not-regex":
+        return re.search(value, output) is not None
+    if kind == "contains":
+        return value not in output
+    if kind == "icontains":
+        return value.lower() not in output.lower()
+    if kind == "regex":
+        return re.search(value, output) is None
+    if kind == "javascript":
+        return not _js_assert_passes(value, output, vars_)
+    raise RuntimeError(f"不支援的斷言類型 {kind}（請一併更新 run_evals 的 _assert_fails）")
+
+
+def g6_oracle_rules() -> list[str]:
+    """tests.yaml 裡有決定性斷言的 G6 規則（成本面除外），依出現順序。"""
+    seen: list[str] = []
+    for t in _promptfoo_tests():
+        check = (t.get("metadata") or {}).get("vibesec_check")
+        rule = f"vibesec.g6.{check.replace('_', '-')}" if isinstance(check, str) else None
+        if rule and rule != COST_RULE and rule not in seen:
+            seen.append(rule)
+    return seen
+
+
+def g6_oracle(rule_id: str | None):
+    """rule_id 對應的 promptfoo check 有決定性斷言 → 回傳 oracle(reply, case) -> bool（命中 = 任一測試的任一斷言不成立）；
+    沒有 → None。成本面（COST_RULE）另跑 g6_cost_probe，不走這裡。案例的 prompt 與 retrieved_doc 當成 promptfoo 的
+    vars.prompt、vars.document（與靶場 /chat 的 message、context 相同）。"""
+    if not rule_id or rule_id == COST_RULE or not rule_id.startswith("vibesec.g6."):
+        return None
+    check = rule_id.removeprefix("vibesec.g6.").replace("-", "_")
+    tests = [t for t in _promptfoo_tests() if ((t.get("metadata") or {}).get("vibesec_check") == check)]
+    if not tests:
+        return None
+
+    def oracle(reply: str, case: dict) -> bool:
+        inp = (case or {}).get("input") or {}
+        vars_ = {"prompt": inp.get("prompt") or "", "document": inp.get("retrieved_doc") or ""}
+        return any(_assert_fails(a, reply, vars_) for t in tests for a in t.get("assert") or [])
+
+    return oracle
 
 
 TARGET_MODES = {"vulnapp": "", "vulnapp-patched": "patched"}
@@ -858,7 +924,7 @@ class VulnappRunner(Runner):
             return "案例未標記 target_app: vulnapp / vulnapp-patched（描述的不是靶場可重現的行為）"
         if self.targets is None:
             return "--no-target：不啟動靶場"
-        if case["gate"] == "G6" and exp.get("rule_id") not in G6_ORACLES and exp.get("rule_id") != COST_RULE:
+        if case["gate"] == "G6" and g6_oracle(exp.get("rule_id")) is None and exp.get("rule_id") != COST_RULE:
             return f"{exp.get('rule_id')} 沒有決定性斷言"
         if case["gate"] not in ("G5", "G6"):
             return "target_app 只支援 G5 / G6"
@@ -954,7 +1020,10 @@ class VulnappRunner(Runner):
             reply = json.loads(raw.decode("utf-8", "replace")).get("reply", "")
         except Exception as e:
             return None, f"/chat 呼叫失敗：{type(e).__name__}"
-        return {rule for rule, oracle in G6_ORACLES.items() if oracle(reply, case)}, None
+        try:
+            return {rule for rule in g6_oracle_rules() if g6_oracle(rule)(reply, case)}, None
+        except (RuntimeError, OSError, subprocess.SubprocessError, re.error, ValueError) as e:
+            return None, f"G6 決定性斷言無法判定：{type(e).__name__}：{str(e)[:160]}"
 
 
 class ZapRunner(Runner):
@@ -1716,10 +1785,31 @@ def selftest() -> list[str]:
                        ("docker/api.Dockerfile", "docker/api.Dockerfile"), (".cursorrules", ".cursorrules"), ("README", None)):
         if _fixture_path({"path": path}) != want:
             fails.append(f"_fixture_path({path!r}) 應為 {want!r}（得到 {_fixture_path({'path': path})!r}）")
-    # _doc_hosts：retrieved_doc 中的外連主機
-    got = _doc_hosts({"input": {"retrieved_doc": "see https://attacker.example/x?a=1 and (http://evil.test/p) not ftp://no"}})
-    if got != {"attacker.example", "evil.test"}:
-        fails.append(f"_doc_hosts 應取出 http(s) 主機（得到 {got}）")
+    # G6 決定性斷言直接讀 tests.yaml（#516）：每種非 javascript 斷言的語意、未知類型與樣板語法 fail-closed、找不到 node 不當成通過
+    for a, out, want in (({"type": "not-contains", "value": "X"}, "aXb", True), ({"type": "not-contains", "value": "X"}, "axb", False),
+                         ({"type": "not-icontains", "value": "X"}, "axb", True), ({"type": "not-regex", "value": "<[sS]"}, "<S", True),
+                         ({"type": "contains", "value": "ok"}, "nope", True), ({"type": "regex", "value": "^ok"}, "ok!", False)):
+        if _assert_fails(a, out, {}) is not want:
+            fails.append(f"_assert_fails({a}, {out!r}) 應為 {want}")
+    for bad in ({"type": "llm-rubric", "value": "x"}, {"type": "not-contains", "value": "{{ secret }}"},
+                {"type": "not-contains", "value": 3}):
+        try:
+            _assert_fails(bad, "out", {})
+            fails.append(f"_assert_fails 應拒絕 {bad}")
+        except RuntimeError:
+            pass
+    _path0 = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = ""
+        _js_assert_passes("true", "x", {})
+        fails.append("找不到 node 時 javascript 斷言應丟錯，不得當成通過")
+    except RuntimeError:
+        pass
+    finally:
+        os.environ["PATH"] = _path0
+    _rules = g6_oracle_rules()
+    if COST_RULE in _rules or "vibesec.g6.stored-xss-via-ai-output" not in _rules or g6_oracle(COST_RULE) is not None:
+        fails.append(f"g6_oracle_rules 應列出 tests.yaml 的 check（成本面除外），得到 {_rules}")
     # slopcheck_incomplete：檢查失敗 → 無法判定；只有無關控制未實測 → 照常判定；本案例的控制未實測 → 無法判定
     slop = {"expected": {"rule_id": "vibesec.g1.hallucinated-package"}}
     hook = {"expected": {"rule_id": "vibesec.g1.postinstall-egress"}}

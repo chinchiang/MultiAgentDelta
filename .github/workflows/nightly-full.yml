@@ -877,6 +877,13 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
           echo "VIBESEC_GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+      # G6 評測直接套用 config/promptfoo/tests.yaml 的斷言，javascript 斷言由 run_evals.py 交給 node 執行（#516）。
+      # 找不到 node → 那些案例記 incomplete、baseline 判退步，不會靜默通過。版本與 pr-gates／staging 相同（#613），不開套件快取
+      - name: Setup Node.js（釘選版本，#613）
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
       - name: 執行評測（靶場只在 127.0.0.1 啟動；AGENTS.md 規則 8）
         # 退出碼 1 = 相對 baseline 退步（任何 FP／FN，或應實測的案例變成 untested／incomplete）→ job 標紅。
         # 不得以 continue-on-error 或縮減 baseline 讓它轉綠（AGENTS.md 規則 1、2）。
