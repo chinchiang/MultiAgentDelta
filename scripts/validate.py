@@ -589,6 +589,27 @@ def _check_rulings_and_selftests():
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_rulings_and_selftests()
 
+# --- vibesec.yaml 的鍵登記（#385、ADR 0006）：每個鍵都要登記在 schemas/vibesec.schema.json 並恰好帶一種分類 ---
+#     schema 取受驗樹的（PR 可以登記新鍵）；鎖定值另以本腳本所在樹（CI 為 default branch）的 schema 為準，
+#     待處理清單的上限寫在 vibesec_config.PENDING_BASELINE（同樣取自本腳本所在樹），PR 不能自己放寬
+def _check_vibesec_config():
+    import vibesec_config as _vc
+    _sp, _tp = ROOT / "schemas/vibesec.schema.json", CODE.parent / "schemas/vibesec.schema.json"
+    if not _sp.is_file():
+        err("缺 schemas/vibesec.schema.json：無法檢查 vibesec.yaml 的鍵（#385）"); return
+    if not _tp.is_file():
+        err(f"本腳本所在樹缺 schemas/vibesec.schema.json：無法取得受信任的鎖定值（#385）"); return
+    try:
+        _cfg = load_yaml(ROOT / "vibesec.yaml")
+        _s, _t = json.load(open(_sp, encoding="utf-8")), json.load(open(_tp, encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        err(f"vibesec.yaml 或 schemas/vibesec.schema.json 讀不到：{e}"); return
+    _es, _ws = _vc.check(_cfg, _s, ROOT, _t)
+    for e in _es: err(e)
+    for w in _ws: warn(w)
+    if not _es: ok("vibesec.yaml 每個鍵都已登記分類，鎖定值與讀取者一致（#385）")
+_check_vibesec_config()
+
 # --- G0 威脅模型：vibesec.yaml 引用的必須是本 repo 的真實模型（不是範本），通過 schema，risk_tier 一致性 ---
 # 範本（docs/templates/、system.name: example-project）也能通過 schema，所以要另外擋，否則 G0 的輸入是虛構系統。
 def _check_threat_model():

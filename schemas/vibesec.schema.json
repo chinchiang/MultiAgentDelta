@@ -1,0 +1,605 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/vibesec.schema.json",
+  "title": "VibeSec 主設定檔（vibesec.yaml）的鍵登記表",
+  "description": "vibesec.yaml 的每個鍵都要登記在這裡，並且恰好帶一種分類標記（#385、ADR 0006）：x-vibesec-readers＝生效（列出讀取它的程式、workflow 或 harness 指示）；x-vibesec-pinned＋x-vibesec-rule＝鎖定值（陳述 repo 規範，值不能改、鍵不能刪，必須列在 required）；x-vibesec-pending＝待處理（過渡期，只發警告，不得列在 required，清單只減不增）。未登記的鍵報錯（每一層都是 additionalProperties: false）。限制：讀取者的檢查是弱檢查，只確認檔案存在、內容含有這個鍵的葉名字面，不證明程式真的讀了這個鍵。檢查邏輯在 scripts/vibesec_config.py，由 scripts/validate.py 呼叫。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gates",
+    "review",
+    "scoring"
+  ],
+  "properties": {
+    "version": {
+      "const": 1,
+      "x-vibesec-readers": [
+        "scripts/validate.py"
+      ],
+      "description": "設定檔格式版本；只由本 schema 檢查"
+    },
+    "mode": {
+      "enum": [
+        "shadow",
+        "enforce"
+      ],
+      "x-vibesec-readers": [
+        "scripts/vibesec_mode.py"
+      ],
+      "description": "唯一來源（ADR 0002）"
+    },
+    "risk_tier": {
+      "enum": [
+        "L1",
+        "L2",
+        "L3"
+      ],
+      "x-vibesec-readers": [
+        "scripts/vibesec_policy.py",
+        "scripts/validate.py"
+      ]
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "x-vibesec-pending": "#318"
+        },
+        "owner": {
+          "type": "string",
+          "x-vibesec-pending": "#318"
+        },
+        "threat_model": {
+          "type": "string",
+          "x-vibesec-readers": [
+            "scripts/g0_threat_model.py",
+            "scripts/validate.py"
+          ]
+        },
+        "contains_llm": {
+          "type": "boolean",
+          "x-vibesec-readers": [
+            "scripts/validate.py",
+            ".claude/skills/vibesec-harness/SKILL.md"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "x-vibesec-pending": "#386"
+        }
+      }
+    },
+    "reports_dir": {
+      "type": "string",
+      "x-vibesec-pending": "#386"
+    },
+    "policy_file": {
+      "type": "string",
+      "x-vibesec-pending": "#386"
+    },
+    "providers_file": {
+      "type": "string",
+      "x-vibesec-pending": "#386"
+    },
+    "catalogs_dir": {
+      "type": "string",
+      "x-vibesec-pending": "#386"
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "g0_threat_model": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "trigger": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "methodologies": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py"
+              ]
+            },
+            "lethal_trifecta_check": {
+              "type": "string",
+              "x-vibesec-pinned": "required",
+              "x-vibesec-rule": "docs/01 §5：致命三要素同時成立必須在設計期切斷一隻腳"
+            }
+          },
+          "required": [
+            "lethal_trifecta_check"
+          ]
+        },
+        "g1_supply_chain": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/ci_invariants.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "diff_aware": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            },
+            "order": {
+              "type": "string",
+              "x-vibesec-pinned": "first",
+              "x-vibesec-rule": "docs/02：G1 必須最先執行（惡意 postinstall 在安裝瞬間執行；#387 以 needs 不變式落實）"
+            },
+            "cooldown_days": {
+              "type": "integer",
+              "x-vibesec-readers": [
+                "scripts/g1_screen.py"
+              ]
+            },
+            "unmaintained_days": {
+              "type": "integer",
+              "x-vibesec-readers": [
+                "scripts/g1_maintenance.py"
+              ]
+            },
+            "min_weekly_downloads": {
+              "type": "integer",
+              "x-vibesec-readers": [
+                "scripts/g1_screen.py"
+              ]
+            },
+            "popular_lists": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "blacklist": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "allowlist": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "scan_agent_rule_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g1_screen.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ]
+            },
+            "sbom_format": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "enrich": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            }
+          },
+          "required": [
+            "order"
+          ]
+        },
+        "g2_secrets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/g2_secrets.py",
+                "scripts/ci_invariants.py"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "diff_aware": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "config": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "require_env_in_gitignore": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386",
+              "description": "env_guard.py 與 pr-gates 一律檢查，不讀這個值：改成敘述用"
+            }
+          }
+        },
+        "g3_sast_iac": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/g3_sast.py",
+                "scripts/ci_invariants.py"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "diff_aware": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "semgrep_rules": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g3_sast.py",
+                "scripts/validate.py"
+              ]
+            },
+            "semgrep_taint_mode": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            }
+          }
+        },
+        "g4_access_control_review": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/g4_access.py",
+                "scripts/ci_invariants.py"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "diff_aware": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            },
+            "static_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-pending": "#386"
+            },
+            "llm_review": {
+              "type": "boolean",
+              "x-vibesec-pending": "#386"
+            },
+            "roles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g4_review.py"
+              ]
+            },
+            "high_impact_actions_require_hitl": {
+              "type": "boolean",
+              "x-vibesec-pinned": true,
+              "x-vibesec-rule": "docs/04：高影響的 agent 工具必須有 HITL"
+            }
+          },
+          "required": [
+            "high_impact_actions_require_hitl"
+          ]
+        },
+        "g5_dast_api": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/ci_invariants.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "stage": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "target_url_env": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/gate_verdict.py"
+              ]
+            },
+            "two_account_test": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "account_a_token_env": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "account_b_token_env": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g5_api_probes.py"
+              ]
+            }
+          }
+        },
+        "g6_ai_red_team": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "x-vibesec-readers": [
+                "scripts/g0_threat_model.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "x-vibesec-readers": [
+                "scripts/ci_invariants.py",
+                ".claude/skills/vibesec-harness/SKILL.md"
+              ],
+              "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
+            },
+            "stage": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/gate_verdict.py"
+              ]
+            },
+            "promptfoo_config": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "promptfoo_tests_config": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "garak_config": {
+              "type": "string",
+              "x-vibesec-pending": "#386"
+            },
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "x-vibesec-readers": [
+                "scripts/g6_gate.py"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "g0_threat_model",
+        "g1_supply_chain",
+        "g4_access_control_review"
+      ]
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "x-vibesec-pending": "#386"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "x-vibesec-pending": "#386"
+        },
+        "min_families_for_high_risk": {
+          "type": "integer",
+          "minimum": 1,
+          "x-vibesec-readers": [
+            "scripts/g4_review.py",
+            "scripts/build_reports.py"
+          ]
+        },
+        "round1_independent": {
+          "type": "boolean",
+          "x-vibesec-pinned": true,
+          "x-vibesec-rule": "AGENTS.md 規則 6：第一輪不交換結論"
+        },
+        "max_cross_rounds": {
+          "type": "integer",
+          "x-vibesec-readers": [
+            "scripts/g4_review.py"
+          ]
+        },
+        "keep_minority_opinions": {
+          "type": "boolean",
+          "x-vibesec-pinned": true,
+          "x-vibesec-rule": "AGENTS.md 規則 6：保留少數意見"
+        },
+        "majority_vote": {
+          "type": "boolean",
+          "x-vibesec-pinned": false,
+          "x-vibesec-rule": "AGENTS.md 規則 6：不多數決"
+        },
+        "ids_from_catalogs_only": {
+          "type": "boolean",
+          "x-vibesec-pinned": true,
+          "x-vibesec-rule": "AGENTS.md 規則 3：ID 只能查目錄"
+        }
+      },
+      "required": [
+        "round1_independent",
+        "keep_minority_opinions",
+        "majority_vote",
+        "ids_from_catalogs_only"
+      ]
+    },
+    "scoring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cvss_version": {
+          "type": "string",
+          "x-vibesec-pinned": "4.0",
+          "x-vibesec-rule": "AGENTS.md 規則 4：CVSS v4.0 向量與分數分欄記錄"
+        },
+        "record_epss": {
+          "type": "boolean",
+          "x-vibesec-pinned": true,
+          "x-vibesec-rule": "AGENTS.md 規則 4：EPSS 與查詢日分欄記錄"
+        },
+        "record_kev": {
+          "type": "boolean",
+          "x-vibesec-pinned": true,
+          "x-vibesec-rule": "AGENTS.md 規則 4：KEV 與日期分欄記錄"
+        },
+        "combine_scores": {
+          "type": "boolean",
+          "x-vibesec-pinned": false,
+          "x-vibesec-rule": "AGENTS.md 規則 4：評分不混算"
+        },
+        "priority_sla_days": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "x-vibesec-pending": "#347",
+          "description": "P0–P3 的修復天數；查表與 due_date 由 #347 實作，目前沒有讀取者"
+        }
+      },
+      "required": [
+        "cvss_version",
+        "record_epss",
+        "record_kev",
+        "combine_scores"
+      ]
+    },
+    "output": {
+      "type": "object",
+      "x-vibesec-pending": "#386"
+    }
+  }
+}

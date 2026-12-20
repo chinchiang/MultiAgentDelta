@@ -20,7 +20,7 @@ harness agent **不做**的事：不寫修補程式碼、不改任何設定讓�
 
 | 輸入 | 來源 | 缺席時的處置 |
 |---|---|---|
-| 主設定 | `vibesec.yaml`（`mode`、`risk_tier`、`project.*`、`gates.*`、`review.*`、`scoring.*`、`output.*`） | 無法啟動；整次執行 exit 2 並寫 `summary.md` 說明 |
+| 主設定 | `vibesec.yaml`（`mode`、`risk_tier`、`project.*`、`gates.*`、`review.*`、`scoring.*`、`output.*`）；每個鍵都登記在 `schemas/vibesec.schema.json`，分成生效、鎖定值、待處理三類，未登記的鍵與被改動的鎖定值由 `validate.py` 報錯（#385、ADR 0006） | 無法啟動；整次執行 exit 2 並寫 `summary.md` 說明 |
 | 阻擋政策 | `policy_file` → `config/policy/blocking-policy.yaml` | 無法啟動（政策缺席不等於全部 advisory） |
 | Provider 設定 | `providers_file` → `config/providers.yaml` | 審查階段全部 `incomplete`；確定性閘門照跑 |
 | 目錄 | `catalogs_dir` → `config/catalogs/` | 所有 `control_id` / `cwe` 填 `null` 並在 `notes` 說明；審查結論不得引用 ID |
