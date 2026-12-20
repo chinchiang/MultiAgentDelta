@@ -226,6 +226,14 @@ def selftest() -> list[str]:
                 fails.append(f"gate JSON 不符 schema：{errs[0].message}")
             return g
 
+        # #496：gitleaks exit 0 但 SARIF 是空的或被截斷 → G2 incomplete（gitleaks 不算跑完），不得 traceback
+        for label, body in (("空的", ""), ("截斷", sarif()[:40])):
+            try:
+                g = run(repo, env={"FAKE_SARIF": body})
+                if g["status"] != "incomplete" or "gitleaks" not in (g["status_reason"] or ""):
+                    fails.append(f"gitleaks SARIF {label} → G2 incomplete（得到 {g['status']}：{g['status_reason']}）")
+            except Exception as e:   # noqa: BLE001
+                fails.append(f"gitleaks SARIF {label} 不得讓 G2 崩潰（{type(e).__name__}: {e}）")
         g = run(repo, env={"FAKE_SARIF": sarif()})
         head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=repo).stdout.strip()
         if g["status"] != "pass" or g["commit"] != head or g["scope"] != "full":
@@ -378,6 +386,8 @@ def selftest() -> list[str]:
     with temp_policy_root() as pr, tempfile.TemporaryDirectory() as d:   # 對照組：政策讀得到時替身確實會被執行
         if sarif_gate.main_with_policy(sys.modules[__name__], pr, pathlib.Path(d), "VIBESEC_GITLEAKS")[1] != ["VIBESEC_GITLEAKS"]:
             fails.append("對照組：政策讀得到時 gitleaks 替身應被執行（否則上面的「不執行」檢查沒有意義）")
+    # #496：舊 gate 檔是 pass、scan 崩潰 → main 退出碼 2、舊檔被 incomplete 覆寫
+    fails += sarif_gate.stale_gate_selftest(sys.modules[__name__], "G2")
     # mode 取自政策（#201）：閘門結果記受信任政策的 mode，不讀 ROOT 的 vibesec.yaml（ROOT 是 shadow：enforce 那一輪才分得出來源）
     from vibesec_policy import mode_policy_root
     for m in ("enforce", "shadow"):
@@ -404,11 +414,12 @@ def main(argv=None) -> int:
     target = pathlib.Path(a.target).expanduser()
     timeout = configured_timeout()
     binary = os.environ.get("VIBESEC_GITLEAKS") or shutil.which("gitleaks")
-    g = scan(target, pathlib.Path(a.out_dir), binary, timeout)
-    pathlib.Path(a.gate).parent.mkdir(parents=True, exist_ok=True)
-    pathlib.Path(a.gate).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 先刪舊 gate 檔、未預期的例外收成 incomplete（#496）
+    g, crashed = sarif_gate.run_scan("G2", pathlib.Path(a.gate), lambda: scan(target, pathlib.Path(a.out_dir), binary, timeout))
     print(f"G2 {g['status']}（{target.resolve()}）：blocking={g['findings_count']['blocking']} "
           f"advisory={g['findings_count']['advisory']}" + (f"；{g['status_reason']}" if g["status_reason"] else ""))
+    if crashed:
+        return 2
     if g["findings_count"]["blocking"]:
         return 1
     return 2 if g["status"] == "incomplete" else 0

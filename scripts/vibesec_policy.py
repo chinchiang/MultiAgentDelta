@@ -53,6 +53,7 @@ DEFAULT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vibesec_mode import apply_override, read_mode  # noqa: E402  mode 的合法值與解析只有一份（#200）；只用標準函式庫
 from gate_result import SCOPES  # noqa: E402  掃描範圍的合法值只有一份（閘門結果的 scope）
+from policy_dates import EXPIRES_FORMAT, parse_expires  # noqa: E402  expires 的解析只有一份（#497）；只用標準函式庫
 # Policy(project_root=…) 的預設：取環境變數 VIBESEC_PROJECT_ROOT；明確傳 None ＝ 沒有 project_root（selftest 用，不受環境影響）
 FROM_ENV = object()
 TIERS = ("blocking", "advisory")
@@ -88,6 +89,11 @@ class ModeError(ValueError):
 
 class PolicySchemaError(ValueError):
     """blocking-policy.yaml 不符合 schema，或無法驗證（schema 讀不到或用了不支援的關鍵字）；訊息即未完成原因（load_policy 原樣放進 problem）。"""
+
+
+class RiskTierError(ValueError):
+    """vibesec.yaml 的 risk_tier 缺席或不合法；訊息即未完成原因（load_policy 原樣放進 problem）。
+    比照 mode（ADR 0002、#199）沒有預設值：以前缺席時靜默以 L2 計算，L3 的升級規則全部消失（#495）。"""
 
 
 # schema_problems 支援的 JSON Schema 關鍵字。只用標準函式庫、不依賴 jsonschema 套件：CI 的 G4 靜態步驟在安裝
@@ -183,12 +189,15 @@ class Policy:
         vb_text = (self.root / "vibesec.yaml").read_text(encoding="utf-8")
         if risk_tier is None:
             vb = yaml.safe_load(vb_text) or {}
-            risk_tier = vb.get("risk_tier", "L2")
+            if not isinstance(vb, dict) or "risk_tier" not in vb:
+                # 沒有預設值（#495）：以前缺席時靜默以 L2 計算，本 repo（L3）刪掉這一行就讓 L3 的升級規則全部消失
+                raise RiskTierError(f"vibesec.yaml 沒有 risk_tier（沒有預設值，須為 {'／'.join(RISK_TIERS)}）")
+            risk_tier = vb["risk_tier"]
         overrides = pol.get("tier_overrides") or {}
         # risk_tier 必須是 vibesec.yaml 定義的層級（L1／L2／L3）：以前 l3、L4 這類打錯的值靜默取不到任何 override，
         # L3 的升級規則就消失了（例如 missing-owner-filter 變回 advisory）。打錯 → 例外（fail closed）
         if risk_tier not in RISK_TIERS:
-            raise ValueError(f"risk_tier 不合法：{risk_tier!r}（須為 {'／'.join(RISK_TIERS)}）")
+            raise RiskTierError(f"vibesec.yaml 的 risk_tier 不合法：{risk_tier!r}（須為 {'／'.join(RISK_TIERS)}）")
         if not set(overrides) <= set(RISK_TIERS):
             raise ValueError(f"blocking-policy tier_overrides 有未知層級：{sorted(set(overrides) - set(RISK_TIERS))}")
         self.risk_tier = risk_tier
@@ -290,11 +299,11 @@ class Policy:
                 rid = ex["rule_id"] if isinstance(ex["rule_id"], str) else None
                 ignored.append((rid, f"{rid or '?'}：欄位 {', '.join(not_text)} 必須是字串"))
                 continue
-            exp = ex["expires"]
-            try:
-                exp = exp if isinstance(exp, date) else date.fromisoformat(str(exp))
-            except ValueError:
-                ignored.append((ex["rule_id"], f"{ex['rule_id']}：expires 格式無效（{ex['expires']}）"))
+            # 只接受純日期（#497）：不加引號的 2027-01-10 00:00:00 會被 YAML 解析成 datetime，以前通過 isinstance(exp, date)
+            # 後在 exp < today 拋 TypeError，各閘門與 build_reports 全部 traceback
+            exp = parse_expires(ex["expires"])
+            if exp is None:
+                ignored.append((ex["rule_id"], f"{ex['rule_id']}：expires 格式無效（{ex['expires']}），須為 {EXPIRES_FORMAT}"))
                 continue
             if exp < today:
                 ignored.append((ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：已於 {exp} 過期"))
@@ -415,7 +424,7 @@ def load_policy(root: pathlib.Path | str | None = None, **kw) -> tuple[Policy | 
     閘門記一筆未完成原因、狀態 incomplete，不分類任何發現（incomplete ≠ pass，AGENTS.md #2）。kw 原樣交給 Policy。"""
     try:
         return Policy(root, **kw), None
-    except (ModeError, PolicySchemaError) as e:   # mode 錯誤、不符 schema 也是政策讀不到的一種：同一個前綴、同一條閘門路徑（#200、#583）
+    except (ModeError, PolicySchemaError, RiskTierError) as e:   # mode、risk_tier 錯誤、不符 schema 也是政策讀不到的一種：同一個前綴、同一條閘門路徑（#200、#583、#495）
         return None, f"{POLICY_UNREADABLE}（{e}）"
     except Exception as e:   # yaml.YAMLError 不是 ValueError 的子類別；任何讀取失敗都不得退回預設 tier 照樣判定
         return None, f"{POLICY_UNREADABLE}（{type(e).__name__}），無法決定發現的 tier"
@@ -540,9 +549,17 @@ def selftest() -> list[str]:
                 Policy(root); fails.append(f"risk_tier={bad!r} 應拋出例外")
             except ValueError:
                 pass
+        # risk_tier 缺席 → RiskTierError，沒有預設值（#495：以前預設 L2）；load_policy 回報政策讀不到並寫明原因
         (root / "vibesec.yaml").write_text("mode: shadow\nproject: {name: x}\n")
-        if Policy(root).risk_tier != "L2":
-            fails.append("vibesec.yaml 未設定 risk_tier → 預設 L2")
+        try:
+            got_tier = Policy(root).risk_tier
+            fails.append(f"vibesec.yaml 未設定 risk_tier → 應拋出 RiskTierError（得到 {got_tier!r}）")
+        except RiskTierError:
+            pass
+        got, problem = load_policy(root, project_root=None)
+        if got is not None or not (problem or "").startswith(POLICY_UNREADABLE + "（") or "沒有 risk_tier" not in (problem or ""):
+            fails.append(f"vibesec.yaml 未設定 risk_tier → load_policy 回報政策讀不到並寫明原因（得到 {got!r}、{problem!r}）")
+        (root / "vibesec.yaml").write_text("mode: shadow\nrisk_tier: L3\n")
         # applies_only_to_gates：清單外閘門的規則有效 tier 為 advisory（發現保留、不阻擋）；分不出閘門的規則不降級。
         # 假規則 ID 在執行期組出：validate.py 會掃 scripts/ 原文中的 vibesec.g<0-6>.* 是否都在 cwe-map
         g1a, g3a, g3b, g4p = ("vibesec." + x for x in ("g1.a", "g3.a", "g3.b", "g4.p"))
@@ -598,15 +615,28 @@ def selftest() -> list[str]:
         if pp.classify("vibesec.g9.a", "src/x", requested="advisory")["policy_tier"] != "advisory" \
                 or pp.classify("vibesec.g9.a", "src/x", requested="blocking")["policy_tier"] != "blocking":
             fails.append("classify 的 requested 依 Policy.cap：只能降級、不能升到政策以上")
-        # 缺欄位、expires 格式無效、非 dict → 不套用（fail closed）；ignored 文字與舊 g1_slopcheck.load_exceptions 逐字相同
+        # 缺欄位、expires 格式無效、非 dict → 不套用（fail closed）；格式無效的原因寫明須為 YYYY-MM-DD（#497）
         no_owner = {k: v for k, v in ok_ex.items() if k not in ("approved_by", "reason")}
         pp = pps(["不是 dict", no_owner, dict(ok_ex, expires="明年")])
         if pp.classify("vibesec.g9.a", "lab/app/main.py")["exception"]:
             fails.append("缺欄位或 expires 無效的例外不得命中")
-        if pp.ignored != ["vibesec.g9.a：缺少欄位 reason, approved_by", "vibesec.g9.a：expires 格式無效（明年）"]:
+        if pp.ignored != ["vibesec.g9.a：缺少欄位 reason, approved_by", "vibesec.g9.a：expires 格式無效（明年），須為 YYYY-MM-DD"]:
             fails.append(f"ignored 文字不符：{pp.ignored!r}")
         if pps([{"path_glob": "lab/**"}]).ignored != ["?：缺少欄位 rule_id, reason, approved_by, expires"]:
             fails.append("缺 rule_id → ignored 以 ? 代替")
+        # expires 是 datetime（不加引號的 2027-01-10 00:00:00／2027-01-10T00:00:00 經 YAML 解析）→ 不套用、列入 ignored，不得崩潰（#497）
+        from datetime import datetime as _dt
+        for text in ("2099-01-10 00:00:00", "2099-01-10T00:00:00"):
+            raw = yaml.safe_load(f"expires: {text}")["expires"]
+            try:
+                pp = pps([dict(ok_ex, expires=raw)])
+                hit = pp.classify("vibesec.g9.a", "lab/app/main.py")["exception"]
+                if hit or pp.ignored != [f"vibesec.g9.a：expires 格式無效（{raw}），須為 YYYY-MM-DD"]:
+                    fails.append(f"expires={text}（{type(raw).__name__}）→ 不套用並寫明原因（得到命中 {bool(hit)}、{pp.ignored!r}）")
+            except TypeError as e:
+                fails.append(f"expires={text}（{type(raw).__name__}）不得讓政策崩潰（#497）：{e}")
+        if not isinstance(yaml.safe_load("expires: 2099-01-10 00:00:00")["expires"], _dt):
+            fails.append("selftest 前提：不加引號的日期時間經 YAML 解析成 datetime")
         # 過期：expires < today 才算過期（到期當日仍有效）；YAML 的日期值與字串同樣處理；today 在建立 context 時注入
         due = dict(ok_ex, expires="2026-10-13")
         if not pps([due]).classify("vibesec.g9.a", "lab/x")["exception"] \
