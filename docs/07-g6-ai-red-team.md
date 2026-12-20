@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G6` |
 | 性質 | 黑箱、對抗性；staging 階段；含 LLM / Agent 的系統上線前與定期複測 |
-| 設定 | `vibesec.yaml` → `gates.g6_ai_red_team`（`stage: staging`、`tools: [promptfoo, garak]`、`promptfoo_config: config/promptfoo/promptfooconfig.yaml`（redteam 生成層）、`promptfoo_tests_config: config/promptfoo/tests.yaml`（決定性測試）、`garak_config: config/garak/vibesec.probes.yaml`、`checks: [direct_prompt_injection, indirect_prompt_injection, system_prompt_extraction, stored_xss_via_ai_output, denial_of_wallet]`、`timeout_seconds: 1800`） |
+| 設定 | `vibesec.yaml` → `gates.g6_ai_red_team`（`tools: [promptfoo, garak]`、`checks: [direct_prompt_injection, indirect_prompt_injection, system_prompt_extraction, stored_xss_via_ai_output, denial_of_wallet]`、`timeout_seconds: 1800`） |
 | 前提 | `project.contains_llm: true`。CI（staging-blackbox）一律執行 G6，不讀 `contains_llm`；harness 在 `project.contains_llm: false` 時把 G6 記 `not_applicable` 並附理由。`contains_llm` 是自述，G0 會另外比對受驗樹的 agent 訊號（docs/01「自動化作法」的交叉核對 agent 訊號，#380） |
 | 負責 | Red Team |
 | 硬規則 | 只能對 `VIBESEC_TARGET_URL` 指向的授權環境執行（AGENTS.md 規則 8）；未分類資料只送允許的 provider（規則 7） |
@@ -17,6 +17,7 @@ G5 的工具（ZAP、Burp、Nuclei）針對結構化的 HTTP 參數與固定攻�
 
 - 含 LLM / Agent 的系統上線前；模型或 prompt 變更後；定期複測（模型會漂移）。
 - 需要 `VIBESEC_TARGET_URL` 指向跑起來的 staging 聊天 / Agent 端點。
+- 設定檔是固定路徑：決定性測試 `config/promptfoo/tests.yaml`、redteam 生成層 `config/promptfoo/promptfooconfig.yaml`、garak `config/garak/vibesec.probes.yaml`（以前 `vibesec.yaml` 的 `stage`、`promptfoo_config`、`promptfoo_tests_config`、`garak_config` 沒有讀取者，#386 刪除）。
 - 性質：成功的注入 / XSS / 過度代理預設 advisory（證據等級依判定來源：決定性斷言 E2、LLM 評分器 E1；E3 需外連日誌等影響的實證，見下方「結果如何對映到 findings」）。L3 只把直接注入（`vibesec.g6.direct-prompt-injection`）與 AI 輸出 XSS（`vibesec.g6.stored-xss-via-ai-output`）升為 blocking；間接注入與過度代理在 L3 仍是 advisory（`config/policy/blocking-policy.yaml` 的 `tier_overrides.L3`）；System Prompt 提取與 DoW 多為 advisory，但若提取出金鑰或造成實際燒錢則升級。
 - 工具缺席、target 未啟動、provider 失敗 → `incomplete`。
 

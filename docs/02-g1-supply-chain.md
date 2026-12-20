@@ -4,8 +4,8 @@
 |---|---|
 | 閘門 ID | `G1` |
 | 性質 | 白箱、確定性、每次 commit / PR 與相依變動；`order: first` |
-| 設定 | `vibesec.yaml` → `gates.g1_supply_chain`（`cooldown_days: 14`、`min_weekly_downloads: 1000`、`popular_lists`、`blacklist`、`allowlist`、`scan_agent_rule_files`、`sbom_format: cyclonedx-json`、`tools: [syft, grype, trivy]`、`enrich: [epss, kev]`） |
-| 細部參數 | `config/slopsquat/cooldown.yaml`、`config/slopsquat/popular-npm.txt`、`config/slopsquat/popular-pypi.txt`、`config/slopsquat/blacklist.yaml`、`config/slopsquat/allowlist.yaml` |
+| 設定 | `vibesec.yaml` → `gates.g1_supply_chain`（`cooldown_days: 14`、`min_weekly_downloads: 1000`、`unmaintained_days: 730`、`scan_agent_rule_files`、`order: first`（鎖定值）、`timeout_seconds: 600`） |
+| 細部參數 | `config/slopsquat/cooldown.yaml`、`config/slopsquat/popular-npm.txt`、`config/slopsquat/popular-pypi.txt`、`config/slopsquat/blacklist.yaml`、`config/slopsquat/allowlist.yaml`（固定路徑，docs/08 §2；以前 `vibesec.yaml` 的 `popular_lists`、`blacklist`、`allowlist` 沒有讀取者，#386 刪除） |
 | 負責 | DevOps / 平台 |
 
 ## 對抗成因
@@ -18,10 +18,10 @@
 
 ## 觸發時機與性質
 
-- **每次 commit / PR**，且 `diff_aware: true`：只對 lockfile / manifest / 規則檔 diff 中「新增或變更版本」的套件做 Registry 查詢；SBOM 與漏洞比對則對整個 lockfile 跑。
-- **`order: first`**：G1 必須在任何 `npm ci` / `pip install` 之前執行，因為惡意 postinstall 會在安裝瞬間執行；CI job 在 G1 通過前只允許解析 lockfile，不允許安裝。
+- **每次 commit / PR**（diff 範圍）：只對 lockfile / manifest / 規則檔 diff 中「新增或變更版本」的套件做 Registry 查詢；SBOM 與漏洞比對則對整個 lockfile 跑。
+- **`order: first`**：G1 必須在任何 `npm ci` / `pip install` 之前執行，因為惡意 postinstall 會在安裝瞬間執行；CI job 在 G1 通過前只允許解析 lockfile，不允許安裝。`order: first` 是鎖定值（ADR 0006），由 `ci_invariants.g1_first` 落實：pr-gates 中 `repo-validate`、`lockfile-check` 以外的每個 job 都要經由 `needs` 直接或間接依賴 `g1-supply-chain`，否則 `validate.py` 報錯（#387）。
 - 夜間（`nightly-full.yml`）重跑 SBOM、grype 漏洞比對、KEV／EPSS 富化、維護狀態與 SBOM provenance：昨天安全的套件今天可能進了 KEV。夜間**沒有**呼叫 `g1_slopcheck.py`，四層檢查只在 PR（diff 模式）與 pre-commit（`--staged`）執行。冷卻期是時間函數，昨天被擋的版本今天可能已滿 14 天，要重跑 PR 的 G1 job 才會重新判定。
-- `timeout_seconds: 600`（設定值，程式與 workflow 目前未套用，僅每個請求 8 秒逾時）；Registry API 失敗 → `incomplete`，不得記 pass。
+- `timeout_seconds: 600`：pr-gates 的 G1 job 以它換算的 `timeout-minutes: 10` 執行（`ci_invariants.job_timeouts`，#389），每個 registry 請求另有 8 秒逾時；job 逾時不產生閘門結果，視同缺席 → `incomplete`。Registry API 失敗 → `incomplete`，不得記 pass。
 
 ## 核心任務
 
@@ -51,7 +51,7 @@
 │   動態（規劃，尚未實作）：無網路沙箱安裝並以 strace / 代理觀察外連                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 第 4 層  新套件 / 新版本 7–14 天冷卻期                                           │
-│   發布時間距今 < cooldown_days（預設 14）→ CI 拒絕建置或要求安全團隊人工審查          │
+│   發布時間距今 < cooldown_days（本 repo 14）→ CI 拒絕建置或要求安全團隊人工審查        │
 │   例外只能走 allowlist.yaml（需 approved_by + expires）                           │
 └──────────────────────────────────────────────────────────────────────────────┘
           │ 全數通過
@@ -64,7 +64,7 @@
 | 檢查 | 門檻（`config/slopsquat/cooldown.yaml`） | 判定 |
 |---|---|---|
 | 存在性 | `GET https://registry.npmjs.org/<pkg>` / `GET https://pypi.org/pypi/<pkg>/json` 回 404 | **block**：`vibesec.g1.hallucinated-package` |
-| 週下載 | `GET https://api.npmjs.org/downloads/point/last-week/<pkg>` → `downloads`；PyPI 用 `https://pypistats.org/api/packages/<pkg>/recent` → `data.last_week` | `< min_weekly_downloads (1000)` → advisory `vibesec.g1.low-download-package`（目前永遠 advisory，升 blocking 的邏輯尚未實作） |
+| 週下載 | `GET https://api.npmjs.org/downloads/point/last-week/<pkg>` → `downloads`；**只適用於 npm**：PyPI 沒有這項資料，`g1_screen._judge_pypi` 只檢查冷卻期 | `< min_weekly_downloads (1000)` → advisory `vibesec.g1.low-download-package`（目前永遠 advisory，升 blocking 的邏輯尚未實作） |
 | 首次發布 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `time.created`、PyPI 最早的 `upload_time_iso_8601` | —（目前不檢查） |
 | 版本數 / 維護者 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `versions` 長度與 `maintainers`；PyPI 沒有維護者變更紀錄 | —（目前不檢查） |
 
@@ -72,7 +72,7 @@
 
 ### 第 2 層：相似度與黑名單
 
-正規化：小寫；PyPI 把 `_`、`.` 視同 `-`（PEP 503）；npm 只轉小寫。另有同形字／分隔符加強比對（`_defang`，對應 cooldown.yaml 的 `homoglyph_check`／`separator_variants`）：把 confusable 群組 `{0,o}{1,i,l}{3,e}{5,s}{7,t}` 折疊並去分隔符後，若與熱門套件相同（但正規化後不相等），即判 typosquat（補編輯距離門檻抓不到的 `m1cr0s0ft`、`leftpad`）。對 `popular_lists` 每個名稱計算：
+正規化：小寫；PyPI 把 `_`、`.` 視同 `-`（PEP 503）；npm 只轉小寫。另有同形字／分隔符加強比對（`_defang`，對應 cooldown.yaml 的 `homoglyph_check`／`separator_variants`）：把 confusable 群組 `{0,o}{1,i,l}{3,e}{5,s}{7,t}` 折疊並去分隔符後，若與熱門套件相同（但正規化後不相等），即判 typosquat（補編輯距離門檻抓不到的 `m1cr0s0ft`、`leftpad`）。對熱門套件名單（`popular-npm.txt`、`popular-pypi.txt`）每個名稱計算：
 
 ```python
 import difflib
@@ -125,7 +125,7 @@ publish_time = npm: time[<version>] | pypi: releases[<version>][0].upload_time_i
 if now - publish_time < cooldown_days(14):  → vibesec.g1.cooldown-violation (blocking)
 ```
 
-- 允許範圍 7–14 天，預設取上限 14（`vibesec.yaml` 的 `cooldown_days: 14`）。
+- 允許範圍 7–14 天，本 repo 取上限 14。門檻只由 `vibesec.yaml` 的 `gates.g1_supply_chain.cooldown_days` 與 `min_weekly_downloads`（≥ 1）設定，沒有預設值，`cooldown.yaml` 也不再有 `thresholds`：缺席、不是整數或超出範圍 → G1 `incomplete`，`status_reason` 寫明是哪個鍵、哪裡有問題（AGENTS.md 規則 2，#388，**行為變嚴**：外部專案或測試用的樹缺這兩個鍵時，G1 從 pass 變成 `incomplete`）。
 - 緊急安全修補走 `allowlist.yaml`（`bypass: [cooldown]`、`expires` ≤ 14 天、`approved_by` 為 AppSec）。
 - 冷卻期對「既有套件的新版本」同樣適用；lockfile 鎖版本是前提（沒有 lockfile 時的 `fail` 判定尚未實作）。
 
@@ -191,14 +191,14 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
 | 工具 | 用途 | 設定 |
 |---|---|---|
 | 自製檢查（harness G1 步驟） | 四層防禦 | `config/slopsquat/*.yaml`、`*.txt` |
-| syft | SBOM（CycloneDX JSON；可改 SPDX） | `sbom_format: cyclonedx-json` |
+| syft | SBOM（固定 CycloneDX JSON） | `scripts/g1_sbom.py` |
 | grype | SBOM 比對 NVD / GHSA | `grype sbom:…` |
 | trivy | 漏洞 + 祕密 + IaC + K8s；2026 預設首選（Apache-2.0） | `trivy sbom` / `trivy fs`（PR 階段 `trivy fs` 的 SARIF 僅上傳 Code Scanning 作為證據，未併入 G1／G3 gate 裁決；G1 漏洞裁決由 grype→KEV 驅動） |
 | Socket / DevSentinel（可選） | 行為分析、幻覺套件 | API token 放 repo secret |
 | SlopCheck / SlopScan（可選） | Markdown、.cursorrules、AGENTS.md 掃描 | — |
 | FIRST EPSS、CISA KEV | 加值 | URL 寫在程式裡（見表下說明） |
 
-EPSS 的 URL 寫在 `nightly-full.yml` 的富化步驟，KEV 的來源寫在 `scripts/fetch_kev.py` 的 `SOURCES`。`cooldown.yaml` 的 `sbom.enrich` 沒有讀取者，改它不會生效。
+工具固定為 syft、grype、trivy；KEV 在 PR 與 nightly 都查，EPSS 只在 nightly 富化（以前 `vibesec.yaml` 的 `tools`、`sbom_format`、`enrich` 沒有讀取者，#386 刪除）。EPSS 的 URL 寫在 `nightly-full.yml` 的富化步驟，KEV 的來源寫在 `scripts/fetch_kev.py` 的 `SOURCES`。`cooldown.yaml` 的 `sbom.enrich` 沒有讀取者，改它不會生效。
 
 ## 阻擋政策
 

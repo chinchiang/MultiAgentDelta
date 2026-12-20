@@ -306,7 +306,7 @@ jobs:
           print(f"ENV_ERROR={shlex.quote(r['error'] or '')}")
           PY
           )"
-          if [ "$gi_fail" = "1" ]; then echo "::error::.env 未被 .gitignore 忽略（require_env_in_gitignore: true）"; else echo "OK: .env 已被 .gitignore 忽略"; fi
+          if [ "$gi_fail" = "1" ]; then echo "::error::.env 未被 .gitignore 忽略（G2 .env 防護）"; else echo "OK: .env 已被 .gitignore 忽略"; fi
           if [ -n "$ENV_ERROR" ]; then echo "::error::$ENV_ERROR"; fi
           if [ -n "$TRACKED" ]; then
             echo "::error::偵測到已追蹤的 .env 檔："; echo "$TRACKED"

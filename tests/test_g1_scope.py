@@ -261,14 +261,61 @@ class EnvFieldsAreHonoured(unittest.TestCase):
         self.assertEqual(([e["package"] for e in before[0]], before[1]), (["p"], []))
         self.assertEqual(([e["package"] for e in after[0]], after[1]), ([], ["p：已於 2000-01-02 過期"]))
 
+    def threshold_env(self, vibesec_g1, cooldown_yaml="similarity: {levenshtein_max: 2}\n"):
+        d = tempfile.mkdtemp(); self.addCleanup(__import__("shutil").rmtree, d)
+        root = pathlib.Path(d)
+        (root / "config/slopsquat").mkdir(parents=True)
+        (root / "config/slopsquat/cooldown.yaml").write_text(cooldown_yaml, encoding="utf-8")
+        (root / "vibesec.yaml").write_text("gates:\n  g1_supply_chain: " + vibesec_g1 + "\n", encoding="utf-8")
+        return self.env(config_root=root)
+
     def test_thresholds_come_from_the_config_root_of_the_env(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = pathlib.Path(d)
-            (root / "config/slopsquat").mkdir(parents=True)
-            (root / "config/slopsquat/cooldown.yaml").write_text("thresholds: {cooldown_days: 99, min_weekly_downloads: 7}\n", encoding="utf-8")
-            (root / "vibesec.yaml").write_text("gates:\n  g1_supply_chain: {min_weekly_downloads: 5}\n", encoding="utf-8")
-            c = gs.cfg(self.env(config_root=root))
-        self.assertEqual((c["cooldown_days"], c["min_weekly_downloads"]), (99, 5), "cooldown.yaml 補細節、vibesec.yaml 優先")
+        # #388：門檻只取自 vibesec.yaml；cooldown.yaml 留著 thresholds 也不會被採用
+        self.assertTrue(hasattr(gs, "threshold_problems"), "門檻的問題要由 threshold_problems 回報（#388）")
+        env = self.threshold_env("{cooldown_days: 10, min_weekly_downloads: 5}",
+                                 "thresholds: {cooldown_days: 99, min_weekly_downloads: 7}\n")
+        c = gs.cfg(env)
+        self.assertEqual((c["cooldown_days"], c["min_weekly_downloads"]), (10, 5), "只採用 vibesec.yaml 的門檻")
+        self.assertEqual(gs.threshold_problems(env), [])
+
+    def test_missing_or_invalid_threshold_is_a_problem_not_a_default(self):
+        for g1, key, needle in [
+            ("{min_weekly_downloads: 5}", "cooldown_days", "缺席"),
+            ("{cooldown_days: '14', min_weekly_downloads: 5}", "cooldown_days", "不是整數"),
+            ("{cooldown_days: 3, min_weekly_downloads: 5}", "cooldown_days", "超出允許範圍 7–14"),
+            ("{cooldown_days: 15, min_weekly_downloads: 5}", "cooldown_days", "超出允許範圍 7–14"),
+            ("{cooldown_days: true, min_weekly_downloads: 5}", "cooldown_days", "不是整數"),
+            ("{cooldown_days: 14}", "min_weekly_downloads", "缺席"),
+            ("{cooldown_days: 14, min_weekly_downloads: 0}", "min_weekly_downloads", "超出允許範圍"),
+        ]:
+            with self.subTest(g1=g1):
+                env = self.threshold_env(g1, "thresholds: {cooldown_days: 14, min_weekly_downloads: 1000}\n")
+                problems = gs.config_problems(env)
+                self.assertTrue(any(f"gates.g1_supply_chain.{key}" in p and needle in p for p in problems), problems)
+                self.assertIsNone(gs.cfg(env)[key], "不合法的門檻不退回 cooldown.yaml 或內建預設值")
+
+    def screen_with(self, vibesec_g1):
+        import shutil
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d)
+        root = pathlib.Path(d) / "cfg"
+        shutil.copytree(ROOT / "config/slopsquat", root / "config/slopsquat")
+        (root / "vibesec.yaml").write_text("gates:\n  g1_supply_chain: " + vibesec_g1 + "\n", encoding="utf-8")
+        D = pathlib.Path(d) / "proj"; D.mkdir()
+        (D / "package.json").write_text('{"dependencies": {"left-pad": "1.3.0"}}', encoding="utf-8")
+        published = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        reg = gr.FakeRegistry({("npm", "left-pad", "1.3.0"): gr.Found(gr.Facts("npm", "left-pad", "1.3.0", published, {}, 10 ** 6))})
+        env = self.env(registry=reg, config_root=root)
+        return gs.screen(gs.Request(target=D, manifests=("package.json",)), env)
+
+    def test_invalid_threshold_makes_screen_incomplete(self):
+        ok = self.screen_with("{cooldown_days: 14, min_weekly_downloads: 1000}")
+        self.assertIn("vibesec.g1.cooldown-violation", [f["rule_id"] for f in ok.findings], "門檻合法時照常判定冷卻期")
+        for g1 in ("{min_weekly_downloads: 1000}", "{cooldown_days: '14', min_weekly_downloads: 1000}",
+                   "{cooldown_days: 3, min_weekly_downloads: 1000}"):
+            with self.subTest(g1=g1):
+                out = self.screen_with(g1)
+                self.assertEqual(out.status, "incomplete")
+                self.assertIn("gates.g1_supply_chain.cooldown_days", out.status_reason)
 
     def test_the_number_of_concurrent_registry_queries_is_the_env_workers(self):
         import threading, time

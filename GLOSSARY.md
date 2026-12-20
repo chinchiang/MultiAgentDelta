@@ -161,6 +161,10 @@ _避免_：dry-run
 default branch 的判定程式、政策與設定（CI 中的 `_trusted/`）；受測的 PR 內容不得改變判定。
 _避免_：base、main（main 是分支名，不是信任概念）
 
+**鎖定值（pinned setting）**：
+`vibesec.yaml` 中用來陳述 repo 規範的鍵，例如 `scoring.combine_scores: false`（AGENTS.md 規則 4）。它的值由規範決定，改動或刪除都是錯誤，不是開關；登記在 `schemas/vibesec.schema.json`（`x-vibesec-pinned`），由 `validate.py` 檢查（#385、ADR 0006）。
+_避免_：當成可以調整的設定
+
 **受驗樹（project tree）**：
 被檢查的專案內容，在 CI 中是 PR head；只當資料讀取。
 _避免_：目標、target（target 專指 G5／G6 的受測服務）
@@ -359,6 +363,10 @@ _Avoid_: dry-run
 **Trusted tree**:
 The default branch's verdict code, policy, and configuration (`_trusted/` in CI); the PR content under test must not change a verdict.
 _Avoid_: base, main (main is a branch name, not a trust concept)
+
+**Pinned setting**:
+A key in `vibesec.yaml` that states a repo rule, for example `scoring.combine_scores: false` (AGENTS.md rule 4). Its value is fixed by the rule, so changing or deleting it is an error, not a switch. It is registered in `schemas/vibesec.schema.json` (`x-vibesec-pinned`) and checked by `validate.py` (#385, ADR 0006).
+_Avoid_: treating it as a setting you can tune
 
 **Project tree**:
 The content being checked, the PR head in CI; it is read only as data.

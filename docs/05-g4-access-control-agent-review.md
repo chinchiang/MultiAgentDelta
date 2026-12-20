@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G4` |
 | 性質 | 白箱；靜態規則 + LLM 輔助分流 + 人工裁決；重大變更、AI 生成模組上線前 |
-| 設定 | `vibesec.yaml` → `gates.g4_access_control_review`（`static_checks: [owner_binding, supabase_rls, single_middleware_authz, agent_tool_allowlist, rules_file_unicode, mcp_resource_indicator]`、`llm_review: true`、`roles: [architecture, identity-authz]`、`high_impact_actions_require_hitl: true`、`diff_aware: true`、`timeout_seconds: 900`） |
+| 設定 | `vibesec.yaml` → `gates.g4_access_control_review`（`roles: [architecture, identity-authz]`、`high_impact_actions_require_hitl: true`（鎖定值）、`timeout_seconds: 900`）；六項靜態檢查（owner_binding、supabase_rls、single_middleware_authz、agent_tool_allowlist、rules_file_unicode、mcp_resource_indicator）與 LLM 審查固定執行（以前的 `static_checks`、`llm_review`、`diff_aware` 沒有讀取者，#386 刪除） |
 | 規則 | `config/semgrep/vibesec-rules.yaml`（`vibesec.g4.*`）、`config/catalogs/`；審查流程見 `docs/09-multi-model-review.md` |
 | 負責 | AppSec / 治理（主持）、架構師、identity-authz reviewer |
 
@@ -20,7 +20,7 @@
 
 ## 觸發時機與性質
 
-- 每次 PR 跑靜態部分（設定為 `diff_aware: true`，但 CI 的靜態檢查（受信任樹的 `scripts/g4_static.py`）目前實際掃整棵樹，gate JSON 的 `scope` 為 `full`；秒–分級）。
+- 每次 PR 跑靜態部分（CI 的靜態檢查（受信任樹的 `scripts/g4_static.py`）掃整棵樹，gate JSON 的 `scope` 為 `full`；秒–分級）。
 - **重大變更**（新端點、新資料表、新 Agent / 工具、新 MCP 伺服器）與 **AI 生成模組上線前**跑完整審查（靜態 + LLM 分流 + 人工）。
 - 性質：靜態高確定性項目（RLS 停用、工具清單含 `execute_sql`、missing-owner-filter）預設 advisory，**L3 才升為 blocking**（見 `config/policy/blocking-policy.yaml` 的 `tier_overrides`）；隱形 Unicode 任何 tier 皆為 advisory；架構判斷為 advisory 並進 `risk_register.json`。LLM 審查結果在人工裁決之前，`evidence_grade` 最高 E2（多模型一致、有直接支持時；docs/09 §4；由 `scripts/g4_review.py` 的 `evaluate` 檢查），要到 E3 必須可重現測試或人工核對（docs/10 §1）。模型定位根因的能力有限（VulDetectBench：< 30%），結論只來自人工裁決。
 
