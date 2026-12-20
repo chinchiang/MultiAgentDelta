@@ -2,15 +2,15 @@
 # 讀取者：harness G1 步驟與 .github/workflows/pr-gates.yml。
 # 與 vibesec.yaml 的對應：gates.g1_supply_chain.cooldown_days / min_weekly_downloads / popular_lists / blacklist / allowlist。
 # 若本檔與 vibesec.yaml 衝突，以 vibesec.yaml 為準（本檔只補 vibesec.yaml 未定義的細節）。
+# 讀取者是 scripts/g1_screen.py（cfg、_rule_cfg_of、_install_hooks_cfg）。下列鍵目前沒有程式讀取，改了不會生效（#390）：
+#   similarity.homoglyph_check／separator_variants（_defang 固定啟用）、similarity.popular_lists、blacklist、allowlist
+#   （檔名寫死在 g1_screen）、registries（說明用）、manifests（清單由 g1_manifests 決定）、install_hooks.python_files、sbom。
 
 version: 1
 
 thresholds:
   cooldown_days: 14            # 新套件或既有套件「新版本」發布未滿此天數 → 阻擋（允許範圍 7–14；預設取上限）
   min_weekly_downloads: 1000   # 週下載低於此值 → 高風險（advisory；若同時命中相似度則升為 blocking）
-  min_age_days: 30             # 尚未實作（g1_slopcheck.py 未讀取）：套件「首次發布」未滿此天數 → 阻擋
-  min_versions: 2              # 尚未實作（g1_slopcheck.py 未讀取）：只有 1 個版本視為歷史單薄
-  max_maintainer_change_days: 30   # 尚未實作（g1_slopcheck.py 未讀取）：近 N 天維護者變更 → 升高風險
 
 similarity:
   # 名稱正規化後（小寫；pypi 把 _ 與 . 視同 -；npm 去除 scope 另比）與 popular list 比對

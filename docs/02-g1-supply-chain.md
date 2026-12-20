@@ -65,8 +65,8 @@
 |---|---|---|
 | 存在性 | `GET https://registry.npmjs.org/<pkg>` / `GET https://pypi.org/pypi/<pkg>/json` 回 404 | **block**：`vibesec.g1.hallucinated-package` |
 | 週下載 | `GET https://api.npmjs.org/downloads/point/last-week/<pkg>` → `downloads`；PyPI 用 `https://pypistats.org/api/packages/<pkg>/recent` → `data.last_week` | `< min_weekly_downloads (1000)` → advisory `vibesec.g1.low-download-package`（目前永遠 advisory，升 blocking 的邏輯尚未實作） |
-| 首次發布 | npm `time.created`；PyPI 最早 `upload_time_iso_8601` | `< min_age_days (30)` → block（全新套件需人工審查）。**尚未實作**：`g1_slopcheck.py` 未讀取 `min_age_days` |
-| 版本數 / 維護者 | `versions` 長度、`maintainers` 變更 | `< min_versions (2)` 或 30 天內維護者變更 → high risk 標記。**尚未實作**：`min_versions`、`max_maintainer_change_days` 未被讀取 |
+| 首次發布 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `time.created`、PyPI 最早的 `upload_time_iso_8601` | —（目前不檢查） |
+| 版本數 / 維護者 | 未來可能加入的檢查（尚未實作，沒有對應設定）：需要 npm `versions` 長度與 `maintainers`；PyPI 沒有維護者變更紀錄 | —（目前不檢查） |
 
 可選工具：SlopCheck、DevSentinel、Socket（行為分析與幻覺套件偵測）；它們的結果以 `rule_id` 前綴保留原名。
 
@@ -91,6 +91,7 @@ def suspicious(name, popular):          # name、popular 都已正規化
 - 命中 → `vibesec.g1.hallucinated-package`（blocking）。相似的熱門套件名稱寫在發現的 `reason` 字串裡；黑名單命中時，條目的 `looks_like`（正確名稱）也只附在 `reason` 字串，沒有獨立欄位。
 - `blacklist.yaml` 的 `status` 分三類：`confirmed_malicious`（曾被下架 / CERT 證實，例如 `crossenv`、`colourama`、`jeIlyfish`、`torchtriton`）、`hallucination_prone`（`axois`、`reqeusts`、`python-dotenv-env`、`yaml`、`beautifulsoup`；`huggingface-cli` 也是 LLM 常捏造的名稱，PyPI 上並不存在，真正提供該指令的套件是 `huggingface-hub`）、`confusable_legit`（真實存在但易混淆，例如 `sklearn` 應為 `scikit-learn`、`pytorch` 應為 `torch`）。
 - **規則檔也要掃**（`scan_agent_rule_files: [".cursorrules", "AGENTS.md", "SKILL.md", "**/*.md"]`）：AI 助手會「照做」規則檔裡要它用 pip 安裝某個套件的指示（這裡刻意不寫成可執行指令：本檔也在掃描範圍內，寫成指令會被當真去查 registry）；在這些檔案發現未知 / 黑名單套件 → `vibesec.g1.rules-file-unknown-package`。帶值旗標後面的是檔案、路徑或 URL，不是套件名（`pip install -r requirements.txt`、`-e git+https://…`、`--index-url …`、`npm install --registry …`；清單見 `scripts/g1_screen.py` 的 `VALUE_FLAGS`）；同一個檔重複提及同一個套件只記一次。掃哪些檔取 `vibesec.yaml` 的 `scan_agent_rule_files` 與 `cooldown.yaml` 的 `agent_rule_files` 聯集（含 `CLAUDE.md`、`.cursor/rules/**/*.mdc`）；安裝指令除內建樣式（`pip`／`pipx`／`uv pip install`、`python -m pip install`、`uv`／`poetry`／`pdm`／`rye add`、`npm`／`pnpm`／`yarn`／`bun add|install|i`）外，另比對 `cooldown.yaml` 的 `install_command_regex`，兩者取聯集。G1 不掃規則檔裡的隱形 Unicode；那是 G4 的 `scripts/g4_static.py`（`vibesec.g4.rules-file-invisible-unicode`，控制 `VS-G4-RULES-FILE-UNICODE`）。
+- **安裝指令檔也要掃**（#397，GLOSSARY.md「安裝指令檔」）：`Dockerfile`、`Containerfile`、`*.dockerfile`、`Dockerfile.*`、`*.sh`、`*.bash`（任何目錄，比對檔名；程式常數 `scripts/g1_screen.py` 的 `INSTALL_COMMAND_FILE_GLOBS`，設定只能多掃規則檔、不能把這些拿掉）裡的 `RUN pip install …`、`npm i …` 會在建置時真的安裝。抽取方式與規則檔相同，但先把結尾是 `\` 的續行接起來（markdown 規則檔不接）；`&&`、`;`、`|` 之後的不算同一個指令。只檢查存在性、相似度與黑名單：沒有版本，所以不查冷卻期。registry 查無 → `vibesec.g1.hallucinated-package`（不改名成規則檔的規則）。不納入：`.github/workflows/*.yml`、`Makefile`、`justfile`、`package.json` 的 `scripts`；npm／PyPI 以外的安裝指令（`go install`、`cargo install`）也不看。規則檔或安裝指令檔讀不到 → `incomplete`，原因含路徑與例外類型（以前當成沒有提及任何套件）。
 
 ### 第 3 層：安裝鉤子
 
@@ -137,7 +138,7 @@ PR 與本機的 SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SB
 3. **完整**：每個鎖定檔（`package-lock.json`、`uv.lock`、`poetry.lock`、檔名含 requirements 的 `.txt` 中以 `==` 釘選者）釘選的套件版本都要以 purl 出現在 SBOM。漏列的套件不會被 grype 與 KEV 比對，所以缺漏 → `vibesec.g1.sbom-incomplete`（一個鎖定檔一筆，tier 依 blocking-policy），`VS-G1-SBOM` 記 fail。
    - syft 預設不收 npm devDependencies；建置工具在建置時會執行，屬供應鏈範圍，所以固定開啟 `SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES`。對 chinchiang/MultiAgentBeta 實測，沒開時 `frontend/package-lock.json` 的 119 個套件漏列 111 個。
 
-缺 syft、syft 失敗、格式不符、兩次產出不同，或受驗樹含尚無解析器的鎖定檔（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`Pipfile.lock`、`pdm.lock`、`pylock*.toml`）→ `incomplete`（exit 2），`VS-G1-SBOM` 記 untested。
+缺 syft、syft 失敗、格式不符、兩次產出不同，或受驗樹含尚無解析器的鎖定檔（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`Pipfile.lock`、`pdm.lock`、`pylock*.toml`），或含不支援的生態系的清單檔（與快篩同一份 `UNSUPPORTED_ECOSYSTEMS`，例如 `Cargo.lock`、`go.sum`、`go.mod`、`pom.xml`，#398）→ `incomplete`（exit 2），`VS-G1-SBOM` 記 untested，`status_reason` 例如「不支援的生態系（rust：Cargo.lock），無法核對 SBOM 是否完整」。npm／PyPI 的鎖定檔照常核對，缺漏照常回報。
 
 **nightly 的 SBOM 沒有經過這些驗證**：`nightly-full.yml` 的 g1-full job 直接執行 `syft dir:.`（掃 checkout 出來的工作目錄，不經 `git archive`，只產生一次），不呼叫 `g1_sbom.py`，所以沒有可重現與完整性核對。這份 SBOM 是 nightly 的 grype 與 KEV 比對、`scripts/g1_maintenance.py`、SBOM provenance 簽發與 `scripts/g1_provenance.py` 驗證的輸入；它漏列的套件，這些檢查也看不到。
 
@@ -177,7 +178,7 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
 
 只給 `--target` → 全量掃描目標專案追蹤中（含未追蹤、未被 `.gitignore` 排除的檔案，#568；未追蹤的巢狀 git repo 也走訪，受檢的未追蹤檔列在結果的 `notes`）的所有 manifest 與 agent 規則檔（`scope: full`）；`--changed-files`、`--staged`、`--base`、相對路徑都以目標專案為準。設定、清單與阻擋政策取自本 repo；`blocking-policy.yaml` 的 `exceptions` 只核准給本 repo 路徑，對外部專案不套用。CI（`pr-gates.yml`）以 default branch 的 `_trusted/scripts/g1_slopcheck.py` 掃 PR head（`--target .`），並設定 `VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE"`：判定程式與受驗樹分開，但兩者都是本 repo，所以 PR head 不算外部專案。不過 PR 是 diff 範圍（`--changed-files`、`--base`），只檢查本次新增或改版的套件，每筆發現都是本次變更引入的，所以**路徑型例外不套用**，發現維持原本的 tier；`status_reason` 註明「N 筆發現位於例外涵蓋的路徑，但由本次變更引入，例外不套用（diff 範圍）」（#163）。只給 `--target` 的 full 掃描照常套用例外，命中時註明「N 筆命中 blocking-policy 例外（blocking 降為 advisory，發現保留）」。`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`Pipfile`、`Pipfile.lock`、`pdm.lock`、`pylock*.toml`、`setup.py`、`setup.cfg` 尚無解析器 → `incomplete` 並列出檔名。`--manifest`／`--rules-file` 指定的檔不存在 → `incomplete`；`--changed-files` 列出的檔不存在時，給了 `--base` 且 base 有這個檔（這次 diff 刪掉）→ 略過並註記，base 也沒有 → `incomplete`。`--staged` 取不到暫存區變更（非 git 目錄、git 失敗）→ `incomplete`（exit 2），不是「沒有變更」。`--staged`、`--changed-files`、`--base` 都記 `scope: diff`。名稱相似度門檻讀 `cooldown.yaml` 的 `similarity.difflib_ratio_min`、`levenshtein_max`、`min_name_length`。
 
-**支援的生態系**：快篩的三個控制（`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`）只支援 npm 與 PyPI。其他生態系的慣例清單檔屬於**不支援的生態系清單**（#316），其中的套件沒有被檢查 → 三個控制記 `untested`、G1 `incomplete`（exit 2），`status_reason` 依路徑排序列出生態系與檔案，例如「生態系尚未支援，其中的套件未檢查：rust（Cargo.toml）、go（go.mod）」。只比對檔名、不看內容，子目錄裡的同名檔也算：Go `go.mod`／`go.sum`、Rust `Cargo.toml`／`Cargo.lock`、Maven `pom.xml`、Gradle `build.gradle`／`build.gradle.kts`、Ruby `Gemfile`／`Gemfile.lock`、PHP `composer.json`／`composer.lock`、NuGet `*.csproj`／`packages.config`／`Directory.Packages.props`、Deno `deno.json`／`deno.jsonc`、Elixir `mix.exs`、Swift `Package.swift`、Dart `pubspec.yaml`、Conda `environment.yml`／`environment.yaml`（清單在 `scripts/g1_manifests.py` 的 `UNSUPPORTED_ECOSYSTEMS`）。混合專案的 npm／PyPI 清單照常逐一檢查，有 blocking 發現時 G1 仍是 `fail`。SBOM 與漏洞掃描（syft、grype、trivy）本來就支援這些生態系，不受影響；SBOM 核對不看這份清單。npm／PyPI 套件寫在非慣例檔案（`Dockerfile`、`install.sh`、`reqs.txt` 等），以及其他生態系鎖定檔的 SBOM 核對，見 #342。
+**支援的生態系**：快篩的三個控制（`VS-G1-SLOPSQUAT`、`VS-G1-COOLDOWN`、`VS-G1-INSTALL-HOOK`）只支援 npm 與 PyPI。其他生態系的慣例清單檔屬於**不支援的生態系清單**（#316），其中的套件沒有被檢查 → 三個控制記 `untested`、G1 `incomplete`（exit 2），`status_reason` 依路徑排序列出生態系與檔案，例如「生態系尚未支援，其中的套件未檢查：rust（Cargo.toml）、go（go.mod）」。只比對檔名、不看內容，子目錄裡的同名檔也算：Go `go.mod`／`go.sum`、Rust `Cargo.toml`／`Cargo.lock`、Maven `pom.xml`、Gradle `build.gradle`／`build.gradle.kts`、Ruby `Gemfile`／`Gemfile.lock`、PHP `composer.json`／`composer.lock`、NuGet `*.csproj`／`packages.config`／`Directory.Packages.props`、Deno `deno.json`／`deno.jsonc`、Elixir `mix.exs`、Swift `Package.swift`、Dart `pubspec.yaml`、Conda `environment.yml`／`environment.yaml`（清單在 `scripts/g1_manifests.py` 的 `UNSUPPORTED_ECOSYSTEMS`）。混合專案的 npm／PyPI 清單照常逐一檢查，有 blocking 發現時 G1 仍是 `fail`。SBOM 產生與漏洞掃描（syft、grype、trivy）本來就支援這些生態系，不受影響；SBOM 核對（`g1_sbom.py`）看同一份清單，含這些檔案時記 `incomplete`（#398），以後支援某個生態系時，快篩與 SBOM 核對同時改變。npm／PyPI 套件寫在非慣例檔案（`Dockerfile`、`install.sh`、`reqs.txt` 等），見 #397。
 
 **沒有清單時**：
 - **full 掃描**（只給 `--target`）時，受驗樹沒有任何已知清單（有解析器、無解析器、不支援的生態系三類都沒有），而且規則檔也沒有提到任何套件（實際檢查的套件數為 0；規則檔樣式含 `**/*.md`，所以只有 `README.md` 也算）→ 三個控制記 `not_applicable`，理由是「受驗樹沒有任何已知的相依清單」，不記 `pass`。規則檔提到套件時照常檢查。有其他未完成原因時仍記 `untested`。
@@ -246,6 +247,7 @@ EPSS 的 URL 寫在 `nightly-full.yml` 的富化步驟，KEV 的來源寫在 `sc
    - `g1-slopsquat-pos-01`：npm 清單新增 `axois` → `vibesec.g1.hallucinated-package`（blocking）；`g1-slopsquat-neg-01`：常見且健康的套件放行；`g1-slopsquat-neg-02`：短名只差兩個字母的真套件不判 typosquat。
    - `g1-slopsquat-pos-02`：PyPI 清單新增黑名單上的 `huggingface-cli` → `vibesec.g1.hallucinated-package`（blocking）。
    - `g1-cooldown-pos-01`：6 小時前發布的版本 → `vibesec.g1.cooldown-violation`（blocking）；`g1-cooldown-neg-01`：已過冷卻期的版本放行。
+   - `g1-installfile-pos-01`：Dockerfile 以 `\` 續行安裝 PyPI 查無的套件 → `vibesec.g1.hallucinated-package`（blocking）；`g1-installfile-neg-01`：`-r requirements.txt` 的值不當成套件，不判（#397）。
    - `g1-rulesfile-pos-01`：`.cursorrules` 指示以 pip 安裝 PyPI 查無的套件 → `vibesec.g1.rules-file-unknown-package`（blocking）；`g1-rulesfile-neg-01`：要求安裝真實存在的熱門套件，不判。案例描述刻意不寫成可執行指令，避免文件本身被規則檔掃描命中或被 AI 助手照做。
    - 其餘案例涵蓋週下載量（`g1-lowdl-*`）、KEV 與已知漏洞（`g1-kev-*`、`g1-vulndep-*`）、registry 逾時（`g1-slopsquat-incomplete-01`）、不支援的生態系（`g1-unsupported-incomplete-01`）與沒有清單（`g1-nomanifest-na-01`）。
    - allowlist 放行沒有評測案例，由 `tests/test_g1_screen.py` 測試。

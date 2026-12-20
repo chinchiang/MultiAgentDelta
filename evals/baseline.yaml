@@ -24,6 +24,8 @@ executed:
   - g0-trifecta-pos-08
   - g1-cooldown-neg-01
   - g1-cooldown-pos-01
+  - g1-installfile-neg-01
+  - g1-installfile-pos-01
   - g1-kev-neg-01
   - g1-kev-pos-01
   - g1-lowdl-neg-01

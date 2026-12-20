@@ -10,7 +10,8 @@
 
 分類有兩個檢視：view="screen" 是快篩選檔（含未釘選清單如 package.json、pyproject.toml、Pipfile、setup.py／setup.cfg，以及全部鎖定檔），
 view="sbom" 是 SBOM 核對（只看鎖定檔，不看 setup.py／setup.cfg／Pipfile）。兩者對尚無解析器的鎖定檔（pnpm-lock.yaml、yarn.lock、
-bun.lock、bun.lockb、Pipfile.lock、pdm.lock、pylock*.toml）一致標為 unparsed（#269）。
+bun.lock、bun.lockb、Pipfile.lock、pdm.lock、pylock*.toml）一致標為 unparsed（#269），對 UNSUPPORTED_ECOSYSTEMS 的檔案一致標為
+unsupported（#316、#398）。
 """
 from __future__ import annotations
 import json, re
@@ -38,7 +39,8 @@ UNPARSED_RE = re.compile(r'(pnpm-lock\.yaml|yarn\.lock|Pipfile(\.lock)?|setup\.p
                          rf'|^{_NEW_UNPARSED_LOCKS}$')
 
 # npm／PyPI 以外生態系的慣例清單檔（#316）：repo 尚未支援這些生態系，其中的套件沒有被檢查 → 快篩記 incomplete（不是 pass）。
-# 只比對慣例檔名（不看內容）；以後支援某個生態系時，從這裡移到有解析器的那一類。SBOM 核對（view="sbom"）不看這份清單。
+# 只比對慣例檔名（不看內容）。快篩與 SBOM 核對（view="sbom"）都看這份清單（#398）：SBOM 核對無法確認這些檔案釘選的套件都在
+# SBOM 裡 → incomplete。以後支援某個生態系時，從這裡移到有解析器的那一類，快篩與 SBOM 核對會同時改變。
 UNSUPPORTED_ECOSYSTEMS = (
     ("go", r"go\.mod|go\.sum"),
     ("rust", r"Cargo\.toml|Cargo\.lock"),
@@ -73,7 +75,10 @@ def classify(path, *, view: str = "screen") -> Classified:
     s = path if isinstance(path, str) else Path(path).as_posix()
     is_lock, eco = bool(LOCKFILE_RE.search(s)), None
     if view == "sbom":
-        kind = "parsed" if is_lock else "unparsed" if LOCK_UNPARSED_RE.search(s) else "other"
+        kind = "parsed" if is_lock else "unparsed" if LOCK_UNPARSED_RE.search(s) else None
+        if kind is None:
+            eco = next((e for e, rx in _UNSUPPORTED_RE if rx.search(s)), None)
+            kind = "unsupported" if eco else "other"
     elif not MANIFEST_RE.search(s):
         eco = next((e for e, rx in _UNSUPPORTED_RE if rx.search(s)), None)
         kind = "unsupported" if eco else "other"

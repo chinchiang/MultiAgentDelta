@@ -61,9 +61,32 @@ class Classify(unittest.TestCase):
                            ("environment.yml.example", "other"), ("notes.csproj.txt", "other")):
             self.assertEqual(gm.classify(name).kind, kind, name)
         self.assertIsNone(gm.classify("package.json").ecosystem)
-        # SBOM 核對的檢視不變（#316 決定 8）
-        for name in ("go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock"):
+        # SBOM 核對同樣看這份清單（#398，取代 #316 決定 8）：不支援的生態系不再被當成 other 略過
+        for name, eco in cases.items():
+            for path in (name, f"services/api/{name}"):
+                c = gm.classify(path, view="sbom")
+                self.assertEqual((c.kind, c.ecosystem), ("unsupported", eco), path)
+        for name in ("docs/go.mod.md", "Cargo.toml.bak", "environment.yml.example"):
             self.assertEqual(gm.classify(name, view="sbom").kind, "other", name)
+
+    UNSUPPORTED_SAMPLES = {"go": ("go.mod", "go.sum"), "rust": ("Cargo.toml", "Cargo.lock"), "maven": ("pom.xml",),
+                           "gradle": ("build.gradle", "build.gradle.kts"), "ruby": ("Gemfile", "Gemfile.lock"),
+                           "php": ("composer.json", "composer.lock"),
+                           "nuget": ("App.csproj", "packages.config", "Directory.Packages.props"),
+                           "deno": ("deno.json", "deno.jsonc"), "elixir": ("mix.exs",), "swift": ("Package.swift",),
+                           "dart": ("pubspec.yaml",), "conda": ("environment.yml", "environment.yaml")}
+
+    def test_every_unsupported_pattern_is_seen_by_both_views(self):
+        """UNSUPPORTED_ECOSYSTEMS 的每一種樣式，快篩與 SBOM 核對都不回傳 other（#398：兩邊只依賴同一份清單）。
+        樣本表要涵蓋每個生態系、每個 | 分支各一個樣本：清單新增樣式時，這裡的筆數對不上就會失敗。"""
+        self.assertEqual(set(self.UNSUPPORTED_SAMPLES), {eco for eco, _ in gm.UNSUPPORTED_ECOSYSTEMS})
+        for eco, pat in gm.UNSUPPORTED_ECOSYSTEMS:
+            self.assertGreaterEqual(len(self.UNSUPPORTED_SAMPLES[eco]), pat.count("|") + 1, eco)
+            for name in self.UNSUPPORTED_SAMPLES[eco]:
+                for view in ("screen", "sbom"):
+                    with self.subTest(name=name, view=view):
+                        c = gm.classify(name, view=view)
+                        self.assertEqual((c.kind, c.ecosystem), ("unsupported", eco))
 
     def test_screen_requirements_directory(self):
         # 從 g1_slopcheck selftest 搬來：requirements/ 目錄下的 .txt 是 manifest；其他 .txt、非 .txt 不是
