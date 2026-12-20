@@ -1091,8 +1091,14 @@ def _check_ci_invariants():
     # 閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
     for _m in _ci.job_timeouts({_n: (yaml.safe_load(_t) or {}) for _n, _t in _wf.items()}, load_yaml(ROOT / "vibesec.yaml") or {}):
         err(f".github/workflows/{_m}（#389）"); _n_ci += 1
+    # workflow 的 semgrep 規則集與 semgrep_rules 一致；pr-gates 的閘門 job 都依賴 G1（鎖定值 order: first，#387）
+    for _m in _ci.semgrep_ruleset_drift({_n: (yaml.safe_load(_t) or {}) for _n, _t in _wf.items()},
+                                        (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules")):
+        err(f".github/workflows/{_m}（#387）"); _n_ci += 1
+    for _m in _ci.g1_first(yaml.safe_load(_wf.get("pr-gates.yml") or "") or {}):
+        err(f".github/workflows/{_m}（#387）"); _n_ci += 1
     if not _n_ci:
-        ok("CI 設定不變式：job 逾時取自 timeout_seconds、workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
+        ok("CI 設定不變式：job 逾時取自 timeout_seconds、workflow 的 semgrep 規則集與 semgrep_rules 一致、閘門 job 依賴 G1、workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
 _check_ci_invariants()
 
 # 通過細項靜音；僅印摘要與警告/錯誤

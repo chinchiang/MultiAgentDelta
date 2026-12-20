@@ -19,7 +19,7 @@
 ## 觸發時機與性質
 
 - **每次 commit / PR**（diff 範圍）：只對 lockfile / manifest / 規則檔 diff 中「新增或變更版本」的套件做 Registry 查詢；SBOM 與漏洞比對則對整個 lockfile 跑。
-- **`order: first`**：G1 必須在任何 `npm ci` / `pip install` 之前執行，因為惡意 postinstall 會在安裝瞬間執行；CI job 在 G1 通過前只允許解析 lockfile，不允許安裝。
+- **`order: first`**：G1 必須在任何 `npm ci` / `pip install` 之前執行，因為惡意 postinstall 會在安裝瞬間執行；CI job 在 G1 通過前只允許解析 lockfile，不允許安裝。`order: first` 是鎖定值（ADR 0006），由 `ci_invariants.g1_first` 落實：pr-gates 中 `repo-validate`、`lockfile-check` 以外的每個 job 都要經由 `needs` 直接或間接依賴 `g1-supply-chain`，否則 `validate.py` 報錯（#387）。
 - 夜間（`nightly-full.yml`）重跑 SBOM、grype 漏洞比對、KEV／EPSS 富化、維護狀態與 SBOM provenance：昨天安全的套件今天可能進了 KEV。夜間**沒有**呼叫 `g1_slopcheck.py`，四層檢查只在 PR（diff 模式）與 pre-commit（`--staged`）執行。冷卻期是時間函數，昨天被擋的版本今天可能已滿 14 天，要重跑 PR 的 G1 job 才會重新判定。
 - `timeout_seconds: 600`：pr-gates 的 G1 job 以它換算的 `timeout-minutes: 10` 執行（`ci_invariants.job_timeouts`，#389），每個 registry 請求另有 8 秒逾時；job 逾時不產生閘門結果，視同缺席 → `incomplete`。Registry API 失敗 → `incomplete`，不得記 pass。
 
