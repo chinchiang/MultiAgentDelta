@@ -819,7 +819,7 @@ def _js_assert_passes(code: str, output: str, vars_: dict) -> bool:
     else:
         body = "return " + code.strip().rstrip(";")
     p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
-                       capture_output=True, text=True, timeout=30)
+                       capture_output=True, text=True, encoding="utf-8", timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"javascript 斷言執行失敗：{(p.stderr or '').strip()[-200:]}")
     return bool(json.loads(p.stdout)["pass"])
