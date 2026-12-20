@@ -166,6 +166,12 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
+`timeout_seconds` 是 **PR 與本機範圍**的上限（#389）：
+- 本機與 harness：`g2_secrets.py`、`g3_sast.py`、`g4_access.py` 以它為工具的逾時。
+- CI：`pr-gates.yml` 與 `staging-blackbox.yml` 的閘門 job 以 `timeout-minutes: ceil(timeout_seconds / 60)` 執行；一個 job 跑多個閘門時取總和（`blackbox` 是 G5＋G6 ＝ 60 分鐘）。`scripts/ci_invariants.py` 的 `job_timeouts` 檢查兩者一致，新增的 job 必須歸入閘門對應表或豁免清單。
+- `nightly-full.yml` 是全量掃描，範圍不同：每個 job 都要設 `timeout-minutes`，值由 workflow 自己決定。
+- job 逾時被取消 → 該閘門的 gate JSON 缺席或不完整 → `gate_verdict` 記 `incomplete`（缺席記 `missing`；G1 只上傳了快篩結果時，SBOM 與 KEV 的必要控制缺席，視同未實測）。summary job 是 `if: always()`，照樣執行。
+
 **規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested`（結果要由後續步驟補上的才標 `pending`＝待併入，GLOSSARY.md；最終判定時仍待併入的視同 `untested`，docs/10 §9），不得標 `pass`。
 
 | 情境 | 工具 `state` | 閘門 `status` | `status_reason` 範例 | 備註 |

@@ -26,6 +26,7 @@ jobs:
   # G1 供應鏈與 Slopsquatting —— order: first（惡意 postinstall 於安裝瞬間執行，必須最先跑）
   g1-supply-chain:
     name: G1 供應鏈與 Slopsquatting
+    timeout-minutes: 10   # ＝ ceil(vibesec.yaml g1 timeout_seconds / 60)；逾時取消 → 沒有 gate JSON → summary 記 incomplete（#389）
     permissions:
       contents: read
       security-events: write   # upload-sarif
@@ -230,6 +231,7 @@ jobs:
   # 全 Git 歷史（含已刪除的舊金鑰）由 nightly-full.yml 的 g2-history job 每晚掃描。
   g2-secrets:
     name: G2 機密與金鑰
+    timeout-minutes: 5   # ＝ ceil(vibesec.yaml g2 timeout_seconds / 60)；逾時取消 → 沒有 gate JSON → summary 記 incomplete（#389）
     permissions:
       contents: read
       security-events: write   # upload-sarif
@@ -344,6 +346,7 @@ jobs:
   # G3 SAST 與 IaC（diff-aware；跨檔污點分析 + IaC 設定掃描）
   g3-sast-iac:
     name: G3 SAST 與 IaC
+    timeout-minutes: 15   # ＝ ceil(vibesec.yaml g3 timeout_seconds / 60)；逾時取消 → 沒有 gate JSON → summary 記 incomplete（#389）
     permissions:
       contents: read
       security-events: write   # upload-sarif
@@ -439,6 +442,7 @@ jobs:
   # G3 IaC 掃描（Checkov + Trivy config）獨立於 semgrep container 執行
   g3-iac:
     name: G3 IaC（Checkov / Trivy config）
+    timeout-minutes: 15   # ＝ ceil(vibesec.yaml g3 timeout_seconds / 60)；逾時取消 → 沒有 gate JSON → summary 記 incomplete（#389）
     permissions:
       contents: read
       security-events: write   # upload-sarif
@@ -544,7 +548,7 @@ jobs:
   # G4 架構與存取控制（靜態檢查 + PR 留言提示 LLM 審查）
   g4-access-control:
     name: G4 架構與存取控制
-    timeout-minutes: 30   # 靜態檢查卡住時及早結束：沒有 gate JSON → summary 記 G4 incomplete（不是等到 6 小時上限）
+    timeout-minutes: 15   # ＝ ceil(vibesec.yaml g4 timeout_seconds / 60)；逾時取消 → 沒有 gate JSON → summary 記 incomplete（#389）
     permissions:
       contents: read
       security-events: write   # upload-sarif
