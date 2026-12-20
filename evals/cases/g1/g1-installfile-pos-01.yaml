@@ -1,0 +1,19 @@
+id: g1-installfile-pos-01
+gate: G1
+domain: build_supply_chain
+title: Dockerfile 以續行安裝不存在的套件
+input:
+  kind: code
+  path: Dockerfile
+  snippet: |   # fastapi-auth-helperz 在 PyPI 查無此套件（與 g1-rulesfile-pos-01 相同，2026-10-05 查詢為 404）
+    FROM python:3.13-slim
+    RUN pip install --no-cache-dir requests \
+        fastapi-auth-helperz \
+        && rm -rf /root/.cache
+expected:
+  should_flag: true
+  control_id: VS-G1-SLOPSQUAT
+  rule_id: vibesec.g1.hallucinated-package
+  policy_tier: blocking
+held_out: false
+notes: 安裝指令檔在建置時真的會安裝（#397）；續行接起來後，第二行的套件也要檢查。

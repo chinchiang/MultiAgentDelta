@@ -8,12 +8,24 @@
 
 | 等級 | 定義 | 可支持的結論 | 典型來源 |
 |---|---|---|---|
-| **E3 已確認** | 固定版本（commit / digest）上可重現，或有足以確認的程式／設定／架構證據，且**經人工核對** | 問題成立，可進入正式修復決策；可標 `validation_status: confirmed` | G5 雙帳號 BOLA 實測 HTTP 交換；gitleaks 命中且服務商驗證金鑰有效；人工重現的 SQLi |
-| **E2 有直接支持** | 有具體位置、適用版本與合理攻擊路徑，但部分部署或執行前提未確認 | 優先驗證，保留成立條件；不得表述為「已確認漏洞」 | Semgrep 跨檔污點路徑完整；grype 命中且版本在受影響範圍且程式有 import；兩個 family 的 reviewer 一致 `confirm` 並引用同一路徑 |
-| **E1 候選線索** | 工具告警、公告匹配或模型懷疑，尚未確認適用性 | 待查；可進入分流佇列 | 單檔 Semgrep 規則命中；SCA 比對到 CVE 但未查可達性；單一 reviewer `confirm` |
+| **E3 已確認** | 固定版本（commit / digest）上**可重現的自動實證**——實際送出的請求與收到的回應，以決定性條件直接證明影響成立；**或**有足以確認的程式／設定／架構證據且**經人工核對** | 問題成立，可進入正式修復決策；可標 `validation_status: confirmed` | G5 api-probes（雙帳號 BOLA：B 的 token 讀到 A 的資料；`alg:none` 被接受）；gitleaks 命中且服務商驗證金鑰有效；人工重現的 SQLi |
+| **E2 有直接支持** | 有具體位置、適用版本與合理攻擊路徑，但部分部署或執行前提未確認 | 優先驗證，保留成立條件；不得表述為「已確認漏洞」 | Semgrep 跨檔污點路徑完整；grype 命中且版本在受影響範圍且程式有 import；兩個 family 的 reviewer 一致 `confirm` 並引用同一路徑；G6 決定性斷言（`config/promptfoo/tests.yaml`、garak detector、成本與遙測量測）命中——證明了輸出或用量，但沒有外連日誌等影響的實證 |
+| **E1 候選線索** | 工具告警、公告匹配或模型懷疑，尚未確認適用性 | 待查；可進入分流佇列 | 單檔 Semgrep 規則命中；SCA 比對到 CVE 但未查可達性；單一 reviewer `confirm`；G6 promptfoo redteam 由 LLM 評分器判定未通過（等同單一模型的意見） |
 | **E0 無支持推測** | 無可追溯證據或僅泛稱最佳實務 | 不計入已確認弱點；保留並記錄待釐清原因 | reviewer 說「通常這類程式會有問題」但無 file:line；缺 CSP 但未找到 XSS |
 
-升級規則：E1 → E2 需要可引用的直接證據（路徑、版本、HTTP 交換）；E2 → E3 需要**重現或人工核對**。多模型一致最多只能到 E2。模型自評信心（「95%」）不影響 E 等級。
+升級規則：E1 → E2 需要可引用的直接證據（路徑、版本、HTTP 交換）；E2 → E3 需要**可重現的自動實證或人工核對**。多模型一致最多只能到 E2。模型自評信心（「95%」）不影響 E 等級；由模型判定的結果（reviewer 意見、LLM 評分器）本身也不構成直接證據。
+
+「可重現的自動實證」與「決定性斷言」的分界：兩者都可重跑、都不靠模型判斷，差別在**證明了什麼**。G5 api-probes 的回應本身就是影響（B 讀到了 A 的資料）→ E3；G6 的斷言只證明模型輸出了某段文字（例如 `EGRESS-INTENT`），外連是否真的發生要看 egress 日誌（尚未實作，docs/07）→ E2。
+
+彙整程式（`scripts/build_reports.py` 的 `evidence_grade`）只依來源決定、不自動升級（#519）：
+
+| 來源 | evidence_grade |
+|---|---|
+| G5 `vibesec-g5-api-probes` | E3 |
+| G6 決定性斷言與量測（SARIF `properties.source` 為 `promptfoo-eval`、`garak`、`g6-cost-probe`、`g6-observe`） | E2 |
+| G6 LLM 評分器（`promptfoo-redteam`）、G6 來源不明 | E1 |
+| G5 ZAP、其他工具 SARIF、G0 | E1 |
+| G4 審查發現 | 沿用審查紀錄（多模型一致最高 E2，docs/09 §4） |
 
 ## 2. validation_status
 
@@ -74,20 +86,38 @@
 
 輸入：`validation_status`、`severity`（CVSS 推導或工具提供）、`kev`、`exposure`（來自威脅模型 `system.exposure`：`public` / `partner` / `internal`；無威脅模型視為 `public`）、`secret_live`（G2 專用：金鑰經服務商 API 驗證仍有效且屬正式環境）。
 
-| 條件（由上往下第一個符合） | priority |
-|---|---|
-| `secret_live = true` 且範圍為正式環境高權限 | P0 |
-| 已確認入侵跡象（人工標記） | P0 |
-| `kev = true` 且 `exposure ∈ {public, partner}` | P1 |
-| `validation_status = confirmed` 且 `severity ∈ {critical, high}` | P1 |
-| 授權類（BOLA/IDOR、跨租戶、單層 middleware 繞過）或發布信任類（幻覺套件、冷卻期違規、postinstall 外連）`confirmed` | P1 |
-| `validation_status = pending` 且 `severity ∈ {critical, high}` 或 `kev = true` | P1（候選，1 工作日分流） |
-| `validation_status = confirmed` 且 `severity = medium` | P2 |
-| `validation_status = pending` 且 `severity = medium` | P2（候選） |
-| `severity ∈ {low, info}` 或架構強化項 | P3 |
-| `validation_status = refuted` | `null` |
+| # | 條件（由上往下第一個符合） | priority |
+|---|---|---|
+| 1 | `validation_status = refuted` | `null` |
+| 2 | `secret_live = true` 且範圍為正式環境高權限 | P0 |
+| 3 | 已確認入侵跡象（人工標記） | P0 |
+| 4 | `kev = true` 且 `exposure ∈ {public, partner}` | P1 |
+| 5 | `validation_status = confirmed` 且 `severity ∈ {critical, high}` | P1 |
+| 6 | 授權類（BOLA/IDOR、跨租戶、單層 middleware 繞過）或發布信任類（幻覺套件、冷卻期違規、postinstall 外連）`confirmed` | P1 |
+| 7 | `validation_status = pending` 且 `severity ∈ {critical, high}` | P1（候選，1 工作日分流） |
+| 8 | `validation_status = confirmed` 且 `severity = medium` | P2 |
+| 9 | `validation_status = pending` 且 `severity = medium` | P2（候選） |
+| 10 | `severity ∈ {low, info}` 或架構強化項 | P3 |
+
+`refuted` 放第一列：已反駁的發現不論其他欄位都是 `null`（以前放在最後一列，refuted 加 `secret_live` 會先命中 P0，#517）。
+
+**KEV 的處理**（#517）：KEV 只在 `exposure ∈ {public, partner}` 時（第 4 列，不分驗證狀態）提升優先序；`internal` 曝險下 KEV 不另外加權，依驗證狀態與 `severity` 落到第 5–10 列。以前第 7 列是「`pending` 且 `severity ∈ {critical, high}` **或** `kev = true`」，沒有括號，照字面讀會讓 internal、KEV、medium 的發現 confirmed 時得 P2、pending 時反而得 P1。現在第 7 列不再含 KEV，**同一組輸入下 `pending` 不會比 `confirmed` 得到更高的優先序**：第 4 列兩者相同；critical／high 兩者都是 P1（pending 標候選）；medium 都是 P2；授權類與發布信任類只在 confirmed 時直接得 P1。
 
 查表不含 `evidence_grade`：E1 的 critical 仍是 P1 候選（進快速分流），這就是「低可信度不自動降級」的落實。
+
+範例（#347 實作的測試案例來源；未列的欄位為 `false`／不適用）：
+
+| 輸入 | 命中的列 | priority |
+|---|---|---|
+| `refuted`、`secret_live = true`、`kev = true`、critical、public | 1 | `null` |
+| `pending`、`kev = true`、medium、`exposure = public` | 4 | P1 |
+| `confirmed`、`kev = true`、medium、`exposure = internal` | 8 | P2 |
+| `pending`、`kev = true`、medium、`exposure = internal` | 9 | P2（候選） |
+| `pending`、high、`exposure = internal`、非 KEV | 7 | P1（候選） |
+| `confirmed`、幻覺套件（發布信任類）、low | 6 | P1 |
+| `pending`、幻覺套件（發布信任類）、low | 10 | P3 |
+
+`severity` 為 `null`（沒有 CVSS、工具也沒提供）且不符合第 1–6 列時，表中沒有任何一列符合，目前未定義；#347 實作時要決定，在那之前 `priority` 維持 `null`（`build_reports.py` 現況）。
 
 ## 6. Finding JSON 逐欄說明
 
@@ -216,7 +246,7 @@
 |---|---|
 | `pass` | 已測且無發現 |
 | `fail` | 已測且有對應這個控制、`policy_tier: blocking` 的發現（`validation_status != refuted`）；只有 advisory 發現時記 `pass`（#550：與 `scripts/sarif_gate.py`、`scripts/g1_screen.py` 的實作一致） |
-| `pending` | 已測但結論待驗證（如審查 family 不足、E1 待分流） |
+| `pending` | **待併入**：結果要由後續步驟補上，尚未補上（GLOSSARY.md「待併入」）。例如 G1 的 `VS-G1-SBOM`、`ASVS5-V15.2` 由 `g1_sbom.py` 併入，G4 的 `VS-G4-LLM-REVIEW` 由 `g4_review.py` 依審查紀錄併入。到最終判定時仍是 `pending` → 視同 `untested`，閘門至少 `incomplete`（§9.1） |
 | `untested` | 本次未測（工具缺席、逾時、缺 token、diff 範圍外） |
 | `not_applicable` | 依設計不適用，**必附 `reason`**（schema 強制） |
 
@@ -224,7 +254,17 @@
 coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 ```
 
-分母排除 `not_applicable`；分子只算「已完成測試」。`summary.md` 應同時列出各領域（docs/09 §8 的 14 領域）結果，避免大量低風險 pass 掩蓋關鍵授權 fail；目前只列總體與各閘門的覆蓋率，14 領域分列尚未實作（#351）。
+分母排除 `not_applicable`；分子只算「已完成測試」，`pending`（待併入）不算。
+
+**三種 pending 的分工**（#518）：
+
+| 層級 | 欄位 | 意思 | 例子 |
+|---|---|---|---|
+| 控制 | `coverage[].state: pending` | 待併入：這個控制的結果由後續步驟提供；最終判定仍未補上 → 視同未實測 | 審查紀錄缺席或未獲信任時的 `VS-G4-LLM-REVIEW`；審查 family 不足時該控制（docs/09 §11，閘門 `incomplete`） |
+| 閘門 | `status: pending` | 證據完整，但有待人工裁決的發現（§9.1 第 4 列） | `requires_human` 且尚無有效裁決的 G4 發現 |
+| 發現 | `validation_status: pending` | 這件發現的結論待驗證（§2） | E1 待分流的工具告警；family 不足、交人工裁決的審查發現 |
+
+「已測、結論待人工」由閘門 `status: pending` 或發現的 `validation_status: pending` 表達，**不用** coverage `pending`：coverage `pending` 到最終判定會被當成未實測，閘門變成 `incomplete`。`summary.md` 應同時列出各領域（docs/09 §8 的 14 領域）結果，避免大量低風險 pass 掩蓋關鍵授權 fail；目前只列總體與各閘門的覆蓋率，14 領域分列尚未實作（#351）。
 
 ### 9.1 閘門判定規則（gate verdict）
 

@@ -21,6 +21,7 @@ permissions:
 jobs:
   blackbox:
     name: G5 DAST/API + G6 AI 紅隊
+    timeout-minutes: 60   # ＝ ceil((g5 + g6 的 timeout_seconds) / 60)，兩個閘門在同一個 job（#389）
     runs-on: ubuntu-latest
     permissions:
       contents: read

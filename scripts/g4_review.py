@@ -18,6 +18,8 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
   靜態 blocking，或 LLM 審查發現屬 blocking 且經人工裁決 confirm            → fail
   否則任一發現 requires_human 且沒有有效裁決（rulings/；defer 過了 next_review_by 就不再有效，理由寫明已過期，#586）、有待裁決的 blocking 發現，
       或審查紀錄未獲信任（紀錄或裁決由本 PR 引入卻未經非作者 approve）                → pending
+      （紀錄未獲信任時 VS-G4-LLM-REVIEW 的 coverage 同時降為 pending＝待併入；最終判定 gate_verdict.finalize
+       視同未實測 → 阻擋判定與 summary 看到的是 incomplete，#518、docs/05「信任上限」）
   （待裁決的 blocking 發現計入 findings_count：enforce 下阻擋判定依計數擋，直到人工裁決；GLOSSARY.md）
   否則無紀錄／紀錄過期／family < min／必要角色缺席／coverage 有 pending、untested → incomplete
   family 只算「實際執行、provider 啟用中、紀錄的 model 符合該 family 樣式」的（counted_family，#573）：停用的 provider、
@@ -1044,6 +1046,11 @@ def _selftest() -> list[str]:
             or "待人工裁決：審查紀錄未獲信任：x" not in (g4p["status_reason"] or "") or "待人工裁決：審查紀錄未獲信任：y" not in g4p["status_reason"]:
         fails.append(f"不可信的 pass → pending、理由列為待人工裁決、VS-G4-LLM-REVIEW coverage 降為 pending（得到 {g4p['status']}："
                      f"{g4p['status_reason']}、{llm_cov(g4p)}）")
+    # coverage pending 是「待併入」（GLOSSARY.md，#518）：這裡沒有後續步驟會補上，最終判定（阻擋判定、summary 消費前）
+    # 視同未實測 → incomplete；閘門 JSON 自報的 pending 只是組裝當下的狀態。docs/05「信任上限」依此描述
+    import gate_verdict
+    if gate_verdict.finalize(g4p)["status"] != "incomplete":
+        fails.append(f"不可信紀錄：最終判定應為 incomplete（coverage 待併入視同未實測，#518；得到 {gate_verdict.finalize(g4p)['status']}）")
     gf, _ = derive_gate({**_static(), "findings_count": {"blocking": 1, "advisory": 0}}, r4, ev4, None, "x", trust_problems=["x"])
     if gf["status"] != "fail" or llm_cov(gf)["state"] != "pass" or "審查紀錄未獲信任：x" not in (gf["status_reason"] or ""):
         fails.append(f"信任問題不得把 fail 改掉、本來就不是 pass 時 coverage 不變，但理由仍要寫明（得到 {gf['status']}、{llm_cov(gf)}）")

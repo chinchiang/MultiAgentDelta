@@ -42,7 +42,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from g1_git import SubprocessGit  # noqa: E402
 from g1_manifests import parse_manifest  # noqa: E402
 from g1_registry import Facts, FakeRegistry, Found  # noqa: E402
-from g1_screen import Request as G1Request, build_env, screen  # noqa: E402
+from g1_screen import Request as G1Request, build_env, is_install_command_file, screen  # noqa: E402
 from g5_api_probes import G5Request, ProbeTokens, RULE_CONTROL, run_probes  # noqa: E402
 from target_profile import PROFILE_REL, TargetProfile, canonical_origin, load_target_profile, make_profile  # noqa: E402
 from target_guard import HttpResponse, TargetDenied, authorize_target  # noqa: E402
@@ -402,9 +402,11 @@ class G0ModelTreeRunner(Runner):
 
 
 class RulesFileRunner(Runner):
-    """G1 規則檔案例：把 snippet 寫成 agent 規則檔，經 scripts/g1_screen.py 的 screen 實測（預設查即時套件登錄庫）。"""
+    """G1 規則檔與安裝指令檔案例：把 snippet 寫成 agent 規則檔（或 input.path 指定的安裝指令檔，例如 Dockerfile，#397），
+    經 scripts/g1_screen.py 的 screen 實測（預設查即時套件登錄庫）。安裝指令檔的「registry 查無」是 hallucinated-package。"""
     name = "slopcheck-rules-file"
     RULE = "vibesec.g1.rules-file-unknown-package"
+    INSTALL_RULE = "vibesec.g1.hallucinated-package"
 
     def __init__(self, network: bool, *, registry=None, policy_root: pathlib.Path = ROOT):
         self.network = network
@@ -413,7 +415,9 @@ class RulesFileRunner(Runner):
 
     def handles(self, case):
         inp, exp = case["input"], case["expected"]
-        if case.get("gate") != "G1" or exp.get("rule_id") != self.RULE:
+        install = (exp.get("rule_id") == self.INSTALL_RULE and inp.get("kind") == "code"
+                   and is_install_command_file(_fixture_path(inp) or ""))
+        if case.get("gate") != "G1" or (exp.get("rule_id") != self.RULE and not install):
             return f"{exp.get('rule_id')} 不由規則檔掃描實作"
         if inp.get("kind") != "code" or not inp.get("snippet"):
             return "需要規則檔 snippet"

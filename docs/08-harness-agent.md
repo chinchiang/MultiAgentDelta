@@ -62,12 +62,12 @@ stateDiagram-v2
 |---|---|---|
 | Init | 建立 `reports/`、記錄 commit、時間、執行者（Claude Code / Actions / CLI） | 無法建立目錄 → exit 2 |
 | LoadConfig | 讀四個設定檔，驗證 YAML 與 schema | 任一主設定缺席或不合法 → exit 2，不跑任何閘門 |
-| ResolveTier | 讀 `project.threat_model`，比對 `risk_tier`；不一致以威脅模型為準並記錄 | 檔案缺席 → G0 `incomplete`，繼續 |
+| ResolveTier | 讀 `project.threat_model`，比對 `risk_tier`。tier 一律以 `vibesec.yaml` 的 `risk_tier` 為準（`Policy.risk_tier`；G0、G1 不再自己讀 yaml）；威脅模型宣告值或 docs/01 §4 決策樹推導值**高於** `vibesec.yaml` → `validate.py` 報錯（CI 擋下）、G0 `fail`；`vibesec.yaml` 較嚴 → 警告（#495） | 檔案缺席 → G0 `incomplete`，繼續；`vibesec.yaml` 沒有 `risk_tier` → 政策讀不到，各閘門 `incomplete`（沒有預設值，比照 `mode`，#495） |
 | SelectGates | 依事件挑閘門：PR 事件 → G1–G4；staging 事件 → G5、G6；design 事件 → G0。風險分級不會跳過閘門：L1 的效果在 ApplyPolicy（`applies_only_to_gates`） | 無任何閘門 enabled → summary 標示並 exit 0（shadow）或 2（enforce） |
 | RunTools | 每個工具一個子程序，`timeout_seconds` 為閘門總預算；逐一記錄 `name / version / state / exit_code / output_ref / duration_seconds` | 見 §7 |
 | ParseNative | SARIF 2.1.0 取 `runs[].results[]` 與 `tool.driver.rules[]`；JSON（grype、trivy、gitleaks、zap、promptfoo、garak）各自的 adapter | 解析失敗 → 該工具 `state: error`，閘門 `incomplete` |
 | Normalise | 以 `gate_result.py finding` 產生 `id`（`VS-<created_at 的 UTC 日期 YYYYMMDD>-<sha256(rule_id ␀ path ␀ start_line ␀ commit) 前 8 hex>`；`␀` 是 NUL，`null` 編成空字串）、`rule_id` 前綴、`location`、`evidence_refs`、`sources` | 欄位缺失以 `null` 補，不得省略 |
-| ApplyPolicy | 查 `blocking:` / `advisory:` / `tier_overrides.<tier>` / `exceptions:` 決定 `policy_tier`；`tier_overrides.<tier>.applies_only_to_gates`（例如 L1 是 `[G1, G2]`；閘門照樣執行）以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋；規則所屬閘門取自 `vibesec.g<N>.` 或工具前綴，分不出閘門者如 `trivy:` 不降級）；`exceptions` 的讀取與比對（欄位完整、未過期、`rule_id` 相等且 path 以 fnmatch 符合，G0 另須 `agent_id` 相同，且 agent 條目與政策樹的版本相同；diff 範圍的 G1／G2 不套用，因為發現都是本次變更引入的（#163）；外部專案不套用）一律經 `Policy.for_project(受驗樹, scope=…)` 取得的 `ProjectPolicy.classify`，命中只把 blocking 降為 advisory、發現保留；實作見 `scripts/vibesec_policy.py` | 規則不在任何清單 → `default_tier`；政策檔不符合 `schemas/blocking-policy.schema.json`（鍵打錯、`blocking` 寫成字串清單、`promote_to_blocking` 寫成純量、缺必填鍵；載入時驗證，#583）、`risk_tier` 不是 L1／L2／L3（例如打錯成 `l3`）、`incomplete_gate_is_blocking_in_enforce` 含不合法的閘門名稱（例如 `G7`、`g1`）→ 政策無法載入、拋出例外（fail closed），不得靜默取不到 override 或略過該閘門；G0–G6 各腳本在進入點以 `vibesec_policy.load_policy` 只建立一次 Policy，政策檔缺席、無法解析或不合法 → 該閘門記一筆未完成原因（`blocking-policy 無法讀取（…）`）、狀態 `incomplete`，不分類任何發現，不得退回預設 tier 照樣判定；阻擋判定（`gate_verdict.py enforce`）另讀受信任樹的政策檔，讀不到時 enforce 下一律阻擋；例外缺欄位、`rule_id`／`path_glob`／`agent_id` 不是字串、日期無效或已過期 → 不套用並列入 ignored |
+| ApplyPolicy | 查 `blocking:` / `advisory:` / `tier_overrides.<tier>` / `exceptions:` 決定 `policy_tier`；`tier_overrides.<tier>.applies_only_to_gates`（例如 L1 是 `[G1, G2]`；閘門照樣執行）以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋；規則所屬閘門取自 `vibesec.g<N>.` 或工具前綴，分不出閘門者如 `trivy:` 不降級）；`exceptions` 的讀取與比對（欄位完整、未過期、`rule_id` 相等且 path 以 fnmatch 符合，G0 另須 `agent_id` 相同，且 agent 條目與政策樹的版本相同；diff 範圍的 G1／G2 不套用，因為發現都是本次變更引入的（#163）；外部專案不套用）一律經 `Policy.for_project(受驗樹, scope=…)` 取得的 `ProjectPolicy.classify`，命中只把 blocking 降為 advisory、發現保留；實作見 `scripts/vibesec_policy.py` | 規則不在任何清單 → `default_tier`；政策檔不符合 `schemas/blocking-policy.schema.json`（鍵打錯、`blocking` 寫成字串清單、`promote_to_blocking` 寫成純量、缺必填鍵；載入時驗證，#583）、`risk_tier` 缺席（沒有預設值，以前預設 L2，#495）或不是 L1／L2／L3（例如打錯成 `l3`）、`incomplete_gate_is_blocking_in_enforce` 含不合法的閘門名稱（例如 `G7`、`g1`）→ 政策無法載入、拋出例外（fail closed），不得靜默取不到 override 或略過該閘門；G0–G6 各腳本在進入點以 `vibesec_policy.load_policy` 只建立一次 Policy，政策檔缺席、無法解析或不合法 → 該閘門記一筆未完成原因（`blocking-policy 無法讀取（…）`）、狀態 `incomplete`，不分類任何發現，不得退回預設 tier 照樣判定；阻擋判定（`gate_verdict.py enforce`）另讀受信任樹的政策檔，讀不到時 enforce 下一律阻擋；例外缺欄位、`rule_id`／`path_glob`／`agent_id` 不是字串、日期無效或已過期 → 不套用並列入 ignored |
 | Review | 僅對 `llm_review: true` 的閘門（G4）與 E1 / E2 且 policy_tier 為 blocking 或 P0 / P1 候選的發現送審 | provider 失敗 → 意見缺席，見 docs/09 §11 |
 | Score | 依 docs/10：CVSS v4.0 向量（工具提供或 reviewer 提議、人工確認後才填）、EPSS / KEV 查詢、E 等級、P 優先序 | 富化欄位查詢失敗 → `epss: null`、`kev: null`，`notes` 記原因；這一層只是 finding 的富化欄位，不影響閘門狀態。G1 閘門的 KEV 控制（`g1_kev.py`）是另一層：feed 取不到或不新鮮 → G1 `incomplete`，見 docs/02（#546） |
 | GateResult | 寫 `reports/gates/G<N>.json`（符合 `schemas/gate-result.schema.json`） | — |
@@ -95,6 +95,7 @@ harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席�
 | blocking 發現 | 照常記錄為 `policy_tier: blocking`，但 exit 0 | exit 1 |
 | blocking 閘門 `incomplete` | 記錄，exit 0 | 若該閘門列在 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）→ exit 2 |
 | 閘門因 artifact 完整性失敗而 `incomplete`（#598） | 記錄，exit 0（假設判定為 exit 2） | 不看 `incomplete_gate_is_blocking_in_enforce`，一律 exit 2 |
+| G2／G3 腳本遇到未預期的例外，或工具 exit 0 但 SARIF 是空的、被截斷（#496） | 兩種模式相同：腳本執行前先刪掉 `--gate` 指定的舊檔；崩潰時寫出 `incomplete` 的閘門結果（原因寫出例外類型），腳本 exit 2，不 traceback（以前 exit 1 會被讀成 blocking，舊的 pass 也可能被當成這次的結論）；SARIF 毀損 → 該工具 `error`、閘門 `incomplete` | 同左 |
 | 報告 | 完整產出，`summary.md` 標題註明 `[SHADOW]` | 完整產出 |
 | SARIF 上傳 | 照常（`output.upload_code_scanning: true`） | 照常 |
 
@@ -165,7 +166,13 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
-**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested` 或 `pending`，不得標 `pass`。
+`timeout_seconds` 是 **PR 與本機範圍**的上限（#389）：
+- 本機與 harness：`g2_secrets.py`、`g3_sast.py`、`g4_access.py` 以它為工具的逾時。
+- CI：`pr-gates.yml` 與 `staging-blackbox.yml` 的閘門 job 以 `timeout-minutes: ceil(timeout_seconds / 60)` 執行；一個 job 跑多個閘門時取總和（`blackbox` 是 G5＋G6 ＝ 60 分鐘）。`scripts/ci_invariants.py` 的 `job_timeouts` 檢查兩者一致，新增的 job 必須歸入閘門對應表或豁免清單。
+- `nightly-full.yml` 是全量掃描，範圍不同：每個 job 都要設 `timeout-minutes`，值由 workflow 自己決定。
+- job 逾時被取消 → 該閘門的 gate JSON 缺席或不完整 → `gate_verdict` 記 `incomplete`（缺席記 `missing`；G1 只上傳了快篩結果時，SBOM 與 KEV 的必要控制缺席，視同未實測）。summary job 是 `if: always()`，照樣執行。
+
+**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested`（結果要由後續步驟補上的才標 `pending`＝待併入，GLOSSARY.md；最終判定時仍待併入的視同 `untested`，docs/10 §9），不得標 `pass`。
 
 | 情境 | 工具 `state` | 閘門 `status` | `status_reason` 範例 | 備註 |
 |---|---|---|---|---|
@@ -177,7 +184,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 | 威脅模型缺席 | — | G0 `incomplete` | `docs/templates/threat-model.yaml not found` | 其他閘門照跑；`risk_tier` 標「未核對」 |
 | Provider 全部不可用 | — | G4 `incomplete`；其他閘門中需審查的發現 `validation_status: pending` | `no provider reachable; 0/2 families for high-risk controls` | 確定性發現不受影響 |
 | 靶場啟動失敗（本地 `uvicorn` 起不來） | — | G5 / G6 `incomplete` | `target failed to start: port 8000 refused` | — |
-| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null` | 在 `notes` 記 `catalogs_dir missing` | 不算 `incomplete`，但 coverage 全為 `pending`（無法對應控制） |
+| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null`；最終判定至少 `incomplete` | 在 `notes` 記 `catalogs_dir missing` | coverage 無法對應控制，不得標 `pass`；標 `pending`（待併入）的控制在最終判定視同未實測，閘門因此至少 `incomplete`（#518：以前寫「不算 incomplete」，與最終判定矛盾） |
 
 `not_applicable` 只用於**依設計本來就不適用**的情況，且必須有 `status_reason`：例如 `project.contains_llm: false` → G6 `not_applicable`，`status_reason: "project.contains_llm is false"`；專案不使用 GitHub → G1 的 GitHub Actions 控制 `not_applicable`，理由寫明實際 CI 平台。「沒跑」永遠不是 `not_applicable`。
 

@@ -626,16 +626,12 @@ def _check_threat_model():
                             err(f"{_tm_rel}：{f['rule_id']}（blocking）— {blocking_reason(f, _g0_project)}")
                         else:   # blocking-policy 例外（已接受風險、有到期日）：不擋，但每次都看得到
                             warn(f"{_tm_rel}：{f['rule_id']}（advisory，例外）— {f['reason']}")
-                    _order = {"L1": 1, "L2": 2, "L3": 3}
-                    _decl, _model = _vb.get("risk_tier"), _d.get("risk_tier")
-                    if _decl != _model:
-                        # docs/01：兩者應一致，且推導值不得高於宣告值。改 vibesec.yaml risk_tier 是政策決定（AGENTS.md 規則 1），
-                        # 由人類在獨立 PR 決定；在那之前以警告呈現，G0 會照實標出差異。
-                        _msg = f"risk_tier 不一致：vibesec.yaml {_decl}、威脅模型 {_model}"
-                        if _order.get(_model, 0) > _order.get(_decl, 0):
-                            warn(_msg + "（模型推導較高；調整 vibesec.yaml 須由人類在獨立 PR 決定）")
-                        else:
-                            warn(_msg)
+                    # docs/01：兩者應一致，且推導值不得高於宣告值（#495：推導值較高改為 error，以前只 warn）。
+                    # 推導值取威脅模型宣告值與決策樹推導值（含 LLM 依 vibesec.yaml project.contains_llm）
+                    from g0_threat_model import derive_tier, vibesec_tier_problems
+                    _derived, _ = derive_tier(_d, bool((_vb.get("project") or {}).get("contains_llm")))
+                    for _lvl, _msg in vibesec_tier_problems(_vb.get("risk_tier"), _d.get("risk_tier"), _derived):
+                        (err if _lvl == "error" else warn)(_msg)
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
@@ -1075,8 +1071,11 @@ def _check_ci_invariants():
         for _m in _ci.local_gitleaks_flag_drift(yaml.safe_load(_wf["pr-gates.yml"]) or {},
                                                 _wf_md.read_text(encoding="utf-8") if _wf_md.is_file() else ""):
             err(f"{_m}（本機第 7 步與 PR CI 的 G2 不一致，#366）"); _n_ci += 1
+    # 閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
+    for _m in _ci.job_timeouts({_n: (yaml.safe_load(_t) or {}) for _n, _t in _wf.items()}, load_yaml(ROOT / "vibesec.yaml") or {}):
+        err(f".github/workflows/{_m}（#389）"); _n_ci += 1
     if not _n_ci:
-        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
+        ok("CI 設定不變式：job 逾時取自 timeout_seconds、workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
 _check_ci_invariants()
 
 # 通過細項靜音；僅印摘要與警告/錯誤

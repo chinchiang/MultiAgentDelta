@@ -232,6 +232,38 @@ def unreadable_gate(gate: str, problem: str, *, scope: str, started: str | None 
     return run.unreadable(problem, tool_name=SELF_TOOL)
 
 
+def run_scan(gate: str, gate_path: pathlib.Path, scan) -> tuple[dict, bool]:
+    """g2_secrets／g3_sast 的 main 共用（#496）：先刪 --gate 指定的舊檔，再執行 scan() 並寫出閘門結果 → (閘門結果, 未完成)。
+    以前 main 只在 scan 成功後寫檔：scan 崩潰時舊的 gate 檔（可能是 pass）留著，被 harness 或報告彙整當成這次的結論，
+    traceback 的 exit 1 依文件又等於「有 blocking」。
+    - scan() 拋未預期的例外 → 閘門 incomplete，原因寫出例外類型與訊息，未完成＝True（呼叫端 exit 2）。
+    - 閘門結果寫不出來 → 舊檔已刪、不留殘檔，未完成＝True。"""
+    gate_path = pathlib.Path(gate_path)
+
+    def remove() -> bool:   # 刪不掉的舊檔（權限、上層不是目錄）＝ 寫入也會失敗，由下方的寫檔錯誤收尾
+        try:
+            gate_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return not gate_path.exists()   # 上層不是目錄 → 根本沒有舊檔
+    remove()
+    crashed = False
+    try:
+        g = scan()
+    except Exception as e:   # noqa: BLE001  任何未預期的例外都收成 incomplete，不得 traceback（exit 1 會被讀成 blocking）
+        why = f"{gate} 執行時發生未預期的例外（{type(e).__name__}：{str(e)[:300]}），本次結果不可採信"
+        g, crashed = unreadable_gate(gate, why, scope="full"), True
+    try:
+        gate_path.parent.mkdir(parents=True, exist_ok=True)
+        gate_path.write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"{gate} 閘門結果無法寫入 {gate_path}（{type(e).__name__}：{e}）", file=sys.stderr)
+        if not remove():
+            print(f"{gate} 舊的閘門結果 {gate_path} 也無法刪除：不得採信該檔", file=sys.stderr)
+        crashed = True
+    return g, crashed
+
+
 def context_or_unreadable(gate: str, policy_root: pathlib.Path, started: str, **gate_fields) -> tuple[dict | None, dict | None]:
     """掃描入口（g2_secrets、g3_sast）：以 policy_root 的政策建立一次推導資料 → (load_context 的結果, None)；
     政策讀不到 → (None, unreadable_gate 加上 gate_fields)，呼叫端直接回傳它、不跑工具。"""
@@ -239,6 +271,47 @@ def context_or_unreadable(gate: str, policy_root: pathlib.Path, started: str, **
     if problem:
         return None, dict(unreadable_gate(gate, problem, scope="full", started=started), **gate_fields)
     return load_context(policy), None
+
+
+def stale_gate_selftest(gate_module, gate: str) -> list[str]:
+    """selftest 用（g2_secrets、g3_sast，#496）：預先放一份 pass 的舊 gate 檔、讓 gate_module.scan 拋例外，經 main() 執行 →
+    退出碼 2、舊檔已被 incomplete 覆寫（含例外類型），不得 traceback。"""
+    fails = []
+    real = gate_module.scan
+    with tempfile.TemporaryDirectory() as d:
+        gp = pathlib.Path(d, f"{gate}.json")
+        gp.write_text(json.dumps({"gate": gate, "status": "pass"}), encoding="utf-8")
+        def boom(*a, **k):
+            raise KeyError("selftest boom")
+        gate_module.scan = boom
+        import contextlib, io
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = gate_module.main(["--target", d, "--out-dir", str(pathlib.Path(d, "out")), "--gate", str(gp)])
+        except BaseException as e:   # noqa: BLE001  被測的就是「不得崩潰」
+            rc = f"例外 {type(e).__name__}"
+        finally:
+            gate_module.scan = real
+        g = json.loads(gp.read_text(encoding="utf-8")) if gp.is_file() else {}
+        if rc != 2 or g.get("status") != "incomplete" or "KeyError" not in (g.get("status_reason") or ""):
+            fails.append(f"{gate}：舊 gate 檔是 pass、scan 拋例外 → main 退出碼 2、舊檔被 incomplete 覆寫並寫明例外類型（#496；"
+                         f"得到 {rc}、{g.get('status')}：{g.get('status_reason')}）")
+        # 掃描本身 pass、但 gate 檔寫不出去（上層是一般檔案）→ 退出碼仍須是 2：沒有 gate 檔可讀，不能回 0
+        blocker = pathlib.Path(d, "blocker")
+        blocker.write_text("", encoding="utf-8")
+        gate_module.scan = lambda *a, **k: {"gate": gate, "status": "pass", "status_reason": "",
+                                             "findings_count": {"blocking": 0, "advisory": 0}}
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = gate_module.main(["--target", d, "--out-dir", str(pathlib.Path(d, "out")),
+                                       "--gate", str(blocker / f"{gate}.json")])
+        except BaseException as e:   # noqa: BLE001
+            rc = f"例外 {type(e).__name__}"
+        finally:
+            gate_module.scan = real
+        if rc != 2:
+            fails.append(f"{gate}：scan 回 pass 但 gate 檔寫不出去 → main 退出碼須為 2（#496；得到 {rc}）")
+    return fails
 
 
 def main_with_policy(gate_module, policy_root: pathlib.Path, d: pathlib.Path, *tool_envs: str) -> tuple[int, list[str]]:
@@ -588,6 +661,31 @@ def selftest() -> list[str]:
             if load_context(pol)["mode"] != m:
                 fails.append(f"load_context：mode 取自政策（{m}），不讀 ROOT 的 vibesec.yaml（得到 {load_context(pol)['mode']}）")
     fails += _envcheck_verdict_selftest()
+    # run_scan（#496）：先刪舊 gate 檔；scan 拋例外 → incomplete、寫明例外類型、未完成；寫不出來 → 不留殘檔
+    with tempfile.TemporaryDirectory() as d:
+        gp = pathlib.Path(d, "gates/G3.json")
+        gp.parent.mkdir()
+        gp.write_text(json.dumps({"gate": "G3", "status": "pass"}), encoding="utf-8")
+        def boom():
+            raise RuntimeError("selftest boom")
+        g, crashed = run_scan("G3", gp, boom)
+        on_disk = json.loads(gp.read_text(encoding="utf-8")) if gp.is_file() else None
+        if not crashed or on_disk != g or g["status"] != "incomplete" or "RuntimeError" not in (g["status_reason"] or "") \
+                or list(schema.iter_errors(g)):
+            fails.append(f"run_scan：scan 拋例外 → 舊檔被 incomplete 覆寫、寫明例外類型、未完成（得到 {crashed}、{on_disk}）")
+        seen = []
+        g, crashed = run_scan("G3", gp, lambda: (seen.append(gp.exists()), {"gate": "G3", "status": "pass"})[1])
+        if seen != [False] or crashed:
+            fails.append(f"run_scan：執行 scan 之前就要刪掉舊 gate 檔（scan 看到的存在狀態 {seen}、未完成 {crashed}）")
+        blocker = pathlib.Path(d, "not-a-dir")
+        blocker.write_text("x", encoding="utf-8")
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()) as err_out:
+            g, crashed = run_scan("G3", blocker / "G3.json", lambda: {"gate": "G3", "status": "pass"})
+        if "無法寫入" not in err_out.getvalue() or "也無法刪除" in err_out.getvalue():
+            fails.append(f"run_scan：寫不出來要在 stderr 說明；沒有舊檔時不得說舊檔刪不掉（得到 {err_out.getvalue()!r}）")
+        if not crashed or (blocker / "G3.json").exists():
+            fails.append("run_scan：閘門結果寫不出來 → 未完成、不留檔案")
     return fails
 
 

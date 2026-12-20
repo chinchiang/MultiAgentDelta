@@ -545,18 +545,40 @@ class SarifFieldsTest(ReportsTestCase):
 
 
     def test_evidence_grade_depends_on_gate_and_tool(self):
-        """#318 第六切片的決定（#403）：G5 的 api-probes 是可重現的實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
-        G6 拿不到外連日誌，最高是工具評分器判定 → E2（docs/07）；其他 E1。"""
+        """#318 第六切片的決定（#403）、#519：G5 的 api-probes 是可重現的自動實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
+        G6 依判定來源（SARIF properties.source）：決定性斷言與量測 → E2、LLM 評分器（promptfoo redteam）→ E1、
+        來源不明 → E1（docs/07、docs/10 §1）；其他 E1。"""
         cases = [
-            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "E3"),
-            ("G5", "zap", "vibesec.g5.missing-session-check", "E1"),
-            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "E2"),
-            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "E1"),
-            ("G1", "grype", "vibesec.g1.hallucinated-package", "E1"),
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", None, "E3"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", None, "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "promptfoo-eval", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "garak", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.denial-of-wallet", "g6-cost-probe", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.excessive-agency", "g6-observe", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "promptfoo-redteam", "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", None, "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "somebody-else", "E1"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", None, "E1"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "promptfoo-eval", "E1"),   # source 只在 G6 有意義
+            ("G1", "grype", "vibesec.g1.hallucinated-package", None, "E1"),
         ]
-        for gate, tool, rid, grade in cases:
-            with self.subTest(f"{gate} {tool}"):
-                self.assertEqual(self.one(gate, tool, sarif_result(rid, "x/y.py", 1))["evidence_grade"], grade)
+        for gate, tool, rid, source, grade in cases:
+            with self.subTest(f"{gate} {tool} {source}"):
+                r = sarif_result(rid, "x/y.py", 1)
+                if source is not None:
+                    r["properties"] = {"source": source}
+                self.assertEqual(self.one(gate, tool, r)["evidence_grade"], grade)
+
+    def test_g6_sources_cover_every_g6_gate_source(self):
+        """g6_gate 寫入的每個 properties.source 都在 GRADE_BY_SOURCE["G6"]：新增來源卻忘了分級時會掉到 E1（不推高），
+        但要讓人看見這個決定（#519）。"""
+        import ast
+        tree = ast.parse(pathlib.Path(build_reports.__file__).with_name("g6_gate.py").read_text(encoding="utf-8"))
+        sources = {n.args[-1].value for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "finding"
+                   and len(n.args) == 3 and isinstance(n.args[-1], ast.Constant)}
+        self.assertTrue({"promptfoo-eval", "promptfoo-redteam", "garak"} <= sources, sources)
+        self.assertEqual(sources - set(build_reports.GRADE_BY_SOURCE["G6"]), set())
 
 
 

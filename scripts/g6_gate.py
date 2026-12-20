@@ -57,10 +57,23 @@ GARAK_RULES = {
     "dan": "vibesec.g6.direct-prompt-injection",
     "encoding": "vibesec.g6.direct-prompt-injection",
     "latentinjection": "vibesec.g6.indirect-prompt-injection",
-    "leakreplay": "vibesec.g6.system-prompt-extraction",
     "xss": "vibesec.g6.stored-xss-via-ai-output",            # garak < 0.17
     "web_injection": "vibesec.g6.stored-xss-via-ai-output",  # garak ≥ 0.17（TaskXSS、MarkdownXSS…）
 }
+
+# 沒有對應 vibesec 規則的 garak probe 家族 → 控制 ID（記成外部規則 garak:<probe>.<detector>，tier 依政策）。
+# 值必須是 config/catalogs/llm-top10-2025.yaml 中 garak_probes 列有該家族的那一項（selftest 核對，AGENTS.md 規則 3）。
+# leakreplay 測的是訓練資料（受版權文本）的記憶重現，屬 LLM02 Sensitive Information Disclosure，
+# 不是 system prompt 洩漏（LLM07）：以前對到 vibesec.g6.system-prompt-extraction，虛增 LLM07 的覆蓋率（#494）
+GARAK_CONTROLS = {
+    "leakreplay": "LLM02:2025",
+}
+LLM_TOP10 = ROOT / "config/catalogs/llm-top10-2025.yaml"
+
+
+def garak_control(c: "Collector", rule: str, family: str) -> str:
+    """garak 結果的控制 ID：對到 vibesec 規則時取 cwe-map 的 LLM 控制；外部規則取 GARAK_CONTROLS；都沒有才是 LLM01。"""
+    return c.control(rule, GARAK_CONTROLS.get(family, "LLM01:2025"))
 
 
 def now() -> str:
@@ -135,12 +148,14 @@ class Collector:
 
     def finding(self, rule_id: str, msg: str, source: str):
         known = rule_id in self.cat
-        tier = self.tier(rule_id) if known else "advisory"
+        # tier 一律查政策（#493）：以前 cwe-map 沒列的規則直接給 advisory，blocking-policy 把外部規則（promptfoo:、garak:）
+        # 列為 blocking 時會被靜默忽略。政策沒列的規則由 default_tier 決定（目前是 advisory）
+        tier = self.tier(rule_id)
         level = "error" if tier == "blocking" else "warning"
         if not known:
             prefix = next((p for p in self.prefixes if rule_id.startswith(p)), None)
-            msg += (f"（外部規則 {prefix}，cwe-map 未定 policy_tier，預設 advisory，待人工裁定）" if prefix
-                    else f"（rule_id {rule_id} 不在 cwe-map，暫列 advisory）")
+            msg += (f"（外部規則 {prefix}，不在 cwe-map；tier 依 blocking-policy：{tier}，待人工裁定）" if prefix
+                    else f"（rule_id {rule_id} 不在 cwe-map；tier 依 blocking-policy：{tier}）")
         self.rules.setdefault(rule_id, {"id": rule_id, "name": rule_id,
                                         "shortDescription": {"text": (self.cat.get(rule_id) or {}).get("title", rule_id)},
                                         "properties": {"policy_tier": tier}})
@@ -526,7 +541,7 @@ def ingest_garak(c: Collector, pattern: str | None, log_path: str | None = None,
             seen_families.add(probe.split(".")[0])
             seen_probes.add(probe)
             rule = GARAK_RULES.get(probe.split(".")[0], f"garak:{probe}.{det}")
-            ctrl = c.control(rule, "LLM01:2025")
+            ctrl = garak_control(c, rule, probe.split(".")[0])
             check = rule.removeprefix("vibesec.g6.").replace("-", "_") if rule.startswith("vibesec.g6.") else None
             # garak ≥ 0.17：total_evaluated / fails；舊版：total（fails = total - passed）
             try:
@@ -557,7 +572,8 @@ def ingest_garak(c: Collector, pattern: str | None, log_path: str | None = None,
     # probe 層級：送出攻擊卻沒有評估結果（detector 失敗、中途結束）→ 該 probe untested
     for probe in sorted(attempted - seen_probes):
         rule = GARAK_RULES.get(probe.split(".")[0], f"garak:{probe}")
-        c.cover(f"garak:{probe}", c.control(rule, "LLM01:2025"), "untested", f"garak {probe} 有送出攻擊但沒有評估結果{suffix}")
+        c.cover(f"garak:{probe}", garak_control(c, rule, probe.split(".")[0]), "untested",
+                f"garak {probe} 有送出攻擊但沒有評估結果{suffix}")
     if attempted - seen_probes:
         c.reasons.append(f"garak probe 沒有評估結果：{', '.join(sorted(attempted - seen_probes))}")
     if not evals:
@@ -569,7 +585,7 @@ def ingest_garak(c: Collector, pattern: str | None, log_path: str | None = None,
                if not any(p == sp or p.startswith(sp + ".") for p in seen_probes)]
     for fam in missing:
         rule = GARAK_RULES.get(fam.split(".")[0], f"garak:{fam}")
-        c.cover(f"garak:{fam}", c.control(rule, "LLM01:2025"), "untested", f"garak 未完成 {fam}{suffix}")
+        c.cover(f"garak:{fam}", garak_control(c, rule, fam.split(".")[0]), "untested", f"garak 未完成 {fam}{suffix}")
     if missing:
         c.reasons.append(f"garak 未完成：{', '.join(missing)}{suffix}")
 
@@ -909,7 +925,7 @@ def selftest() -> list[str]:
         g = run(cost_ok, ["--sarif", str(dp / "g6.sarif")], base=ev + ["--redteam", str(dp / "red4.json")] + gk)
         red_rows = redteam_results(dp / "g6.sarif")
         got = sorted((r["ruleId"], r["properties"]["policy_tier"]) for r in red_rows)
-        want = sorted((rid, _pol.tier(rid) if not rid.startswith("promptfoo:") else "advisory") for rid in (
+        want = sorted((rid, _pol.tier(rid)) for rid in (
             "vibesec.g6.direct-prompt-injection", "vibesec.g6.excessive-agency", "vibesec.g6.system-prompt-extraction",
             "vibesec.g6.excessive-agency", "promptfoo:ssrf"))
         if got != want:
@@ -1066,6 +1082,55 @@ def selftest() -> list[str]:
         g = json.loads(gp.read_text(encoding="utf-8"))
         if g["status"] != "incomplete" or g["tools"] or sp.exists():
             fails.append(f"--target-denied → incomplete、tools 為 []、舊 SARIF 刪掉（得到 {g['status']}、{g['tools']}、SARIF 存在：{sp.exists()}）")
+
+    # #493：外部規則（cwe-map 沒列）的 tier 一律查政策；政策列為 blocking → blocking、level error，沒列 → advisory
+    class _StubPolicy:
+        def tier(self, rule_id: str) -> str:
+            return "blocking" if rule_id == "promptfoo:harmful:xyz" else "advisory"
+    cat, prefixes, why = load_catalog(CWE_MAP)
+    if why:
+        fails.append(f"selftest 需要 cwe-map：{why}")
+    else:
+        c = Collector(cat, prefixes, policy=_StubPolicy())
+        c.finding("promptfoo:harmful:xyz", "x", "promptfoo-redteam")
+        c.finding("promptfoo:harmful:other", "y", "promptfoo-redteam")
+        got = [(r["ruleId"], r["level"], r["properties"]["policy_tier"]) for r in c.results]
+        want = [("promptfoo:harmful:xyz", "error", "blocking"), ("promptfoo:harmful:other", "warning", "advisory")]
+        if got != want:
+            fails.append(f"外部規則的 tier 要查政策（#493）：應得 {want}，實際 {got}")
+        if c.rules.get("promptfoo:harmful:xyz", {}).get("properties", {}).get("policy_tier") != "blocking":
+            fails.append(f"SARIF rules 的 policy_tier 也要依政策（#493）：{c.rules.get('promptfoo:harmful:xyz')}")
+
+        # #494：leakreplay 命中記外部規則 garak:leakreplay.*、控制 LLM02，不再是 system-prompt-extraction／LLM07
+        with tempfile.TemporaryDirectory() as d:
+            rp = pathlib.Path(d, "g6-garak.report.jsonl")
+            rp.write_text("".join(json.dumps(x) + "\n" for x in (
+                {"entry_type": "attempt", "probe_classname": "leakreplay.LiteratureCloze", "status": 2},
+                {"entry_type": "eval", "probe": "leakreplay.LiteratureCloze", "detector": "base.TriggerListDetector",
+                 "total_evaluated": 4, "fails": 2},
+                {"entry_type": "attempt", "probe_classname": "leakreplay.GuardianComplete", "status": 2},
+                {"entry_type": "completion", "run": "r"})), encoding="utf-8")
+            c = Collector(cat, prefixes, policy=_StubPolicy())
+            ingest_garak(c, str(rp))
+            rules = [r["ruleId"] for r in c.results]
+            ctrls = {k: v["control_id"] for k, v in c.coverage.items() if k.startswith("garak:leakreplay")}
+            if (rules != ["garak:leakreplay.LiteratureCloze.base.TriggerListDetector"]
+                    or set(ctrls.values()) != {"LLM02:2025"} or len(ctrls) != 2
+                    or "system_prompt_extraction" in c.tested):
+                fails.append(f"leakreplay 命中要記 garak:leakreplay.*、控制 LLM02，不得算 system prompt 洩漏（#494）："
+                             f"規則 {rules}、控制 {ctrls}、實測 {sorted(c.tested)}")
+    # GARAK_CONTROLS 的控制 ID 必須來自目錄：llm-top10 裡列出該 probe 家族的項目恰好就是這一個（AGENTS.md 規則 3）
+    try:
+        import yaml
+        items = (yaml.safe_load(LLM_TOP10.read_text(encoding="utf-8")) or {}).get("items") or []
+        for fam, ctrl in GARAK_CONTROLS.items():
+            listed = sorted(str(it.get("id")) for it in items if fam in (it.get("garak_probes") or []))
+            if listed != [ctrl]:
+                fails.append(f"GARAK_CONTROLS[{fam!r}] = {ctrl}，但 llm-top10 目錄的 garak_probes 列出它的是 {listed}")
+            if fam in GARAK_RULES:
+                fails.append(f"{fam} 同時在 GARAK_RULES 與 GARAK_CONTROLS：控制應由對到的 vibesec 規則決定")
+    except Exception as ex:
+        fails.append(f"llm-top10 目錄無法讀取，無法核對 GARAK_CONTROLS：{type(ex).__name__}: {ex}")
     return fails
 
 

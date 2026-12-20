@@ -649,7 +649,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         elif g:
             check(g, "靜態檢查腳本（無 MCP）")
         for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "schemas/blocking-policy.schema.json",
-                    "scripts/vibesec_policy.py", "scripts/gate_verdict.py",
+                    "scripts/vibesec_policy.py", "scripts/policy_dates.py", "scripts/gate_verdict.py",
                     "scripts/vibesec_mode.py", "scripts/gate_result.py", "scripts/agent_signals.py", "scripts/g4_static.py"):
             (trusted / rel).write_text((shadow_tree / rel).read_text(encoding="utf-8"), encoding="utf-8")   # 固定 shadow 的樹
         (proj / "reports/g4-gate.json").unlink(missing_ok=True)   # 不讓上一次的閘門結果被當成這一次的（腳本崩潰時會讀到舊檔）

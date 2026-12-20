@@ -39,6 +39,10 @@ if TYPE_CHECKING:       # 只給型別標註：快篩不在匯入時就要求 Py
 
 WORKERS = 8                                        # registry 並行查詢數的預設值
 RULE_FILE_DEFAULTS = (".cursorrules", "AGENTS.md", "SKILL.md", "CLAUDE.md", ".cursor/rules/**/*.mdc", "**/*.md")
+# 安裝指令檔（GLOSSARY.md，#397）：受驗樹中會直接執行套件安裝指令的檔案，任何目錄都算（比對檔名）。以 rule_file_mentions
+# 同一套抽取找出套件名，只查存在性、相似度與黑名單（沒有版本，不查冷卻期）。程式常數、不放進設定：設定只能多掃、不能把它們拿掉。
+# 不納入：.github/workflows/*.yml、Makefile、justfile、package.json 的 scripts（#397 Out of scope）
+INSTALL_COMMAND_FILE_GLOBS = ("Dockerfile", "Containerfile", "*.dockerfile", "Dockerfile.*", "*.sh", "*.bash")
 # 全量掃描（--target、非 git 目錄）時略過的目錄：安裝產物與快取，不是專案宣告的相依
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build"}
 
@@ -179,7 +183,7 @@ class ScopeFailure:
 @dataclass(frozen=True)
 class Scope:
     manifests: tuple = ()           # 要掃的清單與鎖定檔（絕對路徑）
-    rule_files: tuple = ()          # 要掃的 agent 規則檔（絕對路徑）
+    rule_files: tuple = ()          # 要掃的 agent 規則檔與安裝指令檔（絕對路徑；is_install_command_file 區分兩者）
     problems: tuple = ()            # 未完成原因：指定的檔不存在、變更清單的檔在 base 也查不到
     notes: tuple = ()               # 備註：變更清單中已刪除的檔
     kind: str = "full"
@@ -257,6 +261,12 @@ def is_rule_file(env, root: Path, path, globs=None):
     return False
 
 
+def is_install_command_file(path) -> bool:
+    """INSTALL_COMMAND_FILE_GLOBS 比對檔名（不看目錄）。"""
+    name = Path(path).name
+    return any(_glob_re(pat).match(name) for pat in INSTALL_COMMAND_FILE_GLOBS)
+
+
 # ---------------------------------------------------------------- 範圍解析
 def resolve_scope(request, env):
     """Request＋Env → Scope：要掃哪些清單與規則檔、有哪些未完成原因與備註。順序與以前的 main 完全相同：
@@ -295,7 +305,8 @@ def resolve_scope(request, env):
     gone, unknown = [], []
     for f in dict.fromkeys(changed):
         is_m = classify(f).kind != "other"
-        is_r = not is_m and is_rule_file(env, root, f) and not (f.startswith("config/slopsquat/") and not is_external_project(env, root))
+        is_r = not is_m and (is_rule_file(env, root, f) or is_install_command_file(f)) \
+            and not (f.startswith("config/slopsquat/") and not is_external_project(env, root))
         if not (is_m or is_r):
             continue
         if not resolve(root, f).exists():
@@ -752,10 +763,10 @@ def load_allowlist(env, path=None):
         if bad:
             ignored.append(f"{name}：bypass 不可為 {', '.join(map(str, bad))}（只能放行 {', '.join(BYPASSABLE)}）")
             continue
-        try:
-            exp = it["expires"] if isinstance(it["expires"], date) else date.fromisoformat(str(it["expires"]))
-        except ValueError:
-            ignored.append(f"{name}：expires 格式無效（{it['expires']}）")
+        from policy_dates import EXPIRES_FORMAT, parse_expires   # 不依賴 PyYAML；與政策例外同一份解析（#497）
+        exp = parse_expires(it["expires"])
+        if exp is None:   # datetime（不加引號的 2027-01-10 00:00:00）以前在 exp < today 拋 TypeError
+            ignored.append(f"{name}：expires 格式無效（{it['expires']}），須為 {EXPIRES_FORMAT}")
             continue
         if exp < today:
             ignored.append(f"{name}：已於 {exp} 過期")
@@ -835,12 +846,21 @@ def _install_names(eco, flags, tokens):
     return out
 
 
+class RuleFileUnreadable(Exception):
+    """規則檔或安裝指令檔讀不到：訊息是未完成原因（含路徑與例外類型，#397）。"""
+
+
 def rule_file_mentions(env, path):
-    """agent 規則檔／markdown 中 `npm install X`、`pip install X`、`uv add X` 等提及的套件。"""
+    """agent 規則檔／markdown 中 `npm install X`、`pip install X`、`uv add X` 等提及的套件；安裝指令檔（is_install_command_file）
+    先把結尾是 \\ 的續行接起來再比對（RUN pip install a \\ b）。讀不到 → RuleFileUnreadable（不得當成沒有提及任何套件，
+    AGENTS.md 規則 2；以前 except OSError: return []）。"""
+    kind = "安裝指令檔" if is_install_command_file(path) else "規則檔"
     try:
-        text = Path(path).read_text(errors="ignore")
-    except OSError:
-        return []
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError as e:
+        raise RuleFileUnreadable(f"{kind}讀不到，其中的套件未檢查：{path}（{type(e).__name__}）") from e
+    if kind == "安裝指令檔":
+        text = re.sub(r"\\[ \t]*\r?\n", " ", text)
     out = []
     for eco, rx in INSTALL_RE.items():
         for m in rx.finditer(text):
@@ -1061,7 +1081,7 @@ class _EmptyScopeView:
 @dataclass(frozen=True)
 class _ScannedView:
     mode: str = "shadow"
-    risk_tier: object = "L2"
+    risk_tier: object = None   # 一律由呼叫端給 policy.risk_tier（#495：以前預設 L2）
     base: str | None = None
     external_project_path: str | None = None
     ignored_exceptions: tuple = ()
@@ -1128,7 +1148,7 @@ class Outcome:
             exit_code=EXIT_CODE_OF["incomplete"],
             _view=_UnreadableView(
                 base=request.base,
-                risk_tier=vb.get("risk_tier", "L2"),
+                risk_tier=vb.get("risk_tier"),   # 政策讀不到時只做紀錄；缺席或不合法 → GateRun 省略此欄（#495）
                 message=f"⚠️ G1 無法完成檢查：{problem} → incomplete。",
             ),
         )
@@ -1154,7 +1174,7 @@ class Outcome:
 def screen(request: Request, env: Env) -> Outcome:
     """純計算快篩主流程：Request＋Env → Outcome，不寫檔、不印輸出、預期失敗不丟例外。"""
     root, base, scope = request.root, request.base, request.kind
-    risk_tier = read_vibesec(env).get("risk_tier", "L2")
+    risk_tier = env.policy.risk_tier   # 只取政策（#495）：以前自己讀 vibesec.yaml、缺席時預設 L2
     scoped = resolve_scope(request, env)
     if scoped.failure:
         problems = (scoped.failure.problem,)
@@ -1200,9 +1220,13 @@ def screen(request: Request, env: Env) -> Outcome:
         notes.append("忽略的 allowlist 條目：" + "；".join(ignored_allowlist))
 
     targets = [(m, added_packages(root, m, base, env.git), False) for m in manifests]
-    targets += [(r, rule_file_mentions(env, r), True) for r in rule_files]
-
     findings, incomplete = [], list(pre_incomplete) + config_problems(env)
+    for r in rule_files:
+        try:
+            # 規則檔的「registry 查無」改記 rules-file-unknown-package；安裝指令檔會在建置時真的安裝，維持 hallucinated-package（#397）
+            targets.append((r, rule_file_mentions(env, r), not is_install_command_file(r)))
+        except RuleFileUnreadable as e:
+            incomplete.append(str(e).replace(str(r), rel_path(root, r)))
     parsed = {m: parse_manifest([m], root=root) for m in manifests}
     unparsed = [rel_path(root, u) for m in manifests for u in parsed[m].unparsed]
     if unparsed:

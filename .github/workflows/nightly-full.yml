@@ -23,6 +23,7 @@ permissions:
 jobs:
   semgrep-full:
     name: Semgrep 全量（無 baseline）
+    timeout-minutes: 15   # 全量掃描，不用 timeout_seconds（PR 範圍）；近 6 次最長 93 秒（#389）
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -119,6 +120,7 @@ jobs:
 
   g1-full:
     name: G1 全量供應鏈（Syft/Grype/Trivy + EPSS/KEV 富化）
+    timeout-minutes: 30   # 全量掃描，不用 timeout_seconds（PR 範圍）；近 6 次最長 253 秒（#389）
     runs-on: ubuntu-latest
     # job 層級權限會整組取代 workflow 層級。簽發 SBOM 來源證明的 id-token／attestations 不放在這裡：
     # 這個 job 跑第三方 action（syft／grype／trivy），不能讓它們拿到簽章身分；簽發與驗證在 g1-attest job。

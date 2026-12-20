@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PYTHON = sys.executable or "python3"
-TIMEOUT = 600   # 每次 validate 最多 10 分鐘（CI 的 repo-validate job 是 timeout-minutes: 10）
+TIMEOUT = 600   # 每次 validate 最多 10 分鐘（CI 的 repo-validate job 三次合計是 timeout-minutes: 20）
 # 三次 validate 都帶這個環境變數：validate 會跑所有 selftest，若任何地方意外又呼叫了本腳本的 main，就直接退出碼 2，不遞迴
 RUNNING = "VIBESEC_CI_VALIDATE_RUNNING"
 
