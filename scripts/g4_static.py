@@ -374,7 +374,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                 f"FastAPI {p} 第 {line} 行的 middleware 含授權判斷，但沒有任何路由或 router 以 Depends／Security 檢查授權："
                 "middleware 被繞過或路由掛到其他 app 時沒有第二道檢查；路由或服務層需獨立 authz，資料層再加 owner filter", p, line)
 
-    # 5) MCP OAuth 的 RFC 8707 resource indicator（vibesec.yaml static_checks 的 mcp_resource_indicator；docs/05 §7）— advisory。
+    # 5) MCP OAuth 的 RFC 8707 resource indicator（docs/05 的六項靜態檢查之一 mcp_resource_indicator；docs/05 §7）— advisory。
     #    判定在受信任的 scripts/g4_mcp.py（與本機版 g4_access.py、run_evals.py 共用，只用標準函式庫）。
     #    無法載入或執行（例如 default branch 還沒有這支模組）→ 控制記 untested 並寫進 status_reason，不讓整步崩潰。
     try:

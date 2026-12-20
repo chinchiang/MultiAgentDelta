@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
-| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
+| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`tools: [zap-baseline, zap-api-scan, api-probes]`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
 | 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
@@ -18,8 +18,8 @@
 
 ## 觸發時機與性質
 
-- 部署到 staging 後、上線前；定期複測。
-- 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（`two_account_test: required`），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
+- 部署到 staging 後、上線前；定期複測。目標 URL 固定讀環境變數 `VIBESEC_TARGET_URL`，兩個帳號固定讀 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（以前 `vibesec.yaml` 的 `stage`、`target_url_env`、`two_account_test`、`account_a_token_env`、`account_b_token_env` 沒有讀取者，#386 刪除）。
+- 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（雙帳號測試是必要條件），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
 - 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
 
 ## 核心任務

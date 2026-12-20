@@ -46,7 +46,7 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 ## 2. 四個審查角色
 
-角色依專案適用性啟用（`review.roles`），不等於每個發現都要四個角色、也不等於每個角色都要四個模型。
+角色依專案適用性啟用（四個角色定義在 `.claude/agents/vibesec-*.md`），不等於每個發現都要四個角色、也不等於每個角色都要四個模型。
 
 | 角色 | 範圍（對應 §8 領域） | 輸入 | 可以下的結論 | 不可以下的結論 |
 |---|---|---|---|---|

@@ -64,31 +64,8 @@
             "scripts/validate.py",
             ".claude/skills/vibesec-harness/SKILL.md"
           ]
-        },
-        "languages": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "x-vibesec-pending": "#386"
         }
       }
-    },
-    "reports_dir": {
-      "type": "string",
-      "x-vibesec-pending": "#386"
-    },
-    "policy_file": {
-      "type": "string",
-      "x-vibesec-pending": "#386"
-    },
-    "providers_file": {
-      "type": "string",
-      "x-vibesec-pending": "#386"
-    },
-    "catalogs_dir": {
-      "type": "string",
-      "x-vibesec-pending": "#386"
     },
     "gates": {
       "type": "object",
@@ -104,14 +81,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
-            },
-            "trigger": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "methodologies": {
               "type": "array",
@@ -142,7 +112,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -152,10 +122,6 @@
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
-            },
-            "diff_aware": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
             },
             "order": {
               "type": "string",
@@ -180,21 +146,6 @@
                 "scripts/g1_screen.py"
               ]
             },
-            "popular_lists": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
-            },
-            "blacklist": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "allowlist": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
             "scan_agent_rule_files": {
               "type": "array",
               "items": {
@@ -204,24 +155,6 @@
                 "scripts/g1_screen.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ]
-            },
-            "sbom_format": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "tools": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
-            },
-            "enrich": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
             }
           },
           "required": [
@@ -238,7 +171,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -248,26 +181,6 @@
                 "scripts/ci_invariants.py"
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
-            },
-            "diff_aware": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
-            },
-            "tools": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
-            },
-            "config": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "require_env_in_gitignore": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386",
-              "description": "env_guard.py 與 pr-gates 一律檢查，不讀這個值：改成敘述用"
             }
           }
         },
@@ -281,7 +194,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -292,17 +205,6 @@
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
             },
-            "diff_aware": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
-            },
-            "tools": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
-            },
             "semgrep_rules": {
               "type": "array",
               "items": {
@@ -312,10 +214,6 @@
                 "scripts/g3_sast.py",
                 "scripts/validate.py"
               ]
-            },
-            "semgrep_taint_mode": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
             }
           }
         },
@@ -329,7 +227,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -339,21 +237,6 @@
                 "scripts/ci_invariants.py"
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
-            },
-            "diff_aware": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
-            },
-            "static_checks": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "x-vibesec-pending": "#386"
-            },
-            "llm_review": {
-              "type": "boolean",
-              "x-vibesec-pending": "#386"
             },
             "roles": {
               "type": "array",
@@ -384,7 +267,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -395,14 +278,6 @@
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
             },
-            "stage": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "target_url_env": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
             "tools": {
               "type": "array",
               "items": {
@@ -411,18 +286,6 @@
               "x-vibesec-readers": [
                 "scripts/gate_verdict.py"
               ]
-            },
-            "two_account_test": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "account_a_token_env": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "account_b_token_env": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
             },
             "checks": {
               "type": "array",
@@ -445,7 +308,7 @@
                 "scripts/g0_threat_model.py",
                 ".claude/skills/vibesec-harness/SKILL.md"
               ],
-              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（#386、ADR 0006）"
+              "description": "true：harness 會選這個閘門，G0 覆蓋對照視為已啟用。CI 不讀它：false 不會讓任何閘門跳過（docs/08 §2、ADR 0006）"
             },
             "timeout_seconds": {
               "type": "integer",
@@ -456,10 +319,6 @@
               ],
               "description": "閘門逾時（秒）。本機與 harness 依此設定；CI 的 timeout-minutes 必須等於它換算的分鐘數（ci_invariants.job_timeouts，#389）"
             },
-            "stage": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
             "tools": {
               "type": "array",
               "items": {
@@ -468,18 +327,6 @@
               "x-vibesec-readers": [
                 "scripts/gate_verdict.py"
               ]
-            },
-            "promptfoo_config": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "promptfoo_tests_config": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
-            },
-            "garak_config": {
-              "type": "string",
-              "x-vibesec-pending": "#386"
             },
             "checks": {
               "type": "array",
@@ -503,17 +350,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {
-          "type": "boolean",
-          "x-vibesec-pending": "#386"
-        },
-        "roles": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "x-vibesec-pending": "#386"
-        },
         "min_families_for_high_risk": {
           "type": "integer",
           "minimum": 1,
@@ -596,10 +432,6 @@
         "record_kev",
         "combine_scores"
       ]
-    },
-    "output": {
-      "type": "object",
-      "x-vibesec-pending": "#386"
     }
   }
 }

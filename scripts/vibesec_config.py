@@ -18,19 +18,6 @@ MARKERS = ("x-vibesec-readers", "x-vibesec-pinned", "x-vibesec-pending")
 PENDING_BASELINE = frozenset({
     "project.name", "project.owner",            # #318
     "scoring.priority_sla_days",                 # #347
-    # #386：刪除或改成敘述用
-    "reports_dir", "policy_file", "providers_file", "catalogs_dir", "output", "project.languages",
-    "review.enabled", "review.roles", "gates.g0_threat_model.trigger",
-    "gates.g1_supply_chain.diff_aware", "gates.g1_supply_chain.popular_lists", "gates.g1_supply_chain.blacklist",
-    "gates.g1_supply_chain.allowlist", "gates.g1_supply_chain.sbom_format", "gates.g1_supply_chain.tools",
-    "gates.g1_supply_chain.enrich", "gates.g2_secrets.diff_aware", "gates.g2_secrets.tools", "gates.g2_secrets.config",
-    "gates.g2_secrets.require_env_in_gitignore", "gates.g3_sast_iac.diff_aware", "gates.g3_sast_iac.tools",
-    "gates.g3_sast_iac.semgrep_taint_mode", "gates.g4_access_control_review.diff_aware",
-    "gates.g4_access_control_review.static_checks", "gates.g4_access_control_review.llm_review",
-    "gates.g5_dast_api.stage", "gates.g5_dast_api.target_url_env", "gates.g5_dast_api.two_account_test",
-    "gates.g5_dast_api.account_a_token_env", "gates.g5_dast_api.account_b_token_env", "gates.g6_ai_red_team.stage",
-    "gates.g6_ai_red_team.promptfoo_config", "gates.g6_ai_red_team.promptfoo_tests_config",
-    "gates.g6_ai_red_team.garak_config",
 })
 
 

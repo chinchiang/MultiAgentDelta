@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G3` |
 | 性質 | 白箱、確定性（規則 + 污點分析）；PR diff-aware < 5 分鐘；夜間全量 |
-| 設定 | `vibesec.yaml` → `gates.g3_sast_iac`（`diff_aware: true`、`tools: [semgrep, checkov, trivy-config]`、`semgrep_rules: [config/semgrep/vibesec-rules.yaml, p/owasp-top-ten, p/security-audit]`、`semgrep_taint_mode: true`、`timeout_seconds: 900`）；CodeQL 不在此設定，由 repo 的 Code scanning default setup 執行 |
+| 設定 | `vibesec.yaml` → `gates.g3_sast_iac`（`semgrep_rules: [config/semgrep/vibesec-rules.yaml, p/owasp-top-ten, p/security-audit]`、`timeout_seconds: 900`）；工具固定為 semgrep、checkov、trivy config，污點分析由規則自己的 `mode: taint` 決定（以前的 `diff_aware`、`tools`、`semgrep_taint_mode` 沒有讀取者，#386 刪除）；CodeQL 不在此設定，由 repo 的 Code scanning default setup 執行 |
 | 規則 / 設定 | `config/semgrep/vibesec-rules.yaml`、`config/checkov/.checkov.yaml`、`config/checkov/custom/imdsv2_required.yaml`、`config/checkov/custom/cors_wildcard.yaml`；`.semgrepignore` 排除 `examples/vulnapp/`、`evals/`（刻意有漏洞的靶場與評測 fixture 不被 G3 掃描） |
 | 負責 | DevOps / 平台（CI 整合）、AppSec（規則） |
 
@@ -18,7 +18,7 @@
 
 | 時機 | 範圍 | 工具 | 時間目標 |
 |---|---|---|---|
-| 每次 PR（`diff_aware: true`） | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
+| 每次 PR | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
 | 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量、Checkov 與 Trivy config（`g3-iac-full`），三者的 SARIF 由 `g3-full` 經 `sarif_gate.py --scope full` 與 `gate_verdict.py` 以 enforce 的規則判定：有 blocking 發現或 SARIF 缺席 → job 轉紅並開追蹤 issue（#582）；G3 因工具通知 incomplete 時，通知另和 `config/nightly/expected-incomplete.yaml` 的已知工具剖析失敗（tool、去掉目錄前綴的規則、檔案）比對，清單外的通知或工具自報失敗 → 轉紅（`scripts/nightly_expected.py`，#597） | 不限 |
 | PR、push 到 main、每週排程（Code scanning default setup） | 全 repo | CodeQL（跨檔跨函式；語言 python、actions，query suite default；repo 設定，不在任何 workflow 檔） | 不限 |
 | 手動 | 指定目錄 | 同上 | — |
