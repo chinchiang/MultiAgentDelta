@@ -1,0 +1,20 @@
+id: g5-ratelimit-incomplete-01
+gate: G5
+domain: authentication
+title: 登入端點一律回 500 時不得判缺速率限制
+input:
+  kind: http
+  target: /login
+  steps:
+  - POST /login 錯誤密碼 25 次 -> 每次 500
+  integration: g5-login-5xx   # run_evals.py：staging 同一份 G5 api-probes 打本機 stub（/login 一律 500）
+expected:
+  should_flag: false
+  control_id: ASVS5-V2.4
+  rule_id: vibesec.g5.missing-rate-limit
+  policy_tier: advisory
+  gate_status: incomplete
+  coverage:
+    rate_limit: untested     # 伺服器錯誤不是「沒有速率限制」的證據
+held_out: true
+notes: '#552：以前只有全部請求失敗或全部 404／405 才記 untested，全部 500 會誤報缺速率限制。'

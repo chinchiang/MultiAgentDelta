@@ -66,7 +66,7 @@ def run_gitleaks(binary: str | None, target: pathlib.Path, sarif: pathlib.Path, 
     except (OSError, subprocess.TimeoutExpired):
         pass
     # 外部受驗樹（#317）：
-    # - gitleaks.toml 的全域 allowlist 是為本 repo 寫的（examples/vulnapp、docs/*.md、evals…）→ 改用同一套規則、沒有任何 allowlist
+    # - gitleaks.toml 的全域 allowlist 是為本 repo 寫的（evals 的案例、本 repo 的範例標記與歷史字串…）→ 改用同一套規則、沒有任何 allowlist
     #   的 gitleaks-packet.toml。
     # - 目標自帶的 .gitleaksignore 不採信：gitleaks 不論 --gitleaks-ignore-path 指向哪裡，都會另外讀「掃描來源」根目錄的
     #   .gitleaksignore（實測 8.28.0）→ 掃受驗樹的 bare mirror（git clone --mirror：沒有工作目錄，所有 ref 都在；只在其他 linked

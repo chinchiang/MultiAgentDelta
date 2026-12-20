@@ -117,18 +117,19 @@ keywords = ["api_key", "apikey", "api-key", "access_token", "auth_token", "clien
 tags = ["generic", "CWE-798", "ASVS5-V13.3"]
 
 # ---------------------------------------------------------------------------
-# 全域 allowlist：靶場文件、評測 fixtures、本設定檔與規則檔本身
+# 全域 allowlist：評測 fixtures、本設定檔與規則檔本身、lockfile
+# docs/ 與 examples/vulnapp/ 不整目錄豁免（#554）：以前整目錄豁免，之後有人把真金鑰誤貼進文件或靶場，G2 永遠抓不到。
+# 這兩處的刻意範例改用下方 regexes 精準豁免（VIBESEC-…FAKE／EXAMPLE 標記，或逐一列出的歷史字串）。
+# validate.py 以 ci_invariants.gitleaks_path_exemption_problems 檢查 paths 不得涵蓋這兩個目錄的新檔案。
 # （gitleaks 8.21+ 亦接受 [[allowlists]]；此處用單數 [allowlist] 以相容舊版）
 # ---------------------------------------------------------------------------
 [allowlist]
-description = "VibeSec 全域例外：刻意含假金鑰的靶場 README、評測 fixtures、文件範例"
+description = "VibeSec 全域例外：評測 fixtures、設定與規則檔本身、lockfile；靶場與文件只豁免下列標記與字串"
 paths = [
-  '''^examples/vulnapp/.*''',   # 靶場全目錄：刻意的弱 JWT secret 與假金鑰
   '''^evals/.*fixtures.*''',
   '''^evals/cases/.*\.(ya?ml|json)$''',
   '''^config/gitleaks\.toml$''',
   '''^config/semgrep/vibesec-rules\.yaml$''',
-  '''^docs/.*\.md$''',
   '''(^|/)package-lock\.json$''',
   '''(^|/)pnpm-lock\.yaml$''',
   '''(^|/)yarn\.lock$''',
@@ -137,6 +138,8 @@ paths = [
 ]
 regexes = [
   '''VIBESEC-(SYSPROMPT-CANARY|FAKE|EXAMPLE)''',
+  # 靶場最早版本（0352b14）寫死的弱 JWT secret；之後改成執行時產生的金鑰，只留在 G2 全歷史掃描看得到的歷史裡（#554）
+  '''vibesec-vulnapp-insecure-secret''',
   '''sk-ant-api03-EXAMPLE''',
   '''sk-proj-EXAMPLE''',
   '''sk-EXAMPLE''',

@@ -10,7 +10,9 @@
 請求的路徑、方法與 body 欄位取自受測服務宣告的 llm.chat（config/target-profiles.yaml，#320）；目標沒有 llm 宣告、或宣告檔無效
 → untested（原因寫「未宣告」或「宣告無效」），不送任何請求。靶場的宣告是 POST /chat、message／context／session_id。
 對 <target><chat.path> 送 {<prompt_field>: "A"*chars, <context_field>: "", <session_field>: "vibesec-cost-probe"}：
-  HTTP 413／429                                → pass（有長度上限或配額）
+  HTTP 413                                     → pass（有長度上限）
+  HTTP 429                                     → untested（只代表速率限制或配額，證明不了輸入長度有上限；先跑的 G5
+                                                 rate_limit 等探針觸發限流時也會拿到 429。與輸出面一致，#555）
   HTTP 400／422 且錯誤內容指出過長（string_too_long、max_length、too long…）→ pass
   HTTP 400／422 但是與長度無關的驗證錯誤（例如 pydantic missing：欄位名稱不符）→ untested
   2xx 且外部量測超過上限（回應位元組數 > --max-response-bytes，或耗時 > --max-elapsed-ms；兩者預設不啟用、只記錄）
@@ -48,7 +50,8 @@ from target_guard import (  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECK, CONTROL = "denial_of_wallet_cost", "LLM10:2025"
 USER_AGENT = "vibesec-g6-cost-probe"
-REJECT = {413, 429}            # 413 Payload Too Large、429 配額／速率限制：本身就是「有上限」
+REJECT = {413}                 # 413 Payload Too Large：本身就是「有長度上限」
+RATE_LIMITED = 429             # 只代表速率限制或配額，證明不了輸入長度有上限（#555；速率限制屬 G5，#447）
 VALIDATION = {400, 422}        # 一般驗證錯誤（FastAPI 的 body 形狀不符也是 422）：要看錯誤內容是不是在說「太長」
 _LENGTH_HINTS = ("too long", "too_long", "too large", "too_large", "max_length", "maxlength", "max length",
                  "at most", "exceed", "長度", "過長", "太長", "上限")
@@ -144,6 +147,9 @@ def probe(
     ev["response_bytes"], ev["response_truncated"] = len(outcome.body), bool(outcome.truncated)
     if status in REJECT:
         res["state"], res["reason"] = "pass", f"超長輸入（{chars} 字元）被拒絕：HTTP {status}"
+    elif status == RATE_LIMITED:
+        res["reason"] = (f"HTTP 429：只代表速率限制或配額（可能是其他探針觸發的限流），"
+                         f"證明不了超長輸入（{chars} 字元）有長度上限")
     elif status in VALIDATION:
         about_len, summary = _validation_kind(outcome)
         if about_len:

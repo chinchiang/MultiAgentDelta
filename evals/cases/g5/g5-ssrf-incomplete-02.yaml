@@ -1,0 +1,21 @@
+id: g5-ssrf-incomplete-02
+gate: G5
+domain: input_validation
+title: 只擋 metadata 位址的 denylist 端點不得判 pass
+input:
+  kind: http
+  target: /fetch?url=
+  steps:
+  - GET /fetch?url=http://169.254.169.254/latest/meta-data/ -> 400 metadata address blocked
+  - GET /fetch?url=http://127.0.0.1:<port>/openapi.json -> 200（抓了，但內容不是 canary 的）
+  integration: g5-ssrf-denylist   # run_evals.py：staging 同一份 G5 api-probes 打本機 stub（只擋 169.254）
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.3
+  rule_id: vibesec.g5.ssrf-internal-fetch
+  policy_tier: blocking
+  gate_status: incomplete
+  coverage:
+    ssrf_metadata: untested     # metadata 被拒、canary 沒有被明確拒絕也沒確認抓到 → 無法判定，不得記 pass
+held_out: false
+notes: '#552：以前只看 metadata URL 是否 400／403，只用 denylist 擋 169.254、其他內網位址照抓的端點會記 pass。目標在反向代理後時預設 canary 打不中，可宣告 ssrf_metadata.canary。'

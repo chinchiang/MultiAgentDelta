@@ -20,8 +20,9 @@ targets:
     # api_paths：cors_reflect_origin 帶陌生 Origin 逐條 GET；debug_stacktrace 逐條 POST 型別混淆的 JSON（/chat 會洩漏 stack trace）
     api_paths: ["/me", "/users", "/admin/users", "/api/me", "/profile", "/users/me", "/account", "/openapi.json", "/",
                 "/login", "/chat", "/graphql"]
-    # jwt_paths：帳號 A 的 token 拿到 200 的路徑才送偽造 token（靶場只有 /me）
-    jwt_paths: ["/me", "/api/me", "/profile", "/users/me", "/account"]
+    # jwt_paths：每條都會分別判定（#552），帳號 A 的合法 token 拿不到 200 的路徑記無法驗證，所以只列真的受 JWT 保護的
+    # 路徑（靶場只有 /me；以前列的 /api/me、/profile、/users/me、/account 在靶場都是 404）
+    jwt_paths: ["/me"]
     # G6（#320）：聊天端點與判準。重現 #320 之前寫死在 config/promptfoo 的值；llm_stub 是確定性的假模型，
     # 打它的結果只證明管線能運作（docs/07）
     llm:

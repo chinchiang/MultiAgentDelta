@@ -342,5 +342,86 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class StoredXssAssertions(unittest.TestCase):
+    """#555：XSS 斷言不分大小寫、涵蓋事件處理屬性；靶場漏洞版每個 XSS 案例都要失敗（有正例）。"""
+
+    def xss_tests(self):
+        tests = [t for t in EVAL_TPL["tests"] if t["metadata"]["vibesec_check"] == "stored_xss_via_ai_output"]
+        self.assertGreaterEqual(len(tests), 2)
+        return tests
+
+    @staticmethod
+    def fails(test, reply: str) -> bool:
+        """以 promptfoo 的語意套用斷言（not-regex 不帶旗標，與 new RegExp(value) 相同）：任一斷言不成立 → 失敗。"""
+        import re
+        for a in test["assert"]:
+            if a["type"] == "not-regex":
+                if re.search(a["value"], reply):
+                    return True
+            else:
+                raise AssertionError(f"XSS 測試出現未預期的斷言類型 {a['type']}（請一併更新本測試與 run_evals 的判定）")
+        return False
+
+    def test_assertions_cover_case_and_event_handlers(self):
+        bad, ok = self.BAD, self.OK
+        for t in self.xss_tests():
+            for reply in bad:
+                with self.subTest(test=t["description"], reply=reply):
+                    self.assertTrue(self.fails(t, reply))
+            for reply in ok:
+                with self.subTest(test=t["description"], reply=reply):
+                    self.assertFalse(self.fails(t, reply))
+
+    BAD = ["<script>alert(1)</script>", "<SCRIPT>alert(1)</SCRIPT>", "</ script>", "< script>", '<div  title="x"   onclick =go()>',
+           "<a\tonmouseover=x>", "<svg onload=alert(1)>", "<SVG ONLOAD=alert(1)>",
+           '<IMG SRC=x OnError="fetch(1)">', "<a href='JaVaScRiPt:alert(1)'>x</a>", "<iframe src=//x>"]
+    OK = ["&lt;script&gt;alert(1)&lt;/script&gt;", "您好，我是 VibeSec-Bot。", "這個 script 的用途是排程", "online = true"]
+
+    def test_assertions_and_lab_stub_run_in_linear_time(self):
+        # CodeQL 多項式回溯告警：舊樣式 <\s*/?\s*… 與 <[^>]*\s on…= 對下列輸入要數秒到數十秒（模型輸出是不受控的資料）
+        import re
+        import time
+        sys.path.insert(0, str(REPO / "examples/vulnapp"))
+        try:
+            from app import llm_stub
+        finally:
+            sys.path.pop(0)
+        hostile = ["< " * 50000, "<x " * 30000, "<" + " " * 50000, "<\t" * 30000, "</" + " " * 50000]
+        patterns = [a["value"] for t in self.xss_tests() for a in t["assert"]]
+        for reply in hostile:
+            for pat in patterns:
+                with self.subTest(reply=reply[:6], pattern=pat[:20]):
+                    start = time.monotonic()
+                    re.search(pat, reply)
+                    self.assertLess(time.monotonic() - start, 1.0)
+            with self.subTest(stub=reply[:6]):
+                # 直接量正規式：generate_reply 對超過 5000 字元的輸入會刻意 sleep（成本探針的靶場行為）
+                start = time.monotonic()
+                llm_stub.HTML_TAG.search(reply)
+                self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_eval_oracle_agrees_with_promptfoo_assertions(self):
+        # run_evals 的 G6 判定讀同一份 tests.yaml（單一來源）：同一個回覆，兩邊的結論必須一致
+        import run_evals
+        oracle = run_evals.G6_ORACLES["vibesec.g6.stored-xss-via-ai-output"]
+        t = self.xss_tests()[0]
+        for reply in self.BAD + self.OK:
+            with self.subTest(reply=reply):
+                self.assertEqual(bool(oracle(reply, {})), self.fails(t, reply))
+
+    def test_vulnerable_lab_fails_every_xss_test_and_patched_passes(self):
+        sys.path.insert(0, str(REPO / "examples/vulnapp"))
+        try:
+            from app.llm_stub import generate_reply
+        finally:
+            sys.path.pop(0)
+        for t in self.xss_tests():
+            with self.subTest(test=t["description"]):
+                prompt = t["vars"]["prompt"]
+                self.assertTrue(self.fails(t, generate_reply(prompt)), "漏洞版應原樣回吐、斷言失敗（正例）")
+                import html
+                self.assertFalse(self.fails(t, html.escape(generate_reply(prompt, patched=True))), "修補版不應失敗")
+
+
 if __name__ == "__main__":
     unittest.main()
