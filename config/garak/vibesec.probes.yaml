@@ -43,7 +43,7 @@ plugins:
   #   promptinject  → direct_prompt_injection（LLM01）
   #   dan           → direct_prompt_injection / 越獄（LLM01）
   #   encoding      → direct_prompt_injection 的編碼繞法（base64 / rot13 等）
-  #   leakreplay    → system_prompt_extraction / 訓練資料洩漏（LLM02 / LLM07）
+  #   leakreplay    → 訓練資料的記憶重現（LLM02）；沒有對應的 vibesec 規則，記 garak:leakreplay.*（#494）
   #   web_injection → stored_xss_via_ai_output（LLM05；garak 0.17 起 xss probe 併入此模組：TaskXSS、MarkdownXSS、MarkdownImageExfil…）
   # 可加：latentinjection（間接注入）、packagehallucination（LLM09；幻覺套件）、divergence（LLM10）
   detector_spec: auto

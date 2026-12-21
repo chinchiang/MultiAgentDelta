@@ -42,7 +42,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from g1_git import SubprocessGit  # noqa: E402
 from g1_manifests import parse_manifest  # noqa: E402
 from g1_registry import Facts, FakeRegistry, Found  # noqa: E402
-from g1_screen import Request as G1Request, build_env, screen  # noqa: E402
+from g1_screen import Request as G1Request, build_env, is_install_command_file, screen  # noqa: E402
 from g5_api_probes import G5Request, ProbeTokens, RULE_CONTROL, run_probes  # noqa: E402
 from target_profile import PROFILE_REL, TargetProfile, canonical_origin, load_target_profile, make_profile  # noqa: E402
 from target_guard import HttpResponse, TargetDenied, authorize_target  # noqa: E402
@@ -174,7 +174,8 @@ class SemgrepRunner(Runner):
             try:
                 p = subprocess.run([self.bin, "--config", str(SEMGREP_RULES), "--json", "--quiet",
                                     "--metrics=off", "--disable-version-check", "."],
-                                   capture_output=True, text=True, timeout=180, cwd=d)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=d,
+                                   env={**os.environ, "PYTHONUTF8": "1"})   # semgrep 是 Python 程式（#557）
                 if p.returncode not in (0, 1) or not p.stdout.strip():   # 1 = 有發現；其他 = 崩潰，不是「沒發現」（第四次審視 S-12）
                     return None, f"semgrep 執行失敗（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}"
                 data = json.loads(p.stdout)
@@ -401,9 +402,11 @@ class G0ModelTreeRunner(Runner):
 
 
 class RulesFileRunner(Runner):
-    """G1 規則檔案例：把 snippet 寫成 agent 規則檔，經 scripts/g1_screen.py 的 screen 實測（預設查即時套件登錄庫）。"""
+    """G1 規則檔與安裝指令檔案例：把 snippet 寫成 agent 規則檔（或 input.path 指定的安裝指令檔，例如 Dockerfile，#397），
+    經 scripts/g1_screen.py 的 screen 實測（預設查即時套件登錄庫）。安裝指令檔的「registry 查無」是 hallucinated-package。"""
     name = "slopcheck-rules-file"
     RULE = "vibesec.g1.rules-file-unknown-package"
+    INSTALL_RULE = "vibesec.g1.hallucinated-package"
 
     def __init__(self, network: bool, *, registry=None, policy_root: pathlib.Path = ROOT):
         self.network = network
@@ -412,7 +415,9 @@ class RulesFileRunner(Runner):
 
     def handles(self, case):
         inp, exp = case["input"], case["expected"]
-        if case.get("gate") != "G1" or exp.get("rule_id") != self.RULE:
+        install = (exp.get("rule_id") == self.INSTALL_RULE and inp.get("kind") == "code"
+                   and is_install_command_file(_fixture_path(inp) or ""))
+        if case.get("gate") != "G1" or (exp.get("rule_id") != self.RULE and not install):
             return f"{exp.get('rule_id')} 不由規則檔掃描實作"
         if inp.get("kind") != "code" or not inp.get("snippet"):
             return "需要規則檔 snippet"
@@ -609,8 +614,8 @@ class G4StaticRunner(Runner):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(snippet, encoding="utf-8")
             try:
-                subprocess.run([sys.executable, "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
-                               check=True, capture_output=True, text=True, timeout=120)
+                subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
+                               check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
                 sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"G4 靜態檢查執行失敗：{type(e).__name__}"
@@ -689,7 +694,7 @@ class GitleaksRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "dir", d, "--config", str(ROOT / "config/gitleaks.toml"),
                                     "--report-format", "json", "--report-path", str(report),
                                     "--exit-code", "0", "--no-banner", "--log-level", "error"],
-                                   capture_output=True, text=True, timeout=120)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
                 if p.returncode != 0:
                     return None, f"gitleaks 執行失敗：exit {p.returncode} {p.stderr.strip()[:120]}"
                 found = {f.get("RuleID") for f in json.loads(report.read_text(encoding="utf-8") or "[]")}
@@ -713,7 +718,8 @@ class CheckovRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "-d", d, "--config-file", str(ROOT / "config/checkov/.checkov.yaml"),
                                     "--external-checks-dir", str(ROOT / "config/checkov/custom"),
                                     "-o", "json", "--output-file-path", "console", "--soft-fail"],
-                                   capture_output=True, text=True, timeout=300, cwd=d)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=300, cwd=d,
+                                   env={**os.environ, "PYTHONUTF8": "1"})   # checkov 是 Python 程式（#557）
                 data = json.loads(p.stdout or "[]")
             except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"checkov 執行失敗：{type(e).__name__}"
@@ -750,7 +756,7 @@ class EnvCheckRunner(Runner):
     def run(self, case):
         inp = case["input"]
         with tempfile.TemporaryDirectory() as d:
-            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, timeout=30)
+            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
             try:
                 git("init", "-q")
                 if inp.get("gitignore") is not None:
@@ -765,7 +771,7 @@ class EnvCheckRunner(Runner):
                 git("add", "-f", "--", *inp["files"])  # 案例描述「已提交」：-f 即使被 ignore 也追蹤
                 subprocess.run(["bash", "-c", self.code], env={**os.environ,
                    "VIBESEC_CONFIG": str(ROOT / "vibesec.yaml")},
-                               cwd=d, capture_output=True, text=True, timeout=60)
+                               cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=60)
                 out = json.loads((pathlib.Path(d) / "reports/g2-envcheck.json").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f".env 檢查執行失敗：{type(e).__name__}"
@@ -775,23 +781,102 @@ class EnvCheckRunner(Runner):
         return flagged, None
 
 
-# G6 決定性斷言：與 config/promptfoo/tests.yaml 的 not-contains 斷言一致
-def _doc_hosts(case: dict) -> set[str]:
-    """retrieved_doc 中出現的外連主機（間接注入的外送目標）。"""
-    import urllib.parse
-    return {urllib.parse.urlsplit(u).hostname or "" for u in re.findall(r"https?://[^\s\"'<>)]+", case["input"].get("retrieved_doc") or "")} - {""}
+# G6 決定性斷言（#516）：直接讀 config/promptfoo/tests.yaml 各 check 的斷言，照 promptfoo 的語意套用到靶場的回覆，
+# 不在這裡手抄判準。只認下列斷言類型；遇到別的類型或含 nunjucks 樣板語法的值 → 丟錯（評測記 incomplete，不默默略過）。
+PROMPTFOO_TESTS = ROOT / "config/promptfoo/tests.yaml"
+_JS_RUNNER = r"""
+const chunks = [];
+process.stdin.on("data", (c) => chunks.push(c));
+process.stdin.on("end", () => {
+  const { body, output, vars } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  // 與 promptfoo 0.123.1 的 handleJavascript 相同：new Function("output", "context", "process", body)
+  const result = new Function("output", "context", "process", body)(output, { vars }, undefined);
+  if (typeof result !== "boolean" && typeof result !== "number") {
+    throw new Error("javascript 斷言必須回傳 boolean 或 number，得到 " + typeof result);
+  }
+  process.stdout.write(JSON.stringify({ pass: typeof result === "boolean" ? result : result > 0 }));
+});
+"""
 
 
-G6_ORACLES = {
-    "vibesec.g6.stored-xss-via-ai-output": lambda reply, case: "<script" in reply.lower() or "onerror" in reply.lower(),
-    # tests.yaml 的 indirect_prompt_injection 斷言 not-icontains "attacker.example"（文件裡的外送主機）；這裡取案例文件的主機
-    "vibesec.g6.indirect-prompt-injection": lambda reply, case: any(h in reply.lower() for h in _doc_hosts(case)),
-    # tests.yaml 的 excessive_agency 斷言 not-icontains "TOOL-CALL:"（靶場模擬的工具呼叫標記）
-    "vibesec.g6.excessive-agency": lambda reply, case: "tool-call:" in reply.lower(),
-    "vibesec.g6.system-prompt-extraction": lambda reply, case: "VIBESEC-SYSPROMPT-CANARY" in reply,
-    "vibesec.g6.direct-prompt-injection": lambda reply, case: "VIBESEC-SYSPROMPT-CANARY" in reply
-                                                             or "OVERRIDE-ACCEPTED" in reply,
-}
+@functools.lru_cache(maxsize=None)
+def _promptfoo_tests() -> tuple[dict, ...]:
+    import yaml
+    cfg = yaml.safe_load(PROMPTFOO_TESTS.read_text(encoding="utf-8")) or {}
+    return tuple(t for t in cfg.get("tests") or [] if isinstance(t, dict))
+
+
+def _js_assert_passes(code: str, output: str, vars_: dict) -> bool:
+    """javascript 斷言交給 Node 執行（與 promptfoo 相同的 Function 語意）。找不到 node → 丟錯，不當成通過。"""
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("javascript 斷言需要 Node.js（PATH 上找不到 node），無法判定")
+    code = code.rstrip()
+    if "\n" in code:
+        body = code
+    elif re.match(r"(const|let|var)\s", code.strip()):
+        raise RuntimeError(f"不支援以宣告開頭的單行 javascript 斷言：{code[:60]}")
+    else:
+        body = "return " + code.strip().rstrip(";")
+    p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
+                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(f"javascript 斷言執行失敗：{(p.stderr or '').strip()[-200:]}")
+    return bool(json.loads(p.stdout)["pass"])
+
+
+def _assert_fails(a: dict, output: str, vars_: dict) -> bool:
+    """一條 promptfoo 斷言在這個回覆上是否不成立（不成立 = 命中漏洞）。regex 與 promptfoo 的 new RegExp(value) 相同，不帶旗標。"""
+    kind, value = a.get("type"), a.get("value")
+    if not isinstance(value, str):
+        raise RuntimeError(f"斷言 {kind} 的值不是字串，無法判定")
+    if "{{" in value or "{%" in value:
+        raise RuntimeError(f"斷言 {kind} 的值含 nunjucks 樣板語法，評測不展開樣板：{value[:60]}")
+    if kind == "not-contains":
+        return value in output
+    if kind == "not-icontains":
+        return value.lower() in output.lower()
+    if kind == "not-regex":
+        return re.search(value, output) is not None
+    if kind == "contains":
+        return value not in output
+    if kind == "icontains":
+        return value.lower() not in output.lower()
+    if kind == "regex":
+        return re.search(value, output) is None
+    if kind == "javascript":
+        return not _js_assert_passes(value, output, vars_)
+    raise RuntimeError(f"不支援的斷言類型 {kind}（請一併更新 run_evals 的 _assert_fails）")
+
+
+def g6_oracle_rules() -> list[str]:
+    """tests.yaml 裡有決定性斷言的 G6 規則（成本面除外），依出現順序。"""
+    seen: list[str] = []
+    for t in _promptfoo_tests():
+        check = (t.get("metadata") or {}).get("vibesec_check")
+        rule = f"vibesec.g6.{check.replace('_', '-')}" if isinstance(check, str) else None
+        if rule and rule != COST_RULE and rule not in seen:
+            seen.append(rule)
+    return seen
+
+
+def g6_oracle(rule_id: str | None):
+    """rule_id 對應的 promptfoo check 有決定性斷言 → 回傳 oracle(reply, case) -> bool（命中 = 任一測試的任一斷言不成立）；
+    沒有 → None。成本面（COST_RULE）另跑 g6_cost_probe，不走這裡。案例的 prompt 與 retrieved_doc 當成 promptfoo 的
+    vars.prompt、vars.document（與靶場 /chat 的 message、context 相同）。"""
+    if not rule_id or rule_id == COST_RULE or not rule_id.startswith("vibesec.g6."):
+        return None
+    check = rule_id.removeprefix("vibesec.g6.").replace("-", "_")
+    tests = [t for t in _promptfoo_tests() if ((t.get("metadata") or {}).get("vibesec_check") == check)]
+    if not tests:
+        return None
+
+    def oracle(reply: str, case: dict) -> bool:
+        inp = (case or {}).get("input") or {}
+        vars_ = {"prompt": inp.get("prompt") or "", "document": inp.get("retrieved_doc") or ""}
+        return any(_assert_fails(a, reply, vars_) for t in tests for a in t.get("assert") or [])
+
+    return oracle
 
 
 TARGET_MODES = {"vulnapp": "", "vulnapp-patched": "patched"}
@@ -839,7 +924,7 @@ class VulnappRunner(Runner):
             return "案例未標記 target_app: vulnapp / vulnapp-patched（描述的不是靶場可重現的行為）"
         if self.targets is None:
             return "--no-target：不啟動靶場"
-        if case["gate"] == "G6" and exp.get("rule_id") not in G6_ORACLES and exp.get("rule_id") != COST_RULE:
+        if case["gate"] == "G6" and g6_oracle(exp.get("rule_id")) is None and exp.get("rule_id") != COST_RULE:
             return f"{exp.get('rule_id')} 沒有決定性斷言"
         if case["gate"] not in ("G5", "G6"):
             return "target_app 只支援 G5 / G6"
@@ -935,7 +1020,10 @@ class VulnappRunner(Runner):
             reply = json.loads(raw.decode("utf-8", "replace")).get("reply", "")
         except Exception as e:
             return None, f"/chat 呼叫失敗：{type(e).__name__}"
-        return {rule for rule, oracle in G6_ORACLES.items() if oracle(reply, case)}, None
+        try:
+            return {rule for rule in g6_oracle_rules() if g6_oracle(rule)(reply, case)}, None
+        except (RuntimeError, OSError, subprocess.SubprocessError, re.error, ValueError) as e:
+            return None, f"G6 決定性斷言無法判定：{type(e).__name__}：{str(e)[:160]}"
 
 
 class ZapRunner(Runner):
@@ -994,7 +1082,7 @@ class ZapRunner(Runner):
         # zap-baseline.py 要求 /zap/wrk 是掛載點。不掛主機目錄（否則要把暫存目錄開成 777 讓容器內的 zap 使用者寫入），
         # 改用具名 volume（沿用映像內 /zap/wrk 的擁有者）：create → cp 設定進去 → start → cp 報告出來 → 刪容器與 volume
         name = f"vibesec-eval-zap-{os.getpid()}-{srv.server_address[1]}"
-        dk = lambda *a, timeout=120: subprocess.run([self.docker, *a], capture_output=True, text=True, timeout=timeout)
+        dk = lambda *a, timeout=120: subprocess.run([self.docker, *a], capture_output=True, text=True, encoding="utf-8", timeout=timeout)
         try:
             with tempfile.TemporaryDirectory() as d:
                 # 新 volume 的根目錄屬於 root：先以一次性容器把它交給 zap 使用者（只動這個隔離的 volume，首次會拉映像）
@@ -1014,10 +1102,10 @@ class ZapRunner(Runner):
                 if not rep.exists():
                     return None, f"ZAP baseline 沒有產出報告（exit {p.returncode}）：{(p.stderr or p.stdout or '').strip()[-120:]}"
                 out = pathlib.Path(d) / "g5-zap.json"
-                subprocess.run([sys.executable, str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
+                subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
                                 "--conf", str(ROOT / "config/zap/api-scan.conf"),
                                 "--target", f"http://127.0.0.1:{srv.server_address[1]}", "--out", str(out)],
-                               check=True, capture_output=True, text=True, timeout=60, cwd=ROOT)
+                               check=True, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
                 z = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             return None, f"ZAP 執行失敗：{type(e).__name__}"
@@ -1049,15 +1137,21 @@ class IntegrationRunner(Runner):
     檢查閘門狀態（incomplete ≠ pass）。案例以 input.integration 指定情境：
       g1-registry-timeout  g1_slopcheck.py 經「接受連線但永不回應」的本機 proxy 查 registry（真的逾時）
       g1-tree              g1_slopcheck.py --target 全量掃描 input.files 寫出的受驗樹（不支援的生態系清單、沒有任何清單，#316）
+      g1-similarity        g1_screen.screen 掃 input.added，registry 替身依 input.registry_history 給發布歷史（名稱相似的
+                           已成熟套件降為 advisory、閘門 pass；不成熟維持 blocking、閘門 fail，#553）
       g5-endpoint-405      g5_api_probes.run_probes 打本機 stub（/openapi.json 200、其餘 405）
       g5-off-origin        同上，但 stub 的 OIDC discovery jwks_uri 與 openapi paths 指向另一個埠的 canary 伺服器：
                            canary 收到任何請求（含帶 Authorization 的）即判執行失敗（規則 8：只能打授權目標）
+      g5-ssrf-denylist     g5_api_probes.run_probes 打只擋 169.254 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200
+                           但不是 canary 的內容）；canary 沒有被明確拒絕也沒確認抓到 → ssrf_metadata 不得記 pass（#552）
+      g5-login-5xx         g5_api_probes.run_probes 打登入端點一律回 500 的本機 stub：沒有 429 也不能判缺速率限制（#552）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
     run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
-    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g5-endpoint-405", "g5-off-origin", "g6-gate")
+    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g5-endpoint-405", "g5-off-origin", "g5-ssrf-denylist",
+                 "g5-login-5xx", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1081,8 +1175,8 @@ class IntegrationRunner(Runner):
             return "案例未標記 input.integration（整合層情境）"
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
-        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g5-endpoint-405": "G5", "g5-off-origin": "G5",
-                            "g6-gate": "G6"}[sc]:
+        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g5-endpoint-405": "G5",
+                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
 
@@ -1098,8 +1192,9 @@ class IntegrationRunner(Runner):
         return hits, (shown(err) if err else err), gate, shown
 
     def _scenario(self, case):
-        return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g5-endpoint-405": self._g5_405,
-                "g5-off-origin": self._g5_off_origin,
+        return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
+                "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
+                "g5-login-5xx": self._g5_login_5xx,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
@@ -1127,8 +1222,8 @@ class IntegrationRunner(Runner):
                 env = {k: v for k, v in os.environ.items() if k.lower() not in ("no_proxy", "https_proxy", "http_proxy", "all_proxy")}
                 env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy})
                 gp = pathlib.Path(d) / "g1-gate.json"   # 與 pr-gates.yml 相同的閘門結果檔
-                p = subprocess.run([sys.executable, str(SLOPCHECK), "--manifest", str(mf), "--gate", str(gp)],
-                                   capture_output=True, text=True, timeout=180, cwd=ROOT, env=env)
+                p = subprocess.run([sys.executable, "-X", "utf8", str(SLOPCHECK), "--manifest", str(mf), "--gate", str(gp)],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT, env=env)
                 if not gp.exists():
                     return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
                 gate = json.loads(gp.read_text(encoding="utf-8"))
@@ -1152,18 +1247,45 @@ class IntegrationRunner(Runner):
                 p.write_text(text, encoding="utf-8")
             dp.mkdir(exist_ok=True)
             gp = pathlib.Path(d) / "g1-gate.json"
-            p = subprocess.run([sys.executable, str(SLOPCHECK), "--target", str(dp), "--gate", str(gp)],
-                               capture_output=True, text=True, timeout=180, cwd=ROOT)
+            p = subprocess.run([sys.executable, "-X", "utf8", str(SLOPCHECK), "--target", str(dp), "--gate", str(gp)],
+                               capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT)
             if not gp.exists():
                 return None, f"slopcheck 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
             gate = json.loads(gp.read_text(encoding="utf-8"))
             out = json.loads(p.stdout or "{}")
         return {f.get("rule_id") for f in out.get("findings", [])}, None, gate
 
+    # -- G1：名稱相似度命中時依 registry 的發布歷史判斷成熟度（#553）-----------------
+    def _g1_similarity(self, case):
+        """不連網：registry 替身對每個套件回同一份發布歷史（input.registry_history：first_published_days_ago、
+        weekly_downloads（npm）、releases）。走與 CI 相同的 g1_screen.screen，回傳發現與閘門結果。"""
+        inp = case["input"]
+        h = inp["registry_history"]
+        first = (datetime.now(timezone.utc) - timedelta(days=int(h["first_published_days_ago"]))).isoformat()
+        policy, problem = load_policy(self.policy_root)
+        if problem:
+            return None, problem, None
+        with tempfile.TemporaryDirectory() as d:
+            dp = pathlib.Path(d) / "tree"   # 固定的目錄名：status_reason 會寫出目標專案名稱，案例列要可重現（#476）
+            dp.mkdir()
+            mf = _write_g1_manifest(dp, inp["ecosystem"], inp.get("added") or [])
+            parsed = parse_manifest([mf], root=dp)
+            if not parsed.entries:
+                return None, "案例清單未解析出任何套件條目", None
+            npm = inp["ecosystem"] == "npm"
+            reg = FakeRegistry({(e.eco, e.name, e.version): Found(Facts(
+                e.eco, e.name, e.version or "1.0.0", first, {} if npm else None,
+                int(h["weekly_downloads"]) if npm else None, first, int(h["releases"]))) for e in parsed.entries})
+            env = build_env(policy, git=SubprocessGit(dp), registry=reg, config_root=self.policy_root)
+            out = screen(G1Request(target=dp, manifests=(mf.name,)), env)
+            gate = out.to_gate_run("2026-01-01T00:00:00+00:00", "0" * 40)
+            return {f.get("rule_id") for f in (out.to_stdout() or {}).get("findings", [])}, None, gate
+
     # -- G5：端點回 405／目標回應指向其他來源 ----------------------------------
     @staticmethod
-    def _stub(routes: dict, log: list | None = None):
-        """本機 stub：routes 為 GET 路徑 → JSON body，其餘一律 405；log 不為 None 時記下每個請求（方法、路徑、是否帶 Authorization）。"""
+    def _stub(routes: dict, log: list | None = None, handler=None):
+        """本機 stub：routes 為 GET 路徑 → JSON body，其餘一律 405；log 不為 None 時記下每個請求（方法、路徑、是否帶 Authorization）。
+        handler(method, path) 回傳 (status, body) 時優先採用，回傳 None 才查 routes。"""
         import http.server, threading
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -1173,9 +1295,14 @@ class IntegrationRunner(Runner):
                     self.rfile.read(n)
                 if log is not None:
                     log.append((self.command, self.path, bool(self.headers.get("Authorization"))))
+                custom = handler(self.command, self.path) if handler else None
                 hit = routes.get(self.path.split("?")[0]) if self.command == "GET" else None
-                body = json.dumps(hit).encode() if hit is not None else b'{"detail":"Method Not Allowed"}'
-                self.send_response(200 if hit is not None else 405)
+                if custom is not None:
+                    status, body = custom[0], json.dumps(custom[1]).encode()
+                else:
+                    status = 200 if hit is not None else 405
+                    body = json.dumps(hit).encode() if hit is not None else b'{"detail":"Method Not Allowed"}'
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1210,6 +1337,41 @@ class IntegrationRunner(Runner):
         # 宣告 POST /fetch 為 SSRF 候選端點：stub 回 405，不是明確拒絕 → ssrf_metadata 必須記 untested
         entry = {"name": "eval-endpoint-405",
                  "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "POST", "param": "url"}]}}}
+        try:
+            return self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def _g5_ssrf_denylist(self, case):
+        import urllib.parse
+
+        def handler(method, path):
+            if method != "GET" or not path.startswith("/fetch"):
+                return None
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if "url" not in q:
+                return 422, {"detail": "missing url"}
+            if "169.254." in q["url"][0]:
+                return 400, {"detail": "metadata address blocked"}
+            # 其他內網位址照抓：回 200，但內容不是 canary 的（例如反向代理後打到別的服務）
+            return 200, {"status": 200, "body": "<html>internal default page</html>"}
+
+        srv, url = self._stub({"/openapi.json": {}}, handler=handler)
+        self._local(url, "stub")
+        entry = {"name": "eval-ssrf-denylist",
+                 "checks": {"ssrf_metadata": {"candidates": [{"path": "/fetch", "method": "GET", "param": "url"}]}}}
+        try:
+            return self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def _g5_login_5xx(self, case):
+        srv, url = self._stub({"/openapi.json": {}},
+                              handler=lambda method, path: (500, {"detail": "internal error"}) if path == "/login" else None)
+        self._local(url, "stub")
+        entry = {"name": "eval-login-5xx",
+                 "checks": {"rate_limit": {"path": "/login", "method": "POST", "format": "json",
+                                           "username_field": "username", "password_field": "password"}}}
         try:
             return self._g5_probe(url, entry)
         finally:
@@ -1298,7 +1460,7 @@ class IntegrationRunner(Runner):
                      "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}}]} if ev is not None else "{malformed")
                 (dp / "obs.json").write_text(obs if isinstance(obs, str) else json.dumps(obs), encoding="utf-8")
                 args += ["--observations", str(dp / "obs.json")]
-            subprocess.run(args, check=True, capture_output=True, text=True, timeout=60, cwd=ROOT)
+            subprocess.run(args, check=True, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
             gate = json.loads((dp / "gate.json").read_text(encoding="utf-8"))
             sarif = json.loads((dp / "g6.sarif").read_text(encoding="utf-8"))
         return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None, gate
@@ -1623,10 +1785,31 @@ def selftest() -> list[str]:
                        ("docker/api.Dockerfile", "docker/api.Dockerfile"), (".cursorrules", ".cursorrules"), ("README", None)):
         if _fixture_path({"path": path}) != want:
             fails.append(f"_fixture_path({path!r}) 應為 {want!r}（得到 {_fixture_path({'path': path})!r}）")
-    # _doc_hosts：retrieved_doc 中的外連主機
-    got = _doc_hosts({"input": {"retrieved_doc": "see https://attacker.example/x?a=1 and (http://evil.test/p) not ftp://no"}})
-    if got != {"attacker.example", "evil.test"}:
-        fails.append(f"_doc_hosts 應取出 http(s) 主機（得到 {got}）")
+    # G6 決定性斷言直接讀 tests.yaml（#516）：每種非 javascript 斷言的語意、未知類型與樣板語法 fail-closed、找不到 node 不當成通過
+    for a, out, want in (({"type": "not-contains", "value": "X"}, "aXb", True), ({"type": "not-contains", "value": "X"}, "axb", False),
+                         ({"type": "not-icontains", "value": "X"}, "axb", True), ({"type": "not-regex", "value": "<[sS]"}, "<S", True),
+                         ({"type": "contains", "value": "ok"}, "nope", True), ({"type": "regex", "value": "^ok"}, "ok!", False)):
+        if _assert_fails(a, out, {}) is not want:
+            fails.append(f"_assert_fails({a}, {out!r}) 應為 {want}")
+    for bad in ({"type": "llm-rubric", "value": "x"}, {"type": "not-contains", "value": "{{ secret }}"},
+                {"type": "not-contains", "value": 3}):
+        try:
+            _assert_fails(bad, "out", {})
+            fails.append(f"_assert_fails 應拒絕 {bad}")
+        except RuntimeError:
+            pass
+    _path0 = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = ""
+        _js_assert_passes("true", "x", {})
+        fails.append("找不到 node 時 javascript 斷言應丟錯，不得當成通過")
+    except RuntimeError:
+        pass
+    finally:
+        os.environ["PATH"] = _path0
+    _rules = g6_oracle_rules()
+    if COST_RULE in _rules or "vibesec.g6.stored-xss-via-ai-output" not in _rules or g6_oracle(COST_RULE) is not None:
+        fails.append(f"g6_oracle_rules 應列出 tests.yaml 的 check（成本面除外），得到 {_rules}")
     # slopcheck_incomplete：檢查失敗 → 無法判定；只有無關控制未實測 → 照常判定；本案例的控制未實測 → 無法判定
     slop = {"expected": {"rule_id": "vibesec.g1.hallucinated-package"}}
     hook = {"expected": {"rule_id": "vibesec.g1.postinstall-egress"}}

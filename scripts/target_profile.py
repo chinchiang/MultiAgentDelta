@@ -48,6 +48,9 @@ class SsrfCandidate:
     path: str
     method: str
     param: str
+    # 內部位址 canary（ssrf_metadata.canary，#552）；None → 探針用 http://127.0.0.1:<外部 port>/openapi.json 與標記 openapi
+    canary_url: str | None = None
+    canary_marker: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -75,7 +78,9 @@ _PARSE: typing.Final[typing.Mapping[str, typing.Callable[[typing.Mapping[str, ty
     "bola_idor": lambda d: tuple(BolaResource(path=r["path"], owner=r["owner"], owner_marker=r.get("owner_marker"))
                                  for r in d["resources"]),
     "session_check": lambda d: tuple(d["protected_paths"]),
-    "ssrf_metadata": lambda d: tuple(SsrfCandidate(path=c["path"], method=c["method"], param=c["param"])
+    "ssrf_metadata": lambda d: tuple(SsrfCandidate(path=c["path"], method=c["method"], param=c["param"],
+                                                   canary_url=(d.get("canary") or {}).get("url"),
+                                                   canary_marker=(d.get("canary") or {}).get("marker"))
                                      for c in d["candidates"]),
     "rate_limit": lambda d: LoginEndpoint(path=d["path"], method=d["method"], format=d["format"],
                                           username_field=d["username_field"], password_field=d["password_field"]),

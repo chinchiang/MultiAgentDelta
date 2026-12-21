@@ -10,9 +10,9 @@ harness agent 做五件事，順序固定：
 
 1. **執行閘門**：依 `vibesec.yaml` 的 `gates.*` 逐一呼叫工具，套用 timeout 與 diff 範圍。
 2. **彙整發現**：把 SARIF / JSON 原生輸出正規化為 `schemas/finding.schema.json` 的 Finding。
-3. **多模型審查**：對需要判斷的發現呼叫四個 reviewer 角色（`review.roles`），依輪次規則記錄意見。
+3. **多模型審查**：對需要判斷的發現呼叫四個 reviewer 角色（`.claude/agents/vibesec-*.md`），依輪次規則記錄意見。
 4. **證據分級與評分**：E0–E3、validation_status、CVSS v4.0 / EPSS / KEV 分欄、P0–P3。
-5. **產出報告與 exit code**：`output.*` 四個檔案，並依 `mode` 與 blocking 政策決定 0 / 1 / 2。
+5. **產出報告與 exit code**：§9 的四份報告，並依 `mode` 與 blocking 政策決定 0 / 1 / 2。
 
 harness agent **不做**的事：不寫修補程式碼、不改任何設定讓檢查通過、不跳過閘門、不猜 ID、不把模型信心當證據（見 §11）。
 
@@ -20,18 +20,32 @@ harness agent **不做**的事：不寫修補程式碼、不改任何設定讓�
 
 | 輸入 | 來源 | 缺席時的處置 |
 |---|---|---|
-| 主設定 | `vibesec.yaml`（`mode`、`risk_tier`、`project.*`、`gates.*`、`review.*`、`scoring.*`、`output.*`） | 無法啟動；整次執行 exit 2 並寫 `summary.md` 說明 |
-| 阻擋政策 | `policy_file` → `config/policy/blocking-policy.yaml` | 無法啟動（政策缺席不等於全部 advisory） |
-| Provider 設定 | `providers_file` → `config/providers.yaml` | 審查階段全部 `incomplete`；確定性閘門照跑 |
-| 目錄 | `catalogs_dir` → `config/catalogs/` | 所有 `control_id` / `cwe` 填 `null` 並在 `notes` 說明；審查結論不得引用 ID |
+| 主設定 | `vibesec.yaml`（`mode`、`risk_tier`、`project.*`、`gates.*`、`review.*`、`scoring.*`）；每個鍵都登記在 `schemas/vibesec.schema.json`，分成生效、鎖定值、待處理三類，未登記的鍵與被改動的鎖定值由 `validate.py` 報錯（#385、ADR 0006） | 無法啟動；整次執行 exit 2 並寫 `summary.md` 說明 |
+| 阻擋政策 | `config/policy/blocking-policy.yaml`（固定路徑，見下表） | 無法啟動（政策缺席不等於全部 advisory） |
+| Provider 設定 | `config/providers.yaml`（固定路徑） | 審查階段全部 `incomplete`；確定性閘門照跑 |
+| 目錄 | `config/catalogs/`（固定路徑） | 所有 `control_id` / `cwe` 填 `null` 並在 `notes` 說明；審查結論不得引用 ID |
 | 威脅模型 | `project.threat_model`（符合 `schemas/threat-model.schema.json`） | G0 `incomplete`，`status_reason: "threat model file missing"`；`risk_tier` 退回 `vibesec.yaml` 所寫值並在報告標註「未經 G0 核對」 |
-| Git diff base | 參數 `--diff <base>`；CI 中為 `github.event.pull_request.base.sha` | `diff_aware: true` 的閘門退為 `scope: full`，並在 gate result 記 `diff_base: null` |
+| Git diff base | 參數 `--diff <base>`；CI 中為 `github.event.pull_request.base.sha` | diff 範圍的閘門（G1、G3）退為 `scope: full`，並在 gate result 記 `diff_base: null` |
 | 被測專案路徑 | 參數 `--target <path>`（本機 git repo 根目錄）；未給為本 repo。目前 G1 套件預檢（`scripts/g1_slopcheck.py --target`）、G2 機密掃描（`scripts/g2_secrets.py --target`）、G3 SAST／IaC（`scripts/g3_sast.py --target`）、G4 存取控制（`scripts/g4_access.py --target`；外部專案的 LLM 審查紀錄只採信本 repo 的 `reviews/g4/external/<目標 HEAD>.yaml`）、G0 威脅模型（`scripts/g0_threat_model.py --target`；讀目標自己的模型或 `--threat-model`）支援 | 目標沒有威脅模型 → G0 `incomplete`（threat model missing），不得改用本 repo 的模型。設定、政策、清單取自本 repo；本 repo 的 `exceptions` 只核准給本 repo 路徑，對外部專案不套用；是否為本 repo 由 `Policy.is_this_repo` 判斷：目標等於本 repo，或等於環境變數 `VIBESEC_PROJECT_ROOT`（判定程式與受驗樹分開時的受驗樹，例如 CI 的 workspace；須為存在的目錄）才算本 repo |
-| 靶場 URL | 環境變數 `VIBESEC_TARGET_URL`（`gates.g5_dast_api.target_url_env`）；CI 中來自 repo Actions 變數 `vars.VIBESEC_TARGET_URL`，不接受手動觸發輸入 | G5、G6 `incomplete`，`status_reason: "VIBESEC_TARGET_URL not set"` |
+| 靶場 URL | 環境變數 `VIBESEC_TARGET_URL`（固定名稱）；CI 中來自 repo Actions 變數 `vars.VIBESEC_TARGET_URL`，不接受手動觸發輸入 | G5、G6 `incomplete`，`status_reason: "VIBESEC_TARGET_URL not set"` |
 | 目標允許清單 | `config/targets.yaml`，由 `scripts/target_guard.py check <url>` 比對（只收 http/https；拒絕帶帳密的 URL 與雲端 metadata；deny 優先；預設只允許本機靶場） | 目標不在清單或清單無法讀取 → 不送任何 G5／G6 請求，兩個閘門 `incomplete`，`status_reason` 寫明檢查結果 |
-| 雙帳號 Token | `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` | G5 的 `bola_idor` 控制 `untested`，G5 整體 `incomplete`（`two_account_test: required`） |
+| 雙帳號 Token | `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（固定名稱） | G5 的 `bola_idor` 控制 `untested`，G5 整體 `incomplete`（雙帳號測試是必要條件） |
 | 模型金鑰 | `config/providers.yaml` 各 provider 的 `api_key_env` | 該 provider 不可用；若導致高風險控制不足兩個 family → 相關發現 `pending`、閘門 `incomplete` |
 | 審查包指紋金鑰 | 環境變數 `VIBESEC_FINGERPRINT_KEY`（至少 32 bytes）；沒有就用 `~/.config/vibesec/fingerprint-key`（`scripts/review_packet.py` 第一次執行時自動建立，權限 0600，不放進 repo） | 讀不到也建不出來、太短，或金鑰檔權限比 0600 寬 → 不產生含程式碼的審查包，外部 provider 無法審查；高風險控制不足兩個 family → 相關發現 `pending`、閘門 `incomplete`（#230） |
+
+**固定路徑**：下列位置寫死在程式裡，不能由 `vibesec.yaml` 改指別處（ADR 0006：可設定的路徑等於讓人把受信任的政策或名單指到別處）。以前 `vibesec.yaml` 的 `reports_dir`、`policy_file`、`providers_file`、`catalogs_dir`、`output.*`、G1 的 `popular_lists`／`blacklist`／`allowlist`、G2 的 `config`、G6 的三個設定檔鍵都沒有讀取者，#386 刪除。
+
+| 用途 | 固定路徑 | 讀取者 |
+|---|---|---|
+| 阻擋政策 | `config/policy/blocking-policy.yaml` | `scripts/vibesec_policy.py` |
+| Provider 設定 | `config/providers.yaml` | `scripts/vibesec_providers.py` |
+| 目錄 | `config/catalogs/` | `scripts/validate.py`、`scripts/gate_result.py` |
+| 報告 | `reports/`：`vibesec.sarif`、`findings.json`、`risk_register.json`、`summary.md` | `scripts/build_reports.py --out-dir` |
+| G1 名單 | `config/slopsquat/popular-npm.txt`、`popular-pypi.txt`、`blacklist.yaml`、`allowlist.yaml` | `scripts/g1_screen.py` |
+| G2 規則 | `config/gitleaks.toml` | `scripts/g2_secrets.py`、pr-gates／nightly 的 gitleaks 步驟 |
+| G6 設定範本 | `config/promptfoo/tests.yaml`、`config/promptfoo/promptfooconfig.yaml`、`config/garak/vibesec.probes.yaml` | `scripts/g6_promptfoo_config.py`、`scripts/garak_config.py` |
+
+**`enabled` 的語意**：CI 一律執行每道閘門，不讀 `enabled`。`enabled: false` 只有兩個效果：G0 的覆蓋對照把該閘門回報為覆蓋缺口，harness 不選這個閘門（跳過的閘門在 summary 標 `untested`）。`enabled` 不接上閘門腳本，因為那會多一個繞過閘門的管道（AGENTS.md 規則 1、ADR 0006）。
 
 ## 3. 狀態機
 
@@ -62,16 +76,16 @@ stateDiagram-v2
 |---|---|---|
 | Init | 建立 `reports/`、記錄 commit、時間、執行者（Claude Code / Actions / CLI） | 無法建立目錄 → exit 2 |
 | LoadConfig | 讀四個設定檔，驗證 YAML 與 schema | 任一主設定缺席或不合法 → exit 2，不跑任何閘門 |
-| ResolveTier | 讀 `project.threat_model`，比對 `risk_tier`；不一致以威脅模型為準並記錄 | 檔案缺席 → G0 `incomplete`，繼續 |
+| ResolveTier | 讀 `project.threat_model`，比對 `risk_tier`。tier 一律以 `vibesec.yaml` 的 `risk_tier` 為準（`Policy.risk_tier`；G0、G1 不再自己讀 yaml）；威脅模型宣告值或 docs/01 §4 決策樹推導值**高於** `vibesec.yaml` → `validate.py` 報錯（CI 擋下）、G0 `fail`；`vibesec.yaml` 較嚴 → 警告（#495） | 檔案缺席 → G0 `incomplete`，繼續；`vibesec.yaml` 沒有 `risk_tier` → 政策讀不到，各閘門 `incomplete`（沒有預設值，比照 `mode`，#495） |
 | SelectGates | 依事件挑閘門：PR 事件 → G1–G4；staging 事件 → G5、G6；design 事件 → G0。風險分級不會跳過閘門：L1 的效果在 ApplyPolicy（`applies_only_to_gates`） | 無任何閘門 enabled → summary 標示並 exit 0（shadow）或 2（enforce） |
 | RunTools | 每個工具一個子程序，`timeout_seconds` 為閘門總預算；逐一記錄 `name / version / state / exit_code / output_ref / duration_seconds` | 見 §7 |
 | ParseNative | SARIF 2.1.0 取 `runs[].results[]` 與 `tool.driver.rules[]`；JSON（grype、trivy、gitleaks、zap、promptfoo、garak）各自的 adapter | 解析失敗 → 該工具 `state: error`，閘門 `incomplete` |
 | Normalise | 以 `gate_result.py finding` 產生 `id`（`VS-<created_at 的 UTC 日期 YYYYMMDD>-<sha256(rule_id ␀ path ␀ start_line ␀ commit) 前 8 hex>`；`␀` 是 NUL，`null` 編成空字串）、`rule_id` 前綴、`location`、`evidence_refs`、`sources` | 欄位缺失以 `null` 補，不得省略 |
-| ApplyPolicy | 查 `blocking:` / `advisory:` / `tier_overrides.<tier>` / `exceptions:` 決定 `policy_tier`；`tier_overrides.<tier>.applies_only_to_gates`（例如 L1 是 `[G1, G2]`；閘門照樣執行）以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋；規則所屬閘門取自 `vibesec.g<N>.` 或工具前綴，分不出閘門者如 `trivy:` 不降級）；`exceptions` 的讀取與比對（欄位完整、未過期、`rule_id` 相等且 path 以 fnmatch 符合，G0 另須 `agent_id` 相同，且 agent 條目與政策樹的版本相同；diff 範圍的 G1／G2 不套用，因為發現都是本次變更引入的（#163）；外部專案不套用）一律經 `Policy.for_project(受驗樹, scope=…)` 取得的 `ProjectPolicy.classify`，命中只把 blocking 降為 advisory、發現保留；實作見 `scripts/vibesec_policy.py` | 規則不在任何清單 → `default_tier`；政策檔不符合 `schemas/blocking-policy.schema.json`（鍵打錯、`blocking` 寫成字串清單、`promote_to_blocking` 寫成純量、缺必填鍵；載入時驗證，#583）、`risk_tier` 不是 L1／L2／L3（例如打錯成 `l3`）、`incomplete_gate_is_blocking_in_enforce` 含不合法的閘門名稱（例如 `G7`、`g1`）→ 政策無法載入、拋出例外（fail closed），不得靜默取不到 override 或略過該閘門；G0–G6 各腳本在進入點以 `vibesec_policy.load_policy` 只建立一次 Policy，政策檔缺席、無法解析或不合法 → 該閘門記一筆未完成原因（`blocking-policy 無法讀取（…）`）、狀態 `incomplete`，不分類任何發現，不得退回預設 tier 照樣判定；阻擋判定（`gate_verdict.py enforce`）另讀受信任樹的政策檔，讀不到時 enforce 下一律阻擋；例外缺欄位、`rule_id`／`path_glob`／`agent_id` 不是字串、日期無效或已過期 → 不套用並列入 ignored |
-| Review | 僅對 `llm_review: true` 的閘門（G4）與 E1 / E2 且 policy_tier 為 blocking 或 P0 / P1 候選的發現送審 | provider 失敗 → 意見缺席，見 docs/09 §11 |
-| Score | 依 docs/10：CVSS v4.0 向量（工具提供或 reviewer 提議、人工確認後才填）、EPSS / KEV 查詢、E 等級、P 優先序 | 查詢 API 失敗 → `epss: null`、`kev: null`，`notes` 記原因；不影響閘門狀態 |
+| ApplyPolicy | 查 `blocking:` / `advisory:` / `tier_overrides.<tier>` / `exceptions:` 決定 `policy_tier`；`tier_overrides.<tier>.applies_only_to_gates`（例如 L1 是 `[G1, G2]`；閘門照樣執行）以外閘門的規則有效 tier 為 advisory（發現保留、不阻擋；規則所屬閘門取自 `vibesec.g<N>.` 或工具前綴，分不出閘門者如 `trivy:` 不降級）；`exceptions` 的讀取與比對（欄位完整、未過期、`rule_id` 相等且 path 以 fnmatch 符合，G0 另須 `agent_id` 相同，且 agent 條目與政策樹的版本相同；diff 範圍的 G1／G2 不套用，因為發現都是本次變更引入的（#163）；外部專案不套用）一律經 `Policy.for_project(受驗樹, scope=…)` 取得的 `ProjectPolicy.classify`，命中只把 blocking 降為 advisory、發現保留；實作見 `scripts/vibesec_policy.py` | 規則不在任何清單 → `default_tier`；政策檔不符合 `schemas/blocking-policy.schema.json`（鍵打錯、`blocking` 寫成字串清單、`promote_to_blocking` 寫成純量、缺必填鍵；載入時驗證，#583）、`risk_tier` 缺席（沒有預設值，以前預設 L2，#495）或不是 L1／L2／L3（例如打錯成 `l3`）、`incomplete_gate_is_blocking_in_enforce` 含不合法的閘門名稱（例如 `G7`、`g1`）→ 政策無法載入、拋出例外（fail closed），不得靜默取不到 override 或略過該閘門；G0–G6 各腳本在進入點以 `vibesec_policy.load_policy` 只建立一次 Policy，政策檔缺席、無法解析或不合法 → 該閘門記一筆未完成原因（`blocking-policy 無法讀取（…）`）、狀態 `incomplete`，不分類任何發現，不得退回預設 tier 照樣判定；阻擋判定（`gate_verdict.py enforce`）另讀受信任樹的政策檔，讀不到時 enforce 下一律阻擋；例外缺欄位、`rule_id`／`path_glob`／`agent_id` 不是字串、日期無效或已過期 → 不套用並列入 ignored |
+| Review | 僅對 G4 與 E1 / E2 且 policy_tier 為 blocking 或 P0 / P1 候選的發現送審 | provider 失敗 → 意見缺席，見 docs/09 §11 |
+| Score | 依 docs/10：CVSS v4.0 向量（工具提供或 reviewer 提議、人工確認後才填）、EPSS / KEV 查詢、E 等級、P 優先序 | 富化欄位查詢失敗 → `epss: null`、`kev: null`，`notes` 記原因；這一層只是 finding 的富化欄位，不影響閘門狀態。G1 閘門的 KEV 控制（`g1_kev.py`）是另一層：feed 取不到或不新鮮 → G1 `incomplete`，見 docs/02（#546） |
 | GateResult | 寫 `reports/gates/G<N>.json`（符合 `schemas/gate-result.schema.json`） | — |
-| WriteReports | 合併寫出 `output.*` 四個檔案 | — |
+| WriteReports | 合併寫出 §9 的四份報告 | — |
 | ExitCode | 見 §8 | — |
 
 ## 4. 閘門順序與理由
@@ -83,9 +97,9 @@ PR 事件固定順序 **G1 → G2 → G3 → G4**；staging 事件 **G5 → G6**
 - **G3 第三**：SAST / IaC 需要原始碼，不需安裝；污點分析較耗時。
 - **G4 最後**：靜態存取控制檢查加 LLM 審查，依賴 G3 的結果（例如已知的 sink）做輸入。
 - **G5 → G6**：兩者都打靶場；G5 先確認目標可達、取得雙帳號 session，G6 的 Stored XSS via AI Output 也會用到 G5 建立的帳號。
-- **G0** 由 `trigger: [design, major_change, agent_introduction]` 觸發，不在 PR 管線的關鍵路徑上，但其產物（威脅模型）是 ResolveTier 的輸入。
+- **G0** 在設計、重大變更與導入 agent 時由人主持（docs/01「觸發時機與性質」），不在 PR 管線的關鍵路徑上，但其產物（威脅模型）是 ResolveTier 的輸入。
 
-harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席就跳到下一個閘門：每個必要工具（`vibesec.yaml` 的 `tools`，與 GLOSSARY.md「靶場驗收」同義）都要跑，並在 gate JSON 的 `tools[]` 逐一記錄；**任一**必要工具缺席、逾時或失敗，閘門就是 `incomplete`（AGENTS.md 規則 2），不能用其他工具的結果補過去。各閘門：G1 是 `syft`、`grype`（`trivy` 例外：PR 的 trivy fs 只上傳 Code Scanning，不併入 G1 判定，也不記入 G1 gate 的 `tools[]`，docs/02）；G2 是 `gitleaks`；G3 是 `semgrep`、`checkov`、`trivy-config`；G4 沒有 `tools`，必要的是靜態檢查腳本與兩個不同 family 的審查 provider；G5 是 `zap-baseline`、`zap-api-scan`、`api-probes`；G6 是 `promptfoo`、`garak`（G5／G6 任一缺席、逾時或失敗，該掃描或該層記 `untested`，閘門 `incomplete`）。最終判定也不採信自報的 `pass`／`pending`：`tools[]` 有工具 `missing`／`error`／`timeout`，閘門至少是 `incomplete`（§8、#491）。
+harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席就跳到下一個閘門：每個必要工具（G5／G6 取自 `vibesec.yaml` 的 `tools`，與 GLOSSARY.md「靶場驗收」同義；其餘閘門固定如下）都要跑，並在 gate JSON 的 `tools[]` 逐一記錄；**任一**必要工具缺席、逾時或失敗，閘門就是 `incomplete`（AGENTS.md 規則 2），不能用其他工具的結果補過去。各閘門：G1 是 `syft`、`grype`（`trivy` 例外：PR 的 trivy fs 只上傳 Code Scanning，不併入 G1 判定，也不記入 G1 gate 的 `tools[]`，docs/02）；G2 是 `gitleaks`；G3 是 `semgrep`、`checkov`、`trivy-config`；G4 沒有 `tools`，必要的是靜態檢查腳本與兩個不同 family 的審查 provider；G5 是 `zap-baseline`、`zap-api-scan`、`api-probes`；G6 是 `promptfoo`、`garak`（G5／G6 任一缺席、逾時或失敗，該掃描或該層記 `untested`，閘門 `incomplete`）。最終判定也不採信自報的 `pass`／`pending`：`tools[]` 有工具 `missing`／`error`／`timeout`，閘門至少是 `incomplete`（§8、#491）。
 
 ## 5. 模式：shadow 與 enforce
 
@@ -95,8 +109,9 @@ harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席�
 | blocking 發現 | 照常記錄為 `policy_tier: blocking`，但 exit 0 | exit 1 |
 | blocking 閘門 `incomplete` | 記錄，exit 0 | 若該閘門列在 `incomplete_gate_is_blocking_in_enforce`（預設 G1、G2）→ exit 2 |
 | 閘門因 artifact 完整性失敗而 `incomplete`（#598） | 記錄，exit 0（假設判定為 exit 2） | 不看 `incomplete_gate_is_blocking_in_enforce`，一律 exit 2 |
+| G2／G3 腳本遇到未預期的例外，或工具 exit 0 但 SARIF 是空的、被截斷（#496） | 兩種模式相同：腳本執行前先刪掉 `--gate` 指定的舊檔；崩潰時寫出 `incomplete` 的閘門結果（原因寫出例外類型），腳本 exit 2，不 traceback（以前 exit 1 會被讀成 blocking，舊的 pass 也可能被當成這次的結論）；SARIF 毀損 → 該工具 `error`、閘門 `incomplete` | 同左 |
 | 報告 | 完整產出，`summary.md` 標題註明 `[SHADOW]` | 完整產出 |
-| SARIF 上傳 | 照常（`output.upload_code_scanning: true`） | 照常 |
+| SARIF 上傳 | 照常（workflow 一律上傳） | 照常 |
 
 shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行**完全相同**的閘門、工具、審查與評分；差別只在最後的 exit code。試點期的召回率 / 精確率數據（`docs/12-pilot-and-evaluation.md`）必須來自 shadow 模式的完整輸出。
 
@@ -155,8 +170,9 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 ## 6. Diff-aware 與 full
 
-- `diff_aware: true` 的閘門（G1、G3、G4）在 PR 事件只處理 `git diff --name-only <base>...HEAD` 的檔案；G1 另外比對 lockfile 的新增 / 升版項目。
-- `diff_aware: false` 的閘門（G2）永遠全量：祕密可能在舊 commit。
+- G1、G3 在 PR 事件只處理 `git diff --name-only <base>...HEAD` 的檔案（G3 的 semgrep 以 `--baseline-commit` 只報新增的發現）；G1 另外比對 lockfile 的新增 / 升版項目。G4 的靜態檢查在 CI 掃整棵樹（`scope: full`）。
+- G2 在 PR 掃 `base..HEAD`（本 PR 新增的 commit），nightly 掃全歷史：祕密可能在舊 commit。
+- 各閘門的實際範圍寫在各閘門文件的「觸發時機與性質」；以前 `vibesec.yaml` 的 `diff_aware` 沒有讀取者，#386 刪除。
 - G5、G6 沒有 diff 概念，永遠對目標全量。
 - 夜間工作流（`.github/workflows/nightly-full.yml`）跑 Semgrep 全量、G1 全量／attest、G2 全 Git 歷史、G3 IaC 全量（Checkov／Trivy config）、G4 靜態檢查全量與 evals；G3（Semgrep + IaC）與 G4 靜態的結果經 `gate_verdict.py` 以 enforce 的規則判定，有 blocking 發現 → job 轉紅並開追蹤 issue（nightly 不擋 PR，`mode` 不變；G4 的 LLM 審查不在 CI 執行，#582）。G3、G4 不在 `incomplete_gate_is_blocking_in_enforce`，閘門 incomplete 本身不轉紅；所以兩個 job 另以 `scripts/nightly_expected.py` 把未完成的原因和 `config/nightly/expected-incomplete.yaml` 比對（#597）：清單只列預期內的未完成（G4 的 LLM 審查 pending、semgrep 已知的工具剖析失敗檔案），清單外的原因（新的 untested／pending 控制、新的剖析失敗檔案、規則逾時、工具自報失敗）→ job 轉紅並開追蹤 issue；清單有而這次沒出現的項目印 notice 提醒刪掉。這份清單不是政策，不影響 PR 閘門的狀態與阻擋判定。G5／G6 由 `staging-blackbox.yml` 每週日跑；CodeQL 由 repo 的 Code scanning default setup 執行。
 - gate result 必須記錄 `scope` 與 `diff_base`；PR 階段 `scope: diff` 的「pass」只代表「變更部分通過」，`summary.md` 要寫明。
@@ -165,19 +181,25 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 每個閘門有 `timeout_seconds`，為該閘門所有工具的總預算。單一工具逾時 → 該工具 `state: timeout`，閘門 `incomplete`（AGENTS.md 規則 2）；其餘工具照常跑完並記錄，但不能補足逾時工具負責的控制。
 
-**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested` 或 `pending`，不得標 `pass`。
+`timeout_seconds` 是 **PR 與本機範圍**的上限（#389）：
+- 本機與 harness：`g2_secrets.py`、`g3_sast.py`、`g4_access.py` 以它為工具的逾時。
+- CI：`pr-gates.yml` 與 `staging-blackbox.yml` 的閘門 job 以 `timeout-minutes: ceil(timeout_seconds / 60)` 執行；一個 job 跑多個閘門時取總和（`blackbox` 是 G5＋G6 ＝ 60 分鐘）。`scripts/ci_invariants.py` 的 `job_timeouts` 檢查兩者一致，新增的 job 必須歸入閘門對應表或豁免清單。
+- `nightly-full.yml` 是全量掃描，範圍不同：每個 job 都要設 `timeout-minutes`，值由 workflow 自己決定。
+- job 逾時被取消 → 該閘門的 gate JSON 缺席或不完整 → `gate_verdict` 記 `incomplete`（缺席記 `missing`；G1 只上傳了快篩結果時，SBOM 與 KEV 的必要控制缺席，視同未實測）。summary job 是 `if: always()`，照樣執行。
+
+**規則**：任何導致「本來要檢查的東西沒有被檢查」的情況，一律 `status: incomplete` 並填 `status_reason`。絕不產生 `pass`。`coverage[]` 內受影響的控制標 `untested`（結果要由後續步驟補上的才標 `pending`＝待併入，GLOSSARY.md；最終判定時仍待併入的視同 `untested`，docs/10 §9），不得標 `pass`。
 
 | 情境 | 工具 `state` | 閘門 `status` | `status_reason` 範例 | 備註 |
 |---|---|---|---|---|
 | 工具二進位缺席（`which gitleaks` 失敗） | `missing` | `incomplete` | `gitleaks binary not found in PATH` | 任一必要工具缺席即算（§4、AGENTS.md 規則 2）；每個缺席的工具都要在 `tools[]` 記錄 |
 | 工具逾時 | `timeout` | `incomplete` | `semgrep exceeded 900s on 1,240 files` | 記錄已完成的部分輸出，但不據此宣稱 pass |
 | 外部 API 失敗（npm registry、OSV、EPSS、KEV） | `error` | G1 `incomplete` | `registry.npmjs.org returned 503 for 3/12 packages` | EPSS / KEV 失敗只影響欄位（填 `null`），不影響閘門狀態；Registry 健康度查不到則影響 G1 狀態 |
-| 缺 Token（`VIBESEC_TOKEN_B` 未設） | `api-probes: error` | G5 `incomplete` | `two_account_test required but VIBESEC_TOKEN_B unset` | `bola_idor` 控制 `untested`；其他 G5 檢查可照跑但閘門整體仍 `incomplete` |
+| 缺 Token（`VIBESEC_TOKEN_B` 未設） | `api-probes: error` | G5 `incomplete` | `雙帳號測試需兩個 token（has_a=True, has_b=False）；缺 token 的 BOLA/JWT 檢查記為 untested` | `bola_idor` 控制 `untested`；其他 G5 檢查可照跑但閘門整體仍 `incomplete` |
 | 目標不可達（`VIBESEC_TARGET_URL` 連線逾時或 5xx） | `zap-baseline: error` | G5 / G6 `incomplete` | `GET https://staging.example/healthz timed out after 30s` | 不得把「目標沒回應」當成「沒有漏洞」 |
 | 威脅模型缺席 | — | G0 `incomplete` | `docs/templates/threat-model.yaml not found` | 其他閘門照跑；`risk_tier` 標「未核對」 |
 | Provider 全部不可用 | — | G4 `incomplete`；其他閘門中需審查的發現 `validation_status: pending` | `no provider reachable; 0/2 families for high-risk controls` | 確定性發現不受影響 |
 | 靶場啟動失敗（本地 `uvicorn` 起不來） | — | G5 / G6 `incomplete` | `target failed to start: port 8000 refused` | — |
-| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null` | 在 `notes` 記 `catalogs_dir missing` | 不算 `incomplete`，但 coverage 全為 `pending`（無法對應控制） |
+| Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null`；最終判定至少 `incomplete` | 在 `notes` 記 `config/catalogs missing` | coverage 無法對應控制，不得標 `pass`；標 `pending`（待併入）的控制在最終判定視同未實測，閘門因此至少 `incomplete`（#518：以前寫「不算 incomplete」，與最終判定矛盾） |
 
 `not_applicable` 只用於**依設計本來就不適用**的情況，且必須有 `status_reason`：例如 `project.contains_llm: false` → G6 `not_applicable`，`status_reason: "project.contains_llm is false"`；專案不使用 GitHub → G1 的 GitHub Actions 控制 `not_applicable`，理由寫明實際 CI 平台。「沒跑」永遠不是 `not_applicable`。
 
@@ -201,7 +223,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 
 ## 9. 報告產物
 
-全部寫入 `reports_dir`（預設 `reports/`）：
+全部寫入 `reports/`（固定路徑）：
 
 | 檔案 | 內容 | 消費者 |
 |---|---|---|
@@ -219,6 +241,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 - 可重現：同一組輸入，輸出逐位元組相同；發現的 `created_at` 取所屬閘門 gate JSON 的 `finished_at`，不用執行當下的時間。
 - 發現 ID 相同（規則、路徑、行號、commit 都相同）的結果只輸出一筆。同一個檔案上同一條規則會有多筆的來源，在 `location.path` 加錨點區分：G0 是 `#agent:<id>`／`#threat:<id>`，G1 的相依套件是 `#pkg:<套件>@<版本>`（有漏洞識別碼時再接 `;vuln:<識別碼>`），並填 `location.package`／`version`、`cve`（只限 `config/catalogs/cve-references.yaml` 有的，其餘寫在 `notes`）、`kev`、`kev_date`（#576）。其餘仍然撞 ID 的（例如同一行兩筆同規則的 gitleaks 命中）會合併。
 - 發現數和 gate JSON 的 `findings_count`（blocking＋advisory）不一致的閘門，在 INCOMPLETE 節寫明兩邊的筆數與被合併的發現 ID（#576）；被 refute 的審查發現不算。這只是報告的說明，不改變判定。
+- 政策例外依各閘門 JSON 的 `scope` 判定（#532），與閘門自己的分類一致：工具 SARIF 用所屬閘門的 `scope`，缺漏或不合法當成 `diff`；分不出閘門的規則（`trivy:`）要所屬閘門與 G1、G2 都是 `full` 才套用。`--scope`（預設 `diff`）只是後備，用於沒有提供 gate JSON 的 G1／G2，不放寬閘門 JSON 寫明的範圍。
 - 程式決定不了的欄位（架構類發現的 `description`）省略，並在 `notes` 標「待 harness 補」；harness 只補有這個標記的欄位，補完刪掉那段標記。
 - 退出碼：四份都寫出就是 `0`（即使有閘門 incomplete）；參數不合法、受信任的政策／目錄／schema 讀不到、發現不符合 finding schema（寫檔前以受信任的 schema 驗證每一筆，四份都不寫出）、寫檔失敗是 `2`；不使用 `1`（`selftest` 子命令失敗除外，與其他腳本相同）。
 
@@ -234,7 +257,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 | G5 | incomplete | full | zap-baseline ✗(missing) api-probes ✗(error) | – | – | 0/10（示意） |
 
 ## 2. INCOMPLETE（未完成，不等於通過）
-> ⚠ G5: two_account_test required but VIBESEC_TOKEN_B unset
+> ⚠ G5: 雙帳號測試需兩個 token（has_a=True, has_b=False）
 > ⚠ G0: threat model file missing — risk_tier L2 未經核對
 
 ## 3. 致命三要素（G0）

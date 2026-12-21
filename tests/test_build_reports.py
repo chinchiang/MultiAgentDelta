@@ -201,6 +201,123 @@ class TierAndExceptionTest(ReportsTestCase):
                                  "full": ("vibesec.g2.hardcoded-secret", "advisory", True)})
 
 
+class PerGateScopeTest(unittest.TestCase):
+    """#532：政策例外依各閘門 JSON 的 scope 判定，不再由一個 --scope 套到所有閘門。以前 G2 跑 full、G1 跑 diff 時，
+    不帶 --scope 的 findings.json 把 G2 已套用例外的發現記成 blocking（與閘門 JSON 不一致）。"""
+    EXCEPTIONS = [
+        {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
+         "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"},
+        {"rule_id": "vibesec.g1.hallucinated-package", "path_glob": "fixtures/**", "reason": "測試用的假套件",
+         "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"},
+        {"rule_id": "trivy:DS002", "path_glob": "fixtures/**", "reason": "測試用的 Dockerfile",
+         "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"},
+    ]
+    SARIF = {
+        "G1": {"gate": "G1", "tool": "vibesec-g1-slopcheck", "path": "reports/slopcheck.sarif", "version": "1",
+               "results": [sarif_result("vibesec.g1.hallucinated-package", "fixtures/package.json", 1)], "error": None},
+        "G2": {"gate": "G2", "tool": "gitleaks", "path": "reports/gitleaks.sarif", "version": "8.28.0",
+               "results": [sarif_result("generic-api-key", "fixtures/k.py", 1)], "error": None},
+        "G3": {"gate": "G3", "tool": "trivy", "path": "reports/trivy.sarif", "version": "0.70.0",
+               "results": [sarif_result("DS002", "fixtures/Dockerfile", 1)], "error": None},
+    }
+
+    def tiers(self, scopes: dict, fallback: str = "diff") -> dict:
+        """scopes：{閘門: gate JSON 的 scope（None ＝ 不寫 scope 欄位）}；回傳 {閘門: (rule_id, policy_tier, 有沒有 exception)}。"""
+        with shadow_policy_root(self.EXCEPTIONS) as root:
+            policy, problem = load_policy(root)
+            self.assertIsNone(problem)
+            ctx = build_reports.context(policy, project_root=root, scope=fallback)
+            gates = {}
+            for g, scope in scopes.items():
+                gates[g] = gate_json(g, findings_count=counted(1), scope=scope)
+                if scope is None:
+                    del gates[g]["scope"]
+            out = build_reports.build({"gates": gates, "sarif": [self.SARIF[g] for g in scopes]}, ctx)
+        return {f["gate"]: (f["rule_id"], f["policy_tier"], "exception" in f) for f in out["findings"]["findings"]}
+
+    def test_mixed_scopes_follow_each_gate_json(self):
+        """G2 full、G1 diff、不帶 --scope：G2 套用例外（advisory），G1 不套用、維持 blocking。"""
+        self.assertEqual(self.tiers({"G1": "diff", "G2": "full"}),
+                         {"G1": ("vibesec.g1.hallucinated-package", "blocking", False),
+                          "G2": ("vibesec.g2.hardcoded-secret", "advisory", True)})
+
+    def test_all_diff_is_unchanged(self):
+        """全部 diff：與以前的預設相同，G1、G2 的例外都不套用（不放寬，AGENTS.md 規則 1）。"""
+        self.assertEqual(self.tiers({"G1": "diff", "G2": "diff"}),
+                         {"G1": ("vibesec.g1.hallucinated-package", "blocking", False),
+                          "G2": ("vibesec.g2.hardcoded-secret", "blocking", False)})
+
+    def test_fallback_scope_does_not_override_gate_json(self):
+        """--scope full 不能放寬閘門 JSON 寫明的 diff：G1 diff 仍不套用例外。"""
+        self.assertEqual(self.tiers({"G1": "diff", "G2": "full"}, fallback="full")["G1"],
+                         ("vibesec.g1.hallucinated-package", "blocking", False))
+
+    def test_missing_or_invalid_scope_is_diff(self):
+        """gate JSON 的 scope 缺漏或不合法 → 當成 diff（fail closed），--scope full 也不例外。"""
+        for scope in (None, "FULL", "everything", 1):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.tiers({"G2": scope}, fallback="full"),
+                                 {"G2": ("vibesec.g2.hardcoded-secret", "blocking", False)})
+
+    def test_ungated_rule_refuses_exception_while_g1_is_diff(self):
+        """trivy: 分不出閘門：G3 full 但 G1 diff → 不套用；G1、G2 都 full → 套用。"""
+        self.assertFalse(self.tiers({"G1": "diff", "G2": "full", "G3": "full"})["G3"][2])
+        self.assertFalse(self.tiers({"G1": "full", "G2": "diff", "G3": "full"})["G3"][2])
+        self.assertFalse(self.tiers({"G1": "full", "G2": "full", "G3": "diff"})["G3"][2])
+        self.assertEqual(self.tiers({"G1": "full", "G2": "full", "G3": "full"})["G3"], ("trivy:DS002", "advisory", True))
+
+    def test_ungated_rule_uses_fallback_for_absent_g1_g2(self):
+        """沒有提供 G1／G2 的 gate JSON：以 --scope 當它們的範圍（預設 diff → 不套用）。"""
+        self.assertFalse(self.tiers({"G3": "full"})["G3"][2])
+        self.assertTrue(self.tiers({"G3": "full"}, fallback="full")["G3"][2])
+
+    def test_findings_match_each_gate_json(self):
+        """findings.json 的 tier 與 exception 與各閘門 JSON 一致：sarif_gate 以 G2 full、G3 diff 產生閘門結果，
+        報告彙整（不帶 --scope）的每閘門 blocking／advisory 筆數與例外筆數都和閘門相同。"""
+        import tempfile, sarif_gate
+        with shadow_policy_root(self.EXCEPTIONS) as root, tempfile.TemporaryDirectory() as d:
+            policy, problem = load_policy(root)
+            self.assertIsNone(problem)
+            pol = sarif_gate.load_context(policy)
+            d = pathlib.Path(d)
+            def sarif(name, rule, path):
+                f = d / f"{name}.sarif"
+                f.write_text(json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": [
+                    {"ruleId": rule, "message": {"text": "m"},
+                     "locations": [{"physicalLocation": {"artifactLocation": {"uri": path}, "region": {"startLine": 1}}}]}]}]}))
+                return f
+            env = d / "env.json"
+            env.write_text(json.dumps({"env_gitignore_fail": False}))
+            g2_tools = {"gitleaks": sarif("gitleaks", "generic-api-key", "fixtures/k.py")}
+            g3_tools = {"semgrep": sarif("semgrep", "x.y", "a.py"), "checkov": sarif("checkov", "CKV_X", "b.tf"),
+                        "trivy": sarif("trivy", "DS002", "fixtures/Dockerfile")}
+            gates = {"G2": sarif_gate.derive("G2", g2_tools, env, pol, policy.for_project(root, scope="full")),
+                     "G3": sarif_gate.derive("G3", g3_tools, None, pol, policy.for_project(root, scope="diff"))}
+            entries = []
+            for g, tools in (("G2", g2_tools), ("G3", g3_tools)):
+                for name, path in tools.items():
+                    results, error = sarif_gate.read_sarif(path)
+                    entries.append({"gate": g, "tool": name, "path": str(path), "version": None, "results": results,
+                                    "error": error, "doc": json.loads(path.read_text())})
+            ctx = build_reports.context(policy, project_root=root, scope="diff")
+            fs = build_reports.build({"gates": gates, "sarif": entries}, ctx)["findings"]["findings"]
+        self.assertEqual(gates["G2"]["scope"], "full")
+        for g in ("G2", "G3"):
+            mine = [f for f in fs if f["gate"] == g]
+            got = {t: sum(f["policy_tier"] == t for f in mine) for t in ("blocking", "advisory")}
+            with self.subTest(gate=g):
+                self.assertEqual(got, gates[g]["findings_count"])
+        self.assertEqual([(f["rule_id"], f["policy_tier"], "exception" in f) for f in fs if f["gate"] == "G2"],
+                         [("vibesec.g2.hardcoded-secret", "advisory", True)])
+        self.assertFalse([f for f in fs if f["rule_id"] == "trivy:DS002" and "exception" in f])
+
+    def test_context_rejects_invalid_fallback(self):
+        with shadow_policy_root() as root:
+            policy, _ = load_policy(root)
+            with self.assertRaises(ValueError):
+                build_reports.context(policy, project_root=root, scope="all")
+
+
 class DeclaredTierTest(ReportsTestCase):
     """#550：findings.json 的 tier 與閘門計數同源：閘門在 SARIF 的 properties.policy_tier 宣告了 tier 就採用它，
     不一致時 notes 寫明。以前一律以 to_findings 重算：G1 允許清單降為 advisory 的發現在報告變回 blocking。"""
@@ -545,18 +662,40 @@ class SarifFieldsTest(ReportsTestCase):
 
 
     def test_evidence_grade_depends_on_gate_and_tool(self):
-        """#318 第六切片的決定（#403）：G5 的 api-probes 是可重現的實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
-        G6 拿不到外連日誌，最高是工具評分器判定 → E2（docs/07）；其他 E1。"""
+        """#318 第六切片的決定（#403）、#519：G5 的 api-probes 是可重現的自動實證 → E3；ZAP 是掃描器的啟發式告警 → E1；
+        G6 依判定來源（SARIF properties.source）：決定性斷言與量測 → E2、LLM 評分器（promptfoo redteam）→ E1、
+        來源不明 → E1（docs/07、docs/10 §1）；其他 E1。"""
         cases = [
-            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", "E3"),
-            ("G5", "zap", "vibesec.g5.missing-session-check", "E1"),
-            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "E2"),
-            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "E1"),
-            ("G1", "grype", "vibesec.g1.hallucinated-package", "E1"),
+            ("G5", "vibesec-g5-api-probes", "vibesec.g5.bola-cross-account", None, "E3"),
+            ("G5", "zap", "vibesec.g5.missing-session-check", None, "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "promptfoo-eval", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "garak", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.denial-of-wallet", "g6-cost-probe", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.excessive-agency", "g6-observe", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "promptfoo-redteam", "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", None, "E1"),
+            ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "somebody-else", "E1"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", None, "E1"),
+            ("G3", "semgrep", "vibesec.g3.sql-string-concat", "promptfoo-eval", "E1"),   # source 只在 G6 有意義
+            ("G1", "grype", "vibesec.g1.hallucinated-package", None, "E1"),
         ]
-        for gate, tool, rid, grade in cases:
-            with self.subTest(f"{gate} {tool}"):
-                self.assertEqual(self.one(gate, tool, sarif_result(rid, "x/y.py", 1))["evidence_grade"], grade)
+        for gate, tool, rid, source, grade in cases:
+            with self.subTest(f"{gate} {tool} {source}"):
+                r = sarif_result(rid, "x/y.py", 1)
+                if source is not None:
+                    r["properties"] = {"source": source}
+                self.assertEqual(self.one(gate, tool, r)["evidence_grade"], grade)
+
+    def test_g6_sources_cover_every_g6_gate_source(self):
+        """g6_gate 寫入的每個 properties.source 都在 GRADE_BY_SOURCE["G6"]：新增來源卻忘了分級時會掉到 E1（不推高），
+        但要讓人看見這個決定（#519）。"""
+        import ast
+        tree = ast.parse(pathlib.Path(build_reports.__file__).with_name("g6_gate.py").read_text(encoding="utf-8"))
+        sources = {n.args[-1].value for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "finding"
+                   and len(n.args) == 3 and isinstance(n.args[-1], ast.Constant)}
+        self.assertTrue({"promptfoo-eval", "promptfoo-redteam", "garak"} <= sources, sources)
+        self.assertEqual(sources - set(build_reports.GRADE_BY_SOURCE["G6"]), set())
 
 
 
@@ -1232,23 +1371,26 @@ class CliTest(unittest.TestCase):
         self.assertIn("受信任的政策讀不到", self.err.getvalue())
         self.assertFalse((self.d / "out").exists())
 
-    def test_scope_is_passed_to_policy(self):
-        """--scope 照傳給政策例外：diff 範圍的 G2 不套用路徑型例外（#163），full 才套用。"""
+    def test_gate_json_scope_decides_policy_exceptions(self):
+        """政策例外依 gate JSON 的 scope（#532）：diff 範圍的 G2 不套用路徑型例外（#163），full 才套用；
+        --scope full 不放寬 gate JSON 寫明的 diff（以前 --scope 套到所有閘門，gate JSON 的 scope 不看）。"""
         exc = {"rule_id": "vibesec.g2.hardcoded-secret", "path_glob": "fixtures/**", "reason": "測試用的假金鑰",
                "approved_by": "appsec-lead@example.com", "expires": "2099-12-31"}
         self.policy_root = self.enterContext(shadow_policy_root([exc]))
-        self.write("g2.json", gate_json("G2"))
         self.write("gl.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [
             {"ruleId": "generic-api-key", "message": {"text": "m"},
              "locations": [{"physicalLocation": {"artifactLocation": {"uri": "fixtures/k.py"}, "region": {"startLine": 1}}}]}]}]})
         tiers = {}
-        for scope in ("diff", "full"):
-            rc = self.run_cli("--gate", f"G2={self.d / 'g2.json'}", "--sarif", f"G2:gitleaks={self.d / 'gl.sarif'}",
-                              *(["--scope", scope] if scope == "full" else []), out=scope, base=False)
+        for gate_scope, arg in (("diff", None), ("full", None), ("diff", "full"), ("full", "diff")):
+            label = f"{gate_scope}-{arg}"
+            self.write(f"g2-{label}.json", gate_json("G2", scope=gate_scope))
+            rc = self.run_cli("--gate", f"G2={self.d / f'g2-{label}.json'}", "--sarif", f"G2:gitleaks={self.d / 'gl.sarif'}",
+                              *(["--scope", arg] if arg else []), out=label, base=False)
             self.assertEqual(rc, 0)
-            doc = json.loads((self.d / scope / "findings.json").read_text(encoding="utf-8"))
-            tiers[scope] = [f["policy_tier"] for f in doc["findings"]]
-        self.assertEqual(tiers, {"diff": ["blocking"], "full": ["advisory"]})
+            doc = json.loads((self.d / label / "findings.json").read_text(encoding="utf-8"))
+            tiers[label] = [f["policy_tier"] for f in doc["findings"]]
+        self.assertEqual(tiers, {"diff-None": ["blocking"], "full-None": ["advisory"],
+                                 "diff-full": ["blocking"], "full-diff": ["advisory"]})
 
     def test_write_failure_exits_2(self):
         self.write("out", "我是檔案，不是目錄")

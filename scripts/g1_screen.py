@@ -10,6 +10,7 @@
 政策讀不到時走 Outcome.unreadable(...) 路徑。
 """
 from __future__ import annotations
+import dataclasses
 import difflib
 import itertools
 import json
@@ -17,6 +18,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,13 +32,17 @@ import gate_result  # noqa: E402  閘門結果與自產 SARIF 骨架（不依賴
 from gate_verdict import REQUIRED_CONTROLS, verdict  # noqa: E402  狀態判定的唯一來源（不依賴 PyYAML）
 from g1_git import GitFailure, SubprocessGit  # noqa: E402
 from g1_manifests import REQUIREMENTS_RE, classify, parse_manifest, pep508  # noqa: E402
-from g1_registry import HttpRegistry, NotFound, Unavailable, Unknown, canon, valid_name  # noqa: E402
+from g1_registry import Found, HttpRegistry, NotFound, Unavailable, Unknown, canon, valid_name  # noqa: E402
 
 if TYPE_CHECKING:       # 只給型別標註：快篩不在匯入時就要求 PyYAML（政策在 default_env 才載入）
     from vibesec_policy import Policy
 
 WORKERS = 8                                        # registry 並行查詢數的預設值
 RULE_FILE_DEFAULTS = (".cursorrules", "AGENTS.md", "SKILL.md", "CLAUDE.md", ".cursor/rules/**/*.mdc", "**/*.md")
+# 安裝指令檔（GLOSSARY.md，#397）：受驗樹中會直接執行套件安裝指令的檔案，任何目錄都算（比對檔名）。以 rule_file_mentions
+# 同一套抽取找出套件名，只查存在性、相似度與黑名單（沒有版本，不查冷卻期）。程式常數、不放進設定：設定只能多掃、不能把它們拿掉。
+# 不納入：.github/workflows/*.yml、Makefile、justfile、package.json 的 scripts（#397 Out of scope）
+INSTALL_COMMAND_FILE_GLOBS = ("Dockerfile", "Containerfile", "*.dockerfile", "Dockerfile.*", "*.sh", "*.bash")
 # 全量掃描（--target、非 git 目錄）時略過的目錄：安裝產物與快取，不是專案宣告的相依
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build"}
 
@@ -177,7 +183,7 @@ class ScopeFailure:
 @dataclass(frozen=True)
 class Scope:
     manifests: tuple = ()           # 要掃的清單與鎖定檔（絕對路徑）
-    rule_files: tuple = ()          # 要掃的 agent 規則檔（絕對路徑）
+    rule_files: tuple = ()          # 要掃的 agent 規則檔與安裝指令檔（絕對路徑；is_install_command_file 區分兩者）
     problems: tuple = ()            # 未完成原因：指定的檔不存在、變更清單的檔在 base 也查不到
     notes: tuple = ()               # 備註：變更清單中已刪除的檔
     kind: str = "full"
@@ -255,6 +261,12 @@ def is_rule_file(env, root: Path, path, globs=None):
     return False
 
 
+def is_install_command_file(path) -> bool:
+    """INSTALL_COMMAND_FILE_GLOBS 比對檔名（不看目錄）。"""
+    name = Path(path).name
+    return any(_glob_re(pat).match(name) for pat in INSTALL_COMMAND_FILE_GLOBS)
+
+
 # ---------------------------------------------------------------- 範圍解析
 def resolve_scope(request, env):
     """Request＋Env → Scope：要掃哪些清單與規則檔、有哪些未完成原因與備註。順序與以前的 main 完全相同：
@@ -293,7 +305,8 @@ def resolve_scope(request, env):
     gone, unknown = [], []
     for f in dict.fromkeys(changed):
         is_m = classify(f).kind != "other"
-        is_r = not is_m and is_rule_file(env, root, f) and not (f.startswith("config/slopsquat/") and not is_external_project(env, root))
+        is_r = not is_m and (is_rule_file(env, root, f) or is_install_command_file(f)) \
+            and not (f.startswith("config/slopsquat/") and not is_external_project(env, root))
         if not (is_m or is_r):
             continue
         if not resolve(root, f).exists():
@@ -346,18 +359,51 @@ def config_problems(env):
             p.read_text(encoding="utf-8")
         except Exception as e:
             out.append(f"G1 設定 {shown(p)} " + ("缺席" if isinstance(e, FileNotFoundError) else f"無法讀取（{type(e).__name__}）"))
-    return out
+    return out + threshold_problems(env)
+
+
+# G1 門檻只有一個來源：vibesec.yaml gates.g1_supply_chain（#388）。以前同一個門檻有三個來源（vibesec.yaml、
+# cooldown.yaml 的 thresholds、寫死的 14／1000），刪掉 vibesec.yaml 的鍵會悄悄改用別的來源。
+# 缺席、不是整數或超出範圍 → threshold_problems 回報、G1 記 incomplete；cfg 給 None，該項不判定，不退回預設值
+THRESHOLD_RANGES = {"cooldown_days": (7, 14), "min_weekly_downloads": (1, None)}
+
+
+def _g1_section(env):
+    g = (read_vibesec(env).get("gates") or {})
+    g1 = g.get("g1_supply_chain") if isinstance(g, dict) else None
+    return g1 if isinstance(g1, dict) else {}
+
+
+def _threshold(g1, key):
+    """(值, 問題)。值只在合法時給，問題寫明是哪個鍵、哪裡有問題。"""
+    lo, hi = THRESHOLD_RANGES[key]
+    where = f"vibesec.yaml gates.g1_supply_chain.{key}"
+    if key not in g1:
+        return None, f"{where} 缺席，無法判定（門檻只取自 vibesec.yaml，不退回預設值，#388）"
+    v = g1[key]
+    if not isinstance(v, int) or isinstance(v, bool):
+        return None, f"{where} 不是整數（得到 {v!r}），無法判定"
+    if v < lo or (hi is not None and v > hi):
+        rng = f"{lo}–{hi}" if hi is not None else f"≥ {lo}"
+        return None, f"{where} 超出允許範圍 {rng}（得到 {v}），無法判定"
+    return v, None
+
+
+def threshold_problems(env):
+    vb = read_vibesec(env)
+    if not vb:
+        return []     # vibesec.yaml 缺席或壞掉已由 config_problems 回報
+    return [p for k in THRESHOLD_RANGES for p in [_threshold(_g1_section(env), k)[1]] if p]
 
 
 def cfg(env):
-    """vibesec.yaml 優先，cooldown.yaml 補細節。"""
+    """門檻取自 vibesec.yaml（不合法 → None，見 threshold_problems）；相似度細節取自 cooldown.yaml。"""
     c = mapping(load_yaml(env.config_dir / "cooldown.yaml"))
-    th, sim = c.get("thresholds") or {}, c.get("similarity") or {}
-    vb = read_vibesec(env)
-    g1 = ((vb.get("gates") or {}).get("g1_supply_chain") or {})
+    sim = c.get("similarity") or {}
+    g1 = _g1_section(env)
     return {
-        "cooldown_days": g1.get("cooldown_days", th.get("cooldown_days", 14)),
-        "min_weekly_downloads": g1.get("min_weekly_downloads", th.get("min_weekly_downloads", 1000)),
+        "cooldown_days": _threshold(g1, "cooldown_days")[0],
+        "min_weekly_downloads": _threshold(g1, "min_weekly_downloads")[0],
         "similarity": sim.get("difflib_ratio_min", 0.85),
         "levenshtein_max": sim.get("levenshtein_max", 2),
         "min_name_length": sim.get("min_name_length", 4),
@@ -446,7 +492,7 @@ def _judge_npm(env, pkg, f, c):
     dl = f.weekly_downloads
     if not isinstance(dl, int):
         gaps.append(f"週下載量（{dl.why if isinstance(dl, Unknown) else type(dl).__name__}）")
-    elif dl < c["min_weekly_downloads"]:
+    elif c["min_weekly_downloads"] is not None and dl < c["min_weekly_downloads"]:
         findings.append(fnd(env, "vibesec.g1.low-download-package", pkg, "npm", f.version,
                             f"週下載量 {dl} < {c['min_weekly_downloads']}，信譽不足，需人工判斷", "advisory"))
     if gaps:
@@ -490,8 +536,8 @@ def requirements_indirect(env, path, requires=None):
 
 
 def _cooldown_finding(env, pkg, eco, ver, age, c):
-    """發布天數未滿冷卻期 → blocking；天數未知（None）不判定。"""
-    if age is None or age >= c["cooldown_days"]:
+    """發布天數未滿冷卻期 → blocking；天數未知（None）或門檻不合法（None，G1 已記 incomplete）不判定。"""
+    if age is None or c["cooldown_days"] is None or age >= c["cooldown_days"]:
         return None
     return fnd(env, "vibesec.g1.cooldown-violation", pkg, eco, ver,
                f"版本發布僅 {age} 天，未滿冷卻期 {c['cooldown_days']} 天", "blocking")
@@ -563,8 +609,61 @@ def _edit_distance(a: str, b: str) -> int:
     return d[-1][-1]
 
 
-def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True):
-    """blacklist → 與熱門清單的名稱相似度（fuzzy=False 為鎖定檔中的間接相依，只查黑名單）。"""
+# 名稱相似度命中時「已成熟」的門檻（#553）：知名的合法套件（preact～react、boto～boto3）名稱本來就相近，
+# registry 的發布歷史顯示已經存在很久、廣為使用時，降為 advisory 的 typosquat 疑慮（發現保留、需人工確認）。
+# PyPI 的 JSON API 沒有下載量，改以版本數代替（維護者決定）。查不到或資料不完整 → 不算成熟，維持 blocking（fail closed）。
+MATURE_MIN_AGE_DAYS = 365
+MATURE_NPM_WEEKLY_DOWNLOADS = 10_000
+MATURE_PYPI_MIN_RELEASES = 10
+
+
+class _MemoRegistry:
+    """同一次快篩內同一個（生態系, 名稱, 版本）只查一次 registry：套件檢查與相似度的成熟度判斷共用結果。"""
+
+    def __init__(self, inner):
+        self._inner, self._facts, self._lock = inner, {}, threading.Lock()
+
+    def facts(self, eco, name, ver):
+        key = (eco, name, ver)
+        with self._lock:
+            if key in self._facts:
+                return self._facts[key]
+        r = self._inner.facts(eco, name, ver)
+        with self._lock:
+            return self._facts.setdefault(key, r)
+
+    def requires(self, name, ver):
+        return self._inner.requires(name, ver)
+
+
+def maturity(env, eco, pkg, ver):
+    """registry 顯示套件已成熟 → 說明字串（寫進發現的理由）；否則 None。任何資料缺漏或錯誤都是 None（不降級）。"""
+    try:
+        r = env.registry.facts(eco, pkg, ver)
+        if not isinstance(r, Found):
+            return None
+        f = r.facts
+        first = f.first_published_at
+        age = age_days(first) if isinstance(first, str) and first else None
+        if age is None or age < MATURE_MIN_AGE_DAYS:
+            return None
+        if eco == "npm":
+            dl = f.weekly_downloads
+            if isinstance(dl, int) and not isinstance(dl, bool) and dl >= MATURE_NPM_WEEKLY_DOWNLOADS:
+                return f"首次發布 {first[:10]}、上週下載 {dl}"
+            return None
+        n = f.release_count
+        if eco == "pypi" and isinstance(n, int) and not isinstance(n, bool) and n >= MATURE_PYPI_MIN_RELEASES:
+            return f"首次發布 {first[:10]}、{n} 個版本"
+        return None
+    except Exception:
+        return None
+
+
+def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True, ver=None, mature=None):
+    """blacklist → 與熱門清單的名稱相似度（fuzzy=False 為鎖定檔中的間接相依，只查黑名單）。
+    mature：名稱高度相似時呼叫的成熟度判斷（maturity 的簽名）；回傳說明字串時降為 advisory（#553）。
+    同形字／分隔符與黑名單的命中不降級。"""
     it = lookup(blacklist, eco, pkg)
     if it:
         hint = f"；正確名稱應為 {it['looks_like']}" if it.get("looks_like") else ""
@@ -587,8 +686,13 @@ def similarity_check(env, pkg, eco, popular, blacklist, c, fuzzy=True):
         dist = _edit_distance(pl, cg)
         if ratio >= c["similarity"] or (len(pl) >= c.get("min_name_length", 4)
                                         and 0 < dist <= (1 if len(pl) <= 5 else c.get("levenshtein_max", 2))):
-            return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None,
-                       f"名稱與熱門套件 '{good}' 高度相似（ratio={ratio:.2f}, edit={dist}），疑似 typosquat", "blocking",
+            why = f"名稱與熱門套件 '{good}' 高度相似（ratio={ratio:.2f}, edit={dist}）"
+            ok = mature(env, eco, pkg, ver) if mature else None
+            if ok:
+                return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None,
+                           f"{why}，但 registry 顯示是已成熟的套件（{ok}）：降為 advisory，需人工確認不是 typosquat",
+                           "advisory", "similarity")
+            return fnd(env, "vibesec.g1.hallucinated-package", pkg, eco, None, f"{why}，疑似 typosquat", "blocking",
                        "similarity")
     return None
 
@@ -692,10 +796,10 @@ def load_allowlist(env, path=None):
         if bad:
             ignored.append(f"{name}：bypass 不可為 {', '.join(map(str, bad))}（只能放行 {', '.join(BYPASSABLE)}）")
             continue
-        try:
-            exp = it["expires"] if isinstance(it["expires"], date) else date.fromisoformat(str(it["expires"]))
-        except ValueError:
-            ignored.append(f"{name}：expires 格式無效（{it['expires']}）")
+        from policy_dates import EXPIRES_FORMAT, parse_expires   # 不依賴 PyYAML；與政策例外同一份解析（#497）
+        exp = parse_expires(it["expires"])
+        if exp is None:   # datetime（不加引號的 2027-01-10 00:00:00）以前在 exp < today 拋 TypeError
+            ignored.append(f"{name}：expires 格式無效（{it['expires']}），須為 {EXPIRES_FORMAT}")
             continue
         if exp < today:
             ignored.append(f"{name}：已於 {exp} 過期")
@@ -775,12 +879,21 @@ def _install_names(eco, flags, tokens):
     return out
 
 
+class RuleFileUnreadable(Exception):
+    """規則檔或安裝指令檔讀不到：訊息是未完成原因（含路徑與例外類型，#397）。"""
+
+
 def rule_file_mentions(env, path):
-    """agent 規則檔／markdown 中 `npm install X`、`pip install X`、`uv add X` 等提及的套件。"""
+    """agent 規則檔／markdown 中 `npm install X`、`pip install X`、`uv add X` 等提及的套件；安裝指令檔（is_install_command_file）
+    先把結尾是 \\ 的續行接起來再比對（RUN pip install a \\ b）。讀不到 → RuleFileUnreadable（不得當成沒有提及任何套件，
+    AGENTS.md 規則 2；以前 except OSError: return []）。"""
+    kind = "安裝指令檔" if is_install_command_file(path) else "規則檔"
     try:
-        text = Path(path).read_text(errors="ignore")
-    except OSError:
-        return []
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError as e:
+        raise RuleFileUnreadable(f"{kind}讀不到，其中的套件未檢查：{path}（{type(e).__name__}）") from e
+    if kind == "安裝指令檔":
+        text = re.sub(r"\\[ \t]*\r?\n", " ", text)
     out = []
     for eco, rx in INSTALL_RE.items():
         for m in rx.finditer(text):
@@ -1001,7 +1114,7 @@ class _EmptyScopeView:
 @dataclass(frozen=True)
 class _ScannedView:
     mode: str = "shadow"
-    risk_tier: object = "L2"
+    risk_tier: object = None   # 一律由呼叫端給 policy.risk_tier（#495：以前預設 L2）
     base: str | None = None
     external_project_path: str | None = None
     ignored_exceptions: tuple = ()
@@ -1068,7 +1181,7 @@ class Outcome:
             exit_code=EXIT_CODE_OF["incomplete"],
             _view=_UnreadableView(
                 base=request.base,
-                risk_tier=vb.get("risk_tier", "L2"),
+                risk_tier=vb.get("risk_tier"),   # 政策讀不到時只做紀錄；缺席或不合法 → GateRun 省略此欄（#495）
                 message=f"⚠️ G1 無法完成檢查：{problem} → incomplete。",
             ),
         )
@@ -1094,7 +1207,7 @@ class Outcome:
 def screen(request: Request, env: Env) -> Outcome:
     """純計算快篩主流程：Request＋Env → Outcome，不寫檔、不印輸出、預期失敗不丟例外。"""
     root, base, scope = request.root, request.base, request.kind
-    risk_tier = read_vibesec(env).get("risk_tier", "L2")
+    risk_tier = env.policy.risk_tier   # 只取政策（#495）：以前自己讀 vibesec.yaml、缺席時預設 L2
     scoped = resolve_scope(request, env)
     if scoped.failure:
         problems = (scoped.failure.problem,)
@@ -1140,9 +1253,13 @@ def screen(request: Request, env: Env) -> Outcome:
         notes.append("忽略的 allowlist 條目：" + "；".join(ignored_allowlist))
 
     targets = [(m, added_packages(root, m, base, env.git), False) for m in manifests]
-    targets += [(r, rule_file_mentions(env, r), True) for r in rule_files]
-
     findings, incomplete = [], list(pre_incomplete) + config_problems(env)
+    for r in rule_files:
+        try:
+            # 規則檔的「registry 查無」改記 rules-file-unknown-package；安裝指令檔會在建置時真的安裝，維持 hallucinated-package（#397）
+            targets.append((r, rule_file_mentions(env, r), not is_install_command_file(r)))
+        except RuleFileUnreadable as e:
+            incomplete.append(str(e).replace(str(r), rel_path(root, r)))
     parsed = {m: parse_manifest([m], root=root) for m in manifests}
     unparsed = [rel_path(root, u) for m in manifests for u in parsed[m].unparsed]
     if unparsed:
@@ -1159,6 +1276,7 @@ def screen(request: Request, env: Env) -> Outcome:
             indirect[m] = requirements_indirect(env, m)
 
     jobs = list(dict.fromkeys((e, n, v) for _, pk, _ in targets for e, n, v in pk))
+    env = dataclasses.replace(env, registry=_MemoRegistry(env.registry))   # 相似度的成熟度判斷沿用同一次查詢（#553）
     with ThreadPoolExecutor(max_workers=env.workers) as ex:
         checked = dict(zip(jobs, ex.map(lambda j: _check_job(env, j[0], j[1], j[2], c), jobs)))
 
@@ -1167,7 +1285,7 @@ def screen(request: Request, env: Env) -> Outcome:
         for eco, name, ver in packages:
             found = []
             fuzzy = (name.lower(), ver) not in indirect.get(source, ())
-            sim = similarity_check(env, name, eco, popular.get(eco, set()), blacklist, c, fuzzy)
+            sim = similarity_check(env, name, eco, popular.get(eco, set()), blacklist, c, fuzzy, ver=ver, mature=maturity)
             if sim:
                 found.append(sim)
             fs, reason = checked[(eco, name, ver)]

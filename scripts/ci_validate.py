@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PYTHON = sys.executable or "python3"
-TIMEOUT = 600   # 每次 validate 最多 10 分鐘（CI 的 repo-validate job 是 timeout-minutes: 10）
+TIMEOUT = 600   # 每次 validate 最多 10 分鐘（CI 的 repo-validate job 三次合計是 timeout-minutes: 20）
 # 三次 validate 都帶這個環境變數：validate 會跑所有 selftest，若任何地方意外又呼叫了本腳本的 main，就直接退出碼 2，不遞迴
 RUNNING = "VIBESEC_CI_VALIDATE_RUNNING"
 NO_TARGET_CODE = "VIBESEC_VALIDATE_NO_TARGET_CODE"   # 第 2 次不執行受驗樹的程式（#508）
@@ -114,7 +114,7 @@ def enforce_copy(project: pathlib.Path):
                 _independent_git_dir(project, copy)
         except (OSError, shutil.Error, subprocess.CalledProcessError) as e:
             raise CopyProblem(f"複製 {project} 失敗（需要是 git 樹）：{e}") from e
-        r = subprocess.run([PYTHON, "-I", "-c", SET_ENFORCE, str(copy)], capture_output=True, text=True)
+        r = subprocess.run([PYTHON, "-X", "utf8", "-I", "-c", SET_ENFORCE, str(copy)], capture_output=True, text=True, encoding="utf-8")
         lines = (copy / "vibesec.yaml").read_text(encoding="utf-8").splitlines() if (copy / "vibesec.yaml").is_file() else []
         if r.returncode != 0 or [ln for ln in lines if ln.startswith("mode:")] != ["mode: enforce"]:
             last = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["（沒有輸出）"]
@@ -290,7 +290,7 @@ def selftest() -> list[str]:
         shutil.copytree(ROOT / "scripts", src / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         (src / "vibesec.yaml").write_text(yaml_text, encoding="utf-8")
         (src / ".gitignore").write_text("ignored/\n__pycache__/\n", encoding="utf-8")
-        git = lambda *a: subprocess.run(["git", "-C", str(src), *a], capture_output=True, text=True, check=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(src), *a], capture_output=True, text=True, encoding="utf-8", check=True)
         git("init", "-q"); git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t")
         git("config", "commit.gpgsign", "false"); git("add", "-A"); git("commit", "-qm", "init")
         (src / "new.txt").write_text("尚未 git add 的新檔\n", encoding="utf-8")
@@ -319,7 +319,7 @@ def selftest() -> list[str]:
         with tempfile.TemporaryDirectory() as d:
             src = small_tree(d, "version: 1\nmode: shadow\nrisk_tier: L3\n")
             wt = pathlib.Path(d, "wt")
-            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, check=True).stdout
+            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, encoding="utf-8", check=True).stdout
             run(src, "worktree", "add", "-q", "--detach", str(wt), "HEAD")
             (wt / "vibesec.yaml").write_text("version: 1\nmode: shadow\nrisk_tier: L3\n# 尚未 commit 的修改\n", encoding="utf-8")
             (wt / "staged.txt").write_text("已 git add、尚未 commit\n", encoding="utf-8"); run(wt, "add", "staged.txt")
@@ -356,7 +356,7 @@ def selftest() -> list[str]:
         with tempfile.TemporaryDirectory() as d:
             src = small_tree(d, "version: 1\nmode: shadow\nrisk_tier: L3\n")
             wt = pathlib.Path(d, "wt")
-            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, check=True).stdout
+            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, encoding="utf-8", check=True).stdout
             run(src, "worktree", "add", "-q", "-b", "feature/x", str(wt), "HEAD")
             (wt / "feature.txt").write_text("只在分支上的 commit\n", encoding="utf-8")   # 讓 worktree 與主 repo 的 HEAD 分開
             run(wt, "add", "feature.txt")
@@ -374,7 +374,7 @@ def selftest() -> list[str]:
     def t_copy_worktree_split_shallow():   # split index、shallow 的受驗樹 → 副本的 index 與歷史一樣完整，不是靜默壞掉
         with tempfile.TemporaryDirectory() as d:
             src = small_tree(d, "version: 1\nmode: shadow\nrisk_tier: L3\n")
-            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, check=True).stdout
+            run = lambda root, *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, encoding="utf-8", check=True).stdout
             ident = ("-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false")
             (src / "second.txt").write_text("第二個 commit\n", encoding="utf-8"); run(src, "add", "second.txt")
             run(src, *ident, "commit", "-qm", "second")
@@ -391,7 +391,7 @@ def selftest() -> list[str]:
                     return f"split index：副本的 git ls-files -s 應與受驗樹相同（得到 {run(copy, 'ls-files', '-s')!r}）"
                 if run(copy, "rev-parse", "--is-shallow-repository").strip() != "true":
                     return "shallow：副本也要是 shallow（帶上 .git/shallow），否則歷史斷掉"
-                r = subprocess.run(["git", "-C", str(copy), "rev-list", "--count", "HEAD"], capture_output=True, text=True)
+                r = subprocess.run(["git", "-C", str(copy), "rev-list", "--count", "HEAD"], capture_output=True, text=True, encoding="utf-8")
                 if r.returncode != 0 or r.stdout.strip() != "1":
                     return f"shallow：副本的 git rev-list HEAD 應可執行且只有 1 個 commit（得到 {r.returncode}、{r.stdout!r}、{r.stderr.strip()!r}）"
     check("enforce_copy：worktree 使用 split index、來自 shallow repo → 副本同樣完整（#339）", t_copy_worktree_split_shallow)
@@ -474,7 +474,7 @@ def main(argv=None, *, runner=None, make_copy=None, environ=None) -> int:
 def subprocess_runner(cmd, *, cwd, env) -> tuple[int, str]:
     """實際執行 validate（每次最多 TIMEOUT 秒）；逾時或無法執行 → 回傳沒有摘要行的輸出，由 run_all 記為無法判定。"""
     try:
-        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 2, f"無法執行 validate：{type(e).__name__}: {e}"
     return r.returncode, (r.stdout or "") + (r.stderr or "")

@@ -3,6 +3,7 @@
 CLI 合約（參數、退出碼、政策讀不到）在 g4_static.py 的 selftest；這裡只測規則的判定。
 """
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -34,8 +35,8 @@ def scan(files: dict, dangling: tuple[str, ...] = ()) -> tuple[list[tuple[str, s
         for rel in dangling:
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).symlink_to(tree / "不存在的目標")
-        p = subprocess.run([sys.executable, "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
-                           capture_output=True, text=True, timeout=120)
+        p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
         if p.returncode not in (0, 1):
             raise AssertionError(f"g4_static 異常結束（exit {p.returncode}）：{p.stderr[-400:]}")
         sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
@@ -197,7 +198,7 @@ class MainstreamToolRegistrations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tree, out = pathlib.Path(d, "t"), pathlib.Path(d, "o")
             tree.mkdir(); (tree / "a.py").write_text(openai_function_calling(DROP), encoding="utf-8")
-            subprocess.run([sys.executable, "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)], capture_output=True, timeout=120)
+            subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)], capture_output=True, timeout=120)
             sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
         lines = [r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in sarif["runs"][0]["results"]
                  if r["ruleId"] == OVEREXPOSED]
@@ -250,7 +251,7 @@ class MainstreamToolRegistrations(unittest.TestCase):
     def test_this_repository_does_not_trip_its_own_check(self):
         # G4 會掃本 repo：本 repo 的原文（腳本、測試的 fixture）不得被當成高危或高影響工具的註冊
         with tempfile.TemporaryDirectory() as d:
-            p = subprocess.run([sys.executable, "-I", str(SCRIPT), "--target", str(ROOT), "--out", d], capture_output=True, text=True, timeout=300)
+            p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(ROOT), "--out", d], capture_output=True, text=True, encoding="utf-8", timeout=300)
             self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
             sarif = json.loads(pathlib.Path(d, "g4-static.sarif").read_text(encoding="utf-8"))
         hits = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]) for r in sarif["runs"][0]["results"]]
@@ -269,7 +270,7 @@ def unicode_lines(text) -> tuple[list[int], str]:
         tree, out = pathlib.Path(d, "t"), pathlib.Path(d, "o")
         tree.mkdir()
         (tree / "AGENTS.md").write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
-        subprocess.run([sys.executable, "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)], capture_output=True, timeout=120)
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)], capture_output=True, timeout=120)
         sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
         gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
     lines = [r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in sarif["runs"][0]["results"] if r["ruleId"] == UNICODE]
@@ -400,7 +401,8 @@ class SemgrepSeesAnthropicToolDicts(unittest.TestCase):
             for rel, body in files.items():
                 pathlib.Path(d, rel).write_text(body, encoding="utf-8")
             p = subprocess.run(["semgrep", "--config", str(ROOT / "config/semgrep/vibesec-rules.yaml"), "--json", "--quiet",
-                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, timeout=300)
+                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=300,
+                               env={**os.environ, "PYTHONUTF8": "1"})
             self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
             data = json.loads(p.stdout)
         self.assertEqual(data.get("errors"), [])
@@ -427,7 +429,8 @@ class SemgrepRlsIgnoresLineComments(unittest.TestCase):
             pathlib.Path(d, "supabase/migrations").mkdir(parents=True)
             pathlib.Path(d, "supabase/migrations/001.sql").write_text(sql, encoding="utf-8")
             p = subprocess.run(["semgrep", "--config", str(ROOT / "config/semgrep/vibesec-rules.yaml"), "--json", "--quiet",
-                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, timeout=300)
+                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=300,
+                               env={**os.environ, "PYTHONUTF8": "1"})
             self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
             data = json.loads(p.stdout)
         self.assertEqual(data.get("errors"), [])

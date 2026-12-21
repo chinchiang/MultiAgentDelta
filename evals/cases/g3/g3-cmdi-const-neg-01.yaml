@@ -1,0 +1,20 @@
+id: g3-cmdi-const-neg-01
+gate: G3
+domain: input_validation
+title: subprocess shell=True 執行常值指令
+input:
+  kind: code
+  path: app/tools.py
+  snippet: |
+    import subprocess
+
+
+    def disk_usage():
+        return subprocess.run("df -h | sort -k5", shell=True, capture_output=True)
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.command-injection
+  policy_tier: blocking
+held_out: false
+notes: '#595：常值指令沒有注入點；以前 subprocess.run(...) 整個呼叫被當成受污染，連常值也命中。'

@@ -62,7 +62,7 @@ def run_static(target: pathlib.Path, out_dir: pathlib.Path, script: pathlib.Path
         reports = pathlib.Path(tmp) / "reports"   # 副本以外：不讓輸出成為下一次掃描的內容
         t0 = time.monotonic()
         try:
-            p = subprocess.run([sys.executable, "-I", str(script), "--target", str(copy), "--out", str(reports),
+            p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(script), "--target", str(copy), "--out", str(reports),
                                 "--commit", commit or ""], capture_output=True, text=True,
                                encoding="utf-8", errors="surrogateescape", timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -291,7 +291,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
                      "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n" + tail + "\n", encoding="utf-8")
         return w
     git = lambda d, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=d,
-                                       capture_output=True, check=True, text=True)
+                                       capture_output=True, check=True, text=True, encoding="utf-8")
     zw = "​"   # 零寬空白：Rules File Backdoor 的典型手法
 
     def check(g, why):
@@ -310,8 +310,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             for rel, body in files.items():
                 (pathlib.Path(d) / rel).parent.mkdir(parents=True, exist_ok=True)
                 (pathlib.Path(d) / rel).write_text(body, encoding="utf-8")
-            p = subprocess.run([sys.executable, "-I", str(static(tree)), "--target", d, "--out", f"{d}/reports"],
-                               capture_output=True, text=True, timeout=120)
+            p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(static(tree)), "--target", d, "--out", f"{d}/reports"],
+                               capture_output=True, text=True, encoding="utf-8", timeout=120)
             sarif = json.loads((pathlib.Path(d) / "reports/g4-static.sarif").read_text(encoding="utf-8"))
         return p.returncode, [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
                               for r in sarif["runs"][0]["results"] if r["ruleId"] == "vibesec.g4.agent-tool-overexposure"]
@@ -632,8 +632,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
     # 靜態檢查腳本本身（不經 g4_access 的後處理）：gate JSON 一定含 VS-G4-MCP-RESOURCE-INDICATOR；
     # 腳本所在的受信任樹（CI 的 _trusted/）沒有 scripts/g4_mcp.py → 該控制 untested 並寫進 status_reason，不崩潰、不記 pass
     def run_step(cwd: pathlib.Path, step_script: pathlib.Path):
-        p = subprocess.run([sys.executable, "-I", str(step_script), "--target", str(cwd), "--out", str(cwd / "reports")],
-                           capture_output=True, text=True, timeout=120)
+        p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(step_script), "--target", str(cwd), "--out", str(cwd / "reports")],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
         gp = cwd / "reports/g4-gate.json"
         return p.returncode, (json.loads(gp.read_text(encoding="utf-8")) if gp.is_file() else None)
     with tempfile.TemporaryDirectory() as d:
@@ -649,7 +649,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         elif g:
             check(g, "靜態檢查腳本（無 MCP）")
         for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "schemas/blocking-policy.schema.json",
-                    "scripts/vibesec_policy.py", "scripts/gate_verdict.py",
+                    "scripts/vibesec_policy.py", "scripts/policy_dates.py", "scripts/gate_verdict.py",
                     "scripts/vibesec_mode.py", "scripts/gate_result.py", "scripts/agent_signals.py", "scripts/g4_static.py"):
             (trusted / rel).write_text((shadow_tree / rel).read_text(encoding="utf-8"), encoding="utf-8")   # 固定 shadow 的樹
         (proj / "reports/g4-gate.json").unlink(missing_ok=True)   # 不讓上一次的閘門結果被當成這一次的（腳本崩潰時會讀到舊檔）

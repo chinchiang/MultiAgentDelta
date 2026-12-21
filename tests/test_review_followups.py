@@ -2,6 +2,7 @@
 
 共同原則：豁免條件不能成為藏東西的地方。看不懂的寫法照原文判定（變嚴），不是當成沒事。"""
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -76,7 +77,8 @@ class SemgrepRlsCommentExclusionIsLineStartOnly(unittest.TestCase):
             pathlib.Path(d, "supabase/migrations").mkdir(parents=True)
             pathlib.Path(d, "supabase/migrations/001.sql").write_text(sql, encoding="utf-8")
             p = subprocess.run(["semgrep", "--config", str(ROOT / "config/semgrep/vibesec-rules.yaml"), "--json", "--quiet",
-                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, timeout=300)
+                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=300,
+                               env={**os.environ, "PYTHONUTF8": "1"})
             self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
             data = json.loads(p.stdout)
         self.assertEqual(data.get("errors"), [])
@@ -180,7 +182,8 @@ class JwtDecodeFieldChecksStayReported(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             pathlib.Path(d, "a.ts").write_text(ts, encoding="utf-8")
             p = subprocess.run(["semgrep", "--config", str(ROOT / "config/semgrep/vibesec-rules.yaml"), "--json", "--quiet",
-                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, timeout=300)
+                                "--metrics=off", "--disable-version-check", "."], cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=300,
+                               env={**os.environ, "PYTHONUTF8": "1"})
             self.assertIn(p.returncode, (0, 1), p.stderr[-300:])
             data = json.loads(p.stdout)
         self.assertEqual(data.get("errors"), [])

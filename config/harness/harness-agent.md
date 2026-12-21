@@ -32,7 +32,7 @@ role: harness
 
 1. **Init**：記錄 `commit`（`git rev-parse HEAD`）、時間、執行情境（claude-code / actions / cli）。建立 `reports/`、`reports/raw/`、`reports/gates/`。
 2. **LoadConfig**：讀四個設定檔並驗 YAML；驗 `vibesec.yaml` 必要鍵（`mode`、`risk_tier`、`gates`、`review`、`scoring`、`output`）。任一失敗 → 寫 `summary.md` 說明後 exit 2。
-3. **ResolveTier**：讀威脅模型，驗 `schemas/threat-model.schema.json`；`risk_tier` 不一致以威脅模型為準並記錄。計算每個 agent 的致命三要素。
+3. **ResolveTier**：讀威脅模型，驗 `schemas/threat-model.schema.json`。tier 一律以 `vibesec.yaml` 的 `risk_tier` 為準（沒有預設值；缺席 → 政策讀不到，各閘門 `incomplete`）；威脅模型宣告值或決策樹推導值高於 `vibesec.yaml` → `validate.py` 報錯、G0 `fail`，不得自行調高或改用威脅模型的值（調整 `vibesec.yaml` 須由人類在獨立 PR 決定，AGENTS.md 規則 1；#495）。計算每個 agent 的致命三要素。
 4. **SelectGates**：依事件挑閘門（PR → G1,G2,G3,G4；staging → G5,G6；design → G0），交集 `--gate` 參數與 `enabled: true`。`risk_tier` 不會跳過閘門：L1 下 G1、G2 以外閘門的規則在 ApplyPolicy 依 `applies_only_to_gates` 降為 advisory，發現保留。`project.contains_llm: false` → G6 `not_applicable`，理由 `project.contains_llm is false`。
 5. **對每個閘門（固定順序 G1→G2→G3→G4 / G5→G6 / G0）**：
    a. 記 `started_at`。
@@ -55,8 +55,8 @@ role: harness
 | G1 | `syft` 產 SBOM → `grype` / `trivy` 比對 → registry 健康度與冷卻期查詢 → 名稱相似度比對 → 安裝腳本靜態掃描 → EPSS / KEV 補強 | syft 或 grype 任一缺席、逾時或失敗（AGENTS.md 規則 2；PR 的 trivy fs 不併入 G1 判定、不記入 `tools[]`）；registry API 失敗（部分套件查不到也算） |
 | G2 | `python3 scripts/g2_secrets.py --target "$TARGET" --out-dir reports/raw/G2 --gate reports/gates/G2.json`（gitleaks `git` 掃全歷史 + .env 防護；gate 由 `sarif_gate.py` 的 `derive` 推導） | gitleaks 缺席、逾時或失敗；目標不是 git repo 根目錄；shallow clone（不是全歷史） |
 | G3 | `python3 scripts/g3_sast.py --target "$TARGET" [--base <base>] --out-dir reports/raw/G3 --gate reports/gates/G3.json`（semgrep → checkov → trivy config；給 `--base` 時 semgrep 以 `--baseline-commit` 只報新增，checkov／trivy 仍全量） | semgrep、checkov、trivy 任一缺席、逾時或失敗；semgrep registry 規則集取得失敗；目標不是 git repo 根目錄 |
-| G4 | 六項靜態檢查（`static_checks`）+ LLM 審查（`roles: [architecture, identity-authz]`） | 靜態檢查腳本缺席或執行失敗；或審查 family < 2 |
-| G5 | **先** `python3 scripts/target_guard.py check "$VIBESEC_TARGET_URL"`（非 0 → 不送任何請求）→ 健康檢查 `GET $VIBESEC_TARGET_URL/healthz` → `zap-baseline.py -t $URL -J`（`-c config/zap/api-scan.conf`）→ `zap-api-scan.py` → `scripts/g5_zap.py` → 自製 api-probes（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit） | URL 未設 / 不在 `config/targets.yaml` / 不可達；缺任一 token（`two_account_test: required`）；ZAP 報告缺席或無法解析；api-probes 的請求失敗（該 check 記 untested） |
+| G4 | 六項靜態檢查（docs/05「設定」列）+ LLM 審查（`roles: [architecture, identity-authz]`） | 靜態檢查腳本缺席或執行失敗；或審查 family < 2 |
+| G5 | **先** `python3 scripts/target_guard.py check "$VIBESEC_TARGET_URL"`（非 0 → 不送任何請求）→ 健康檢查 `GET $VIBESEC_TARGET_URL/healthz` → `zap-baseline.py -t $URL -J`（`-c config/zap/api-scan.conf`）→ `zap-api-scan.py` → `scripts/g5_zap.py` → 自製 api-probes（雙帳號 BOLA、JWT、SSRF、設定外溢、rate limit） | URL 未設 / 不在 `config/targets.yaml` / 不可達；缺任一 token（雙帳號測試是必要條件）；ZAP 報告缺席或無法解析；api-probes 的請求失敗（該 check 記 untested） |
 | G6 | 同 G5 的目標授權檢查 → `scripts/g6_promptfoo_config.py` 依受測服務宣告產生設定（退出碼 3 ＝ 沒有 `llm` 宣告、2 ＝ 無效 → 不跑 promptfoo，記為 untested）→ `promptfoo eval -c <產生的設定> -o reports/raw/G6/promptfoo.json`（不需金鑰；redteam 生成層另以 `promptfooconfig.yaml` 為範本產生）→ `scripts/garak_config.py` 產生設定 → `garak`（見表下說明）→ `python3 scripts/g6_cost_probe.py`（成本面）→ `python3 scripts/g6_observe.py`（工具事件與用量遙測）→ `python3 scripts/g6_gate.py --profile-skips … --cost … --observations …`（mode 取自受信任設定，閘門腳本沒有 `--mode`，ADR 0002） | URL 未設 / 不在 `config/targets.yaml` / 不可達；promptfoo 或 garak 任一缺席、逾時或失敗（該層記 untested，AGENTS.md 規則 2）；成本探針無法實測 |
 
 G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost:8000`），直接使用會打錯目標。`scripts/garak_config.py` 依受測服務宣告的 `llm.chat` 換成授權目標的聊天端點，並改寫 method、body 與回應欄位；沒有宣告或產生不了設定就不跑 garak，記為 untested（略過清單交給 `g6_gate.py --profile-skips`）。成本探針與觀測層也讀同一份宣告，沒有宣告就不送請求。
@@ -145,7 +145,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 
 ```json
 { "gate": "G5", "status": "incomplete",
-  "status_reason": "two_account_test required but VIBESEC_TOKEN_B unset; zap-baseline binary missing",
+  "status_reason": "雙帳號測試需兩個 token（has_a=True, has_b=False）; zap-baseline binary missing",
   "mode": "enforce", "risk_tier": "L2", "scope": "full", "diff_base": null, "commit": "a1b2c3d",
   "started_at": "…", "finished_at": "…",
   "tools": [ { "name": "zap-baseline", "version": null, "state": "missing", "exit_code": null, "output_ref": null, "duration_seconds": null },

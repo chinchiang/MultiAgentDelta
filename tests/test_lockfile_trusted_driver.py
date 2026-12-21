@@ -69,7 +69,7 @@ class LockfileCheckRunsTheDefaultBranchDriver(unittest.TestCase):
             ok = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd], cwd=work, env={**env, "DEFAULT_BRANCH": "main"})
             self.assertEqual(ok.returncode, 0)
             self.assertEqual((work / "scripts" / "lockfile_check.py").read_text(), "TRUSTED\n")
-            bad = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd + "\necho reached"], cwd=work, capture_output=True, text=True,
+            bad = subprocess.run(["bash", "-eo", "pipefail", "-c", cmd + "\necho reached"], cwd=work, capture_output=True, text=True, encoding="utf-8",
                                  env={**env, "DEFAULT_BRANCH": "no-such-branch"})
             self.assertNotEqual(bad.returncode, 0)
             self.assertNotIn("reached", bad.stdout)

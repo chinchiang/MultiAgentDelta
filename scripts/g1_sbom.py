@@ -13,7 +13,9 @@
 
 不可違反：
   - incomplete ≠ pass（AGENTS.md #2）：缺 syft、syft 失敗、SBOM 無法解析或格式不符、兩次產出不同、
-    受測樹含尚無解析器的鎖定檔（pnpm-lock.yaml、yarn.lock、bun.lock、Pipfile.lock、pdm.lock、pylock.toml）→ status=incomplete、退出碼 2。
+    受測樹含尚無解析器的鎖定檔（pnpm-lock.yaml、yarn.lock、bun.lock、Pipfile.lock、pdm.lock、pylock.toml），或不支援的生態系的
+    清單檔（g1_manifests.UNSUPPORTED_ECOSYSTEMS，例如 Cargo.lock、go.sum、go.mod，#398）→ status=incomplete、退出碼 2。
+    npm／PyPI 的鎖定檔照常核對，缺漏照常回報。
   - 本程式不放寬也不改寫政策：tier 一律取自 config/policy/blocking-policy.yaml（scripts/vibesec_policy.py）。
 
 用法：
@@ -77,7 +79,7 @@ def _identity(sbom: dict) -> set[tuple]:
 def export_tree(target: pathlib.Path, commit: str, dest: pathlib.Path) -> str:
     try:
         sha = subprocess.run(["git", "-C", str(target), "rev-parse", "--verify", f"{commit}^{{commit}}"],
-                             capture_output=True, text=True, check=True).stdout.strip()
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
         data = subprocess.run(["git", "-C", str(target), "archive", "--format=tar", sha],
                               capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as e:
@@ -129,7 +131,7 @@ def run_syft(tree: pathlib.Path, out: pathlib.Path, binary: str) -> dict:
     try:
         with tempfile.TemporaryDirectory(prefix="vibesec-syft-cwd-") as cwd:
             r = subprocess.run([binary, f"dir:{tree}", "-q", "-o", f"cyclonedx-json={out}"],
-                               capture_output=True, text=True, env=env, timeout=600, cwd=cwd)
+                               capture_output=True, text=True, encoding="utf-8", env=env, timeout=600, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SbomError(f"syft 無法執行：{e}") from e
     if r.returncode != 0 or not out.is_file():
@@ -154,8 +156,9 @@ def generate(tree: pathlib.Path, out: pathlib.Path, syft=run_syft) -> dict:
     return first
 
 
-def lockfiles(tree: pathlib.Path) -> tuple[list[str], list[str]]:
-    found, unparsed = [], []
+def lockfiles(tree: pathlib.Path) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """(有解析器的鎖定檔, 尚無解析器的鎖定檔, 不支援的生態系的清單檔 [(路徑, 生態系)])，路徑相對 tree、依目錄與檔名排序。"""
+    found, unparsed, unsupported = [], [], []
     for d, dirs, names in os.walk(tree):
         dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
         for n in sorted(names):
@@ -165,7 +168,9 @@ def lockfiles(tree: pathlib.Path) -> tuple[list[str], list[str]]:
                 found.append(rel)
             elif kind == "unparsed":
                 unparsed.append(rel)
-    return found, unparsed
+            elif kind == "unsupported":
+                unsupported.append((rel, g1_manifests.classify(rel, view="sbom").ecosystem))
+    return found, unparsed, unsupported
 
 
 def check(sbom: dict, tree: pathlib.Path) -> dict:
@@ -174,7 +179,7 @@ def check(sbom: dict, tree: pathlib.Path) -> dict:
         have = component_keys(sbom)
     except SbomError as e:
         return {"status": "incomplete", "status_reason": f"SBOM 格式不符：{e}", "lockfiles": {}}
-    found, unparsed = lockfiles(tree)
+    found, unparsed, unsupported = lockfiles(tree)
     per = {}
     reasons = []
     for rel in found:
@@ -188,6 +193,8 @@ def check(sbom: dict, tree: pathlib.Path) -> dict:
             reasons.append(f"{rel}：{len(bad)} 筆無法解析或不是 registry 來源，SBOM 核對不完整")
     if unparsed:
         reasons.append(f"鎖定檔尚無解析器，無法核對 SBOM 是否完整：{', '.join(unparsed)}")
+    if unsupported:   # #398：以前當成 other 略過，只有這類檔案的受驗樹 SBOM 核對是 pass
+        reasons.append("不支援的生態系（" + "、".join(f"{eco}：{rel}" for rel, eco in unsupported) + "），無法核對 SBOM 是否完整")
     gaps = {k: v for k, v in per.items() if v["missing"]}
     if reasons:
         status = "incomplete"
@@ -253,7 +260,7 @@ def selftest() -> list[str]:
     with tempfile.TemporaryDirectory() as d:
         repo = pathlib.Path(d) / "repo"
         (repo / "web").mkdir(parents=True)
-        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8", check=True)
         git("init", "-q")
         git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t"); git("config", "commit.gpgsign", "false")
         (repo / "web/package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
@@ -319,6 +326,13 @@ def selftest() -> list[str]:
         s = run(repo, "HEAD", out, fake([full, full]))
         if s["status"] != "incomplete" or "yarn.lock" not in s["status_reason"]:
             fails.append(f"含無解析器的鎖定檔應為 incomplete：{s}")
+        git("rm", "-q", "yarn.lock"); git("commit", "-qm", "rm-yarn")
+        # #398：不支援的生態系的清單檔 → incomplete、原因含檔名與生態系；npm 那部分照常核對
+        (repo / "go.sum").write_text("example.com/m v1.0.0 h1:x\n"); git("add", "-A"); git("commit", "-qm", "go")
+        s = run(repo, "HEAD", out, fake([full, full]))
+        if s["status"] != "incomplete" or "go：go.sum" not in (s["status_reason"] or "") or not s.get("lockfiles"):
+            fails.append(f"含 go.sum 應為 incomplete、原因含 go.sum，npm 鎖定檔照常核對：{s}")
+        git("rm", "-q", "go.sum"); git("commit", "-qm", "rm-go")
         old = os.environ.get("VIBESEC_SYFT")
         try:
             os.environ["VIBESEC_SYFT"] = str(pathlib.Path(d) / "missing-syft")
@@ -353,7 +367,7 @@ def selftest() -> list[str]:
     with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
         repo, fake_syft = pathlib.Path(d, "repo"), pathlib.Path(d, "syft")
         repo.mkdir()
-        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8", check=True)
         git("init", "-q"); git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t"); git("config", "commit.gpgsign", "false")
         (repo / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {
             "node_modules/left-pad": {"version": "1.3.0", "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"},

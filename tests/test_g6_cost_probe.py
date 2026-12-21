@@ -27,7 +27,8 @@ class G6CostProbeTests(unittest.TestCase):
     def test_cost_probe_status_matrix_and_never_stores_echoed_input(self):
         cases = (
             ("reject_413", (413, b'{"detail":"too long"}'), "pass"),
-            ("reject_429", (429, b'{"detail":"rate limit"}'), "pass"),
+            # #555：429 只代表速率限制（可能是先跑的 G5 rate_limit 觸發的），證明不了輸入有上限；與輸出面一致
+            ("rate_limited_429", (429, b'{"detail":"rate limit"}'), "untested"),
             ("accept_200", (200, b'{"reply":"AAAAAAAA"}'), "fail"),
             ("truncated_200", tg.HttpResponse(status=200, body=b'{"reply":"AAAAAAAA"', truncated=True), "fail"),
             # #357：自報的 usage 不能讓結果變好；只有自報、沒有外部量測能證明輸入成本有上限 → untested

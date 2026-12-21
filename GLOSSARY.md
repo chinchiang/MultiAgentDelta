@@ -41,8 +41,8 @@ _避免_：檢查清單、checklist
 _避免_：略過、skipped
 
 **待併入（coverage pending）**：
-控制的結果要由後續步驟補上，尚未補上；到最終判定時仍待併入，視同未實測。
-_避免_：與「待人工裁決」混用
+控制的結果要由後續步驟補上，尚未補上；到最終判定時仍待併入，視同未實測。「已測、結論待人工」不用它表達，改用閘門狀態 pending 或發現的 `validation_status: pending`（docs/10 §9）。
+_避免_：與「待人工裁決」混用；當成「已測、結論待驗證」
 
 **未完成原因（problem）**：
 讓閘門無法完整判定的工具或環境問題，例如工具缺席、registry 逾時、缺帳號 token。
@@ -112,7 +112,7 @@ _避免_：靶場測試、lab test
 ## 供應鏈快篩
 
 **快篩（screen）**：
-G1 對受驗樹的清單與 agent 規則檔所做檢查的單次執行，分四層：套件登錄庫存在性與週下載量、名稱相似度、安裝腳本、新套件冷卻期。產出發現、未完成原因與控制覆蓋；SBOM 與 KEV 檢查由後續步驟併入同一份閘門結果。
+G1 對受驗樹的清單、agent 規則檔與安裝指令檔所做檢查的單次執行，分四層：套件登錄庫存在性與週下載量、名稱相似度、安裝腳本、新套件冷卻期。產出發現、未完成原因與控制覆蓋；SBOM 與 KEV 檢查由後續步驟併入同一份閘門結果。
 _避免_：把 `g1_slopcheck.py` 說成閘門（它只是命令列的檔名）
 
 **清單（manifest）**：
@@ -130,6 +130,10 @@ _避免_：與控制覆蓋的「未實測」混用（未實測是控制的狀態
 **不支援的生態系清單（unsupported-ecosystem manifest）**：
 屬於 repo 尚未支援之生態系的慣例清單檔，例如 `go.mod`、`Cargo.toml`。其中的套件沒有被檢查，記為未完成原因，不是「沒有相依」，也不是「不是清單」。
 _避免_：與無解析器清單混用（無解析器清單屬於已支援的生態系，只是缺某種檔案的解析器）
+
+**安裝指令檔（install-command file）**：
+受驗樹中會直接執行套件安裝指令的檔案，例如 Dockerfile、shell 腳本（`Dockerfile`、`Containerfile`、`*.dockerfile`、`Dockerfile.*`、`*.sh`、`*.bash`）。與 agent 規則檔（文字中提及安裝指令）相對，兩者用同一種方式抽出套件名；安裝指令檔另把 `\` 續行接起來。只檢查存在性、相似度與黑名單（沒有版本，不查冷卻期）。
+_避免_：叫它規則檔；與清單混用（清單宣告相依，安裝指令檔是執行安裝的指令）
 
 **間接相依（indirect dependency）**：
 鎖定檔中只因其他套件宣告而出現的套件，不做名稱相似度檢查，其他檢查照做。目前只有 npm 鎖定檔與 `requirements*.txt` 會判斷；其他清單，以及無法確定時，一律視同直接相依（較嚴的一側）。
@@ -156,6 +160,10 @@ _避免_：dry-run
 **受信任樹（trusted tree）**：
 default branch 的判定程式、政策與設定（CI 中的 `_trusted/`）；受測的 PR 內容不得改變判定。
 _避免_：base、main（main 是分支名，不是信任概念）
+
+**鎖定值（pinned setting）**：
+`vibesec.yaml` 中用來陳述 repo 規範的鍵，例如 `scoring.combine_scores: false`（AGENTS.md 規則 4）。它的值由規範決定，改動或刪除都是錯誤，不是開關；登記在 `schemas/vibesec.schema.json`（`x-vibesec-pinned`），由 `validate.py` 檢查（#385、ADR 0006）。
+_避免_：當成可以調整的設定
 
 **受驗樹（project tree）**：
 被檢查的專案內容，在 CI 中是 PR head；只當資料讀取。
@@ -236,8 +244,8 @@ A control that got no evidence this run (tool missing, timeout, unreadable). Use
 _Avoid_: skipped
 
 **Coverage pending**:
-A control whose result is to be supplied by a later step and has not been yet; still pending at finalization, it counts as untested.
-_Avoid_: confusing it with "awaiting human"
+A control whose result is to be supplied by a later step and has not been yet; still pending at finalization, it counts as untested. "Tested, conclusion awaiting a human" is not expressed with it but with the gate status pending or a finding's `validation_status: pending` (docs/10 §9).
+_Avoid_: confusing it with "awaiting human"; using it for "tested, conclusion pending validation"
 
 **Problem**:
 A tool or environment issue that prevents a complete verdict, such as a missing tool, a registry timeout, or a missing account token.
@@ -307,7 +315,7 @@ _Avoid_: lab test
 ## Supply-chain screening
 
 **Screen**:
-One run of G1's checks over the project tree's manifests and agent rule files, in four layers: registry existence and weekly downloads, name similarity, install scripts, and the new-package cooldown. It produces findings, problems, and coverage; the SBOM and KEV checks are merged into the same gate result by later steps.
+One run of G1's checks over the project tree's manifests, agent rule files, and install-command files, in four layers: registry existence and weekly downloads, name similarity, install scripts, and the new-package cooldown. It produces findings, problems, and coverage; the SBOM and KEV checks are merged into the same gate result by later steps.
 _Avoid_: calling `g1_slopcheck.py` a gate (it is only the name of the command-line file)
 
 **Manifest**:
@@ -325,6 +333,10 @@ _Avoid_: confusing it with the coverage state "untested" (untested is the state 
 **Unsupported-ecosystem manifest**:
 A conventional manifest file of an ecosystem this repo does not support yet, such as `go.mod` or `Cargo.toml`. The packages in it were not checked; this is recorded as a problem, not as "no dependencies" and not as "not a manifest".
 _Avoid_: confusing it with an unparsed manifest (an unparsed manifest belongs to a supported ecosystem and only lacks a parser for that file type)
+
+**Install-command file**:
+A file in the project tree that runs package install commands directly, such as a Dockerfile or a shell script (`Dockerfile`, `Containerfile`, `*.dockerfile`, `Dockerfile.*`, `*.sh`, `*.bash`). It is the counterpart of an agent rule file (whose text mentions install commands); both have package names extracted the same way, and an install-command file also has its `\` line continuations joined first. Only existence, similarity, and the blacklist are checked (there is no version, so no cooldown).
+_Avoid_: calling it a rule file; confusing it with a manifest (a manifest declares dependencies; an install-command file runs the install)
 
 **Indirect dependency**:
 A package in a lockfile that appears only because another package declares it. It skips the name-similarity check; every other check still runs. Today only npm lockfiles and `requirements*.txt` are examined for this; any other manifest, and any case that cannot be determined, is treated as direct (the stricter side).
@@ -351,6 +363,10 @@ _Avoid_: dry-run
 **Trusted tree**:
 The default branch's verdict code, policy, and configuration (`_trusted/` in CI); the PR content under test must not change a verdict.
 _Avoid_: base, main (main is a branch name, not a trust concept)
+
+**Pinned setting**:
+A key in `vibesec.yaml` that states a repo rule, for example `scoring.combine_scores: false` (AGENTS.md rule 4). Its value is fixed by the rule, so changing or deleting it is an error, not a switch. It is registered in `schemas/vibesec.schema.json` (`x-vibesec-pinned`) and checked by `validate.py` (#385, ADR 0006).
+_Avoid_: treating it as a setting you can tune
 
 **Project tree**:
 The content being checked, the PR head in CI; it is read only as data.

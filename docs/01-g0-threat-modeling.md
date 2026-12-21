@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G0` |
 | 性質 | 設計期、人工為主、文件化產出；不是自動掃描 |
-| 設定 | `vibesec.yaml` → `gates.g0_threat_model`（`trigger`、`methodologies`、`lethal_trifecta_check: required`）、`project.threat_model`、`risk_tier` |
+| 設定 | `vibesec.yaml` → `gates.g0_threat_model`（`methodologies`、`lethal_trifecta_check: required`（鎖定值））、`project.threat_model`、`risk_tier` |
 | 輸入模板 | `docs/templates/threat-model.yaml`（符合 `schemas/threat-model.schema.json`） |
 | 輸出模板 | `docs/templates/g0-report.md` |
 | 負責 | AppSec / 治理（主持）、架構師（填寫）、Red Team（挑戰） |
@@ -20,7 +20,7 @@ G0 的角色是在寫第一行程式碼前，把這兩件事變成**明文**：�
 
 ## 觸發時機與性質
 
-`gates.g0_threat_model.trigger: [design, major_change, agent_introduction]`：
+G0 在下列時機由人主持（以前寫在 `vibesec.yaml` 的 `trigger`，沒有程式讀取，#386 移到這裡）：
 
 | 觸發 | 說明 | 產出要求 |
 |---|---|---|

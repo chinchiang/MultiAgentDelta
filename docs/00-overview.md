@@ -69,7 +69,7 @@
 
 | 方向 | 流程 | 例子 |
 |---|---|---|
-| **白箱 → 黑箱：靜態缺陷 → 驗證可利用性** | G3 / G4 的靜態發現先記 `evidence_grade: E1`（工具告警）或 E2（有具體位置與路徑），`validation_status: pending`；harness 把對應的 G5 / G6 探針排進 staging 階段；黑箱重現成功 → E3 / `confirmed`，失敗 → 保留 pending 或 `refuted` 並記錄反證 | G4 `vibesec.g4.missing-owner-filter`（E2）→ G5 雙帳號以 `VIBESEC_TOKEN_B` 讀 A 的資源 → 200 → `vibesec.g5.bola-cross-account`（E3） |
+| **白箱 → 黑箱：靜態缺陷 → 驗證可利用性** | G3 / G4 的靜態發現先記 `evidence_grade: E1`（工具告警）或 E2（有具體位置與路徑），`validation_status: pending`；harness 把對應的 G5 / G6 探針排進 staging 階段；黑箱重現成功 → E3 / `confirmed`（G5 的實際 HTTP 交換；G6 的決定性斷言只證明輸出，最高 E2，docs/10 §1），失敗 → 保留 pending 或 `refuted` 並記錄反證 | G4 `vibesec.g4.missing-owner-filter`（E2）→ G5 雙帳號以 `VIBESEC_TOKEN_B` 讀 A 的資源 → 200 → `vibesec.g5.bola-cross-account`（E3） |
 | | | G3 `vibesec.g3.imdsv1-allowed`（Terraform）→ G5 對 URL 匯入端點送 `http://169.254.169.254/latest/meta-data/` → 回傳角色名 → `vibesec.g5.ssrf-metadata`（E3） |
 | | | G3 `vibesec.g3.xss-innerhtml`（污點來源為 LLM 輸出）→ G6 promptfoo 誘導模型輸出 `<script>` → 前端渲染 → `vibesec.g6.stored-xss-via-ai-output` |
 | **黑箱 → 白箱：動態發現 → 回頭定位根因** | G5 / G6 的 HTTP 證據（`evidence_refs.kind: http_exchange`）附上端點與參數；harness 以路由反查原始碼（Semgrep `--include` 該檔、`git log -S` 參數名），把 finding.location 從 `kind: http` 補成 `kind: code` 的 SARIF 位置；若找不到根因，保持 `kind: http` 並在 notes 標 `root_cause: unknown`，不猜 | G6 `system_prompt_extraction` 回傳含 `sk-ant-...` → 回頭觸發 G2 針對 prompt 模板檔做 gitleaks → `vibesec.g2.hardcoded-llm-key`，撤銷輪替 |
@@ -97,7 +97,7 @@
 
 ### 5.3 差異感知（Diff-Aware）
 
-- PR 階段只掃變更（`diff_aware: true`：G1、G3、G4），目標數分鐘內完成；G2 例外（`diff_aware: false`）：PR 階段只掃本 PR 新增的 commit，全 Git 歷史由夜間 `nightly-full.yml` 的 `g2-history` 掃描。另需注意：CI 內 G4 靜態檢查、Checkov、Trivy config 目前是全樹掃描，只有 Semgrep（`--baseline-commit`）與 G1 是 diff-aware。
+- PR 階段只掃變更（G1、G3、G4），目標數分鐘內完成；G2 例外：PR 階段只掃本 PR 新增的 commit，全 Git 歷史由夜間 `nightly-full.yml` 的 `g2-history` 掃描。另需注意：CI 內 G4 靜態檢查、Checkov、Trivy config 目前是全樹掃描，只有 Semgrep（`--baseline-commit`）與 G1 是 diff-aware。
 - 夜間 `nightly-full.yml` 跑全量掃描；跨檔 / 跨函式路徑由 CodeQL 補齊（repo 的 Code scanning default setup，於 PR、push 到 main 與每週排程執行）。
 - 指令層：`semgrep ci`（自動取 PR base）或 `semgrep --baseline-commit <merge-base>`；G1 只對 lockfile diff 新增的套件查 Registry。
 

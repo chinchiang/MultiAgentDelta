@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G2` |
 | 性質 | 白箱、確定性；本機 pre-commit + CI push protection + 全 Git 歷史 |
-| 設定 | `vibesec.yaml` → `gates.g2_secrets`（`diff_aware: false`、`tools: [gitleaks]`、`config: config/gitleaks.toml`、`require_env_in_gitignore: true`、`timeout_seconds: 300`） |
+| 設定 | `vibesec.yaml` → `gates.g2_secrets`（`timeout_seconds: 300`）；工具固定為 gitleaks，設定固定為 `config/gitleaks.toml`，`.env` 防護一律執行（以前的 `diff_aware`、`tools`、`config`、`require_env_in_gitignore` 沒有讀取者，#386 刪除） |
 | 規則 | `config/gitleaks.toml`（延伸 gitleaks 預設 + LLM 供應商金鑰）、`config/semgrep/vibesec-rules.yaml` 的 `vibesec.g2.hardcoded-llm-key`（PR diff 第二道） |
 | 負責 | DevOps / 平台建置；全體開發者遵守；AppSec 處理事故 |
 
@@ -23,7 +23,9 @@
 |---|---|---|---|
 | 本機 pre-commit | `gitleaks protect --staged --config config/gitleaks.toml --redact` | 暫存區 | 阻止 commit（開發者可修正後重試；**不可** `--no-verify` 繞過，CI 會再擋一次） |
 | CI 每次 push / PR（`pr-gates.yml` 的「Gitleaks（PR 範圍的 commit）」） | 驗過 SHA-256 的 gitleaks 二進位執行 `gitleaks git`（config 取自 default branch 的 `_trusted/config/gitleaks.toml`） | 本 PR 新增的 commit | blocking（push protection） |
-| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job；`diff_aware: false`） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2 --scope full` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
+| 夜間全歷史（`nightly-full.yml` 的 `g2-history` job） | `gitleaks git --config config/gitleaks.toml --gitleaks-ignore-path .gitleaksignore --ignore-gitleaks-allow --log-opts="--text --all --full-history --diff-merges=remerge" --redact --no-banner --exit-code 0 --report-format sarif --report-path reports/g2-history.sarif .` → `scripts/sarif_gate.py --gate G2 --scope full` | 全部 Git 歷史（含已刪除的檔案） | 不是 pass → job 紅、開追蹤 issue；命中進事故 SOP |
+
+範圍：PR 掃 `base..HEAD`（本 PR 新增的 commit），nightly 掃全歷史；全歷史不在 PR 掃，舊 commit 的祕密由 nightly 發現。
 
 性質：確定性、低誤報（熵值 + 關鍵字 + allowlist），因此屬 **blocking**。工具缺席或逾時 → `incomplete`。
 
@@ -32,7 +34,7 @@
 1. **全 Git 歷史掃描 + Shannon 熵值**：gitleaks 對每個 commit 的 diff 套用正則，再以 `entropy` 門檻過濾低熵的假值（`vibesec-generic-high-entropy` 門檻 4.0；部分供應商規則設 3.0–3.5，deepseek、google-ai-studio、huggingface 與兩條 supabase 規則未設門檻，只靠樣式與關鍵字。各規則的值以 `config/gitleaks.toml` 為準）。
 2. **本機 pre-commit**：`gitleaks protect --staged`，在祕密離開開發機前攔截。
 3. **CI push protection**：PR 檢查失敗，並在 enforce 模式下拒絕合併。
-4. **`.env` 檢查**（`require_env_in_gitignore: true`）：
+4. **`.env` 檢查**（一律執行，不可關閉）：
    - 根目錄的 `.gitignore` 沒有真的忽略 `.env` → `vibesec.g2.env-not-ignored`。判斷依 git 語意：最後一條相符的規則勝出，`!` 規則是反向；不看工作樹有沒有 `.env`（`scripts/env_guard.py` 的 `ignores_env`；CWE-538，advisory；enforce 下是否擋依 blocking-policy）。
    - 已追蹤檔案中有路徑符合 `(^|/)\.env(\.[^/]*)?$`，而且不是 `.env.example`／`.env.sample`／`.env.template`（`scripts/env_guard.py` 的 `ENV_RE`、`ALLOW`）→ `vibesec.g2.env-committed`（CWE-538，每個檔一筆，位置是該檔）+ 事故 SOP。以前與上一條共用 `env-not-ignored`，已提交的 `.env` 只記成「`.gitignore` 少一條規則」；目前未列入 blocking-policy（default_tier advisory），要升 blocking 由人類在獨立 PR 修改政策。
    - `git ls-files` 失敗（無法確認有沒有追蹤 `.env`）→ `.env` 檢查記 error，G2 `incomplete`（不是 pass）。
@@ -55,7 +57,7 @@
 | `vibesec-generic-high-entropy` | `api_key|access_token|client_secret|password|private_key = "…24+"` | 熵 ≥ 4.0 |
 | 預設規則（`useDefault = true`） | AWS、GCP、Azure、GitHub、GitLab、Slack、Stripe、Twilio、私鑰 PEM… | gitleaks 內建 |
 
-允許清單（`config/gitleaks.toml`）：整個 `examples/vulnapp/`、`evals/` 的 fixtures 與案例 yaml/json、`config/gitleaks.toml` 與 `config/semgrep/vibesec-rules.yaml` 本身、`docs/*.md`、lockfile，以及 `VIBESEC-…CANARY/FAKE/EXAMPLE` 標記。此外靶場外新增的假金鑰仍須使用這些標記，否則會被擋。這份允許清單只用於 G2；送外部模型前的審查包遮罩改用沒有 allowlist 的 `config/gitleaks-packet.toml`（兩檔的規則由 `review_packet.py selftest` 核對一致）。
+允許清單（`config/gitleaks.toml`）：以路徑豁免的只有 `evals/` 的 fixtures 與案例 yaml/json、`config/gitleaks.toml` 與 `config/semgrep/vibesec-rules.yaml` 本身、lockfile；另以字串豁免 `VIBESEC-…CANARY/FAKE/EXAMPLE` 標記、`sk-…-EXAMPLE` 等範例樣式，以及靶場最早版本寫死、現在只留在歷史裡的弱 JWT secret。`docs/` 與 `examples/vulnapp/` 不再整目錄豁免（#554）：以前整目錄豁免時，有人把真金鑰誤貼進文件或靶場，G2 永遠抓不到。這兩處要放假金鑰時，一律使用上述標記，否則會被擋；`validate.py` 也檢查 allowlist 的 `paths` 不得涵蓋這兩個目錄的新檔案（`ci_invariants.gitleaks_path_exemption_problems`）。全域豁免本身是否也要登記核准者與期限，留給人決定（#554）。這份允許清單只用於 G2；送外部模型前的審查包遮罩改用沒有 allowlist 的 `config/gitleaks-packet.toml`（兩檔的規則由 `review_packet.py selftest` 核對一致）。
 
 ## 自動化作法
 
@@ -76,7 +78,7 @@ gitleaks git . --config _trusted/config/gitleaks.toml --gitleaks-ignore-path .gi
   --ignore-gitleaks-allow --log-opts="--text --diff-merges=remerge ${RANGE}" \
   --redact --no-banner --exit-code 0 --report-format sarif --report-path results.sarif
 
-# 4) 夜間全歷史（diff_aware: false；nightly-full.yml 的 g2-history job）
+# 4) 夜間全歷史（nightly-full.yml 的 g2-history job）
 #    --exit-code 0：命中由 sarif_gate.py 判定；gitleaks 非 0 退出 = 工具錯誤 → 刪掉 SARIF，G2 incomplete
 #    --ignore-gitleaks-allow：不採信程式碼裡的 gitleaks:allow；--text：不受 .gitattributes 的 binary／-diff 影響
 #    --diff-merges=remerge：git log -p 預設不印 merge commit 的差異；只出現在 merge commit 的內容（evil merge）要靠它才看得到（#548）
@@ -102,7 +104,7 @@ semgrep --config config/semgrep/vibesec-rules.yaml --include '*.py' --include '*
 python3 scripts/g2_secrets.py --target ../MultiAgentBeta --out-dir reports/raw/G2 --gate reports/gates/G2.json
 ```
 
-對目標專案跑 `gitleaks git`（全歷史、`--redact`；本 repo 用 `config/gitleaks.toml`，外部專案用 `config/gitleaks-packet.toml`，見下文），再以 `scripts/env_guard.py` 的同一套規則檢查 `.env`，由 `scripts/sarif_gate.py` 推導 G2 gate JSON。gitleaks 缺席／逾時／失敗、目標不是 git repo 根目錄、shallow clone → `incomplete`。外部專案（#317）：本 repo 的 `exceptions` 不套用，目標專案自己的 `gitleaks:allow` 不採信（例外只能經 blocking-policy 核准）。`config/gitleaks.toml` 的全域 allowlist 是為本 repo 寫的（`examples/vulnapp/`、`docs/*.md`、`evals/`…），所以外部專案改用同一套規則、沒有任何 allowlist 的 `config/gitleaks-packet.toml`；代價是外部專案的鎖定檔、`${VAR}` 佔位字串等可能出現誤報，當成發現交給人工判斷（fail-closed 的那一側），`status_reason` 註明「未套用本 repo 的路徑 allowlist」。目標自帶的 `.gitleaksignore` 不採信：gitleaks 不論 `--gitleaks-ignore-path` 指向哪裡都會另外讀掃描來源根目錄的 `.gitleaksignore`（實測 8.28.0），所以 gitleaks 改掃受驗樹的 bare mirror（`git clone --mirror --no-hardlinks`：沒有工作目錄；分支、tag、remote-tracking ref、stash 都在。已知殘留：只在受驗樹另一個 linked worktree 的 detached HEAD 上、沒有任何 ref 指向的 commit 不在 mirror 裡），`--gitleaks-ignore-path` 另指向空目錄（預設是呼叫端的 cwd）；有 `.gitleaksignore` 時 `status_reason` 寫「目標專案的 .gitleaksignore 不採信（N 筆指紋未套用）」。mirror 建不出來 → gitleaks 記 error、G2 `incomplete`。
+對目標專案跑 `gitleaks git`（全歷史、`--redact`；本 repo 用 `config/gitleaks.toml`，外部專案用 `config/gitleaks-packet.toml`，見下文），再以 `scripts/env_guard.py` 的同一套規則檢查 `.env`，由 `scripts/sarif_gate.py` 推導 G2 gate JSON。gitleaks 缺席／逾時／失敗、目標不是 git repo 根目錄、shallow clone → `incomplete`。外部專案（#317）：本 repo 的 `exceptions` 不套用，目標專案自己的 `gitleaks:allow` 不採信（例外只能經 blocking-policy 核准）。`config/gitleaks.toml` 的全域 allowlist 是為本 repo 寫的（`evals/` 的案例、本 repo 的範例標記與歷史字串…），所以外部專案改用同一套規則、沒有任何 allowlist 的 `config/gitleaks-packet.toml`；代價是外部專案的鎖定檔、`${VAR}` 佔位字串等可能出現誤報，當成發現交給人工判斷（fail-closed 的那一側），`status_reason` 註明「未套用本 repo 的路徑 allowlist」。目標自帶的 `.gitleaksignore` 不採信：gitleaks 不論 `--gitleaks-ignore-path` 指向哪裡都會另外讀掃描來源根目錄的 `.gitleaksignore`（實測 8.28.0），所以 gitleaks 改掃受驗樹的 bare mirror（`git clone --mirror --no-hardlinks`：沒有工作目錄；分支、tag、remote-tracking ref、stash 都在。已知殘留：只在受驗樹另一個 linked worktree 的 detached HEAD 上、沒有任何 ref 指向的 commit 不在 mirror 裡），`--gitleaks-ignore-path` 另指向空目錄（預設是呼叫端的 cwd）；有 `.gitleaksignore` 時 `status_reason` 寫「目標專案的 .gitleaksignore 不採信（N 筆指紋未套用）」。mirror 建不出來 → gitleaks 記 error、G2 `incomplete`。
 
 GitHub 原生 Secret Scanning + Push Protection 若可用，開啟後與 gitleaks 並行（互補：GitHub 有合作夥伴驗證金鑰是否有效）。
 
@@ -151,7 +153,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
    ```
    通知所有協作者重新 clone；處理 fork、CI 快取、artifact、IDE / 搜尋索引。
 5. **驗證**：照上方第 4) 段重跑全歷史 `gitleaks git`，確認指紋不再出現；finding `retest_result: fixed`，`validation_status: confirmed`，記錄撤銷時間與新金鑰指紋（遮罩）。
-6. **根因**：若來源是 AI 生成的 prompt 模板或範例檔，補 G4 審查項與 `.gitignore` 範本；若是 `.env`，確認 `require_env_in_gitignore` 為何沒擋到（通常是 hook 未安裝）。
+6. **根因**：若來源是 AI 生成的 prompt 模板或範例檔，補 G4 審查項與 `.gitignore` 範本；若是 `.env`，確認 `.env` 檢查為何沒擋到（通常是 hook 未安裝）。
 
 ## 對應控制（ASVS、CWE、LLM Top 10、MAESTRO）
 
@@ -167,7 +169,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
 1. **正例**：fixture 含 `sk-ant-api03-` + 95 字元隨機 → gitleaks 與 Semgrep 皆命中；含 `[0-9a-f]{32}.[A-Za-z0-9]{16}` → GLM 規則命中。
 2. **反例**：`sk-ant-api03-EXAMPLE…`、`${OPENAI_API_KEY}`、`{{ env.OPENAI_API_KEY }}`、`sha256:<64hex>` → 不命中。
 3. **`.env` 檢查**：fixture repo 的 `.gitignore` 沒有 `.env` → `vibesec.g2.env-not-ignored`；追蹤 `.env`（即使 `.gitignore` 有規則）→ `vibesec.g2.env-committed`；`.env` 在 `.gitignore` 且未追蹤 → pass；不是 git repo → incomplete（`scripts/env_guard.py`、`scripts/g2_secrets.py`、`scripts/sarif_gate.py` 的 selftest）。
-4. **歷史穿透**：在 fixture 中提交金鑰後再提交刪除，工作樹乾淨 → 全歷史掃描仍命中（證明 `diff_aware: false` 有效）。PR Gates 只掃 PR 範圍的 commit，這類舊金鑰由夜間 `g2-history` 抓到。
+4. **歷史穿透**：在 fixture 中提交金鑰後再提交刪除，工作樹乾淨 → 全歷史掃描仍命中（證明夜間全歷史掃描有效）。PR Gates 只掃 PR 範圍的 commit，這類舊金鑰由夜間 `g2-history` 抓到。
 5. **遮罩**：SARIF 與 findings.json 中不得出現完整金鑰（grep 檢查 `sk-[A-Za-z0-9]{32,}` 無結果）。
 6. **hook 存在**：`git config core.hooksPath` 或 `.git/hooks/pre-commit` 含 gitleaks；CI 另驗，開發者繞過本機 hook 仍會被 CI 擋。
 7. **SOP 演練**：每季一次假金鑰演練，量測從命中到撤銷的時間（目標 < 1 小時）。

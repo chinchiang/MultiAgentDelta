@@ -19,85 +19,52 @@ project:
   owner: appsec-team
   threat_model: docs/threat-model.yaml             # G0 輸入（本 repo 的真實模型）；不存在時 G0 記為 incomplete
   contains_llm: true                                # 為 false 時 G6 記為 not_applicable（附理由）
-  languages: [python, javascript]
 
-reports_dir: reports
-policy_file: config/policy/blocking-policy.yaml
-providers_file: config/providers.yaml
-catalogs_dir: config/catalogs
-
-# 每個閘門：enabled、timeout_seconds、diff_aware（PR 階段只掃變更）、tools（依序嘗試，缺席即 incomplete）
+# 每個鍵都登記在 schemas/vibesec.schema.json（生效／鎖定值／待處理；ADR 0006），新增鍵要一併登記。
+# 政策、provider、目錄與報告的位置是固定路徑（docs/08 §2），各閘門的範圍、工具與觸發時機寫在 docs/01–07。
+# enabled：harness 選閘門與 G0 覆蓋對照用；CI 一律執行每道閘門，false 不會讓任何閘門跳過（docs/08 §2）
 gates:
   g0_threat_model:
     enabled: true
-    trigger: [design, major_change, agent_introduction]
     methodologies: [STRIDE, MAESTRO]      # 隱私領域加 LINDDUN
     lethal_trifecta_check: required       # 三要素同時成立 → 必須在設計期切斷一隻腳
   g1_supply_chain:
     enabled: true
     timeout_seconds: 600
-    diff_aware: true
     order: first                          # 惡意 postinstall 會在安裝瞬間執行，G1 必須最先跑
     cooldown_days: 14                     # 7–14；發布未滿此天數的新套件版本拒絕安裝
     unmaintained_days: 730                # 套件最新版發布超過此天數 → vibesec.g1.unmaintained-dependency（advisory）
     min_weekly_downloads: 1000
-    popular_lists: [config/slopsquat/popular-npm.txt, config/slopsquat/popular-pypi.txt]
-    blacklist: config/slopsquat/blacklist.yaml
-    allowlist: config/slopsquat/allowlist.yaml
     scan_agent_rule_files: [".cursorrules", "AGENTS.md", "SKILL.md", "**/*.md"]
-    sbom_format: cyclonedx-json
-    tools: [syft, grype, trivy]
-    enrich: [epss, kev]
   g2_secrets:
     enabled: true
     timeout_seconds: 300
-    diff_aware: false                     # 全 Git 歷史
-    tools: [gitleaks]
-    config: config/gitleaks.toml
-    require_env_in_gitignore: true
   g3_sast_iac:
     enabled: true
     timeout_seconds: 900
-    diff_aware: true
-    tools: [semgrep, checkov, trivy-config]
     semgrep_rules: [config/semgrep/vibesec-rules.yaml, p/owasp-top-ten, p/security-audit]
-    semgrep_taint_mode: true
     # CodeQL（跨檔跨函式）不在 nightly-full.yml：由 repo 的 Code scanning default setup 執行
     # （PR、push 到 main、每週排程；語言 python、actions；query suite default）。以前這裡的 nightly_full: [codeql]
     # 沒有任何程式讀取，#117 刪掉 nightly 的 CodeQL job 後也不再符合事實。結果是 Code Scanning 證據，目前未接進閘門裁決。
   g4_access_control_review:
     enabled: true
     timeout_seconds: 900
-    diff_aware: true
-    static_checks: [owner_binding, supabase_rls, single_middleware_authz, agent_tool_allowlist, rules_file_unicode, mcp_resource_indicator]
-    llm_review: true
     roles: [architecture, identity-authz]
     high_impact_actions_require_hitl: true
   g5_dast_api:
     enabled: true
     timeout_seconds: 1800
-    stage: staging
-    target_url_env: VIBESEC_TARGET_URL
     tools: [zap-baseline, zap-api-scan, api-probes]
-    two_account_test: required            # 需要兩個不同權限帳號的 token
-    account_a_token_env: VIBESEC_TOKEN_A
-    account_b_token_env: VIBESEC_TOKEN_B
     checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]
     # 各受測服務的資源、受保護路徑與「不適用」宣告在 config/target-profiles.yaml（受測服務宣告，#319、ADR 0005）；
     # 未宣告的項目記 untested。protected_paths 已搬到那裡，本檔再出現會被 validate.py 報錯。
   g6_ai_red_team:
     enabled: true
     timeout_seconds: 1800
-    stage: staging
     tools: [promptfoo, garak]
-    promptfoo_config: config/promptfoo/promptfooconfig.yaml      # redteam 生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY）
-    promptfoo_tests_config: config/promptfoo/tests.yaml          # 決定性測試（不需金鑰）
-    garak_config: config/garak/vibesec.probes.yaml
     checks: [direct_prompt_injection, indirect_prompt_injection, system_prompt_extraction, stored_xss_via_ai_output, denial_of_wallet]
 
 review:
-  enabled: true
-  roles: [architecture, appsec, identity-authz, supplychain-cicd]
   min_families_for_high_risk: 2           # 高風險控制至少兩個不同模型家族獨立檢查
   round1_independent: true                # 第一輪不交換結論
   max_cross_rounds: 2                     # 之後最多兩輪交叉質疑
@@ -111,10 +78,3 @@ scoring:
   record_kev: true
   combine_scores: false                   # 不做 CVSS × EPSS × 信心 的自訂乘法
   priority_sla_days: {P0: 0, P1: 7, P2: 30, P3: 90}
-
-output:
-  sarif: reports/vibesec.sarif
-  findings: reports/findings.json
-  risk_register: reports/risk_register.json
-  summary: reports/summary.md
-  upload_code_scanning: true

@@ -568,7 +568,7 @@ def _check_rulings_and_selftests():
                 ok(f"受驗樹的 {len(_selftest_tools)} 個 selftest 與 tests/ unittest 不在此執行（{NO_TARGET_CODE_ENV}=1，"
                    "由 PR 版本的 repo-validate job 執行，#508）")
             for _tool in ([] if NO_TARGET_CODE else _selftest_tools):
-                _r = subprocess.run([sys.executable, str(ROOT / "scripts" / _tool), "selftest"], capture_output=True, text=True)
+                _r = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / _tool), "selftest"], capture_output=True, text=True, encoding="utf-8")
                 if _r.returncode == 0: ok(f"{_tool} selftest")
                 else: err(f"{_tool} selftest 失敗：" + (_r.stdout + _r.stderr).strip()[:300])
             # tests/ 的 unittest：沒有 selftest 子命令的模組測試（例如 Bedrock 呼叫邊界），與 selftest 同一層級把關
@@ -588,8 +588,8 @@ def _check_rulings_and_selftests():
             if not (ROOT / "tests").is_dir():
                 err("缺 tests/ 目錄（unittest 無法執行；incomplete ≠ pass）")
             elif not NO_TARGET_CODE:
-                _r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT,
-                                    capture_output=True, text=True)
+                _r = subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT,
+                                    capture_output=True, text=True, encoding="utf-8")
                 _ran = re.search(r"Ran (\d+) tests?", _r.stderr or "")
                 if _r.returncode != 0:
                     err("tests/ unittest 失敗：" + (_r.stdout + _r.stderr).strip()[-400:])
@@ -600,6 +600,27 @@ def _check_rulings_and_selftests():
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_rulings_and_selftests()
+
+# --- vibesec.yaml 的鍵登記（#385、ADR 0006）：每個鍵都要登記在 schemas/vibesec.schema.json 並恰好帶一種分類 ---
+#     schema 取受驗樹的（PR 可以登記新鍵）；鎖定值另以本腳本所在樹（CI 為 default branch）的 schema 為準，
+#     待處理清單的上限寫在 vibesec_config.PENDING_BASELINE（同樣取自本腳本所在樹），PR 不能自己放寬
+def _check_vibesec_config():
+    import vibesec_config as _vc
+    _sp, _tp = ROOT / "schemas/vibesec.schema.json", CODE.parent / "schemas/vibesec.schema.json"
+    if not _sp.is_file():
+        err("缺 schemas/vibesec.schema.json：無法檢查 vibesec.yaml 的鍵（#385）"); return
+    if not _tp.is_file():
+        err(f"本腳本所在樹缺 schemas/vibesec.schema.json：無法取得受信任的鎖定值（#385）"); return
+    try:
+        _cfg = load_yaml(ROOT / "vibesec.yaml")
+        _s, _t = json.load(open(_sp, encoding="utf-8")), json.load(open(_tp, encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        err(f"vibesec.yaml 或 schemas/vibesec.schema.json 讀不到：{e}"); return
+    _es, _ws = _vc.check(_cfg, _s, ROOT, _t)
+    for e in _es: err(e)
+    for w in _ws: warn(w)
+    if not _es: ok("vibesec.yaml 每個鍵都已登記分類，鎖定值與讀取者一致（#385）")
+_check_vibesec_config()
 
 # --- G0 威脅模型：vibesec.yaml 引用的必須是本 repo 的真實模型（不是範本），通過 schema，risk_tier 一致性 ---
 # 範本（docs/templates/、system.name: example-project）也能通過 schema，所以要另外擋，否則 G0 的輸入是虛構系統。
@@ -638,16 +659,12 @@ def _check_threat_model():
                             err(f"{_tm_rel}：{f['rule_id']}（blocking）— {blocking_reason(f, _g0_project)}")
                         else:   # blocking-policy 例外（已接受風險、有到期日）：不擋，但每次都看得到
                             warn(f"{_tm_rel}：{f['rule_id']}（advisory，例外）— {f['reason']}")
-                    _order = {"L1": 1, "L2": 2, "L3": 3}
-                    _decl, _model = _vb.get("risk_tier"), _d.get("risk_tier")
-                    if _decl != _model:
-                        # docs/01：兩者應一致，且推導值不得高於宣告值。改 vibesec.yaml risk_tier 是政策決定（AGENTS.md 規則 1），
-                        # 由人類在獨立 PR 決定；在那之前以警告呈現，G0 會照實標出差異。
-                        _msg = f"risk_tier 不一致：vibesec.yaml {_decl}、威脅模型 {_model}"
-                        if _order.get(_model, 0) > _order.get(_decl, 0):
-                            warn(_msg + "（模型推導較高；調整 vibesec.yaml 須由人類在獨立 PR 決定）")
-                        else:
-                            warn(_msg)
+                    # docs/01：兩者應一致，且推導值不得高於宣告值（#495：推導值較高改為 error，以前只 warn）。
+                    # 推導值取威脅模型宣告值與決策樹推導值（含 LLM 依 vibesec.yaml project.contains_llm）
+                    from g0_threat_model import derive_tier, vibesec_tier_problems
+                    _derived, _ = derive_tier(_d, bool((_vb.get("project") or {}).get("contains_llm")))
+                    for _lvl, _msg in vibesec_tier_problems(_vb.get("risk_tier"), _d.get("risk_tier"), _derived):
+                        (err if _lvl == "error" else warn)(_msg)
     except ImportError:
         print("ERROR: jsonschema 未安裝，無法驗證（incomplete ≠ pass）", file=sys.stderr); sys.exit(2)
 _check_threat_model()
@@ -951,6 +968,10 @@ def _check_ci_invariants():
     for _f in sorted(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.yaml"), recursive=True)):
         for _i in _ci.module_runs_without_isolation(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
+    # 子程序的文字輸出一律以 UTF-8 讀寫，Windows 上的本機驗證才不會誤報（#557）
+    for _f in sorted(glob.glob(str(ROOT / "scripts/*.py")) + glob.glob(str(ROOT / "tests/*.py"))):
+        for _i, _m in _ci.subprocess_utf8_problems(pathlib.Path(_f).read_text(encoding="utf-8")):
+            err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: {_m}"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"
     _semgrep_rules = (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules") or []
     if _pc.is_file():
@@ -1059,6 +1080,12 @@ def _check_ci_invariants():
         for _wn in ("pr-gates.yml", "review-record-trust.yml"):
             for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
                 err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
+        # gitleaks allowlist 不得整個豁免 docs/ 與 examples/vulnapp/（#554）
+        if (ROOT / "config/gitleaks.toml").exists():
+            for _m in _ci.gitleaks_path_exemption_problems((ROOT / "config/gitleaks.toml").read_text(encoding="utf-8")):
+                err(f"config/gitleaks.toml：{_m}"); _n_ci += 1
+        else:
+            err("缺 config/gitleaks.toml（#554 的 allowlist 檢查無法執行）"); _n_ci += 1
         # KEV feed 不沿用快取、寫在工作區之外（#549）
         for _m in _ci.kev_feed_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#549）"); _n_ci += 1
@@ -1080,8 +1107,17 @@ def _check_ci_invariants():
         for _m in _ci.local_gitleaks_flag_drift(yaml.safe_load(_wf["pr-gates.yml"]) or {},
                                                 _wf_md.read_text(encoding="utf-8") if _wf_md.is_file() else ""):
             err(f"{_m}（本機第 7 步與 PR CI 的 G2 不一致，#366）"); _n_ci += 1
+    # 閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
+    for _m in _ci.job_timeouts({_n: (yaml.safe_load(_t) or {}) for _n, _t in _wf.items()}, load_yaml(ROOT / "vibesec.yaml") or {}):
+        err(f".github/workflows/{_m}（#389）"); _n_ci += 1
+    # workflow 的 semgrep 規則集與 semgrep_rules 一致；pr-gates 的閘門 job 都依賴 G1（鎖定值 order: first，#387）
+    for _m in _ci.semgrep_ruleset_drift({_n: (yaml.safe_load(_t) or {}) for _n, _t in _wf.items()},
+                                        (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules")):
+        err(f".github/workflows/{_m}（#387）"); _n_ci += 1
+    for _m in _ci.g1_first(yaml.safe_load(_wf.get("pr-gates.yml") or "") or {}):
+        err(f".github/workflows/{_m}（#387）"); _n_ci += 1
     if not _n_ci:
-        ok("CI 設定不變式：workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
+        ok("CI 設定不變式：job 逾時取自 timeout_seconds、workflow 的 semgrep 規則集與 semgrep_rules 一致、閘門 job 依賴 G1、workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")
 _check_ci_invariants()
 
 # 通過細項靜音；僅印摘要與警告/錯誤

@@ -68,7 +68,7 @@ def bash() -> str:
     改用 Git for Windows 附的 bash。"""
     if os.name != "nt":
         return "bash"
-    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
     for parent in pathlib.Path(exec_path).parents:
         if (parent / "bin" / "bash.exe").is_file():
             return str(parent / "bin" / "bash.exe")

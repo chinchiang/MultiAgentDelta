@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G4` |
 | 性質 | 白箱；靜態規則 + LLM 輔助分流 + 人工裁決；重大變更、AI 生成模組上線前 |
-| 設定 | `vibesec.yaml` → `gates.g4_access_control_review`（`static_checks: [owner_binding, supabase_rls, single_middleware_authz, agent_tool_allowlist, rules_file_unicode, mcp_resource_indicator]`、`llm_review: true`、`roles: [architecture, identity-authz]`、`high_impact_actions_require_hitl: true`、`diff_aware: true`、`timeout_seconds: 900`） |
+| 設定 | `vibesec.yaml` → `gates.g4_access_control_review`（`roles: [architecture, identity-authz]`、`high_impact_actions_require_hitl: true`（鎖定值）、`timeout_seconds: 900`）；六項靜態檢查（owner_binding、supabase_rls、single_middleware_authz、agent_tool_allowlist、rules_file_unicode、mcp_resource_indicator）與 LLM 審查固定執行（以前的 `static_checks`、`llm_review`、`diff_aware` 沒有讀取者，#386 刪除） |
 | 規則 | `config/semgrep/vibesec-rules.yaml`（`vibesec.g4.*`）、`config/catalogs/`；審查流程見 `docs/09-multi-model-review.md` |
 | 負責 | AppSec / 治理（主持）、架構師、identity-authz reviewer |
 
@@ -20,7 +20,7 @@
 
 ## 觸發時機與性質
 
-- 每次 PR 跑靜態部分（設定為 `diff_aware: true`，但 CI 的靜態檢查（受信任樹的 `scripts/g4_static.py`）目前實際掃整棵樹，gate JSON 的 `scope` 為 `full`；秒–分級）。
+- 每次 PR 跑靜態部分（CI 的靜態檢查（受信任樹的 `scripts/g4_static.py`）掃整棵樹，gate JSON 的 `scope` 為 `full`；秒–分級）。
 - **重大變更**（新端點、新資料表、新 Agent / 工具、新 MCP 伺服器）與 **AI 生成模組上線前**跑完整審查（靜態 + LLM 分流 + 人工）。
 - 性質：靜態高確定性項目（RLS 停用、工具清單含 `execute_sql`、missing-owner-filter）預設 advisory，**L3 才升為 blocking**（見 `config/policy/blocking-policy.yaml` 的 `tier_overrides`）；隱形 Unicode 任何 tier 皆為 advisory；架構判斷為 advisory 並進 `risk_register.json`。LLM 審查結果在人工裁決之前，`evidence_grade` 最高 E2（多模型一致、有直接支持時；docs/09 §4；由 `scripts/g4_review.py` 的 `evaluate` 檢查），要到 E3 必須可重現測試或人工核對（docs/10 §1）。模型定位根因的能力有限（VulDetectBench：< 30%），結論只來自人工裁決。
 
@@ -243,9 +243,11 @@ CI（`pr-gates.yml` 的 G4 job）只跑靜態部分；LLM 審查由 `/vibesec-ha
 
 多種情況同時成立時取最嚴者，順序見 docs/10 §9.1（`scripts/gate_verdict.py` 的 `verdict`）；G4 的推導在 `scripts/g4_review.py` 的 `derive_gate`。
 
+這張表是 `derive_gate` 組裝當下的閘門狀態（G4 的 PR 留言顯示的就是它）。消費前還有最終判定（`gate_verdict.finalize`，docs/10 §9.1）：coverage 仍為 `pending`（待併入）的控制視同未實測。紀錄未獲信任時，`derive_gate` 會同時把 `VS-G4-LLM-REVIEW` 的 coverage 降為 `pending`，所以阻擋判定與 `summary.md` 看到的 G4 是 **`incomplete`**，不是 `pending`（#518；`g4_review.py` 的 selftest 核對）。無紀錄時同樣以 `pending`（待併入）記這個控制，閘門本來就是 `incomplete`。
+
 紀錄本身受規則約束（`g4_review.py check`，違規即 CI 失敗）：provider 名稱與 family 必須與 `config/providers.yaml` 一致；意見只能來自實際執行（`state: ran`）的 provider；分歧、少數意見、高風險發現 family 不足 → `requires_human` 必須為 true；沒有 `ruling_ref` 時 `validation_status` 只能是 `pending`、`evidence_grade` 最高 E2。也就是說，紀錄只能「誠實陳述審查發生了什麼」，不能自行宣告結論；結論只來自裁決。
 
-**信任上限（職責分離）**：紀錄由本 PR 新增或修改時不能自證。只有在「非 PR 作者在目前 head SHA 上 approve（之後再 push 需重新 approve）」且「`recorded_by.handle` 不是 PR 作者、而且就是其中一位核准者」時（確認紀錄的人必須親自 approve，不能只填別人的帳號），紀錄才能把 G4 推到 `pass`；否則 `pass` 降為 `pending`（`fail` 不受影響）。`recorded_by.handle` 空白（harness 產出時的預設）一律不採信。已在 base 分支上的紀錄經過另一個 PR 審查合併，照常採用。approve 由 G4 job 以 GitHub API 取得，只採計同時符合下列條件者（#547、#604）：author_association 為 OWNER／MEMBER／COLLABORATOR、帳號類型是 `User`（排除 Bot）、以權限 API（`getCollaboratorPermissionLevel`）查得 `write` 以上（`admin`／`write`；`maintain` 回報為 `write`）。COLLABORATOR 包含只有 read／triage 權限的協作者，公開 repo 上任何帳號也都能送出 approve，所以不能只看 author_association。清單或權限查詢失敗視為沒有 approve（fail closed）；`ci_invariants.approval_permission_wiring` 檢查讀 review 的步驟都有權限查詢。判定腳本 `scripts/g4_review.py`、政策與 mode 在 CI 中取自 default branch（main，不是 PR 的 base：base 由 PR 作者決定），PR head 只當資料讀取，PR 不能改寫決定自己結果的邏輯；pr-gates 只由 `pull_request` 觸發、不提供手動觸發（#547：手動觸發沒有 base，產生的同名 check 會掛在同一個 head SHA 上，蓋掉 PR 那次的結果；`ci_invariants.pr_gates_triggers` 擋下加回其他觸發），萬一沒有 base 可比對，紀錄一律不採信；workflow 檔本身仍取自 PR head，由 CODEOWNERS 與 branch protection 把關。G4 不在 `config/policy/blocking-policy.yaml` 的 `incomplete_gate_is_blocking_in_enforce`，所以 enforce 模式下 G4 `incomplete`／`pending` 不擋 merge（有 blocking 發現，包括待裁決的，照樣擋）；若要改為阻擋，須由人類在獨立 PR 修改該政策（AGENTS.md 規則 1）。不加進清單是 [#215](https://github.com/chinchiang/MultiAgentDelta/issues/215) 的決定：單人維護時，紀錄無法由非作者在 PR head 上確認，G4 必然停在 `incomplete` 或 `pending`，加進清單會讓 enforce 下所有 PR 都無法合併。有第二位具 COLLABORATOR 以上身分的審查者，或決定讓 G4 LLM 審查成為合併條件時，應重新評估；`mode: enforce` 時 `scripts/validate.py` 會印出提醒（WARN，不擋）。
+**信任上限（職責分離）**：紀錄由本 PR 新增或修改時不能自證。只有在「非 PR 作者在目前 head SHA 上 approve（之後再 push 需重新 approve）」且「`recorded_by.handle` 不是 PR 作者、而且就是其中一位核准者」時（確認紀錄的人必須親自 approve，不能只填別人的帳號），紀錄才能把 G4 推到 `pass`；否則 `pass` 降為 `pending`，`VS-G4-LLM-REVIEW` 的 coverage 降為待併入，最終判定為 `incomplete`（見上方狀態表下的說明；`fail` 不受影響）。`recorded_by.handle` 空白（harness 產出時的預設）一律不採信。已在 base 分支上的紀錄經過另一個 PR 審查合併，照常採用。approve 由 G4 job 以 GitHub API 取得，只採計同時符合下列條件者（#547、#604）：author_association 為 OWNER／MEMBER／COLLABORATOR、帳號類型是 `User`（排除 Bot）、以權限 API（`getCollaboratorPermissionLevel`）查得 `write` 以上（`admin`／`write`；`maintain` 回報為 `write`）。COLLABORATOR 包含只有 read／triage 權限的協作者，公開 repo 上任何帳號也都能送出 approve，所以不能只看 author_association。清單或權限查詢失敗視為沒有 approve（fail closed）；`ci_invariants.approval_permission_wiring` 檢查讀 review 的步驟都有權限查詢。判定腳本 `scripts/g4_review.py`、政策與 mode 在 CI 中取自 default branch（main，不是 PR 的 base：base 由 PR 作者決定），PR head 只當資料讀取，PR 不能改寫決定自己結果的邏輯；pr-gates 只由 `pull_request` 觸發、不提供手動觸發（#547：手動觸發沒有 base，產生的同名 check 會掛在同一個 head SHA 上，蓋掉 PR 那次的結果；`ci_invariants.pr_gates_triggers` 擋下加回其他觸發），萬一沒有 base 可比對，紀錄一律不採信；workflow 檔本身仍取自 PR head，由 CODEOWNERS 與 branch protection 把關。G4 不在 `config/policy/blocking-policy.yaml` 的 `incomplete_gate_is_blocking_in_enforce`，所以 enforce 模式下 G4 `incomplete`／`pending` 不擋 merge（有 blocking 發現，包括待裁決的，照樣擋）；若要改為阻擋，須由人類在獨立 PR 修改該政策（AGENTS.md 規則 1）。不加進清單是 [#215](https://github.com/chinchiang/MultiAgentDelta/issues/215) 的決定：單人維護時，紀錄無法由非作者在 PR head 上確認，G4 必然停在 `incomplete` 或 `pending`，加進清單會讓 enforce 下所有 PR 都無法合併。有第二位具 COLLABORATOR 以上身分的審查者，或決定讓 G4 LLM 審查成為合併條件時，應重新評估；`mode: enforce` 時 `scripts/validate.py` 會印出提醒（WARN，不擋）。
 
 外部專案的紀錄（`reviews/g4/external/<commit>.yaml`）適用同一條規則，由 `.github/workflows/review-record-trust.yml` 的「外部 G4 紀錄不得自證」check 檢查（`scripts/g4_review.py external-trust`）。這個 check 也會在 review 送出或撤銷時重新判定。
 

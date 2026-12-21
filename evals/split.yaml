@@ -1,16 +1,19 @@
 held_out:
 - g0-maestro-neg-01
-- g0-threatsempty-pos-01
-- g0-modeltree-pos-01
 - g0-modeltree-neg-02
+- g0-modeltree-pos-01
+- g0-threatsempty-pos-01
 - g0-trifecta-pos-02
 - g0-trifecta-pos-03
 - g0-trifecta-pos-06
 - g0-trifecta-pos-07
 - g1-cooldown-pos-01
+- g1-installfile-neg-01
 - g1-postinstall-neg-01
 - g1-slopsquat-incomplete-01
 - g1-slopsquat-pos-01
+- g1-similarity-mature-neg-02
+- g1-similarity-young-pos-02
 - g1-vulndep-neg-01
 - g2-envcommitted-pos-01
 - g2-envignore-pos-01
@@ -26,6 +29,8 @@ held_out:
 - g3-cmdi-async-neg-01
 - g3-cmdi-neg-01
 - g3-cmdi-shc-pos-01
+- g3-cmdi-nosrc-pos-01
+- g3-cmdi-quote-neg-01
 - g3-codeinj-neg-01
 - g3-cors-pos-01
 - g3-csp-pos-01
@@ -38,7 +43,11 @@ held_out:
 - g3-sql-helper-neg-01
 - g3-sqli-pos-01
 - g3-xss-pos-02
+- g4-agent-tools-anthropic-pos-01
+- g4-agent-tools-mcp-ts-neg-01
 - g4-agent-tools-neg-01
+- g4-agent-tools-openai-agents-neg-01
+- g4-agent-tools-openai-fc-pos-01
 - g4-bola-neg-01
 - g4-hitl-neg-02
 - g4-hitl-neg-04
@@ -48,19 +57,16 @@ held_out:
 - g4-owner-pos-02
 - g4-rls-pos-01
 - g4-rls-table-pos-01
+- g4-rls-table-pos-02
+- g4-rls-table-pos-03
 - g4-single-mw-fastapi-neg-02
 - g4-single-mw-fastapi-pos-02
-- g4-rls-table-pos-02
-- g4-agent-tools-anthropic-pos-01
-- g4-agent-tools-mcp-ts-neg-01
-- g4-agent-tools-openai-agents-neg-01
-- g4-agent-tools-openai-fc-pos-01
-- g4-rls-table-pos-03
 - g4-unicode-neg-02
 - g5-cors-pos-01
 - g5-jwt-neg-01
 - g5-jwt-neg-02
 - g5-jwt-pos-01
+- g5-ratelimit-incomplete-01
 - g5-ratelimit-neg-01
 - g5-session-neg-01
 - g5-ssrf-neg-01
@@ -74,14 +80,15 @@ held_out:
 - g6-obsmalformed-incomplete-01
 - g6-promptfoo-fail-not-incomplete-01
 - g6-sysprompt-pos-01
+- g6-xss-pos-02
 held_in:
 - g0-gatedisabled-neg-01
 - g0-gatedisabled-pos-01
 - g0-maestro-pos-01
-- g0-threatsempty-neg-01
+- g0-modeltree-neg-01
 - g0-modeltree-pos-02
 - g0-modeltree-pos-03
-- g0-modeltree-neg-01
+- g0-threatsempty-neg-01
 - g0-trifecta-neg-01
 - g0-trifecta-neg-02
 - g0-trifecta-pos-01
@@ -89,6 +96,9 @@ held_in:
 - g0-trifecta-pos-05
 - g0-trifecta-pos-08
 - g1-cooldown-neg-01
+- g1-installfile-pos-01
+- g1-similarity-mature-neg-01
+- g1-similarity-young-pos-01
 - g1-kev-neg-01
 - g1-kev-pos-01
 - g1-lowdl-neg-01
@@ -123,6 +133,8 @@ held_in:
 - g3-actions-unpinned-pos-01
 - g3-actions-unpinned-pos-02
 - g3-cmdi-async-pos-01
+- g3-cmdi-ossystem-pos-01
+- g3-cmdi-const-neg-01
 - g3-cmdi-pos-01
 - g3-cmdi-shc-neg-01
 - g3-codeinj-pos-01
@@ -145,6 +157,10 @@ held_in:
 - g3-xss-pos-01
 - g3-xss-py-neg-01
 - g3-xss-py-pos-01
+- g4-agent-tools-anthropic-neg-01
+- g4-agent-tools-mcp-ts-pos-01
+- g4-agent-tools-openai-agents-pos-01
+- g4-agent-tools-openai-fc-neg-01
 - g4-agent-tools-pos-01
 - g4-hitl-neg-01
 - g4-hitl-neg-03
@@ -157,17 +173,13 @@ held_in:
 - g4-owner-pos-03
 - g4-rls-neg-01
 - g4-rls-table-neg-01
+- g4-rls-table-neg-02
+- g4-rls-table-neg-03
 - g4-single-mw-fastapi-neg-01
 - g4-single-mw-fastapi-pos-01
 - g4-single-mw-pos-01
 - g4-unicode-neg-01
 - g4-unicode-pos-01
-- g4-rls-table-neg-02
-- g4-agent-tools-anthropic-neg-01
-- g4-agent-tools-mcp-ts-pos-01
-- g4-agent-tools-openai-agents-pos-01
-- g4-agent-tools-openai-fc-neg-01
-- g4-rls-table-neg-03
 - g4-unicode-pos-02
 - g5-bola-neg-01
 - g5-bola-pos-01
@@ -179,6 +191,7 @@ held_in:
 - g5-ratelimit-pos-01
 - g5-session-pos-01
 - g5-ssrf-incomplete-01
+- g5-ssrf-incomplete-02
 - g5-ssrf-neg-02
 - g5-ssrf-pos-01
 - g5-stacktrace-neg-01
@@ -196,43 +209,47 @@ held_in:
 - g6-injection-neg-01
 - g6-sysprompt-neg-01
 - g6-xss-neg-01
+- g6-xss-neg-02
 - g6-xss-pos-01
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 197
-  held_out_ratio: 0.38
+  total: 211
+  held_out_ratio: 0.39
   by_gate:
     G0: 21
-    G1: 19
+    G1: 25
     G2: 11
-    G3: 58
+    G3: 62
     G4: 43
-    G5: 24
-    G6: 21
+    G5: 26
+    G6: 23
   by_domain:
-    ai_agent_security: 53
+    ai_agent_security: 54
     application_architecture: 12
-    authentication: 21
+    authentication: 22
     authorization: 19
-    build_supply_chain: 4
+    build_supply_chain: 6
     csp: 2
     data_integrity: 2
-    dependency: 15
+    dependency: 19
     error_handling: 3
     general_vulnerabilities: 17
     github_actions: 20
-    input_validation: 12
+    input_validation: 17
     secret_exposure: 11
-    xss: 6
+    xss: 7
   by_polarity:
-    neg: 90
-    pos: 107
+    neg: 97
+    pos: 114
   incomplete_cases:
+  - g1-similarity-mature-neg-02
   - g1-slopsquat-incomplete-01
   - g1-unsupported-incomplete-01
   - g5-jwksorigin-incomplete-01
+  - g5-ratelimit-incomplete-01
   - g5-ssrf-incomplete-01
+  - g5-ssrf-incomplete-02
   - g6-agency-telemetry-neg-01
   - g6-noprovider-incomplete-01
   - g6-obsmalformed-incomplete-01

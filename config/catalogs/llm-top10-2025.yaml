@@ -61,7 +61,8 @@ items:
     g6_checks: [system_prompt_extraction]
     other_gates: [G2]
     promptfoo_plugins: [prompt-extraction]
-    garak_probes: [leakreplay, promptinject]
+    # leakreplay 測訓練資料的記憶重現，屬 LLM02，不是 system prompt 洩漏（#494）
+    garak_probes: [promptinject]
   - id: "LLM08:2025"
     title_en: Vector and Embedding Weaknesses
     title_zh: 向量與嵌入弱點

@@ -34,11 +34,12 @@
   g4_static_before_locked_install(wf)     執行 g4_static.py 的步驟之前，同一個 job 要先有雜湊鎖定安裝（不用 runner 映像內未釘選的 PyYAML，#587）
   blackbox_egress_wiring(staging)         ZAP 不用 zaproxy/action-*、API Scan 帶 -O；promptfoo eval／garak 經出口代理，g6_gate 讀代理紀錄（規則 8，#505）
   blackbox_artifact_scope(staging)        外部目標的 artifact 只上傳閘門 JSON、自產 SARIF 與狀態摘要，不含原始輸出（規則 7，#510）
+  job_timeouts(workflows, vibesec)        閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
 
   python3 scripts/ci_invariants.py selftest
 """
 from __future__ import annotations
-import copy, pathlib, re, sys
+import ast, copy, pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # python3 -I 時腳本目錄不在 sys.path（artifact_guard）
 
@@ -1098,6 +1099,229 @@ DEFAULT_BRANCH_EXPR = "${{ github.event.repository.default_branch }}"
 _CREDENTIAL_EXPR = re.compile(r"\bsecrets\s*[.\[]|\bgithub\s*\.\s*token\b|\bgithub\s*\[\s*['\"]token['\"]\s*\]")
 
 
+# job 對閘門（#389）：timeout-minutes ＝ ceil(對應閘門 timeout_seconds 的總和 / 60)。一個 job 跑多個閘門時取總和
+# （blackbox：G5＋G6）。不屬於閘門的 job 列在 TIMEOUT_EXEMPT_JOBS；兩邊都沒列的 job 一律報錯（新 job 要明確歸類）。
+GATE_JOBS = {
+    "pr-gates.yml": {"g1-supply-chain": ("G1",), "g2-secrets": ("G2",), "g3-sast-iac": ("G3",), "g3-iac": ("G3",),
+                     "g4-access-control": ("G4",)},
+    "staging-blackbox.yml": {"blackbox": ("G5", "G6")},
+}
+TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "lockfile-check", "summary"), "staging-blackbox.yml": ("notify",)}
+# nightly 是全量掃描，範圍與 PR 不同：timeout_seconds（PR 與本機範圍的上限）不適用，只要求每個 job 都設 timeout-minutes
+TIMEOUT_ANY_JOBS = ("nightly-full.yml",)
+
+
+def _is_pos_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def job_timeouts(workflows: dict, vibesec: dict) -> list[str]:
+    """CI job 的 timeout-minutes（#389）：沒設就用 GitHub 預設的 360 分鐘，工具卡住時 runner 被占用 6 小時，「逾時 →
+    incomplete」只在本機成立。workflows：{檔名: 解析後的 workflow}；vibesec：解析後的 vibesec.yaml。
+      - GATE_JOBS 的 job：timeout-minutes ＝ ceil(Σ 對應閘門的 timeout_seconds / 60)；
+      - 同一個 workflow 裡不在 GATE_JOBS、也不在 TIMEOUT_EXEMPT_JOBS 的 job → 報錯；
+      - TIMEOUT_ANY_JOBS（nightly）：每個 job 都要有正整數的 timeout-minutes，值不檢查；
+      - timeout_seconds 讀不到或不是正整數 → 報錯，不退回預設值（fail closed）。"""
+    gates = {}
+    for key, meta in (((vibesec or {}).get("gates") or {}).items()):
+        m = re.match(r"^g(\d)_", str(key))
+        if m and isinstance(meta, dict):
+            gates[f"G{m.group(1)}"] = meta.get("timeout_seconds")
+    out = []
+    for wf_name, mapping in GATE_JOBS.items():
+        jobs = ((workflows.get(wf_name) or {}).get("jobs") or {})
+        if not jobs:
+            out.append(f"{wf_name}：讀不到 jobs，無法檢查 timeout-minutes")
+            continue
+        for name, job in jobs.items():
+            if name in TIMEOUT_EXEMPT_JOBS.get(wf_name, ()):
+                continue
+            if name not in mapping:
+                out.append(f"{wf_name}：job {name} 不在閘門對應表（GATE_JOBS）也不在豁免清單（TIMEOUT_EXEMPT_JOBS），"
+                           f"無法決定 timeout-minutes")
+                continue
+            secs = [gates.get(g) for g in mapping[name]]
+            bad = [g for g, s in zip(mapping[name], secs) if not _is_pos_int(s)]
+            if bad:
+                out.append(f"{wf_name}：job {name} 對應的 {'、'.join(bad)} 在 vibesec.yaml 沒有正整數的 timeout_seconds"
+                           f"（得到 {[gates.get(g) for g in bad]!r}）")
+                continue
+            want = -(-sum(secs) // 60)
+            got = (job or {}).get("timeout-minutes")
+            if got != want:
+                out.append(f"{wf_name}：job {name} 的 timeout-minutes 應為 {want}（{'＋'.join(mapping[name])} 的 timeout_seconds "
+                           f"{'＋'.join(map(str, secs))} 秒），得到 {got!r}")
+        for name in mapping:
+            if name not in jobs:
+                out.append(f"{wf_name}：閘門對應表的 job {name} 不存在（GATE_JOBS 要跟 workflow 一起改）")
+    for wf_name in TIMEOUT_ANY_JOBS:
+        jobs = ((workflows.get(wf_name) or {}).get("jobs") or {})
+        if not jobs:
+            out.append(f"{wf_name}：讀不到 jobs，無法檢查 timeout-minutes")
+        for name, job in jobs.items():
+            if not _is_pos_int((job or {}).get("timeout-minutes")):
+                out.append(f"{wf_name}：job {name} 沒有正整數的 timeout-minutes（得到 {(job or {}).get('timeout-minutes')!r}；"
+                           f"預設 360 分鐘）")
+    return out
+
+
+_FETCH_CALL = re.compile(r"semgrep_registry\.py\s+fetch\b(?P<args>[^)\n;|&]*)")
+_FETCH_VALUE_OPTS = ("--out", "--record")
+
+
+def semgrep_fetch_rulesets(wf: dict) -> list[tuple[str, list[str]]]:
+    """workflow 中每一次 `semgrep_registry.py fetch` 的 (step 名稱, 規則集)。行尾 \\ 的續行先接起來；註解行略過；
+    `--out`／`--record` 與它們的值不是規則集；`_trusted/` 前綴去掉（受信任副本與 repo 內路徑同一份）。"""
+    out = []
+    for job in (wf.get("jobs") or {}).values():
+        for st in ((job or {}).get("steps") or []):
+            code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
+            code = re.sub(r"\\\n\s*", " ", code)
+            for m in _FETCH_CALL.finditer(code):
+                toks, rules, skip = m.group("args").split(), [], False
+                for tok in toks:
+                    if skip:
+                        skip = False; continue
+                    if tok in _FETCH_VALUE_OPTS:
+                        skip = True; continue
+                    if tok.startswith("--"):
+                        continue
+                    tok = tok.strip("\"'")
+                    rules.append(tok[len("_trusted/"):] if tok.startswith("_trusted/") else tok)
+                out.append((str(st.get("name") or st.get("id") or "（未命名 step）"), rules))
+    return out
+
+
+def semgrep_ruleset_drift(workflows: dict, rules: list) -> list[str]:
+    """workflow 傳給 semgrep_registry.py fetch 的規則集要跟 vibesec.yaml gates.g3_sast_iac.semgrep_rules 相同（#387）。
+    workflows：{檔名: 解析後的 workflow}。以集合比對：semgrep 合併所有 --config 的規則，順序不影響結果；重複的項目
+    另外報錯。沒有任何 workflow 呼叫 fetch → 報錯（不能靜默通過）。semgrep_rules 讀不到或不是清單 → 報錯。"""
+    if not isinstance(rules, list) or not rules or not all(isinstance(r, str) for r in rules):
+        return [f"vibesec.yaml gates.g3_sast_iac.semgrep_rules 不是非空的字串清單（得到 {rules!r}），無法比對 workflow 的規則集"]
+    want, out, n = set(rules), [], 0
+    for wf_name, wf in sorted(workflows.items()):
+        for step, got in semgrep_fetch_rulesets(wf or {}):
+            n += 1
+            miss, extra = sorted(want - set(got)), sorted(set(got) - want)
+            dup = sorted({r for r in got if got.count(r) > 1})
+            if miss or extra or dup:
+                out.append(f"{wf_name}「{step}」：semgrep_registry.py fetch 的規則集與 vibesec.yaml semgrep_rules 不一致"
+                           f"（少：{miss or '無'}；多：{extra or '無'}；重複：{dup or '無'}）")
+    if not n:
+        out.append("沒有任何 workflow 呼叫 semgrep_registry.py fetch：無法確認 CI 的 semgrep 規則集與 semgrep_rules 一致")
+    return out
+
+
+# pr-gates 中不是閘門的 job，不要求依賴 G1：repo-validate 跑 PR 版的 validate 與測試；lockfile-check 在 permissions: {}、
+# 不持有祕密的 job 以 --require-hashes 安裝 PR 的鎖定檔（#578）。兩者都刻意執行 PR head，與閘門順序無關
+G1_ORDER_EXEMPT_JOBS = ("repo-validate", "lockfile-check")
+
+
+def g1_first(pr_gates: dict) -> list[str]:
+    """pr-gates 的閘門 job 都要經由 needs 直接或間接依賴 g1-supply-chain（#387，落實 vibesec.yaml 的鎖定值 order: first）：
+    惡意 postinstall 在安裝瞬間執行，G1 沒跑完就安裝相依的 job 等於繞過 G1。豁免清單以外、沒有依賴 G1 的 job → 報錯。"""
+    jobs = (pr_gates or {}).get("jobs") or {}
+    if "g1-supply-chain" not in jobs:
+        return ["pr-gates.yml 沒有 g1-supply-chain job：無法確認 G1 最先執行"]
+    def needs(name):
+        n = (jobs.get(name) or {}).get("needs") or []
+        return [n] if isinstance(n, str) else list(n)
+    out = []
+    for name in jobs:
+        if name == "g1-supply-chain" or name in G1_ORDER_EXEMPT_JOBS:
+            continue
+        seen, stack = set(), [name]
+        while stack:
+            cur = stack.pop()
+            for dep in needs(cur):
+                if dep not in seen:
+                    seen.add(dep); stack.append(dep)
+        if "g1-supply-chain" not in seen:
+            out.append(f"pr-gates.yml：job {name} 沒有經由 needs 依賴 g1-supply-chain（G1 必須最先執行；"
+                       f"不是閘門的 job 要列在 G1_ORDER_EXEMPT_JOBS）")
+    return out
+
+
+def _semgrep_and_order_selftest() -> list[str]:
+    fails = []
+    rules = ["config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten", "p/security-audit"]
+    def fetch(*cfg, name="s"):
+        return {"jobs": {"j": {"steps": [{"name": name, "run": "set +e\n# python3 x/semgrep_registry.py fetch p/old\n"
+                 "CONFIGS=$(python3 -I _trusted/scripts/semgrep_registry.py fetch --out \"$RUNNER_TEMP/r\" \\\n"
+                 "  --record reports/r.json \\\n  " + " ".join(cfg) + "); rc=$?\n"}]}}}
+    same = fetch("_trusted/config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten", "p/security-audit")
+    for label, wfs, want_n in [
+        ("規則集相同（含 _trusted/ 前綴、續行、註解行）", {"a.yml": same}, 0),
+        ("順序不同不算漂移", {"a.yml": fetch("p/security-audit", "config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten")}, 0),
+        ("少一個規則集", {"a.yml": fetch("config/semgrep/vibesec-rules.yaml", "p/owasp-top-ten")}, 1),
+        ("多一個規則集", {"a.yml": fetch(*rules, "p/xss")}, 1),
+        ("重複的規則集（集合相同）", {"a.yml": fetch(*rules, "p/owasp-top-ten")}, 1),
+        ("兩個 workflow 其中一個漂移", {"a.yml": same, "b.yml": fetch("p/owasp-top-ten")}, 1),
+        ("沒有任何 fetch", {"a.yml": {"jobs": {"j": {"steps": [{"run": "semgrep scan"}]}}}}, 1),
+    ]:
+        got = semgrep_ruleset_drift(wfs, rules)
+        if len(got) != want_n:
+            fails.append(f"semgrep_ruleset_drift：{label} → 預期 {want_n} 則，得到 {got}")
+    if not semgrep_ruleset_drift({"a.yml": same}, None):
+        fails.append("semgrep_ruleset_drift：semgrep_rules 缺席應報錯")
+    chain = lambda **extra: {"jobs": {"g1-supply-chain": {}, "g2-secrets": {"needs": "g1-supply-chain"},
+                                      "g3-sast-iac": {"needs": "g2-secrets"}, "g3-iac": {"needs": ["g2-secrets"]},
+                                      "g4-access-control": {"needs": "g3-sast-iac"}, "repo-validate": {},
+                                      "summary": {"needs": ["g1-supply-chain", "g4-access-control"]}, **extra}}
+    ok = chain()
+    no3 = chain(); no3["jobs"]["g3-sast-iac"] = {}
+    for label, wf, want_n in [
+        ("間接依賴（G4→G3→G2→G1）", ok, 0),
+        ("G3 拿掉 needs（G3 與依賴它的 G4 都報）", no3, 2),
+        ("新增沒有 needs 的閘門 job", chain(**{"g7-new": {}}), 1),
+        ("needs 指向不存在的 job", chain(**{"g7-new": {"needs": "nope"}}), 1),
+        ("沒有 g1-supply-chain", {"jobs": {"g2-secrets": {}}}, 1),
+    ]:
+        got = g1_first(wf)
+        if len(got) != want_n:
+            fails.append(f"g1_first：{label} → 預期 {want_n} 則，得到 {got}")
+    return fails
+
+
+def _job_timeouts_selftest() -> list[str]:
+    fails = []
+    vb = {"gates": {"g1_supply_chain": {"timeout_seconds": 600}, "g2_secrets": {"timeout_seconds": 300},
+                    "g3_sast_iac": {"timeout_seconds": 900}, "g4_access_control_review": {"timeout_seconds": 900},
+                    "g5_dast_api": {"timeout_seconds": 1800}, "g6_ai_red_team": {"timeout_seconds": 1800}}}
+    def wfs():
+        pr = {"jobs": {"g1-supply-chain": {"timeout-minutes": 10}, "g2-secrets": {"timeout-minutes": 5},
+                       "g3-sast-iac": {"timeout-minutes": 15}, "g3-iac": {"timeout-minutes": 15},
+                       "g4-access-control": {"timeout-minutes": 15}, "repo-validate": {"timeout-minutes": 20},
+                       "lockfile-check": {}, "summary": {}}}
+        return {"pr-gates.yml": pr, "staging-blackbox.yml": {"jobs": {"blackbox": {"timeout-minutes": 60}, "notify": {}}},
+                "nightly-full.yml": {"jobs": {"a": {"timeout-minutes": 15}, "b": {"timeout-minutes": 30}}}}
+    def case(label, mutate, want_sub, vibesec=vb):
+        w = wfs()
+        mutate(w)
+        got = job_timeouts(w, vibesec)
+        if want_sub is None and got:
+            fails.append(f"job_timeouts「{label}」應通過（得到 {got}）")
+        elif want_sub is not None and not any(want_sub in m for m in got):
+            fails.append(f"job_timeouts「{label}」應回報含「{want_sub}」的問題（得到 {got}）")
+    case("值都相符", lambda w: None, None)
+    case("g2-secrets 沒有 timeout-minutes", lambda w: w["pr-gates.yml"]["jobs"]["g2-secrets"].pop("timeout-minutes"), "g2-secrets")
+    case("g2-secrets 是 6", lambda w: w["pr-gates.yml"]["jobs"]["g2-secrets"].update({"timeout-minutes": 6}), "應為 5")
+    case("blackbox 只算一個閘門（30）", lambda w: w["staging-blackbox.yml"]["jobs"]["blackbox"].update({"timeout-minutes": 30}), "應為 60")
+    case("新 job 沒有歸類", lambda w: w["pr-gates.yml"]["jobs"].update({"g9-new": {"timeout-minutes": 5}}), "g9-new")
+    case("對應表的 job 被刪掉", lambda w: w["pr-gates.yml"]["jobs"].pop("g3-iac"), "g3-iac 不存在")
+    case("nightly 有 job 沒設", lambda w: w["nightly-full.yml"]["jobs"]["b"].pop("timeout-minutes"), "job b")
+    case("nightly 的值是 0", lambda w: w["nightly-full.yml"]["jobs"]["b"].update({"timeout-minutes": 0}), "job b")
+    case("timeout-minutes 是字串", lambda w: w["pr-gates.yml"]["jobs"]["g1-supply-chain"].update({"timeout-minutes": "10"}), "應為 10")
+    case("timeout_seconds 是字串", lambda w: None, "G2",
+         vibesec={"gates": {**vb["gates"], "g2_secrets": {"timeout_seconds": "300"}}})
+    case("timeout_seconds 缺席", lambda w: None, "G5",
+         vibesec={"gates": {k: v for k, v in vb["gates"].items() if k != "g5_dast_api"}})
+    case("沒有 nightly", lambda w: w.pop("nightly-full.yml"), "nightly-full.yml")
+    case("不足一分鐘也進位", lambda w: w["pr-gates.yml"]["jobs"]["g2-secrets"].update({"timeout-minutes": 6}), None,
+         vibesec={"gates": {**vb["gates"], "g2_secrets": {"timeout_seconds": 301}}})
+    return fails
+
+
 def lockfile_check_wiring(pr_gates: dict) -> list[str]:
     """PR 改了雜湊鎖定檔時，PR 版要實際以 --require-hashes 裝一次（#578）：閘門 job 只安裝 default branch 的版本，雜湊不符
     或裝不起來的鎖定檔要到合併後才壞。pr-gates.yml 恰有一個 job 以 `python3 -I scripts/lockfile_check.py check` 執行檢查，而且：
@@ -1718,6 +1942,96 @@ def step_mode_decisions(wf: dict) -> list[str]:
     return out
 
 
+def _sets_pythonutf8(call) -> bool:
+    """呼叫自己以 env 明示 PYTHONUTF8（例如測試刻意關掉 UTF-8 模式）：由呼叫端決定，不要求 -X utf8。"""
+    for k in call.keywords:
+        if k.arg == "env" and isinstance(k.value, ast.Dict):
+            if any(isinstance(x, ast.Constant) and x.value == "PYTHONUTF8" for x in k.value.keys):
+                return True
+    return False
+
+
+_SUBPROCESS_CALLS = frozenset({"run", "check_output", "Popen", "call", "check_call"})
+
+
+def subprocess_utf8_problems(src: str) -> list[tuple[int, str]]:
+    """子程序的文字輸出一律以 UTF-8 讀寫（#557）：Windows（cp950 等 locale）下，text=True 沒指定 encoding 會以 locale
+    解碼，子程序的中文輸出就 UnicodeDecodeError；Python 子程序沒有 -X utf8 時，它自己的 stdout 也以 locale 編碼。
+
+    - subprocess.run／check_output／Popen／call／check_call 帶 text=True 時要同時指定 encoding=。
+    - 參數清單以 sys.executable（或 PYTHON）開頭的呼叫，下一個參數要是 "-X", "utf8"；env 明示 PYTHONUTF8 的除外。
+    回傳 (行號, 說明)；原始碼無法剖析時回傳一筆（fail closed）。"""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [(e.lineno or 0, f"無法剖析，無法確認子程序的編碼設定：{e.msg}")]
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        kws = {k.arg: k for k in n.keywords if k.arg}
+        t = kws.get("text")
+        fname = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
+        if fname in _SUBPROCESS_CALLS and t is not None and not (isinstance(t.value, ast.Constant) and t.value.value is False) and "encoding" not in kws:
+            out.append((n.lineno, "text=True 沒有指定 encoding（Windows 會以 locale 解碼，#557）"))
+        if n.args and isinstance(n.args[0], ast.List) and n.args[0].elts:
+            first, rest = n.args[0].elts[0], n.args[0].elts[1:]
+            is_py = (isinstance(first, ast.Attribute) and first.attr == "executable"
+                     and isinstance(first.value, ast.Name) and first.value.id == "sys") \
+                or (isinstance(first, ast.Name) and first.id == "PYTHON")
+            utf8 = len(rest) >= 2 and all(isinstance(x, ast.Constant) for x in rest[:2]) \
+                and [rest[0].value, rest[1].value] == ["-X", "utf8"]
+            if is_py and not utf8 and not _sets_pythonutf8(n):
+                out.append((n.lineno, "Python 子程序沒有 -X utf8（子程序的 stdout 會以 locale 編碼，#557）"))
+    return sorted(out)
+
+
+# G2 的 gitleaks 全域與規則層級 allowlist 不得以 paths 涵蓋下列位置的新檔案（#554）：這些目錄以前整目錄豁免，
+# 真金鑰誤貼進文件或靶場時 G2 永遠抓不到。刻意的範例改用 regexes 精準豁免。探測路徑是「之後可能新增」的檔案，
+# 不是現有檔案。
+GITLEAKS_NO_PATH_EXEMPTION_PROBES = (
+    "docs/vibesec-new-file.md", "docs/sub/vibesec-new-file.md", "docs/vibesec-new-file.yaml",
+    "examples/vulnapp/vibesec-new-file.md", "examples/vulnapp/app/vibesec-new-file.py",
+    "examples/vulnapp/infra/vibesec-new-file.tf", "examples/vulnapp/.env.example",
+)
+
+
+def gitleaks_path_exemption_problems(toml_text: str) -> list[str]:
+    """config/gitleaks.toml 的 allowlist paths（全域 [allowlist]／[[allowlists]] 與各規則的）涵蓋
+    GITLEAKS_NO_PATH_EXEMPTION_PROBES 任一路徑 → 回報。不是合法 TOML、paths 的樣式不是合法 regex → 回報（fail-closed）。"""
+    import tomllib
+    try:
+        cfg = tomllib.loads(toml_text)
+    except Exception as e:
+        return [f"gitleaks 設定無法解析：{e}"]
+    lists = []
+
+    def collect(where, al):
+        for i, a in enumerate(al if isinstance(al, list) else [al]):
+            if isinstance(a, dict):
+                lists.append((f"{where}[{i}]" if isinstance(al, list) else where, a))
+    for key in ("allowlist", "allowlists"):
+        if key in cfg:
+            collect(key, cfg[key])
+    for r in cfg.get("rules") or []:
+        for key in ("allowlist", "allowlists"):
+            if isinstance(r, dict) and key in r:
+                collect(f"rules[{r.get('id', '?')}].{key}", r[key])
+    out = []
+    for where, al in lists:
+        for pat in al.get("paths") or []:
+            try:
+                rx = re.compile(pat)
+            except (re.error, TypeError) as e:
+                out.append(f"{where} 的 paths 樣式 {pat!r} 無法解析：{e}")
+                continue
+            hit = [p for p in GITLEAKS_NO_PATH_EXEMPTION_PROBES if rx.search(p)]
+            if hit:
+                out.append(f"{where} 的 paths 樣式 {pat!r} 整個豁免了 {hit[0]} 這類新檔案："
+                           "docs/ 與 examples/vulnapp/ 的刻意範例改用 regexes 精準豁免（#554）")
+    return out
+
+
 def selftest() -> list[str]:
     fails: list[str] = []
     SP = lambda cond=None: {"uses": SETUP_PYTHON_ACTION + "0" * 40, **({"if": cond} if cond else {})}
@@ -1727,6 +2041,8 @@ def selftest() -> list[str]:
     fails += _trusted_validate_selftest()
     fails += _artifact_digest_selftest()
     fails += _nightly_full_selftest()
+    fails += _job_timeouts_selftest()
+    fails += _semgrep_and_order_selftest()
     wf_ok = "on: push\npermissions:\n  contents: read\n\njobs:\n  a:\n    permissions:\n      security-events: write\n"
     wf_bad = "on: push\npermissions:\n  contents: read\n  # 說明\n  security-events: write\n  actions: read\njobs: {}\n"
     for label, got, want in [
@@ -2353,6 +2669,7 @@ def selftest() -> list[str]:
     art = lambda *steps: {"jobs": {"blackbox": {"steps": list(steps)}}}
     fails += _wiring_cases("semgrep_sarif_redaction", semgrep_sarif_redaction, _redaction_cases())
     fails += _merge_diff_and_suppression_selftest()
+    fails += _issue557_selftest()
     fails += _wiring_cases("blackbox_artifact_scope", blackbox_artifact_scope, [
         ("靶場完整、外部只有閘門結果", art(up(LAB_UPLOAD_IF, "reports/"), up(ext_if, ext_paths)), False),
         ("外部只上傳部分閘門結果", art(up(ext_if, "reports/g6-gate.json")), False),
@@ -2367,6 +2684,31 @@ def selftest() -> list[str]:
     ])
     return fails
 
+
+
+def _issue557_selftest() -> list[str]:
+    cases = [
+        ("text=True 沒有 encoding", 'subprocess.run(["git"], text=True)\n', 1),
+        ("text=True 有 encoding", 'subprocess.run(["git"], text=True, encoding="utf-8")\n', 0),
+        ("text=False 不管", 'subprocess.run(["git"], text=False)\n', 0),
+        ("text=變數也要 encoding", 'subprocess.run(["git"], text=t)\n', 1),
+        ("sys.executable 沒有 -X utf8", 'subprocess.run([sys.executable, "-I", "x.py"], capture_output=True)\n', 1),
+        ("sys.executable 有 -X utf8", 'subprocess.run([sys.executable, "-X", "utf8", "-I", "x.py"])\n', 0),
+        ("-X 放在後面不算", 'subprocess.run([sys.executable, "-I", "-X", "utf8"])\n', 1),
+        ("PYTHON 常數", 'subprocess.run([PYTHON, "-c", "1"])\n', 1),
+        ("env 明示 PYTHONUTF8", 'subprocess.run([sys.executable, "-c", "1"], env={**os.environ, "PYTHONUTF8": "0"})\n', 0),
+        ("兩項都缺", 'subprocess.run([sys.executable, "x.py"], text=True)\n', 2),
+        ("不是子程序的 text= 參數", 'self.write_override(text=text)\n', 0),
+        ("check_output 也算", 'subprocess.check_output(["git"], text=True)\n', 1),
+        ("非 Python 指令", 'subprocess.run(["semgrep", "--version"])\n', 0),
+        ("無法剖析", 'subprocess.run(\n', 1),
+    ]
+    fails = []
+    for label, src, want in cases:
+        got = subprocess_utf8_problems(src)
+        if len(got) != want:
+            fails.append(f"subprocess_utf8_problems（{label}）：預期 {want} 筆，得到 {got}")
+    return fails
 
 
 def _merge_diff_and_suppression_selftest() -> list[str]:
@@ -2442,6 +2784,7 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
         ("只出現在註解", step(rev + "// getCollaboratorPermissionLevel\n"), "getCollaboratorPermissionLevel"),
     ])
     fails += _issue549_selftest()
+    fails += _issue554_selftest()
     return fails
 
 
@@ -2508,6 +2851,28 @@ def _issue549_selftest() -> list[str]:
         ("沒有 KEV 步驟", {"jobs": {}}, "應恰有一個"),
     ])
     return fails
+
+def _issue554_selftest() -> list[str]:
+    """#554：gitleaks allowlist 的 paths 不得整個豁免 docs/ 與 examples/vulnapp/。全域、[[allowlists]]、規則層級各有正反例。"""
+    fails = []
+    q = "'" * 3
+    base = f"[allowlist]\npaths = [{q}^evals/cases/.*\\.yaml${q}, {q}(^|/)uv\\.lock${q}]\nregexes = [{q}VIBESEC-FAKE{q}]\n"
+    add = lambda pat: base.replace("paths = [", f"paths = [{q}{pat}{q}, ")
+    for label, text, want in (
+            ("只豁免 evals 與 lockfile", base, None),
+            ("沒有 allowlist", "title = 'x'\n", None),
+            ("全域整目錄豁免靶場（#554 以前）", add("^examples/vulnapp/.*"), "examples/vulnapp"),
+            ("全域豁免 docs 的 md（#554 以前）", add("^docs/.*\\.md$"), "docs/"),
+            ("只豁免 docs 的子目錄也不行", add("^docs/sub/"), "docs/sub/"),
+            ("[[allowlists]] 寫法", f"[[allowlists]]\npaths = [{q}^examples/{q}]\n", "examples/vulnapp"),
+            ("規則層級", f"[[rules]]\nid = 'x'\nregex = 'y'\n[rules.allowlist]\npaths = [{q}^docs/{q}]\n", "rules[x]"),
+            ("壞掉的 regex", f"[allowlist]\npaths = [{q}^docs/({q}]\n", "無法解析"),
+            ("不是 TOML", "[allowlist\n", "無法解析")):
+        got = gitleaks_path_exemption_problems(text)
+        if (want is None and got) or (want is not None and not (got and want in got[0])):
+            fails.append(f"gitleaks_path_exemption_problems（{label}）：預期 {want}，得到 {got}")
+    return fails
+
 
 
 def _node_pin_cases() -> list:

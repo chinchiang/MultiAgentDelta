@@ -122,8 +122,8 @@ class ListCliTests(unittest.TestCase):
 
     def test_sarif_gate_prints_the_same_list_after_the_gate_line(self):
         p = self.write("semgrep.sarif", sarif(note("Timeout when running r.x on big.py")))
-        r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/sarif_gate.py"), "--gate", "G3",
-                            "--tool", f"semgrep={p}", "--out", str(self.d / "g3.json")], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/sarif_gate.py"), "--gate", "G3",
+                            "--tool", f"semgrep={p}", "--out", str(self.d / "g3.json")], capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("工具通知清單\tsemgrep\t1\n工具通知\tsemgrep\twarning\tTimeout\tr.x\tbig.py", r.stdout)
 

@@ -23,6 +23,7 @@ permissions:
 jobs:
   semgrep-full:
     name: Semgrep 全量（無 baseline）
+    timeout-minutes: 15   # 全量掃描，不用 timeout_seconds（PR 範圍）；近 6 次最長 93 秒（#389）
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -119,6 +120,7 @@ jobs:
 
   g1-full:
     name: G1 全量供應鏈（Syft/Grype/Trivy + EPSS/KEV 富化）
+    timeout-minutes: 30   # 全量掃描，不用 timeout_seconds（PR 範圍）；近 6 次最長 253 秒（#389）
     runs-on: ubuntu-latest
     # job 層級權限會整組取代 workflow 層級。簽發 SBOM 來源證明的 id-token／attestations 不放在這裡：
     # 這個 job 跑第三方 action（syft／grype／trivy），不能讓它們拿到簽章身分；簽發與驗證在 g1-attest job。
@@ -238,7 +240,7 @@ jobs:
           try:
               if kev_src.get("status") not in ("fetched", "cached"):
                   raise ValueError(kev_src.get("status_reason") or "KEV feed 未取得")
-              kev_set, kev_released = load_kev(CACHE / "kev.json")
+              kev_set, kev_released = load_kev(CACHE / "kev.json", kev_src)   # 新鮮度與 g1_kev.py 同一套判斷（#546）
           except Exception as e:
               kev_set, kev_reason = None, f"KEV 未知：{type(e).__name__}: {e}"
               print(kev_reason)
@@ -877,6 +879,13 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
           echo "VIBESEC_GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+      # G6 評測直接套用 config/promptfoo/tests.yaml 的斷言，javascript 斷言由 run_evals.py 交給 node 執行（#516）。
+      # 找不到 node → 那些案例記 incomplete、baseline 判退步，不會靜默通過。版本與 pr-gates／staging 相同（#613），不開套件快取
+      - name: Setup Node.js（釘選版本，#613）
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
       - name: 執行評測（靶場只在 127.0.0.1 啟動；AGENTS.md 規則 8）
         # 退出碼 1 = 相對 baseline 退步（任何 FP／FN，或應實測的案例變成 untested／incomplete）→ job 標紅。
         # 不得以 continue-on-error 或縮減 baseline 讓它轉綠（AGENTS.md 規則 1、2）。

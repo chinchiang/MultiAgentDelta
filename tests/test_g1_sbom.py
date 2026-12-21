@@ -177,6 +177,32 @@ class SyftWorkingDirectoryTests(unittest.TestCase):
     """#599：syft 會載入工作目錄的 .syft.yaml（以 syft 1.38.0 的 `config --load` 實測），exclude 可讓套件不進 SBOM。
     run_syft 必須在空的暫存目錄執行，不得繼承呼叫端（CI 為 PR head 工作區）的工作目錄。"""
 
+    def test_unsupported_ecosystem_only_is_incomplete(self):
+        """#398：受驗樹只有 Cargo.lock → SBOM 核對 incomplete（以前沒有可核對的鎖定檔，摘要是 pass）。"""
+        with tempfile.TemporaryDirectory() as d:
+            tree = pathlib.Path(d)
+            (tree / "Cargo.lock").write_text("# rust\n", encoding="utf-8")
+            s = g1_sbom.check(_bom(), tree)
+        self.assertEqual(s["status"], "incomplete")
+        self.assertIn("rust：Cargo.lock", s["status_reason"] or "")
+
+    def test_unsupported_ecosystem_next_to_npm_lockfile(self):
+        """package-lock.json 加 go.sum，npm 套件都在 SBOM：incomplete（因為 go.sum），npm 的核對結果照常記錄。"""
+        lock = {"name": "x", "lockfileVersion": 3, "packages": {"": {"name": "x"},
+                "node_modules/left-pad": {"version": "1.3.0", "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"}}}
+        with tempfile.TemporaryDirectory() as d:
+            tree = pathlib.Path(d)
+            (tree / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            (tree / "svc").mkdir()
+            (tree / "svc/go.sum").write_text("example.com/m v1.0.0 h1:x\n", encoding="utf-8")
+            s = g1_sbom.check(_bom("pkg:npm/left-pad@1.3.0"), tree)
+            (tree / "svc/go.sum").unlink()
+            clean = g1_sbom.check(_bom("pkg:npm/left-pad@1.3.0"), tree)
+        self.assertEqual(s["status"], "incomplete")
+        self.assertIn("go：svc/go.sum", s["status_reason"] or "")
+        self.assertEqual(s["lockfiles"], {"package-lock.json": {"pinned": 1, "missing": []}})
+        self.assertEqual((clean["status"], clean["status_reason"]), ("pass", None))   # 只有 npm 鎖定檔：與以前相同
+
     def test_run_syft_runs_in_an_empty_directory_not_the_caller_cwd(self):
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)

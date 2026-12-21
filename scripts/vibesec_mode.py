@@ -92,7 +92,7 @@ def selftest() -> list[str]:
     code = ("import sys; sys.modules['yaml'] = None; sys.path.insert(0, %r)\n"
             "import vibesec_mode as m\n"
             "print(m.read_mode('mode: enforce\\n')[0], 'yaml' in sys.modules and sys.modules['yaml'] is not None)") % str(here)
-    p = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+    p = subprocess.run([sys.executable, "-X", "utf8", "-I", "-c", code], capture_output=True, text=True, encoding="utf-8", timeout=60)
     if p.returncode != 0 or p.stdout.split() != ["enforce", "False"]:
         fails.append(f"PyYAML 不可 import 時仍可使用、不 import PyYAML（得到 exit {p.returncode}：{p.stdout.strip()} {p.stderr.strip()[-200:]}）")
     for label, text, key, want in [("risk_tier", "mode: shadow\nrisk_tier: L3  # 註解\n", "risk_tier", "L3"),

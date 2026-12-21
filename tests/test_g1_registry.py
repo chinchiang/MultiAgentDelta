@@ -57,7 +57,8 @@ class NpmFacts(unittest.TestCase):
     def test_found_is_translated(self):
         reg, t = registry({NPM: NPM_META, NPM_DL: {"downloads": 5000}})
         r = reg.facts("npm", "left-pad", "1.3.0")
-        self.assertEqual(r, gr.Found(gr.Facts("npm", "left-pad", "1.3.0", OLD, {"postinstall": "node x.js"}, 5000)))
+        self.assertEqual(r, gr.Found(gr.Facts("npm", "left-pad", "1.3.0", OLD, {"postinstall": "node x.js"}, 5000,
+                                              gr.Unknown("time.created 缺漏"), 1)))
         self.assertEqual(t.calls, [NPM, NPM_DL], "先查中繼資料，再查週下載量")
 
     def test_version_defaults_to_latest_and_v_prefix_matches(self):
@@ -119,11 +120,35 @@ class NpmFacts(unittest.TestCase):
                 self.assertIsInstance(reg.facts("npm", "left-pad", None), gr.Unavailable)
 
 
+class ReleaseHistory(unittest.TestCase):
+    """#553：名稱相似度命中時判斷成熟度用的發布歷史。"""
+
+    def test_npm_first_release_and_version_count(self):
+        meta = {**NPM_META, "time": {**NPM_META["time"], "created": "2011-03-04T00:00:00Z"},
+                "versions": {**NPM_META["versions"], "1.0.0": {}}}
+        reg, _ = registry({NPM: meta, NPM_DL: {"downloads": 5000}})
+        f = reg.facts("npm", "left-pad", "1.3.0").facts
+        self.assertEqual((f.first_published_at, f.release_count), ("2011-03-04T00:00:00Z", 2))
+
+    def test_pypi_earliest_upload_over_releases_with_files(self):
+        meta = {**PYPI_META, "releases": {**PYPI_META["releases"],
+                                          "0.1": [{"upload_time_iso_8601": "2011-02-14T00:00:00Z"},
+                                                  {"upload_time_iso_8601": "2011-02-13T00:00:00Z"}],
+                                          "0.2": []}}
+        reg, _ = registry({PYPI: meta})
+        f = reg.facts("pypi", "requests", "2.32.0").facts
+        self.assertEqual((f.first_published_at, f.release_count), ("2011-02-13T00:00:00Z", 2), "沒有上傳檔案的版本不算")
+
+    def test_pypi_history_without_any_files_is_unknown(self):
+        self.assertIsInstance(gr._pypi_history({"1.0": []})[0], gr.Unknown)
+        self.assertIsInstance(gr._pypi_history({"1.0": "壞資料"})[1], gr.Unknown)
+
+
 class PypiFacts(unittest.TestCase):
     def test_found_is_translated_and_npm_only_fields_are_not_applicable(self):
         reg, t = registry({PYPI: PYPI_META})
         r = reg.facts("pypi", "requests", "2.32.0")
-        self.assertEqual(r, gr.Found(gr.Facts("pypi", "requests", "2.32.0", OLD, None, None)))
+        self.assertEqual(r, gr.Found(gr.Facts("pypi", "requests", "2.32.0", OLD, None, None, OLD, 1)))
         self.assertEqual(t.calls, [PYPI], "PyPI 只查一次，沒有週下載量與安裝腳本")
 
     def test_version_defaults_to_the_current_one_and_pep440_equal_versions_match(self):

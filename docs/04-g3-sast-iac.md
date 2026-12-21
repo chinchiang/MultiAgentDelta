@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G3` |
 | 性質 | 白箱、確定性（規則 + 污點分析）；PR diff-aware < 5 分鐘；夜間全量 |
-| 設定 | `vibesec.yaml` → `gates.g3_sast_iac`（`diff_aware: true`、`tools: [semgrep, checkov, trivy-config]`、`semgrep_rules: [config/semgrep/vibesec-rules.yaml, p/owasp-top-ten, p/security-audit]`、`semgrep_taint_mode: true`、`timeout_seconds: 900`）；CodeQL 不在此設定，由 repo 的 Code scanning default setup 執行 |
+| 設定 | `vibesec.yaml` → `gates.g3_sast_iac`（`semgrep_rules: [config/semgrep/vibesec-rules.yaml, p/owasp-top-ten, p/security-audit]`、`timeout_seconds: 900`）；工具固定為 semgrep、checkov、trivy config，污點分析由規則自己的 `mode: taint` 決定（以前的 `diff_aware`、`tools`、`semgrep_taint_mode` 沒有讀取者，#386 刪除）；CodeQL 不在此設定，由 repo 的 Code scanning default setup 執行 |
 | 規則 / 設定 | `config/semgrep/vibesec-rules.yaml`、`config/checkov/.checkov.yaml`、`config/checkov/custom/imdsv2_required.yaml`、`config/checkov/custom/cors_wildcard.yaml`；`.semgrepignore` 排除 `examples/vulnapp/`、`evals/`（刻意有漏洞的靶場與評測 fixture 不被 G3 掃描） |
 | 負責 | DevOps / 平台（CI 整合）、AppSec（規則） |
 
@@ -18,7 +18,7 @@
 
 | 時機 | 範圍 | 工具 | 時間目標 |
 |---|---|---|---|
-| 每次 PR（`diff_aware: true`） | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
+| 每次 PR | 全 repo；semgrep 以 `--baseline-commit` 只報相對 base 新增的發現，Checkov 與 `trivy config` 全量 | Semgrep（taint）、Checkov、`trivy config` | **< 5 分鐘**（超過 → 縮 ruleset，不是關閉） |
 | 夜間（`nightly-full.yml`） | 全 repo | Semgrep 全量、Checkov 與 Trivy config（`g3-iac-full`），三者的 SARIF 由 `g3-full` 經 `sarif_gate.py --scope full` 與 `gate_verdict.py` 以 enforce 的規則判定：有 blocking 發現或 SARIF 缺席 → job 轉紅並開追蹤 issue（#582）；G3 因工具通知 incomplete 時，通知另和 `config/nightly/expected-incomplete.yaml` 的已知工具剖析失敗（tool、去掉目錄前綴的規則、檔案）比對，清單外的通知或工具自報失敗 → 轉紅（`scripts/nightly_expected.py`，#597） | 不限 |
 | PR、push 到 main、每週排程（Code scanning default setup） | 全 repo | CodeQL（跨檔跨函式；語言 python、actions，query suite default；repo 設定，不在任何 workflow 檔） | 不限 |
 | 手動 | 指定目錄 | 同上 | — |
@@ -88,7 +88,7 @@ USER app             # ← 最後一個 USER 不得為 root
 |---|---|---|---|
 | `vibesec.g3.sql-string-concat`（py / js） | 污點 → SQL sink | CWE-89 | blocking |
 | `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，或同一函式內先組進變數再執行（`q = f"…{x}…"; conn.execute(q)`，#581），無需來源 | CWE-89 | blocking |
-| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`） | CWE-78 | blocking |
+| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`）。Python 版沒有可辨識的來源時，指令字串裡任何沒經過 `shlex.quote`／`int` 的變數都算不可信（#595 的維護者決定：非常值即擋）；`subprocess.run`／`asyncio.run` 本身不是來源，常值指令不命中 | CWE-78 | blocking |
 | `vibesec.g3.command-injection-shell-argv`（py） | 污點 → 參數陣列裡的 shell 指令字串（`["sh", "-c", …]`，沒有 `shell=True`，#581） | CWE-78 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.code-injection`（py） | 污點 → `eval()` / `exec()`（#581） | CWE-94 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.xss-innerhtml`（js）、`vibesec.g3.xss-unescaped-render-py`（gate 內歸戶為 `xss-innerhtml`） | 污點（含 LLM 輸出）→ HTML sink | CWE-79 | advisory |
@@ -154,7 +154,7 @@ python3 scripts/g3_sast.py --target ../MultiAgentBeta [--base <ref>] --out-dir r
 | checkov | 掃目標**追蹤中檔案（含未追蹤、未被 `.gitignore` 排除的檔案，#568）的暫存副本**（去掉 `.checkov.yaml`／`.checkov.yml` 與 symlink），工作目錄為空的暫存目錄；SARIF 路徑改回相對目標根目錄 | checkov 會自動載入被掃目錄與工作目錄的 `.checkov.yaml`，可停用檢查，或以 `external-checks-dir` 載入並**執行**目標的 Python 檢查；symlink 可能指向主機上的檔案 |
 | trivy | `trivy config <target>`，工作目錄為空的暫存目錄 | trivy 從工作目錄讀 `.trivyignore`／`trivy.yaml` |
 
-registry 規則集（`p/owasp-top-ten`、`p/security-audit`）由 `scripts/semgrep_registry.py` 下載一次、算出 SHA-256，再把**同一份檔案**交給 `--config`，不再讓 semgrep 自己在執行時下載（#374）。以前同一份程式碼在不同時間掃描，G3 的結果時有時無（nightly 11/23 與 11/24 掃同一個 commit，`validate.py:520` 的 `tainted-env-args` 一次有、一次沒有），卻沒有任何紀錄能分辨是規則集變了，還是 semgrep 不穩定；另外下載一份來算雜湊也沒用，因為 semgrep 會自己再下載一次，兩次的內容可能不同。名稱、SHA-256、位元組數與下載時間寫到 `<out-dir>/semgrep-rulesets.json` 並印進 log；任一份下載失敗、HTTP 狀態不是 200，或內容不是 semgrep 規則檔，semgrep 就記 error、G3 記 `incomplete`，不退回 `--config p/<名稱>`。內容不是 UTF-8 或不是規則檔時，原因會附上收到的位元組數與前 200 bytes（以 bytes 的 repr 轉義成一行），從 log 就能分辨收到的是錯誤頁、空內容還是別的東西。規則集不收進 repo（registry 規則多半採 Semgrep Rules License，公開 repo 重新散布可能不被允許）。本機的 `g3_sast.py`、`pr-gates.yml` 與 `nightly-full.yml` 都用這個方式：CI 下載到 `$RUNNER_TEMP`（工作區之外），紀錄同時寫進 SARIF 每個 run 的 `properties.vibesec_semgrep_rulesets` 並以 artifact 上傳（`reports/semgrep-rulesets.json`）。取得失敗時，pr-gates 不執行 semgrep、沒有 SARIF，G3 記 `incomplete`；nightly 的 job 變紅。`scripts/ci_invariants.py` 的 `semgrep_registry_wiring` 擋下 workflow 再出現 `--config p/`，也要求 semgrep 帶 `-j`，數值取自 `scripts/g3_sast.py` 的 `SEMGREP_MAX_JOBS`。`.pre-commit-config.yaml` 仍直接用 registry，沒有記錄雜湊。
+registry 規則集（`p/owasp-top-ten`、`p/security-audit`）由 `scripts/semgrep_registry.py` 下載一次、算出 SHA-256，再把**同一份檔案**交給 `--config`，不再讓 semgrep 自己在執行時下載（#374）。以前同一份程式碼在不同時間掃描，G3 的結果時有時無（nightly 11/23 與 11/24 掃同一個 commit，`validate.py:520` 的 `tainted-env-args` 一次有、一次沒有），卻沒有任何紀錄能分辨是規則集變了，還是 semgrep 不穩定；另外下載一份來算雜湊也沒用，因為 semgrep 會自己再下載一次，兩次的內容可能不同。名稱、SHA-256、位元組數與下載時間寫到 `<out-dir>/semgrep-rulesets.json` 並印進 log；任一份下載失敗、HTTP 狀態不是 200，或內容不是 semgrep 規則檔，semgrep 就記 error、G3 記 `incomplete`，不退回 `--config p/<名稱>`。內容不是 UTF-8 或不是規則檔時，原因會附上收到的位元組數與前 200 bytes（以 bytes 的 repr 轉義成一行），從 log 就能分辨收到的是錯誤頁、空內容還是別的東西。規則集不收進 repo（registry 規則多半採 Semgrep Rules License，公開 repo 重新散布可能不被允許）。本機的 `g3_sast.py`、`pr-gates.yml` 與 `nightly-full.yml` 都用這個方式：CI 下載到 `$RUNNER_TEMP`（工作區之外），紀錄同時寫進 SARIF 每個 run 的 `properties.vibesec_semgrep_rulesets` 並以 artifact 上傳（`reports/semgrep-rulesets.json`）。取得失敗時，pr-gates 不執行 semgrep、沒有 SARIF，G3 記 `incomplete`；nightly 的 job 變紅。`scripts/ci_invariants.py` 的 `semgrep_registry_wiring` 擋下 workflow 再出現 `--config p/`，也要求 semgrep 帶 `-j`，數值取自 `scripts/g3_sast.py` 的 `SEMGREP_MAX_JOBS`。`.pre-commit-config.yaml` 仍直接用 registry，沒有記錄雜湊。三處的規則集都必須等於 `vibesec.yaml` 的 `semgrep_rules`：workflow 由 `ci_invariants.semgrep_ruleset_drift` 比對每一次 `semgrep_registry.py fetch` 的參數（以集合比對，因為 semgrep 合併所有 `--config`，順序不影響結果；重複的項目與「沒有任何 fetch」也報錯，#387），pre-commit 由 `precommit_semgrep_drift` 比對；不一致時 `validate.py` 報錯。
 
 semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；`os.cpu_count()` 讀不到時用 1），本 repo 與外部專案、full 與 diff 模式都一樣（#344）。semgrep 1.179.0 的預設平行數是全部核心；在 32 核心的機器上掃多個檔案時，約一半的執行會無訊息 `exit 2`（G3 記 `incomplete`），`-j` 不大於 8 時實測不會發生。上限取 4，與 CI runner 的 4 vCPU 一致。CI 的 `pr-gates.yml`、`nightly-full.yml` 也帶 `-j 4`（#374），由 `ci_invariants` 確認它跟 `SEMGREP_MAX_JOBS` 一致。
 
@@ -209,7 +209,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
    - `el.innerHTML = params.get('q')` → `xss-innerhtml`（`g3-xss-pos-01`）；`textContent` → 無（`g3-xss-neg-01`）。
    - FastAPI 路由參數 `+` 拼接進 `HTMLResponse` → `xss-unescaped-render-py`（`g3-xss-py-pos-01`）；先 `html.escape()` → 無（`g3-xss-py-neg-01`）。
    - 同檔 helper `q = f"… '{name}'"; conn.execute(q)` → `sql-fstring-execute`（`g3-sql-helper-pos-01`）；字串常值相接、值以參數帶入 → 無（`g3-sql-helper-neg-01`）。
-   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。
+   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。沒有來源的變數（`g3-cmdi-nosrc-pos-01`）、`os.system(cmd)`（`g3-cmdi-ossystem-pos-01`）→ `command-injection`；常值指令（`g3-cmdi-const-neg-01`）、經 `shlex.quote` 的變數（`g3-cmdi-quote-neg-01`）→ 無（#595）。
    - 路由參數進 `eval()` → `code-injection`（`g3-codeinj-pos-01`）；`ast.literal_eval()` → 無（`g3-codeinj-neg-01`）。
    - `opts = {"verify_signature": False}; jwt.decode(…, options=opts)` → `jwt-alg-none`（`g3-jwt-opts-pos-01`）；`opts` 沒有停用驗簽 → 無（`g3-jwt-opts-neg-01`）。
    - `const user = jwtDecode(…); if (user.role === 'admin')` → `jwt-alg-none`（`g3-jwt-decode-authz-pos-01`）；`const payload = jwt.decode(token); if (payload.exp)` → 無（`g3-jwt-decode-authz-neg-01`）。

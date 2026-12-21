@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
-| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`stage: staging`、`target_url_env: VIBESEC_TARGET_URL`、`tools: [zap-baseline, zap-api-scan, api-probes]`、`two_account_test: required`、`account_a_token_env: VIBESEC_TOKEN_A`、`account_b_token_env: VIBESEC_TOKEN_B`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
+| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`tools: [zap-baseline, zap-api-scan, api-probes]`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
 | 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
@@ -18,8 +18,8 @@
 
 ## 觸發時機與性質
 
-- 部署到 staging 後、上線前；定期複測。
-- 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（`two_account_test: required`），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
+- 部署到 staging 後、上線前；定期複測。目標 URL 固定讀環境變數 `VIBESEC_TARGET_URL`，兩個帳號固定讀 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（以前 `vibesec.yaml` 的 `stage`、`target_url_env`、`two_account_test`、`account_a_token_env`、`account_b_token_env` 沒有讀取者，#386 刪除）。
+- 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（雙帳號測試是必要條件），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
 - 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
 
 ## 核心任務
@@ -82,7 +82,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$VIBESEC_TARGET_URL/api/admin/users" \
 
 判定：`alg:none` 被接受 → `vibesec.g5.jwt-alg-none`；公鑰簽的 HS256 被接受 → `vibesec.g5.jwt-alg-confusion`（皆 blocking，CWE-347，E3）。白箱對應 `vibesec.g3.jwt-alg-*`。
 
-CI 的 api-probes 只對受測服務宣告的 `jwt_paths`（兩項 JWT 檢查共用）送偽造 token：帳號 A 的合法 token 在該路徑拿到 200，才送偽造的 token；接受（200）→ `fail`，明確 401／403 → `pass`，其餘 → `untested`。判定前依序檢查：宣告為不適用 → `not_applicable`（宣告的理由）；缺帳號 A 的 token → `untested`；token 不是三段格式 → `not_applicable`（「提供的 token 不是 JWT」）；沒有宣告 `jwt_paths` → `untested`（未宣告）。
+CI 的 api-probes 只對受測服務宣告的 `jwt_paths`（兩項 JWT 檢查共用）送偽造 token，**每一條路徑分別判定**（#552）：帳號 A 的合法 token 在該路徑拿到 200、偽造 token 回 401／403 → 這條路徑拒絕；偽造 token 回 200 → 接受；合法 token 拿不到 200，或偽造 token 回 500、302、請求失敗 → 這條路徑無法驗證。任一條接受 → `fail`；否則任一條無法驗證 → `untested`（原因列出這些路徑）；每一條都拒絕 → `pass`。所以 `jwt_paths` 只列真的受 JWT 保護的路徑。`alg:none` 依序試 `none`、`None`、`NONE` 三種寫法（有些函式庫只擋小寫）：任一種被接受 → 接受，三種都 401／403 才算這條路徑拒絕。判定前依序檢查：宣告為不適用 → `not_applicable`（宣告的理由）；缺帳號 A 的 token → `untested`；token 不是三段格式 → `not_applicable`（「提供的 token 不是 JWT」）；沒有宣告 `jwt_paths` → `untested`（未宣告）。
 
 `jwt_alg_confusion` 的四種狀態（incomplete ≠ pass）：探針讀登入 token 的 header `alg` →
 - 對稱演算法（`HS*`）：無公鑰可混淆 → `not_applicable`（附理由）。
@@ -104,10 +104,10 @@ for u in \
   curl -s -X POST "$VIBESEC_TARGET_URL/api/import" -H "$A" -H 'Content-Type: application/json' \
        -d "{\"url\":\"$u\"}" | tee -a reports/g5/ssrf.log
 done
-# 回應含角色名 / AccessKeyId / token = vibesec.g5.ssrf-metadata（advisory，CWE-918，E3；同一端點若能抓到 loopback canary，另記 blocking 的 vibesec.g5.ssrf-internal-fetch）
+# 回應含角色名 / AccessKeyId / token = vibesec.g5.ssrf-metadata（advisory，CWE-918，E3；同一端點若能抓到內部位址 canary，另記 blocking 的 vibesec.g5.ssrf-internal-fetch）
 ```
 
-CI 的 api-probes 只測受測服務宣告的候選端點（`ssrf_metadata.candidates`：`path`、`method`（GET 放 query、POST 放 JSON body）、帶 URL 的參數名稱），每一筆送 metadata URL、loopback canary 與無關參數各一次。判定：任一筆讀到 metadata 或抓到 loopback canary → `fail`；**每一筆**都以 400／403 拒絕 metadata URL、且改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`，原因寫出驗過幾筆；其餘 `untested` 並列出沒驗過的候選端點。
+CI 的 api-probes 只測受測服務宣告的候選端點（`ssrf_metadata.candidates`：`path`、`method`（GET 放 query、POST 放 JSON body）、帶 URL 的參數名稱），每一筆送 metadata URL、內部位址 canary 與無關參數各一次。canary 預設是 `http://127.0.0.1:<目標的外部 port>/openapi.json`、標記字串 `openapi`；目標在反向代理後（外部 443、應用 8000）或該位址沒有 openapi 時打不中，可在宣告的 `ssrf_metadata.canary` 指定 `url` 與 `marker`（回應含 marker 才算抓到）。判定：任一筆讀到 metadata 或抓到 canary → `fail`；**每一筆**都以 400／403 拒絕 metadata URL **與 canary**、且改帶無關參數名時**不是**同一個狀態碼（代表是針對 URL 參數的拒絕，而不是缺參數驗證、整個端點需登入或 WAF 一律擋）→ `pass`，原因寫出驗過幾筆；其餘 `untested` 並列出沒驗過的候選端點。只看 metadata 的話，只用 denylist 擋 169.254、其他內網位址照抓的端點會記 `pass`（#552），所以 metadata 被拒、canary 卻沒有被明確拒絕也沒確認抓到時記 `untested`，原因提示可宣告 canary。
 
 此處與 G3 `vibesec.g3.imdsv1-allowed` 直接呼應：IaC 未強制 IMDSv2 的白箱發現，由此黑箱證實是否真能取到憑證。
 
@@ -127,8 +127,8 @@ curl -s "$VIBESEC_TARGET_URL/api/todos/not-an-int" -H "$A" | grep -Eqi 'Tracebac
 
 CI 的 api-probes 只打受測服務宣告的路徑：
 
-- `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；每一條都有回應、沒有 200 → `pass`；有一條請求失敗 → `untested`。
-- `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記 → `vibesec.g5.debug-stacktrace`；每一條都有回應、沒有外洩 → `pass`；有一條請求失敗（逾時、斷線）→ `untested`。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
+- `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；有一條請求失敗或回 5xx（伺服器錯誤不代表文件沒有暴露，#552）→ `untested`；每一條都有非 5xx 的回應、沒有 200 → `pass`。
+- `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記（不論狀態碼）→ `vibesec.g5.debug-stacktrace`；有一條請求失敗（逾時、斷線）→ `untested`。只有 2xx、輸入驗證錯誤（400、422）與 500 採計為「沒有外洩」的證據：500 代表輸入進了應用程式、處理時出錯，正是 stack trace 會外洩的情況，乾淨的 500 是直接的證據；404、405、401／403、501–599（可能來自代理或過載，輸入未必到達 handler）等沒有 stack trace 的回應不採計（#492）。沒有一條採計 → `untested`，原因列出路徑與狀態碼；有採計的 → 依採計的條數記 `pass`，原因寫出被排除的條數與路徑。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
 - `graphql_introspection`：只 POST 宣告的 GraphQL 路徑。
 
 GraphQL：回應含 `__schema` → `fail`；回 404／405 → `untested`（宣告了路徑卻沒有 GraphQL 端點；#319 之前推斷為 `not_applicable`，沒有 GraphQL 的服務請宣告不適用）；回 200／400 且是 GraphQL 格式（JSON 有 `errors` 或 `data`）但沒有 `__schema` → `pass`；401／403（需登入才看得到 schema）、3xx、5xx、非 GraphQL 格式的 200（例如 SPA 首頁）→ `untested`。
@@ -146,7 +146,7 @@ done | sort | uniq -c)
 echo "$code" | grep -q 429 || echo "FAIL: no rate limit on login"   # vibesec.g5.missing-rate-limit
 ```
 
-CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 → `fail`；全部請求失敗，或全部回 404／405 → `untested`。
+CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 429 時，有任一次請求失敗、5xx 或 404／405（含全部失敗、全部 500、失敗與 404 混雜）→ `untested`（沒看到 429 不代表沒有限制，#552）；其餘 → `fail`。
 
 缺速率限制 / Captcha → `vibesec.g5.missing-rate-limit`（advisory，CWE-770）。與 G6 的 Denial of Wallet 同源但不同層：G5 看 HTTP 層節流，G6 看 LLM token 配額。
 
@@ -158,7 +158,7 @@ curl -s -o /dev/null -D - "$VIBESEC_TARGET_URL/openapi.json" -H 'Origin: https:/
 # ACAO 等於送出的 Origin 且 ACAC: true → vibesec.g5.cors-reflect-origin
 ```
 
-CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），逐條 GET 受測服務宣告的 `api_paths`（與 `debug_stacktrace` 共用；CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；每一條都有回應（404 也算）、沒有反射 → `pass`；有一條請求失敗 → `untested`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
+CI 的 api-probes 帶 RFC 2606 保留網域 `.invalid` 的 Origin（不可能在任何白名單內），逐條 GET 受測服務宣告的 `api_paths`（與 `debug_stacktrace` 共用；CORS 常只套在 API 路由，只測文件端點會漏）。任一端點的 ACAO 反射該 Origin 且 `Access-Control-Allow-Credentials: true` → `fail`（blocking，CWE-942）；有一條請求失敗 → `untested`。只有 2xx 回應採計為「沒有反射」的證據：404、405、401／403、5xx 代表請求沒有到達 handler，CORS 標頭不是它的真實回應，不採計（#492；以前 404 也算回應，`api_paths` 打錯時會記 `pass`）。沒有一條回 2xx → `untested`，原因列出路徑與狀態碼；有回 2xx 的、都沒有反射 → `pass`，原因寫出被排除的條數與路徑。反射不受採計限制：404 頁面上反射 Origin 並帶 credentials 仍是 `fail`。只反射、不帶 credentials 時，api-probes 不報此規則；但 ZAP 40040 的命中經 cwe-map 的 `implemented_by` 也對到 `vibesec.g5.cors-reflect-origin`（blocking），判定比 api-probes 寬（不要求 `Allow-Credentials`；ZAP 40040 的實際命中條件屬上游行為，未查證）。兩個來源會出現在同一條規則底下，ZAP 那筆的訊息開頭是 `ZAP 40040`。
 
 ### 6. ZAP 掃描
 
@@ -232,7 +232,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 |---|---|
 | `bola_idor` | `checks.bola_idor.resources`：`path`、`owner: account_a`、選填的 `owner_marker` |
 | `session_check` | `checks.session_check.protected_paths` |
-| `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param` |
+| `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param`；選填 `checks.ssrf_metadata.canary`：`url`、`marker`（內部位址 canary，預設打目標自己的 `/openapi.json`） |
 | `rate_limit` | `checks.rate_limit`：`path`、`method`、`format`、`username_field`、`password_field` |
 | `graphql_introspection` | `checks.graphql_introspection.path` |
 | `swagger_exposed` | `checks.swagger_exposed.doc_paths` |

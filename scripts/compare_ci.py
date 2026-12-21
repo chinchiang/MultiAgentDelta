@@ -516,7 +516,7 @@ def check_gh_version(gh) -> None:
 
 def gh_runner(args: list[str]) -> str:
     try:
-        r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise InputError(f"無法執行 gh：{type(e).__name__}: {e}") from e
     if r.returncode != 0:

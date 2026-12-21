@@ -60,6 +60,25 @@ def derive_tier(tm: dict, contains_llm: bool) -> tuple[str, str]:
     return "L2", f"exposure {exp}、data_sensitivity {ds}（對外或處理業務資料的一般應用）"
 
 
+def vibesec_tier_problems(policy_tier, model_tier, derived: str) -> list[tuple[str, str]]:
+    """validate 用：vibesec.yaml 的 risk_tier（policy_tier，tier 的唯一來源）對照威脅模型宣告值與決策樹推導值 → [(error|warn, 訊息)]。
+    - vibesec.yaml 沒有 risk_tier 或不合法 → error（沒有預設值，#495）。
+    - 威脅模型宣告值或決策樹推導值**高於** vibesec.yaml → error：tier 以 vibesec.yaml 為準，宣告偏低會讓 L3 的升級規則消失（#495；
+      以前只 warn）。調高 vibesec.yaml 的 risk_tier 是政策決定，由人類在獨立 PR 中處理（AGENTS.md 規則 1）。
+    - 威脅模型宣告值低於 vibesec.yaml → warn（宣告較嚴是允許的，但兩者應一致）。"""
+    if policy_tier not in ORDER:
+        return [("error", f"vibesec.yaml 的 risk_tier 缺席或不合法：{policy_tier!r}（沒有預設值，須為 L1／L2／L3，#495）")]
+    out = []
+    higher = [f"{label} {t}" for label, t in (("威脅模型宣告", model_tier), ("決策樹推導", derived))
+              if ORDER.get(t, 0) > ORDER[policy_tier]]
+    if higher:
+        out.append(("error", f"risk_tier：{'、'.join(higher)} 高於 vibesec.yaml 的 {policy_tier}（tier 以 vibesec.yaml 為準，"
+                             "偏低會讓高層級的升級規則消失；調整 vibesec.yaml 須由人類在獨立 PR 決定，#495）"))
+    elif model_tier != policy_tier:
+        out.append(("warn", f"risk_tier 不一致：vibesec.yaml {policy_tier}、威脅模型 {model_tier}（vibesec.yaml 較嚴，允許）"))
+    return out
+
+
 def _model_contains_llm(tm: dict) -> bool:
     """外部專案沒有本 repo 的 project.contains_llm：模型有 agent 或 llm／agent 元件即視為含 LLM（從嚴）。"""
     return bool(tm.get("agents")) or any((c or {}).get("kind") in ("llm", "agent") for c in tm.get("components") or [])
@@ -253,13 +272,13 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
     # G0 進 CI、判定程式與受驗樹分開時，改認 VIBESEC_PROJECT_ROOT，並重新判斷 external 的其他用途（docs/adr/0001）
     external = target != ROOT.resolve()
     vb = vibesec if vibesec is not None else sarif_gate._yaml(ROOT / "vibesec.yaml")
-    policy_tier = vb.get("risk_tier", "L2")
+    policy_tier = None   # 政策讀進來才知道（policy.risk_tier，#495）；以前自己讀 vibesec.yaml、缺席時預設 L2
     out_dir.mkdir(parents=True, exist_ok=True)
     findings_ref = out_dir / "g0-findings.json"
     findings_ref.unlink(missing_ok=True)       # 不讓上一次的輸出被當成這次的結果
     # 閘門結果由 GateRun 產出（#181）：外層欄位、tool 列、時間戳只有 gate_result 一份寫法；狀態仍由 gate_verdict 判定
     # mode 取自政策（policy.mode，#200）；政策讀不到（含 mode 缺席或不合法）時 unreadable() 記 enforce
-    gate = GateRun("G0", controls=CONTROLS, mode=None, scope="full", risk_tier=policy_tier)
+    gate = GateRun("G0", controls=CONTROLS, mode=None, scope="full", risk_tier=None)
     cov = {c: {"state": "untested", "reason": None} for c in CONTROLS}
     tool = {"state": "ran"}   # vibesec-g0 自己的 tool 列狀態：提早結束時改成 error／missing，done() 才寫進閘門結果
     reasons: list[str] = []
@@ -285,6 +304,7 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
     if problem:   # 控制全部 untested（原因＝problem）、tool 列只有 vibesec-g0 一列 error
         return gate.unreadable(problem, tool_name="vibesec-g0")
     gate.mode = policy.mode
+    policy_tier = gate.risk_tier = policy.risk_tier   # tier 與閘門結果的 risk_tier 只取政策（#495）
     top = _git(target, "rev-parse", "--show-toplevel")
     if top is None or pathlib.Path(top).resolve() != target:
         tool["state"] = "error"
@@ -539,6 +559,13 @@ def selftest() -> list[str]:
     tm = lambda exp, ds, agents=(), comps=(): {"system": {"exposure": exp, "data_sensitivity": ds},
                                                "agents": list(agents), "components": list(comps)}
     risky = {"id": "a", "can_communicate_externally": True, "high_impact_tools": ["merge"]}
+    # validate 的 risk_tier 對照（#495）：推導值或模型宣告值高於 vibesec.yaml → error；vibesec.yaml 較嚴 → warn；缺席 → error
+    for decl, model, der, want in (("L2", "L3", "L2", ["error"]), ("L2", "L2", "L3", ["error"]), ("L3", "L2", "L2", ["warn"]),
+                                   ("L3", "L3", "L3", []), ("L3", "L3", "L2", []), (None, "L3", "L3", ["error"]),
+                                   ("l3", "L3", "L3", ["error"])):
+        got = [lvl for lvl, _ in vibesec_tier_problems(decl, model, der)]
+        if got != want:
+            fails.append(f"vibesec_tier_problems({decl!r}, {model!r}, {der!r}) 應為 {want}（得到 {got}）")
     for case, llm, want in [(tm("internal", "business"), False, "L1"), (tm("internal", "business"), True, "L2"),
                             (tm("internal", "none", [{"id": "a"}]), False, "L2"), (tm("public", "business"), False, "L2"),
                             (tm("public", "pii"), True, "L2"), (tm("public", "pii", [risky]), True, "L3"),
@@ -571,7 +598,7 @@ def selftest() -> list[str]:
             fails.append(f"覆蓋對照「{label}」應得 {sorted(want) or '無發現'}（advisory），得到 {[(f['rule_id'], f['policy_tier']) for f in got]}")
 
     git = lambda d, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=d,
-                                       capture_output=True, check=True, text=True)
+                                       capture_output=True, check=True, text=True, encoding="utf-8")
 
     def run(target, out, **kw):
         g = check(target, out, **kw)
@@ -745,10 +772,25 @@ def selftest() -> list[str]:
         g = run(ROOT, pathlib.Path(d), vibesec=gset("g4_access_control_review", enabled=False))
         if g["status"] != "pass" or g["findings_count"]["advisory"] < 1:
             fails.append(f"本 repo：G4 停用但 threats 指向 G4 → advisory（不擋），得到 {g['status']}，{g['findings_count']}")
-        vb = dict(sarif_gate._yaml(ROOT / "vibesec.yaml"), risk_tier="L2")
-        g = run(ROOT, pathlib.Path(d), vibesec=vb)
-        if g["status"] != "fail" or "不一致" not in (g["status_reason"] or ""):
-            fails.append("本 repo：威脅模型與 vibesec.yaml 的 risk_tier 不一致 → fail")
+        # risk_tier 只取政策（#495）：改受信任政策的 vibesec.yaml，不是 vibesec= 注入的內容
+        from vibesec_policy import temp_policy_root as _tpr
+        with _tpr() as pr:
+            vb = dict(sarif_gate._yaml(pr / "vibesec.yaml"), risk_tier="L2")
+            (pr / "vibesec.yaml").write_text(yaml.safe_dump(vb, allow_unicode=True), encoding="utf-8")
+            g = run(ROOT, pathlib.Path(d), policy_root=pr)
+            if g["status"] != "fail" or "不一致" not in (g["status_reason"] or "") or g.get("risk_tier") != "L2":
+                fails.append(f"本 repo：威脅模型與 vibesec.yaml 的 risk_tier 不一致 → fail（得到 {g['status']}、{g.get('risk_tier')!r}）")
+            # 注入的 vibesec= 不再決定 tier：政策是 L3 時，注入 L2 也不影響（以前 G0 自己讀 vibesec.yaml）
+            g = run(ROOT, pathlib.Path(d), vibesec=vb)
+            if g.get("risk_tier") != "L3":
+                fails.append(f"G0 的 risk_tier 只取政策，不取 vibesec= 注入的內容（#495，得到 {g.get('risk_tier')!r}）")
+        # risk_tier 缺席 → 政策讀不到 → incomplete、寫明原因，不以 L2 計算（#495）
+        with _tpr() as pr:
+            vb = {k: v for k, v in sarif_gate._yaml(pr / "vibesec.yaml").items() if k != "risk_tier"}
+            (pr / "vibesec.yaml").write_text(yaml.safe_dump(vb, allow_unicode=True), encoding="utf-8")
+            g = run(ROOT, pathlib.Path(d), policy_root=pr)
+            if g["status"] != "incomplete" or "沒有 risk_tier" not in (g["status_reason"] or "") or "risk_tier" in g:
+                fails.append(f"vibesec.yaml 沒有 risk_tier → G0 incomplete 並寫明原因（#495，得到 {g['status']}：{g['status_reason']}）")
     # 例外的回報（#158）：命中 → finding.exception 固定 5 欄、status_reason 註明筆數；忽略與缺 agent_id 的例外
     # 寫進 status_reason（只列 G0 的規則），不再附加在 finding.reason。政策指向暫存檔，不依賴本 repo 現有例外的到期日
     import g0_trifecta
