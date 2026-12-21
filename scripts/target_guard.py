@@ -251,6 +251,11 @@ def _match(host: str, pattern: str) -> bool:
 
 def check(url: str, root: pathlib.Path | str | None = None) -> tuple[bool, str]:
     cfg = _load(pathlib.Path(root) if root else DEFAULT_ROOT)
+    # 反斜線（#330）：urllib 把它當主機名的一般字元，WHATWG URL（瀏覽器與 Node 系工具，例如 promptfoo）把它當成 /。
+    # 設了 allowed_host_suffixes 時，http://evil.example\.staging.example.com/ 在這裡的主機名以 .staging.example.com 結尾、
+    # 被允許，交給 Node 系工具卻連到 evil.example。與 _origin 相同：不猜各解析器的解讀，一律拒絕。
+    if "\\" in (url or ""):
+        return False, "URL 含反斜線（不同的 URL 解析器會解讀成不同的主機）"
     try:
         u = urllib.parse.urlsplit((url or "").strip())
         host = u.hostname
@@ -533,6 +538,10 @@ def selftest() -> list[str]:
         expect(root, "https://prod.staging.example.com", False, "deny 優先於允許後綴")
         expect(root, "https://www.example.org", False, "deny 後綴")
         expect(root, "https://example.com", False, "預設拒絕")
+        # 反斜線（#330）：urllib 的主機名是 evil.example\.staging.example.com（符合允許後綴），WHATWG URL 是 evil.example
+        expect(root, "https://evil.example\\.staging.example.com/", False, "反斜線（urllib 與 WHATWG 解讀成不同主機）")
+        expect(root, "https://api.staging.example.com\\@evil.example/", False, "反斜線接 @")
+        expect(root, "https://api.staging.example.com/a\\b", False, "路徑中的反斜線")
         expect(root, "http://127.0.0.1@evil.example.com/", False, "帶帳密")
         expect(root, "http://user:pw@127.0.0.1/", False, "帶帳密（看似靶場）")
         expect(root, "ftp://127.0.0.1/", False, "非 http/https")

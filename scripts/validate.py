@@ -872,7 +872,11 @@ def _check_pip_locks():
                 err(f"staging-blackbox.yml 的 {_env}（{_m.group(1) if _m else '缺席'}）與 requirements-garak.txt 的 {_pkg}=={_have} 不一致")
     if "requirements-evals.txt" in _locks:
         for _f in _ci_files:
-            for _m in re.finditer(r"image:\s*semgrep/semgrep:(\S+)", pathlib.Path(_f).read_text(encoding="utf-8")):
+            _text = pathlib.Path(_f).read_text(encoding="utf-8")
+            # 映像寫成 semgrep/semgrep:<版本>@sha256:<digest>（#330）：版本取 tag；沒有 tag 就無法比對 → 報錯
+            for _m in re.finditer(r"image:\s*[\"']?semgrep/semgrep(?![:\w-])", _text):
+                err(f"{pathlib.Path(_f).name}: semgrep 容器沒有版本 tag，無法與 requirements-evals.txt 比對（寫成 semgrep/semgrep:<版本>@sha256:…）")
+            for _m in re.finditer(r"image:\s*[\"']?semgrep/semgrep:([^@\s\"']+)", _text):
                 if _locks["requirements-evals.txt"].get("semgrep") != _m.group(1):
                     err(f"{pathlib.Path(_f).name}: semgrep 容器 {_m.group(1)} 與 requirements-evals.txt 的 semgrep=="
                         f"{_locks['requirements-evals.txt'].get('semgrep')} 不一致（評測與閘門會用不同版本）")
@@ -950,6 +954,11 @@ def _check_ci_invariants():
             err(f".github/workflows/{_name}: {_s} 讀 mode 自己做阻擋判定（判定一律由 scripts/gate_verdict.py 執行，#209）"); _n_ci += 1
         for _s in _ci.artifact_dirs_not_cleaned(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s}（#534）"); _n_ci += 1
+        # 裁決者身分只經受信任樹的 ruling.py trust 判定，不在 workflow 內 inline（#362）；容器映像釘 digest（#330）
+        for _s in _ci.inline_ruling_checks(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（#362）"); _n_ci += 1
+        for _s in _ci.unpinned_containers(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（tag 可以被移動，#330）"); _n_ci += 1
     _action = ROOT / ".github/actions/vibesec-trusted/action.yml"
     if _action.is_file():
         for _p in _ci.action_mode_reader_problems(yaml.safe_load(_action.read_text(encoding="utf-8")) or {}):
@@ -1080,6 +1089,12 @@ def _check_ci_invariants():
         for _wn in ("pr-gates.yml", "review-record-trust.yml"):
             for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
                 err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
+        # 本 PR 新增或修改的人工裁決：review-record-trust.yml 以受信任樹的 ruling.py trust 核對裁決者身分（#362）
+        if "review-record-trust.yml" in _wf:
+            for _m in _ci.ruling_trust_wiring(yaml.safe_load(_wf["review-record-trust.yml"]) or {}):
+                err(f".github/workflows/review-record-trust.yml：{_m}（#362）"); _n_ci += 1
+        else:
+            err("缺 .github/workflows/review-record-trust.yml：無法確認人工裁決的身分驗證（#362）"); _n_ci += 1
         # gitleaks allowlist 不得整個豁免 docs/ 與 examples/vulnapp/（#554）
         if (ROOT / "config/gitleaks.toml").exists():
             for _m in _ci.gitleaks_path_exemption_problems((ROOT / "config/gitleaks.toml").read_text(encoding="utf-8")):

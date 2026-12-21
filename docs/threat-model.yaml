@@ -306,6 +306,6 @@ decisions:
   - 帳號 token 只在 G5 存在，G5 結束即刪。
   - 攻擊性探針只打 runner 內靶場或 admin 設定的 VIBESEC_TARGET_URL，且目標必須在 config/targets.yaml 的允許清單。
   - 判定程式、掃描規則、政策與 mode 取自 default branch，PR head 只當資料。
-  - 人工裁決不得由 PR 作者自填；rulings/、政策檔與 baseline 由 CODEOWNERS 審核。
+  - 人工裁決不得由 PR 作者自填，裁決者須在 PR 目前的 head 上 approve（review-record-trust.yml 以受信任樹的 ruling.py trust 核對）；rulings/、政策檔與 baseline 由 CODEOWNERS 審核。
   - 多模型審查 family < 2 時不放行高風險控制，交人工。
   - AI agent 不得修改閘門開關或政策、不得自行裁決；合併須維護者明確核准。
