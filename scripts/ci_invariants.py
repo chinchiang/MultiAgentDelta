@@ -1092,7 +1092,7 @@ GATE_JOBS = {
                      "g4-access-control": ("G4",)},
     "staging-blackbox.yml": {"blackbox": ("G5", "G6")},
 }
-TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "lockfile-check", "summary"), "staging-blackbox.yml": ("notify",)}
+TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "summary"), "staging-blackbox.yml": ("notify",)}
 # nightly 是全量掃描，範圍與 PR 不同：timeout_seconds（PR 與本機範圍的上限）不適用，只要求每個 job 都設 timeout-minutes
 TIMEOUT_ANY_JOBS = ("nightly-full.yml",)
 
@@ -1199,8 +1199,9 @@ def semgrep_ruleset_drift(workflows: dict, rules: list) -> list[str]:
 
 
 # pr-gates 中不是閘門的 job，不要求依賴 G1：repo-validate 跑 PR 版的 validate 與測試；lockfile-check 在 permissions: {}、
-# 不持有祕密的 job 以 --require-hashes 安裝 PR 的鎖定檔（#578）。兩者都刻意執行 PR head，與閘門順序無關
-G1_ORDER_EXEMPT_JOBS = ("repo-validate", "lockfile-check")
+# 不持有祕密的 job 以 --require-hashes 安裝 PR 的鎖定檔（#578）。兩者都刻意執行 PR head，與閘門順序無關。
+# repo-validate-trusted 以 default branch 的 validate.py 驗 PR head 的資料，不執行、不安裝 PR 的程式（#508），也不是閘門
+G1_ORDER_EXEMPT_JOBS = ("repo-validate", "repo-validate-trusted", "lockfile-check")
 
 
 def g1_first(pr_gates: dict) -> list[str]:
