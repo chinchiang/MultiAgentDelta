@@ -6,8 +6,9 @@ rule_id: vibesec.g5.bola-cross-account          # 被裁決發現的 rule_id；�
 commit: 0123456789abcdef0123456789abcdef01234567   # 裁決所依據的受審 commit（G4：審查紀錄的 commit）
 decided_by:
   type: human
-  handle: appsec-lead
+  handle: appsec-lead           # GitHub 帳號：CI 核對此帳號在 PR 目前的 head 上 approve（ruling.py trust，#362）
   role: appsec-lead
+  employee_id: null             # 選填：工號（只供稽核對照，不用來核對身分）
 decided_at: "2026-10-03T09:30:00Z"
 decision: confirm            # confirm | refute | defer
 basis: reproduced            # reproduced | manual_review | scope_exclusion | compensating_control | insufficient_evidence

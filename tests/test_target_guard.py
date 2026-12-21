@@ -133,6 +133,45 @@ class AuthorizeTargetTests(unittest.TestCase):
         self.assertEqual(transport.calls, [])
 
 
+class CheckBackslashContractTests(unittest.TestCase):
+    """check() 與 _origin() 對反斜線的判斷一致（#330）：check 放行的 URL 會交給 Node 系工具（promptfoo），
+    WHATWG URL 把反斜線當成 /，urllib 把它當主機名的一部分；設了 allowed_host_suffixes 時兩者會指向不同主機。"""
+
+    def setUp(self):
+        self._d = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._d.name)
+        (self.root / "config").mkdir()
+        (self.root / "config/targets.yaml").write_text(
+            "allowed_hosts: [127.0.0.1]\nallowed_host_suffixes: [.staging.example.com]\ndenied_host_suffixes: []\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self._d.cleanup()
+
+    def test_backslash_urls_are_rejected_even_when_urllib_host_matches_an_allowed_suffix(self):
+        url = "https://evil.example\\.staging.example.com/"
+        # 前提：urllib 解析出的主機名確實落在允許後綴內（沒有這一步，修正前也不會放行，測試就沒有意義）
+        self.assertTrue(tg.urllib.parse.urlsplit(url).hostname.endswith(".staging.example.com"))
+        for bad in (url, "https://api.staging.example.com\\@evil.example/", "https://api.staging.example.com/a\\b",
+                    "http://127.0.0.1\\x"):
+            with self.subTest(url=bad):
+                ok, why = tg.check(bad, self.root)
+                self.assertFalse(ok)
+                self.assertIn("反斜線", why)
+                with self.assertRaises(ValueError):
+                    tg._origin(bad)   # 兩個入口的判斷一致
+
+    def test_allowed_suffix_without_backslash_is_still_allowed(self):
+        ok, why = tg.check("https://api.staging.example.com/v1", self.root)
+        self.assertTrue(ok, why)
+
+    def test_cli_check_exits_1_for_backslash_url(self):
+        with mock.patch.object(tg, "DEFAULT_ROOT", self.root):
+            with mock.patch("sys.stdout"):
+                self.assertEqual(tg.main(["check", "https://evil.example\\.staging.example.com/"]), 1)
+                self.assertEqual(tg.main(["check", "https://api.staging.example.com/"]), 0)
+
+
 class RequestGateAndFakeTransportTests(unittest.TestCase):
     def test_off_origin_paths_and_urls_return_off_origin_before_bearer_or_transport(self):
         transport = fakes.FakeTargetTransport({("GET", "http://127.0.0.1/me"): (200, {"id": 1})})

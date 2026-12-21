@@ -5,10 +5,15 @@
   request <finding_id> --findings reports/findings.json   輸出貼到 PR 的「請求裁決」留言（Markdown）
   check   <ruling.yaml> --findings reports/findings.json  驗證裁決紀錄（schema + 規則），不改檔
   apply   <ruling.yaml> --findings reports/findings.json  驗證通過後，把結果寫回 findings.json
+  trust   --base <sha> --head <sha> --pr-author <login> --reviews <reviews.json> [--commits <pr-commits.json>] [--single-maintainer]
+                                                         CI 用（review-record-trust.yml，以受信任樹執行）：本 PR 新增或修改的每一份
+                                                         rulings/*.yaml，decided_by.handle 必須是在目前 head 上 approve 的有效核准者（#362）
   selftest                                               內建規則自我測試（validate.py 會呼叫）
 
 不可違反（AGENTS.md #5、#6）：
-  - 裁決者必須是人（decided_by.type = human，handle 不得是模型／bot）。
+  - 裁決者必須是人（decided_by.type = human）。是不是真人以 GitHub 身分為準（trust，#362）：decided_by.handle 是 GitHub 帳號，
+    必須在 PR 目前的 head 上 approve、帳號類型是 User、有寫入權、不是 PR 作者或本 PR commit 的作者／提交者
+    （規則取自 g4_review.approvers_on_head，不另寫一份）。check／apply 的名稱比對（BOT_WORDS）只是本機快篩。
   - 模型共識不是依據：confirm 必須有 reproduced／manual_review，且附至少一筆非 model_review 的證據。
   - 與裁決不同的意見都必須逐一回應（minority_acknowledged）；由程式推導，不看意見自填的 minority 標記（#500）：
     每個（角色, provider）最後一輪的 verdict 與 decision 不同者（含 uncertain）；defer 時所有 confirm／refute 都算。
@@ -19,14 +24,21 @@
   - decided_at 不得晚於現在（#586）。
   - human_note 不單獨構成 confirm／refute 的硬證據（#586）：至少要有一筆 tool_output／http_exchange／code_excerpt／trace／advisory。
   - 裁決綁定 rule_id 與受審 commit：finding_id 相同但 rule_id 不同、或發現記錄的 commit（location.commit）不同的發現不適用（G4 審查紀錄的 commit 由 g4_review 核對，#572）。
-退出碼：0 通過；1 違反規則；2 工具缺席（缺 PyYAML／jsonschema）→ 無法驗證，不放行。
+退出碼：0 通過（trust：含只有單一維護者警告）；1 違反規則；2 工具缺席（缺 PyYAML／jsonschema）或無法判定（trust：git 失敗）→ 不放行。
 """
 from __future__ import annotations
-import argparse, copy, datetime, json, pathlib, re, sys
+import argparse, copy, datetime, json, os, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# 判定程式與 schema 取自本腳本所在的樹；受審資料（rulings/、git 歷史）取自 VIBESEC_PROJECT_ROOT（同 g4_review.py）。
+# CI 以 default branch 的腳本（_trusted/）讀 PR head 的資料，PR 不能改寫判定自己結果的程式。
+PROJECT = pathlib.Path(os.environ.get("VIBESEC_PROJECT_ROOT") or ROOT).resolve()
 SCHEMA = ROOT / "schemas/human-ruling.schema.json"
-BOT_WORDS = re.compile(r"(claude|anthropic|openai|gpt|glm|deepseek|gemini|(?<![a-z])(llm|ai|bot|agent)(?![a-z]))", re.I)
+# 本機快篩（#362）：只比對供應商與模型名，以及 GitHub App 帳號的「[bot]」結尾。是不是真人以 CI 的 trust 為準
+# （GitHub 帳號類型與 head 上的 approve），名稱比對有誤擋（ai-lin）也有漏放，不能當成身分驗證。
+# 以前也比對 ai／llm／agent／bot 的整詞：人名 ai-lin 被擋，copilot、sonnet-reviewer 卻放行。
+BOT_WORDS = re.compile(r"(claude|anthropic|openai|gpt|gemini|glm|deepseek|copilot|sonnet|opus|haiku|codex|\[bot\]$)", re.I)
+TRUST_NOTE = "是否由真人裁決，以 CI 的 ruling.py trust 為準（GitHub 帳號類型與目前 head 上的 approve；名稱比對只是本機快篩）"
 # 可以單獨支持 confirm／refute 的證據。human_note 不在內（#586）：它只是裁決者自己寫的一段話，ref 填什麼都行，
 # 單靠它就等於沒有可重放、可核對的證據。human_note 仍可附在裁決裡補充說明。哪些人的說明可以當依據由人類決定（#504）
 HARD_EVIDENCE = {"tool_output", "http_exchange", "code_excerpt", "trace", "advisory"}
@@ -106,16 +118,18 @@ def defer_expired(ruling: dict, now: datetime.datetime | None = None) -> str | N
     return None
 
 
-def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = None) -> list[str]:
-    """回傳違反規則的清單；空 = 通過。now：現在（預設 _utcnow()），用來擋未來的 decided_at。
-    defer 是否過期不在這裡（它不是裁決寫錯，而是時間到了）：見 defer_expired，check／apply 子指令兩者都檢查。"""
+def ruling_errors(ruling: dict, now: datetime.datetime | None = None) -> list[str]:
+    """裁決本身的規則（schema、裁決者名稱快篩、decided_at、basis 與證據）；不需要 findings.json。trust 只有這部分可以檢查
+    （CI 沒有 findings.json），check 再加上與發現的對應。now：現在（預設 _utcnow()），用來擋未來的 decided_at。"""
+    if not isinstance(ruling, dict):
+        return [f"裁決不是 mapping（得到 {type(ruling).__name__}）"]
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errs = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(ruling), key=str)]
     if errs:
         return errs
     dec, basis = ruling["decision"], ruling["basis"]
     if BOT_WORDS.search(ruling["decided_by"]["handle"]) or BOT_WORDS.search(ruling["decided_by"]["role"]):
-        errs.append("decided_by 看起來是模型或 bot；裁決必須由人做出")
+        errs.append("decided_by 看起來是模型或 bot；裁決必須由人做出（" + TRUST_NOTE + "）")
     decided, current = _instant(ruling["decided_at"]), now or _utcnow()
     if decided is None:
         errs.append(f"decided_at（{ruling['decided_at']}）無法解析為時間")
@@ -139,6 +153,16 @@ def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = No
             errs.append("defer 必須填 next_review_by")
     if dec != "defer" and ruling.get("next_review_by"):
         errs.append("next_review_by 只用於 defer")
+    return errs
+
+
+def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = None) -> list[str]:
+    """回傳違反規則的清單；空 = 通過。裁決本身的規則見 ruling_errors；這裡再核對它與 findings.json 中發現的對應。
+    defer 是否過期不在這裡（它不是裁決寫錯，而是時間到了）：見 defer_expired，check／apply 子指令兩者都檢查。"""
+    errs = ruling_errors(ruling, now)
+    if any(e.startswith("schema：") or e.startswith("裁決不是 mapping") for e in errs):
+        return errs
+    dec = ruling["decision"]
     if finding is None:
         errs.append(f"findings.json 找不到 {ruling['finding_id']}")
         return errs
@@ -157,6 +181,114 @@ def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = No
     for role, provider in sorted(got - set(latest_opinions(finding))):
         errs.append(f"minority_acknowledged 列了不存在的意見：{role} / {provider}")
     return errs
+
+
+def _g4():
+    """g4_review（核准者規則、git、symlink 判斷）。延後匯入：g4_review 也匯入本模組；python3 -I 時腳本目錄不在 sys.path。"""
+    here = str(pathlib.Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import g4_review
+    return g4_review
+
+
+def _login(value) -> str:
+    return str(value or "").lstrip("@").strip().lower()
+
+
+def trust_problems(rulings: dict[str, dict | str | None], pr_author: str | None, approvers: list[str], head: str,
+                   contributors_problem: str | None = None, single_maintainer: bool = False,
+                   now: datetime.datetime | None = None) -> tuple[list[str], list[str]]:
+    """本 PR 新增或修改的裁決 {路徑: 內容（dict）、讀不到的理由（str）或無法解析（None）} → (問題, 警告)（#362）。
+    每一份都要：可解析、通過 schema 與 ruling_errors、defer 沒有過期，而且 decided_by.handle
+      - 是 approvers 之一（g4_review.approvers_on_head 的結果：在 head 上 approve、association 受信任、帳號類型 User、
+        有寫入權、不是 PR 作者或本 PR commit 的作者／提交者）；
+      - 不是 PR 作者。
+    single_maintainer：只有「不是 PR 作者」一條降為警告；身分驗證照常是問題（核准者清單本來就不含 PR 作者）。
+    contributors_problem：PR 的 commit 清單取不到或認不出帳號 → 無法確認裁決者沒有參與本 PR，一律是問題（#603）。"""
+    errors: list[str] = []
+    warnings: list[str] = []
+    author = _login(pr_author)
+    valid = sorted({_login(a) for a in approvers} - {"", author})
+    for ref in sorted(rulings):
+        r = rulings[ref]
+        if isinstance(r, str):
+            errors.append(f"{ref}：{r}"); continue
+        if r is None:
+            errors.append(f"{ref}：無法解析"); continue
+        errors += [f"{ref}：違規：{e}" for e in ruling_errors(r, now)]
+        if isinstance(r, dict) and (expired := defer_expired(r, now)):
+            errors.append(f"{ref}：{expired}")
+        by = r.get("decided_by") if isinstance(r, dict) else None
+        handle = _login(by.get("handle") if isinstance(by, dict) else "")
+        if not handle:
+            errors.append(f"{ref}：decided_by.handle 未填，無法核對裁決者的 GitHub 身分"); continue
+        if author and handle == author:
+            msg = f"{ref}：decided_by @{handle} 是 PR 作者（裁決不得由 PR 作者自填）"
+            (warnings if single_maintainer else errors).append(
+                msg + ("（單一維護者，無法職責分離，僅警告）" if single_maintainer else ""))
+        if contributors_problem:
+            errors.append(f"{ref}：{contributors_problem}，無法確認 decided_by @{handle} 沒有參與本 PR 的變更（不得自證）")
+        if handle not in valid:
+            errors.append(f"{ref}：decided_by @{handle} 不是目前 head {head[:12]} 上的有效核准者（須在 head 上 approve、帳號類型 User、"
+                          f"association 為 OWNER／MEMBER／COLLABORATOR、有寫入權，且不是 PR 作者或本 PR commit 的作者／提交者；"
+                          f"approve 後再 push 需重新 approve）；目前有效核准者：{', '.join('@' + a for a in valid) or '（無）'}")
+    return errors, warnings
+
+
+def changed_ruling_files(base: str, head: str) -> tuple[list[str] | None, str | None]:
+    """base...head 之間本 PR 新增或修改的 rulings/*.yaml。--no-renames：改名後再改內容也算修改（第二輪審查 M4）；
+    T：一般檔換成 symlink 也算（#601）。git 失敗 → (None, 理由)：無法判定（fail closed）。"""
+    r = _g4()._git("diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", f"{base}...{head}", "--", "rulings/*.yaml")
+    if r.returncode != 0:
+        return None, f"無法取得 {base[:12]}...{head[:12]} 的裁決變更清單：{r.stderr.strip()[-200:]}"
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()], None
+
+
+def read_rulings(refs: list[str]) -> dict[str, dict | str | None]:
+    """讀取 PROJECT 下的裁決：symlink 不跟隨（#601）、不是一般檔或解析失敗 → 列為問題，不略過。"""
+    g4 = _g4()
+    out: dict[str, dict | str | None] = {}
+    for ref in refs:
+        if link := g4.symlink_in(PROJECT, ref):
+            out[ref] = f"{link} 是 symlink，裁決不經連結讀取"; continue
+        p = PROJECT / ref
+        if not p.is_file():
+            out[ref] = "不是一般檔案（路徑含特殊字元時 git 會加引號，無法對應到檔案）"; continue
+        try:
+            out[ref] = load_ruling(p)
+        except Exception:   # noqa: BLE001  任何解析失敗都是「無法解析」，不放行
+            out[ref] = None
+    return out
+
+
+def _cmd_escape(text: str) -> str:
+    """GitHub workflow 指令的訊息跳脫：裁決內容與路徑是 PR 可控的字串，換行後接 ::xxx:: 會被 runner 當成指令。"""
+    return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def trust_main(a) -> int:
+    refs, problem = changed_ruling_files(a.base, a.head)
+    if refs is None:
+        print(f"::error::{_cmd_escape(problem)}")
+        return 2
+    if not refs:
+        print("本 PR 沒有新增或修改 rulings/*.yaml，無需判定")
+        return 0
+    g4 = _g4()
+    try:
+        reviews = json.loads(pathlib.Path(a.reviews).read_text(encoding="utf-8") or "[]")
+    except (OSError, json.JSONDecodeError):
+        reviews = []   # 取不到 review → 沒有核准者 → 本 PR 的裁決一律不可信（fail closed）
+    who, who_problem = g4.load_contributors(a.commits)
+    approvers = g4.approvers_on_head(reviews if isinstance(reviews, list) else [], a.pr_author, a.head, who)
+    errors, warnings = trust_problems(read_rulings(refs), a.pr_author, approvers, a.head, who_problem, a.single_maintainer)
+    print(f"本 PR 新增／修改的裁決 {len(refs)} 份；head {a.head[:12]} 上的有效核准者：{', '.join(approvers) or '（無）'}")
+    for w in warnings:
+        print(f"::warning::{_cmd_escape(w)}")
+    for e in errors:
+        print(f"::error::{_cmd_escape(e)}")
+    return 1 if errors else 0
 
 
 def apply(ruling: dict, finding: dict, ruling_path: str) -> dict:
@@ -304,6 +436,91 @@ def selftest() -> list[str]:
             fails.append("defer 應維持 pending / requires_human / 原 evidence_grade")
     if "請求人工裁決" not in request_comment(finding) or "裁決 confirm：identity-authz / openai-cloud" not in request_comment(finding):
         fails.append("request 留言應依裁決列出要回應的意見")
+    fails += _name_filter_selftest()
+    fails += _trust_selftest(now)
+    return fails
+
+
+def _name_filter_selftest() -> list[str]:
+    """本機名稱快篩（#362）：人名不誤擋，供應商與模型名、[bot] 結尾擋下。"""
+    fails = []
+    for name in ("ai-lin", "lin-ai", "agent-smith", "botanist", "llm-team"):
+        if BOT_WORDS.search(name):
+            fails.append(f"名稱快篩不應擋下人名 {name}（#362）")
+    for name in ("copilot", "sonnet-reviewer", "claude-reviewer", "someone[bot]", "github-actions[bot]", "codex-ci", "Opus"):
+        if not BOT_WORDS.search(name):
+            fails.append(f"名稱快篩應擋下 {name}（#362）")
+    return fails
+
+
+def _trust_selftest(now: datetime.datetime) -> list[str]:
+    """trust 的判定（#362）。核准者清單由 g4_review.approvers_on_head 產生（與 CI 同一份規則），這裡餵各種 review 組合。"""
+    fails = []
+    g4 = _g4()
+    head, old = "a" * 40, "b" * 40
+    _, ruling = _synthetic()
+    ruling["decided_by"].update(handle="alice")
+
+    def rv(login="alice", state="APPROVED", commit=head, assoc="MEMBER", typ="User", perm="write"):
+        user = {"login": login} if typ is None else {"login": login, "type": typ}
+        return {"user": user, "state": state, "commit_id": commit, "author_association": assoc, "permission": perm}
+
+    def run(reviews, rulings=None, author="bob", contributors=frozenset(), cproblem=None, single=False):
+        approvers = g4.approvers_on_head(reviews, author, head, contributors)
+        return trust_problems({"rulings/x.yaml": ruling} if rulings is None else rulings, author, approvers, head,
+                              cproblem, single, now)
+
+    errs, warns = run([rv()])
+    if errs or warns:
+        fails.append(f"裁決者在 head 上 approve、類型 User、受信任：應通過（得到 {errs} {warns}）")
+    cases = [
+        ("只在舊 commit 上 approve", [rv(commit=old)], "不是目前 head"),
+        ("approve 之後被 dismissed", [rv(), rv(state="DISMISSED")], "不是目前 head"),
+        ("approve 之後 changes requested", [rv(), rv(state="CHANGES_REQUESTED")], "不是目前 head"),
+        ("帳號類型是 Bot", [rv(typ="Bot")], "不是目前 head"),
+        ("缺少帳號類型", [rv(typ=None)], "不是目前 head"),
+        ("association 是 NONE", [rv(assoc="NONE")], "不是目前 head"),
+        ("沒有寫入權", [rv(perm="read")], "不是目前 head"),
+        ("沒有任何 review", [], "不是目前 head"),
+        ("核准的是別人，不是裁決者", [rv(login="carol")], "不是目前 head"),
+    ]
+    for label, reviews, expect in cases:
+        errs, _ = run(reviews)
+        if not any(expect in e for e in errs):
+            fails.append(f"trust 應擋下但沒有：{label}（得到 {errs}）")
+    # 裁決者是 PR 作者：一般是問題；單一維護者只有這一條降為警告，身分驗證照樣是問題
+    ruling["decided_by"].update(handle="@Bob")
+    errs, warns = run([rv(login="bob")])
+    if not any("不得由 PR 作者自填" in e for e in errs):
+        fails.append(f"trust：裁決者是 PR 作者應列為問題（得到 {errs}）")
+    errs, warns = run([rv(login="bob")], single=True)
+    if not any("不得由 PR 作者自填" in w for w in warns) or any("不得由 PR 作者自填" in e for e in errs):
+        fails.append(f"trust：單一維護者時「是 PR 作者」應只是警告（得到 {errs} {warns}）")
+    if not any("不是目前 head" in e for e in errs):
+        fails.append(f"trust：單一維護者時身分驗證仍應是問題（得到 {errs}）")
+    ruling["decided_by"].update(handle="alice")
+    errs, _ = run([rv()], contributors={"alice"})
+    if not any("不是目前 head" in e for e in errs):
+        fails.append(f"trust：裁決者是本 PR commit 的作者應列為問題（#603，得到 {errs}）")
+    errs, _ = run([rv()], cproblem="無法讀取 commit 清單（OSError）", single=True)
+    if not any("無法確認" in e for e in errs):
+        fails.append(f"trust：commit 清單取不到時應列為問題（得到 {errs}）")
+    for label, rulings, expect in (("無法解析", {"rulings/x.yaml": None}, "無法解析"),
+                                   ("symlink", {"rulings/x.yaml": "rulings/x.yaml 是 symlink，裁決不經連結讀取"}, "symlink"),
+                                   ("不是 mapping", {"rulings/x.yaml": ["x"]}, "不是 mapping"),
+                                   ("schema 不符", {"rulings/x.yaml": dict(ruling, decision="maybe")}, "schema"),
+                                   ("名稱快篩", {"rulings/x.yaml": {**ruling, "decided_by": dict(ruling["decided_by"], handle="copilot")}}, "模型或 bot"),
+                                   ("decided_at 在未來", {"rulings/x.yaml": dict(ruling, decided_at="2099-01-01T00:00:00Z")}, "未來"),
+                                   ("defer 已過期", {"rulings/x.yaml": dict(ruling, decision="defer", basis="insufficient_evidence",
+                                                                            next_review_by="2026-10-01", evidence_refs=[])}, "已過期")):
+        errs, _ = run([rv()], rulings=rulings)
+        if not any(expect in e for e in errs):
+            fails.append(f"trust 應擋下但沒有：{label}（得到 {errs}）")
+    errs, warns = run([rv()], rulings={})
+    if errs or warns:
+        fails.append("trust：沒有改到任何裁決時應通過")
+    if _cmd_escape("a\n::error::b%") != "a%0A::error::b%25":
+        fails.append("workflow 指令的訊息應跳脫換行與 %（PR 可控的字串不得變成指令）")
     return fails
 
 
@@ -315,7 +532,16 @@ def main(argv=None) -> int:
         p.add_argument("target")
         p.add_argument("--findings", default=str(ROOT / "reports/findings.json"))
     sub.add_parser("selftest")
+    t = sub.add_parser("trust", help="CI 用：本 PR 新增或修改的裁決，decided_by 必須是目前 head 上的有效核准者（#362）")
+    t.add_argument("--base", required=True)
+    t.add_argument("--head", required=True)
+    t.add_argument("--pr-author", required=True)
+    t.add_argument("--reviews", required=True, help="pulls.listReviews 的結果（含 user.type、author_association、permission）")
+    t.add_argument("--commits", default=None, help="PR 的 commit 清單（pulls.listCommits）；作者與提交者不算有效核准者（#603）")
+    t.add_argument("--single-maintainer", action="store_true", help="只有「不是 PR 作者」一條降為警告")
     a = ap.parse_args(argv)
+    if a.cmd == "trust":
+        return trust_main(a)
     if a.cmd == "selftest":
         fails = selftest()
         print("\n".join(f"FAIL {x}" for x in fails) or "ruling selftest ok")
@@ -340,7 +566,7 @@ def main(argv=None) -> int:
     if errs:
         print("\n".join(f"違反：{e}" for e in errs), file=sys.stderr); return 1
     if a.cmd == "check":
-        print(f"裁決通過檢查：{ruling['finding_id']} → {ruling['decision']}"); return 0
+        print(f"裁決通過檢查：{ruling['finding_id']} → {ruling['decision']}（{TRUST_NOTE}）"); return 0
     new = apply(ruling, finding, str(rp.relative_to(ROOT) if rp.is_absolute() and ROOT in rp.parents else rp))
     doc["findings"] = [new if f.get("id") == new["id"] else f for f in doc["findings"]]
     fp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -226,14 +226,14 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 1. harness（agent）產出 `reports/findings.json` 與 `summary.md` 的「需人工裁決」區塊。
 2. `python3 scripts/ruling.py request <finding_id>` 產生一則可直接貼在 PR 的「請求裁決」留言：列出全部意見（含少數方）與裁決者要做的事。
 3. 裁決者重放或人工核對證據，複製範例為 `rulings/<finding_id>.yaml` 填寫，**逐一回應每則與裁決不同的意見**（`request` 留言依 confirm／refute／defer 分別列出）。
-4. `python3 scripts/ruling.py check rulings/<finding_id>.yaml` 通過後開 PR，**由另一位人員審查**；PR 就是稽核軌跡（誰、何時、依據什麼）。
+4. `python3 scripts/ruling.py check rulings/<finding_id>.yaml` 通過後開 PR，**由另一位人員審查**；PR 就是稽核軌跡（誰、何時、依據什麼）。`decided_by.handle` 填裁決者的 GitHub 帳號（工號放選填的 `employee_id`），**裁決者本人要在 PR 目前的 head 上 approve**：CI 的「外部 G4 紀錄不得自證」check（`.github/workflows/review-record-trust.yml`）以受信任樹的 `ruling.py trust` 核對本 PR 新增或修改的每一份裁決（#362），有人 approve、request changes 或 dismiss 時重新判定；approve 之後再 push 就要重新 approve。
 5. 合併後 harness 執行 `ruling.py apply`，把結果寫回 findings.json。
 
 **規則（`ruling.py` 強制，違反即退出碼 1）**
 
 | 規則 | 理由 |
 |---|---|
-| `decided_by.type` 必須是 `human`，handle／role 不得是模型或 bot | 模型不能裁決模型（AGENTS.md #6） |
+| `decided_by.type` 必須是 `human`；是不是真人以 GitHub 身分為準（CI 的 `ruling.py trust`）：本 PR 新增或修改的裁決，`decided_by.handle` 必須在目前 head 上 approve、帳號類型是 `User`、association 為 OWNER／MEMBER／COLLABORATOR、有寫入權，且不是 PR 作者或本 PR commit 的作者／提交者（規則取自 `g4_review.approvers_on_head`）。單一維護者（`VIBESEC_SINGLE_MAINTAINER=true`）只把「不是 PR 作者」降為警告，身分驗證照常失敗。本機 `check`／`apply` 另以名稱快篩擋供應商與模型名（claude、copilot、sonnet…）與 `[bot]` 結尾 | 模型不能裁決模型（AGENTS.md #6）。handle 是檔案內自填的：以前只比對名稱與「不等於 PR 作者」，可以填任何人；名稱比對也有誤擋（`ai-lin`）與漏放（`copilot`），不能當身分驗證（#362） |
 | `confirm` 的 basis 只能是 `reproduced` 或 `manual_review`，且附 ≥ 1 筆硬證據（`tool_output`／`http_exchange`／`code_excerpt`／`trace`／`advisory`） | 模型共識不是依據；一致最多 E2（§4 第 5 點） |
 | `human_note` 不單獨構成 `confirm`／`refute`（basis 為 `reproduced`、`manual_review` 時）的硬證據；可以和硬證據一起附上 | 它只是裁決者自己寫的一段話，`ref` 填什麼都行，無法重放或核對（#586）。哪些人的說明可以當依據屬於治理決定，由人類決定（#504）；在那之前採最嚴的作法 |
 | `decided_at` 不得晚於現在 | 未來的時間不是稽核軌跡（#586） |

@@ -17,7 +17,8 @@
       "required": ["type", "handle", "role"],
       "properties": {
         "type": { "const": "human", "description": "裁決者必須是人；模型或 bot 不得裁決" },
-        "handle": { "type": "string", "minLength": 2, "description": "GitHub 帳號或工號" },
+        "handle": { "type": "string", "minLength": 2, "description": "裁決者的 GitHub 帳號。CI（ruling.py trust）核對它在 PR 目前的 head 上 approve、帳號類型是 User、有寫入權，且不是 PR 作者（#362）；工號無法用 GitHub 驗證，填在 employee_id" },
+        "employee_id": { "type": ["string", "null"], "minLength": 1, "description": "選填：裁決者的工號。只供稽核對照，不用來核對身分（#362）" },
         "role": { "type": "string", "minLength": 2, "description": "例如 appsec-lead、tech-lead" }
       }
     },
