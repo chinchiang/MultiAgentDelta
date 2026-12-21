@@ -48,7 +48,7 @@ class TrustedValidateRunsNoTargetCode(unittest.TestCase):
                 "class T(unittest.TestCase):\n"
                 "    def test_mark(self):\n"
                 f"        pathlib.Path({str(marks / 'unittest')!r}).write_text('ran')\n", encoding="utf-8")
-            r = subprocess.run([sys.executable, "-I", str(VALIDATE)], cwd=tree, capture_output=True, text=True,
+            r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(VALIDATE)], cwd=tree, capture_output=True, text=True, encoding="utf-8",
                                env=_env(VIBESEC_PROJECT_ROOT=str(tree), **{FLAG: "1"}), timeout=600)
             out = r.stdout + r.stderr
             self.assertEqual(sorted(p.name for p in marks.iterdir()), [], f"受驗樹的程式被執行了：\n{out[-2000:]}")
@@ -56,7 +56,7 @@ class TrustedValidateRunsNoTargetCode(unittest.TestCase):
 
     def test_flag_on_own_tree_is_an_error(self):
         """驗自己時設旗標等於少跑 selftest：validate 回報錯誤，不是安靜略過。"""
-        r = subprocess.run([sys.executable, "-I", str(VALIDATE)], cwd=ROOT, capture_output=True, text=True,
+        r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(VALIDATE)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                            env=_env(**{FLAG: "1"}), timeout=600)
         self.assertEqual(r.returncode, 1, (r.stdout + r.stderr)[-1500:])
         self.assertIn(f"{FLAG}=1 只能搭配", r.stdout + r.stderr)
