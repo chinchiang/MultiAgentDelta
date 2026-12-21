@@ -34,6 +34,9 @@
   blackbox_egress_wiring(staging)         ZAP 不用 zaproxy/action-*、API Scan 帶 -O；promptfoo eval／garak 經出口代理，g6_gate 讀代理紀錄（規則 8，#505）
   blackbox_artifact_scope(staging)        外部目標的 artifact 只上傳閘門 JSON、自產 SARIF 與狀態摘要，不含原始輸出（規則 7，#510）
   job_timeouts(workflows, vibesec)        閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
+  ruling_trust_wiring(review_trust)       人工裁決的身分驗證經 review-record-trust.yml 以受信任樹的 ruling.py trust 執行（#362）
+  inline_ruling_checks(wf)                workflow 不得 inline 判定 decided_by，也不得執行受驗樹或不帶 -I 的 ruling.py trust（#362）
+  unpinned_containers(doc)                job 的 container／services 映像釘 sha256 digest（tag 可以被移動，#330）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -1661,6 +1664,75 @@ def approval_permission_wiring(wf: dict) -> list[str]:
     return out
 
 
+RULING_TRUST_CALL = re.compile(r"\bpython3\s+-I\s+_trusted/scripts/ruling\.py\s+trust\b(?!\s+--help)")
+RULING_TRUST_FLAGS = ("--base", "--head", "--pr-author", "--reviews", "--commits")
+
+
+def ruling_trust_wiring(review_trust: dict) -> list[str]:
+    """人工裁決的身分驗證（#362）：review-record-trust.yml 監聽 pull_request 與 pull_request_review（approve、dismiss 後
+    重新判定），有一個步驟以 python3 -I _trusted/scripts/ruling.py trust 檢查本 PR 新增或修改的裁決，帶齊
+    --base／--head／--pr-author／--reviews／--commits，且不 continue-on-error（失敗要讓 check 轉紅）。"""
+    out = []
+    on = _on(review_trust)
+    for t in ("pull_request", "pull_request_review"):
+        if t not in on:
+            out.append(f"缺 {t} 觸發（approve、dismiss 後要重新判定裁決）")
+    calls = [(jid, st) for jid, job in ((review_trust or {}).get("jobs") or {}).items()
+             for st in ((job or {}).get("steps") or []) if isinstance(st, dict) and RULING_TRUST_CALL.search(_code_lines(st))]
+    if not calls:
+        out.append("沒有以 python3 -I _trusted/scripts/ruling.py trust 檢查人工裁決的步驟（裁決者身分要以受信任樹判定）")
+    for jid, st in calls:
+        where = f"job {jid} 的「{st.get('name') or '（無名步驟）'}」"
+        line = next(ln for ln in _code_lines(st).splitlines() if RULING_TRUST_CALL.search(ln))
+        missing = [f for f in RULING_TRUST_FLAGS if not re.search(rf"(?<!\S){re.escape(f)}\s+\S", line)]
+        if missing:
+            out.append(f"{where} 呼叫 ruling.py trust 時缺 {'、'.join(missing)}")
+        if st.get("continue-on-error") not in (None, False):
+            out.append(f"{where} 不得 continue-on-error（裁決不可信時 check 要失敗）")
+    return out
+
+
+def inline_ruling_checks(wf: dict) -> list[str]:
+    """裁決者的身分只由受信任樹的 ruling.py trust 判定（#362）：workflow 步驟（run 或 github-script）出現 decided_by，
+    就是在 workflow 裡 inline 判定（以前 pr-gates 的 inline 步驟只比對 handle 不等於 PR 作者，handle 是自填的）；
+    執行受驗樹的 scripts/ruling.py trust，或不帶 -I（工作目錄是受驗樹，同名模組會先載入），判定程式就由 PR 決定。"""
+    out = []
+    for jid, job in ((wf or {}).get("jobs") or {}).items():
+        for st in (job or {}).get("steps") or []:
+            if not isinstance(st, dict):
+                continue
+            where = f"job {jid} 的「{st.get('name') or st.get('id') or '（無名步驟）'}」"
+            code = _code_lines(st) + "\n" + "\n".join(
+                ln for ln in str(((st.get("with") or {}).get("script")) or "").splitlines() if not ln.lstrip().startswith("//"))
+            if "decided_by" in code:
+                out.append(f"{where} 在 workflow 內判定 decided_by（裁決者身分只經 _trusted/scripts/ruling.py trust）")
+            for m in re.finditer(r"(?P<cmd>\S*python3?\S*(?:\s+-\S+)*)\s+(?P<path>\S*ruling\.py)\s+trust\b", code):
+                if m.group("path") != "_trusted/scripts/ruling.py":
+                    out.append(f"{where} 執行 {m.group('path')} trust（只能用受信任樹的 _trusted/scripts/ruling.py）")
+                elif not re.search(r"(?<!\S)-I(?!\S)", m.group("cmd")):
+                    out.append(f"{where} 執行 ruling.py trust 沒有 -I（工作目錄是受驗樹，同名模組會先載入）")
+    return out
+
+
+def unpinned_containers(doc: dict) -> list[str]:
+    """job 的 container 與 services 映像沒有釘 sha256 digest 的（#330）：tag（例如 semgrep/semgrep:1.187.0）可以被移動，
+    上游換掉映像就在 CI 裡執行。寫成 image@sha256:<64 hex>（可以保留 tag 方便閱讀：repo:tag@sha256:…）。"""
+    out = []
+    for jid, job in ((doc or {}).get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        imgs = []
+        c = job.get("container")
+        if c is not None:
+            imgs.append(("container", c.get("image") if isinstance(c, dict) else c))
+        for sid, svc in (job.get("services") or {}).items() if isinstance(job.get("services"), dict) else []:
+            imgs.append((f"services.{sid}", svc.get("image") if isinstance(svc, dict) else svc))
+        for where, img in imgs:
+            if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", str(img or "")):
+                out.append(f"job {jid} 的 {where} 映像 {img!r} 沒有釘 sha256 digest")
+    return out
+
+
 def base_change_wiring(pr_gates: dict, base_changed: dict | None) -> list[str]:
     """改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 以 fail 的 check 提醒（#368）。
     pr-gates 監聽 edited → 改標題或內文就整套重跑；而在 job 層略過又會產生同名的 skipped check，蓋掉真正的結果。
@@ -2677,6 +2749,58 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
     ])
     fails += _issue549_selftest()
     fails += _issue554_selftest()
+    fails += _issue362_330_selftest()
+    return fails
+
+
+def _issue362_330_selftest() -> list[str]:
+    """ruling_trust_wiring／inline_ruling_checks（#362）、unpinned_containers（#330）。"""
+    fails = []
+    call = ('VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I _trusted/scripts/ruling.py trust \\\n'
+            '  --base "$B" --head "$H" --pr-author "$A" \\\n  --reviews r.json --commits c.json $FLAG\n')
+    probe = "if ! python3 -I _trusted/scripts/ruling.py trust --help > /dev/null 2>&1; then exit 1; fi\n"
+
+    def rt(run=probe + call, on=("pull_request", "pull_request_review"), **extra):
+        return {"on": {t: None for t in on}, "jobs": {"j": {"steps": [{"name": "s", "run": run, **extra}]}}}
+    fails += _wiring_cases("ruling_trust_wiring", ruling_trust_wiring, [
+        ("正確", rt(), False),
+        ("缺 review 觸發", rt(on=("pull_request",)), "pull_request_review"),
+        ("只有 --help 探測", rt(run=probe), "沒有以 python3 -I"),
+        ("沒有 -I", rt(run=call.replace(" -I ", " ")), "沒有以 python3 -I"),
+        ("執行受驗樹的 ruling.py", rt(run=call.replace("_trusted/scripts", "scripts")), "沒有以 python3 -I"),
+        ("缺 --commits", rt(run=call.replace("--commits c.json", "")), "--commits"),
+        ("缺 --reviews", rt(run=call.replace("--reviews r.json", "")), "--reviews"),
+        ("呼叫在註解裡", rt(run="# " + call.replace("\\\n", " ")), "沒有以 python3 -I"),
+        ("continue-on-error", rt(**{"continue-on-error": True}), "continue-on-error"),
+    ])
+
+    def wf(run=None, script=None):
+        st = {"name": "s"}
+        if run is not None:
+            st["run"] = run
+        if script is not None:
+            st["with"] = {"script": script}
+        return {"jobs": {"j": {"steps": [st]}}}
+    fails += _wiring_cases("inline_ruling_checks", inline_ruling_checks, [
+        ("受信任樹 -I", wf(run=call), False),
+        ("--help 探測", wf(run=probe), False),
+        ("inline python 判定 decided_by", wf(run="python3 -I - <<'PY'\nh = d['decided_by']['handle']\nPY\n"), "decided_by"),
+        ("github-script 判定 decided_by", wf(script="if (doc.decided_by.handle === author) core.setFailed('x');"), "decided_by"),
+        ("受驗樹的 ruling.py", wf(run=call.replace("_trusted/scripts", "scripts")), "只能用受信任樹"),
+        ("不帶 -I", wf(run=call.replace(" -I ", " ")), "沒有 -I"),
+        ("註解裡的 decided_by 不算", wf(run="# decided_by 由 trust 判定\n" + call), False),
+    ])
+    digest = "sha256:" + "0" * 64
+    fails += _wiring_cases("unpinned_containers", unpinned_containers, [
+        ("digest", {"jobs": {"j": {"container": {"image": f"semgrep/semgrep:1.187.0@{digest}"}}}}, False),
+        ("字串寫法 digest", {"jobs": {"j": {"container": f"semgrep/semgrep@{digest}"}}}, False),
+        ("沒有 container", {"jobs": {"j": {"steps": []}}}, False),
+        ("只釘 tag", {"jobs": {"j": {"container": {"image": "semgrep/semgrep:1.187.0"}}}}, "沒有釘 sha256 digest"),
+        ("字串寫法只釘 tag", {"jobs": {"j": {"container": "semgrep/semgrep:1.187.0"}}}, "沒有釘 sha256 digest"),
+        ("digest 長度不對", {"jobs": {"j": {"container": {"image": "x@sha256:abc"}}}}, "沒有釘 sha256 digest"),
+        ("services 只釘 tag", {"jobs": {"j": {"services": {"db": {"image": "postgres:17"}}}}}, "services.db"),
+        ("container 沒有 image", {"jobs": {"j": {"container": {"options": "--user root"}}}}, "沒有釘 sha256 digest"),
+    ])
     return fails
 
 

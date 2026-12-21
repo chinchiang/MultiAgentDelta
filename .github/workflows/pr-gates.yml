@@ -356,8 +356,10 @@ jobs:
     outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
       reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     container:
-      # 釘選版本（與 evals 的 semgrep==1.187.0 一致）。tag 仍可被發布者移動；查不到 digest 時先釘 tag，之後再補 @sha256
-      image: semgrep/semgrep:1.187.0
+      # 釘選版本（與 evals 的 semgrep==1.187.0 一致）並釘 digest（#330）：tag 可以被發布者移動，digest 不會。
+      # tag 留著給人看與 validate 比對版本；拉取以 digest 為準。digest 是 Docker Hub 上 1.187.0 的多架構 index
+      # （2026-12-21 取得，並以 manifest 內容的 sha256 核對）。升版時 tag 與 digest 一起換。
+      image: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -786,46 +788,12 @@ jobs:
           grep -qx 'mode: enforce' "$T/vibesec.yaml" || { echo "::error::無法把副本的 mode 改成 enforce"; exit 1; }
           cd "$T" && python3 scripts/validate.py
 
+      # 人工裁決（rulings/*.yaml）的身分檢查在 review-record-trust.yml（受信任樹的 ruling.py trust，#362）：
+      # 它監聽 review 事件，approve 之後會重新判定；這裡不再以 inline 步驟只比對 handle 不等於 PR 作者。
+
       # nightly／staging 失敗通知的判定邏輯（開／留言／關 issue、靶場預期狀態）。這兩支只在 main 的排程中執行，
       # 壞掉時不會有人發現，所以在每個 PR 跑單元測試。runner 內建 Node（node:test 需 ≥ 18）；
       # 測試檔清單明列：檔案缺漏時 node 直接失敗，不會變成「0 個測試、通過」。
-      # 人工裁決（rulings/*.yaml）的 decided_by 是檔案內自填的，ruling.py 只擋 bot 名稱。PR 作者不得替自己的 PR
-      # 寫裁決：本 PR 新增或修改的 ruling，decided_by.handle 必須不是 PR 作者（職責分離，AGENTS.md 規則 6）。
-      # 搭配 .github/CODEOWNERS 要求 rulings/ 由 owner 審核；兩者都要在 branch protection 啟用 code owner review 才完整。
-      - name: 人工裁決不得由 PR 作者自填
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          # 只有單一維護者的 repo 無法做到職責分離：由 admin 設 Actions 變數 VIBESEC_SINGLE_MAINTAINER=true，
-          # 違反時改為明確警告並記錄在 log（不是靜默放行）；未設定時一律失敗。
-          SINGLE_MAINTAINER: ${{ vars.VIBESEC_SINGLE_MAINTAINER }}
-        run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          # --no-renames：預設偵測改名，「rulings/A 改名成 rulings/<目標發現>.yaml 再改內容」會顯示成 R、被 AM 濾掉（第二輪審查 M4）
-          # T：一般檔換成 symlink 是 typechange，也算本 PR 修改（#601；讀取端另外拒絕 symlink 形式的裁決）
-          git diff --name-only --no-renames --diff-filter=ACMRT "$BASE_SHA" HEAD -- 'rulings/*.yaml' > "$RUNNER_TEMP/rulings.txt"
-          python3 -I - "$RUNNER_TEMP/rulings.txt" <<'PY'
-          import os, sys, yaml
-          author = os.environ["PR_AUTHOR"].strip().lower()
-          files = [l.strip() for l in open(sys.argv[1]) if l.strip()]
-          bad = []
-          for f in files:
-              try:
-                  d = yaml.safe_load(open(f, encoding="utf-8")) or {}
-              except Exception as e:
-                  bad.append(f"{f}: 無法解析（{type(e).__name__}）"); continue
-              handle = str(((d.get("decided_by") or {}).get("handle")) or "").lstrip("@").strip().lower()
-              if not handle or handle == author:
-                  bad.append(f"{f}: decided_by.handle 為空或等於 PR 作者 @{author}")
-          print(f"檢查 {len(files)} 份本 PR 新增／修改的裁決")
-          single = os.environ.get("SINGLE_MAINTAINER", "").strip().lower() == "true"
-          level = "warning" if single else "error"
-          for b in bad:
-              print(f"::{level}::{b}" + ("（VIBESEC_SINGLE_MAINTAINER=true：單一維護者，無法職責分離，僅警告）" if single else ""))
-          sys.exit(1 if bad and not single else 0)
-          PY
-
       # Node.js 由 setup-node 釘到修補過的版本，不用 runner image 內建的：內建版本隨 image 更新漂移，2026-12-13 的
       # staging 跑在 image 20261129，早於 Node 24.24.0／22.24.0 的安全更新（2026-12-09，#613）。不開套件快取
       # （package-manager-cache: false）：快取跨 PR 共用，不讓受測方的內容進到之後的執行
