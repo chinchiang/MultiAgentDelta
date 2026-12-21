@@ -157,11 +157,12 @@ class TrustCliTests(Implemented):
         _git(self.repo, "commit", "-q", "-m", "ruling")
         return _git(self.repo, "rev-parse", "HEAD")
 
-    def _cli(self, head: str, reviews: list, *extra: str) -> subprocess.CompletedProcess:
+    def _cli(self, head: str, reviews: list, *extra: str, commits: list | None = None) -> subprocess.CompletedProcess:
         rv = pathlib.Path(self._d.name, "reviews.json")
         rv.write_text(json.dumps(reviews), encoding="utf-8")
         cm = pathlib.Path(self._d.name, "pr-commits.json")
-        cm.write_text(json.dumps([{"author": {"login": "bob"}, "committer": {"login": "bob"}}]), encoding="utf-8")
+        cm.write_text(json.dumps(commits if commits is not None else [{"author": {"login": "bob"}, "committer": {"login": "bob"}}]),
+                      encoding="utf-8")
         return subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/ruling.py"), "trust",
                                "--base", self.base, "--head", head, "--pr-author", "bob", "--reviews", str(rv),
                                "--commits", str(cm), *extra],
@@ -211,6 +212,48 @@ class TrustCliTests(Implemented):
         head = _git(self.repo, "rev-parse", "HEAD")
         r = self._cli(head, [self._approve("alice", head)])
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("symlink", r.stdout)
+
+    def test_commit_contributor_cannot_be_decider_exit_1(self):
+        head = self._commit_ruling("alice")
+        r = self._cli(head, [self._approve("alice", head)], commits=[{"author": {"login": "alice"}, "committer": {"login": "alice"}}])
+        self.assertEqual(r.returncode, 1, "本 PR commit 的作者不是有效核准者（#603）")
+
+    def _ruling_on_base(self, handle: str = "alice") -> None:
+        """base 上已有一份裁決（本 PR 之前合併的）。"""
+        self._commit_ruling(handle)
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+
+    def test_ruling_on_base_unchanged_is_not_checked(self):
+        self._ruling_on_base("carol")
+        (self.repo / "other.txt").write_text("y\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "other")
+        r = self._cli(_git(self.repo, "rev-parse", "HEAD"), [])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_rename_of_existing_ruling_with_edit_is_checked(self):
+        self._ruling_on_base("alice")
+        _git(self.repo, "mv", "rulings/VS-20261003-1a2b3c4d.yaml", "rulings/VS-20261003-ffffffff.yaml")
+        p = self.repo / "rulings/VS-20261003-ffffffff.yaml"
+        p.write_text(p.read_text(encoding="utf-8").replace("decision: confirm", "decision: confirm  # edited"), encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "rename+edit")
+        head = _git(self.repo, "rev-parse", "HEAD")
+        r = self._cli(head, [self._approve("carol", head)])
+        self.assertEqual(r.returncode, 1, "改名後再改內容也算本 PR 修改（--no-renames）")
+
+    def test_existing_ruling_replaced_by_symlink_is_checked(self):
+        self._ruling_on_base("alice")
+        (self.repo / "elsewhere.yaml").write_text(yaml.safe_dump(_ruling("alice")), encoding="utf-8")
+        target = self.repo / "rulings/VS-20261003-1a2b3c4d.yaml"
+        target.unlink()
+        os.symlink("../elsewhere.yaml", target)
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "typechange")
+        head = _git(self.repo, "rev-parse", "HEAD")
+        r = self._cli(head, [self._approve("alice", head)])
+        self.assertEqual(r.returncode, 1, "一般檔換成 symlink（typechange）也算本 PR 修改（#601）")
         self.assertIn("symlink", r.stdout)
 
     def test_git_failure_exit_2(self):
