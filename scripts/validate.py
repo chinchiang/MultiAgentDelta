@@ -862,9 +862,9 @@ def _check_pip_locks():
         for _f in _ci_files:
             _text = pathlib.Path(_f).read_text(encoding="utf-8")
             # 映像寫成 semgrep/semgrep:<版本>@sha256:<digest>（#330）：版本取 tag；沒有 tag 就無法比對 → 報錯
-            for _m in re.finditer(r"image:\s*semgrep/semgrep(?![:\w-])", _text):
+            for _m in re.finditer(r"image:\s*[\"']?semgrep/semgrep(?![:\w-])", _text):
                 err(f"{pathlib.Path(_f).name}: semgrep 容器沒有版本 tag，無法與 requirements-evals.txt 比對（寫成 semgrep/semgrep:<版本>@sha256:…）")
-            for _m in re.finditer(r"image:\s*semgrep/semgrep:([^@\s]+)", _text):
+            for _m in re.finditer(r"image:\s*[\"']?semgrep/semgrep:([^@\s\"']+)", _text):
                 if _locks["requirements-evals.txt"].get("semgrep") != _m.group(1):
                     err(f"{pathlib.Path(_f).name}: semgrep 容器 {_m.group(1)} 與 requirements-evals.txt 的 semgrep=="
                         f"{_locks['requirements-evals.txt'].get('semgrep')} 不一致（評測與閘門會用不同版本）")
