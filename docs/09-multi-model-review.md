@@ -31,7 +31,7 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 | `allowed_data_classes` | 可接收的資料分級（`public / internal / confidential / pii`），見 docs/08 §12 |
 | `enabled` | 停用但保留設定；停用的 provider 不送出任何內容，出現在審查紀錄裡也不計入 family（#573） |
 
-`rotation:` 區塊定義角色 → 偏好 family 順序、`high_risk_min_families: 2`、fallback 順序。
+`rotation:` 區塊有三個鍵：`roles`（角色 → 偏好 family 順序，給 harness agent 的偏好、沒有程式強制）、`sensitive_data_providers`（`confidential`／`pii` 只能送的 provider，由 `scripts/review_provider.py` 強制）、`budget`（審查預算，目前沒有程式強制，#435）。高風險控制需要幾個 family 只看 `vibesec.yaml` 的 `review.min_families_for_high_risk`；以前的 `rotation.high_risk_min_families` 與 `fallback_order` 沒有讀取者，已刪除（#364）。
 
 `model_families:` 區塊是 family → 模型名稱樣式（正規表示式，不分大小寫）的對照表，用來核對審查紀錄裡的 `model` 屬於哪個 family（§5「family 怎麼算」）。換用樣式沒涵蓋的模型（例如 qwen）時要先在這裡補樣式；本機覆寫檔不能改這一段。
 
@@ -130,7 +130,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 `review.min_families_for_high_risk: 2`。以下任一成立即為**高風險**，必須有至少兩個不同 family 的 round-1 意見才可離開 `pending`：
 
 - `policy_tier: blocking` 的發現（含 `tier_overrides` 升級後）。
-- 依 docs/10 §5 查表為 P0 / P1 候選者（例如 severity critical/high、KEV 命中、公開暴露）。**尚未落實**：等 #347 的優先序查表。
+- 依 docs/10 §5 查表為 P0 / P1 候選者（例如 severity critical/high、KEV 命中、公開暴露）。**尚未落實**：查表已由 `scripts/priority.py` 實作（#347），但高風險分類（`review_risk.high_risk_reason`）還沒把 P0／P1 候選納入；納入等於擴大需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
 - 所有 Authorization 類控制（BOLA/IDOR、跨租戶、單層 middleware、RLS、Agent 工具越權）。判斷方式：規則在 cwe-map 的 `control_ids` 含 ASVS 授權章節（`ASVS5-V8.*`），或 Agent 工具越權的 `VS-G4-AGENT-TOOL-ALLOWLIST`（#407）。
 - 供應鏈「發布信任」類控制（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺 / 冷卻期套件）。**尚未落實**：這些規則都在 G1／G3，而審查紀錄（`schemas/g4-review.schema.json`）只收 `vibesec.g4.*`，見 #423。
 
@@ -159,11 +159,11 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 ## 6. 輪替與成本政策
 
-- 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai, …]`、`supplychain-cicd: [openai, google, deepseek, …]`）。第一個可用且資料分級允許者為主、第二個為第二 family。
+- 角色 → 偏好 family 在 `providers.yaml rotation.roles` 定義（例如 `appsec: [anthropic, openai, …]`、`supplychain-cicd: [openai, google, deepseek, …]`）。這是偏好順序，沒有程式強制；挑選規則寫在 SKILL.md 步驟 2.6 與 `config/harness/harness-agent.md` §6（兩份相同）：依 `rotation.roles[<role>]` 的 family 順序挑第一個可用的 provider（`enabled`、金鑰存在、`allowed_data_classes` 涵蓋該發現的資料分級）；第二個 family 必須不是 anthropic（Claude Code 的 sub-agent 已經是 anthropic）；`confidential`／`pii` 仍只能用 `rotation.sensitive_data_providers`。
 - **資料外傳雙重防線**（`scripts/review_provider.py`）：送出前除了檢查 provider 的 `allowed_data_classes` 是否涵蓋該分級，`confidential`／`pii` 另要求 provider 必須列於 `rotation.sensitive_data_providers`，否則 `state=refused`、不送出任何內容。即使有人誤把某雲端 provider 的 `allowed_data_classes` 開到 `pii`，這道防線仍會擋下（AGENTS.md 規則 7）。
 - **不經 proxy 的直連**（#570）：`rotation.sensitive_data_providers` 列出的 provider，以及 `base_url` 是純 HTTP 的端點，請求不經環境變數（`http_proxy`／`https_proxy`）指定的 proxy（`kind: bedrock` 以 botocore 的 `proxies={}` 達成）：審查包與金鑰不交給第三方。其餘 HTTPS 的雲端 provider 照常使用環境的 proxy。判斷在 `scripts/vibesec_providers.py` 的 `connects_directly`。
 - **審查包的來源標記**（#329、ADR 0004）：上面兩道防線只看分級，而分級來自呼叫端。所以在判斷分級之前，`review_provider.py` 先驗證審查包的來源標記：只送出 `review_packet.py`（`kind: review-packet`，已遮罩）或 `prepare_comparison.py`（`kind: eval-fixture`，合成評測案例）產生、之後沒被改過的審查包。標記是用指紋金鑰對整份審查包計算的 HMAC。缺少、另一把金鑰、內容被改過或拿不到金鑰 → `state=refused`，`note` 寫明原因，不送出任何內容；驗證通過後，標記不會送給模型。**限制**：金鑰在本機，讀得到金鑰的人或 agent 可以自己算出標記，所以這道防線只防意外與被誘導（手組審查包、填錯分級、跳過遮罩），不防刻意偽造。產生後任何修改都會讓標記失效，審查包必須重新產生。
-- 每個發現的審查呼叫上限：`角色數 × 2 family × 3 round`。超過預算（設定於 `config/providers.yaml` 的 `rotation.budget`，**目前只是設定，沒有程式強制執行**）→ 剩餘發現 `pending`，`notes` 記 `review budget exhausted`，**不得**為省錢改用單 family 放行高風險控制。
+- 每個發現的審查呼叫上限：`角色數 × 2 family × 3 round`。超過預算（設定於 `config/providers.yaml` 的 `rotation.budget`，**目前只是設定，沒有程式強制執行**，程式強制見 #435）→ 剩餘發現 `pending`，`notes` 記 `review budget exhausted`，**不得**為省錢改用單 family 放行高風險控制。
 - 審查包只送 diff 周邊 ±40 行與被引用的檔案，不送整個 repo；G4 架構審查送威脅模型與元件清單。由 `scripts/review_packet.py` 從受測 commit 產生：full 範圍附威脅模型全文與其以 `path:line` 引用的檔案，diff 範圍附每個變更 hunk 前後 40 行；內容先經 gitleaks 掃描並遮罩命中字串，gitleaks 缺席或超過大小上限就不產生（不截斷）。遮罩用 `config/gitleaks-packet.toml`：與 G2 的 `config/gitleaks.toml` 同一套規則，但沒有任何 allowlist（G2 的 lock 檔路徑、stopwords、`example`／`synthetic` 標記是給掃本 repo 用的，套在遮罩上會讓外部專案的真祕密明文送出），掃描時暫存檔也改用中性檔名，避開 gitleaks 內建預設的路徑 allowlist；內建規則自帶的 allowlist 無法移除，屬已知殘留。命中字串換成遮罩加 HMAC-SHA256 指紋（`[masked hmac-sha256:<12 hex>]`），附上的檔名也一併遮罩；金鑰取自 `VIBESEC_FINGERPRINT_KEY`，沒有就用 `~/.config/vibesec/fingerprint-key`（第一次執行時建立，權限 0600，不放進 repo）；兩者都拿不到、短於 32 bytes，或金鑰檔的權限比 0600 寬，就不產生審查包。遮罩後、序列化前逐一檢查每個字串（含 dict 的鍵）不得殘留原文，否則不產生（#230）。只出現在檔名、內容裡沒有的祕密 gitleaks 掃不到，屬已知限制。gitleaks 有命中時，審查包的 `data_class` 至少提升為 `confidential`（docs/08 §12「含祕密（即使已遮罩）」；`pii` 維持不變），呼叫端宣告的 `internal`／`public` 不再沿用，雲端 provider 因此回 `refused`（#489）。
 - （規劃，尚未實作）同一 `rule_id + path` 在 30 天內已有 E3 人工裁決 → 不重送，沿用舊裁決並標 `retest_result`。
 - 地端 provider 不計 token 成本但計時間；`timeout_seconds` 到期即 error。

@@ -5,7 +5,7 @@
 scripts/g4_review.py（G4 審查紀錄）與 #318 的彙整程式（所有閘門的 findings）共用這一份分類。
 
 用法：
-  from review_risk import high_risk_reason, rule_controls
+  from review_risk import high_risk_reason, risk_class, rule_controls
   python3 scripts/review_risk.py selftest
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CWE_MAP = ROOT / "config/catalogs/cwe-map.yaml"
 
-# 尚未落實：「P0／P1 候選」等 #347 的優先序查表。
+# 優先序查表（scripts/priority.py，#347）的第 5 列也用這裡的分類（risk_class），不另寫一份清單。
 # Authorization 類：規則在 cwe-map 的 control_ids 含 ASVS 授權章節（ASVS5-V8.*，config/catalogs/asvs-5.0-controls.yaml
 # chapter V8），或 Agent 工具越權（docs/09 列為 Authorization 類，控制不在 V8）
 AUTHZ_CONTROL_PREFIX = "ASVS5-V8."
@@ -47,14 +47,25 @@ def high_risk_reason(rule_id: str, tier: str, controls_by_rule: dict[str, set[st
         return "cwe-map 讀不到，無法判斷控制類別，從嚴視為高風險"
     if rule_id not in controls_by_rule:
         return "規則不在 cwe-map，無法判斷控制類別，從嚴視為高風險"
-    ctl = controls_by_rule[rule_id]
-    v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
-    if v8:
-        return f"Authorization 類（{'、'.join(v8)}）"
-    if AGENT_TOOL_CONTROL in ctl:
-        return f"Authorization 類（Agent 工具越權，{AGENT_TOOL_CONTROL}）"
-    if rule_id in RELEASE_TRUST_RULES:
+    cls = risk_class(rule_id, controls_by_rule)
+    if cls == "authorization":
+        ctl = controls_by_rule[rule_id]
+        v8 = sorted(c for c in ctl if c.startswith(AUTHZ_CONTROL_PREFIX))
+        return f"Authorization 類（{'、'.join(v8)}）" if v8 else f"Authorization 類（Agent 工具越權，{AGENT_TOOL_CONTROL}）"
+    if cls == "release_trust":
         return "供應鏈發布信任類"
+    return None
+
+
+def risk_class(rule_id: str, controls_by_rule: dict[str, set[str]] | None) -> str | None:
+    """控制類別：authorization（ASVS5-V8.* 或 Agent 工具越權）、release_trust（RELEASE_TRUST_RULES）或 None。
+    與 tier 無關；cwe-map 讀不到或規則不在 cwe-map → 無法判斷授權類（None），發布信任類照清單判斷。
+    high_risk_reason 與優先序查表（scripts/priority.py 第 5 列，#347）共用這一份分類。"""
+    ctl = (controls_by_rule or {}).get(rule_id) or set()
+    if any(c.startswith(AUTHZ_CONTROL_PREFIX) for c in ctl) or AGENT_TOOL_CONTROL in ctl:
+        return "authorization"
+    if rule_id in RELEASE_TRUST_RULES:
+        return "release_trust"
     return None
 
 
