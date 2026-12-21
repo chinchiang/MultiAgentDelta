@@ -88,7 +88,7 @@ USER app             # ← 最後一個 USER 不得為 root
 |---|---|---|---|
 | `vibesec.g3.sql-string-concat`（py / js） | 污點 → SQL sink | CWE-89 | blocking |
 | `vibesec.g3.sql-fstring-execute` | `execute(f"…")` / `%` / `.format` / `+`，或同一函式內先組進變數再執行（`q = f"…{x}…"; conn.execute(q)`，#581），無需來源 | CWE-89 | blocking |
-| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`） | CWE-78 | blocking |
+| `vibesec.g3.command-injection`（py / js） | 污點 → shell（`shell=True`、`os.system`、`asyncio.create_subprocess_shell`、`child_process.exec`）。Python 版沒有可辨識的來源時，指令字串裡任何沒經過 `shlex.quote`／`int` 的變數都算不可信（#595 的維護者決定：非常值即擋）；`subprocess.run`／`asyncio.run` 本身不是來源，常值指令不命中 | CWE-78 | blocking |
 | `vibesec.g3.command-injection-shell-argv`（py） | 污點 → 參數陣列裡的 shell 指令字串（`["sh", "-c", …]`，沒有 `shell=True`，#581） | CWE-78 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.code-injection`（py） | 污點 → `eval()` / `exec()`（#581） | CWE-94 | advisory（政策未列，`default_tier`） |
 | `vibesec.g3.xss-innerhtml`（js）、`vibesec.g3.xss-unescaped-render-py`（gate 內歸戶為 `xss-innerhtml`） | 污點（含 LLM 輸出）→ HTML sink | CWE-79 | advisory |
@@ -209,7 +209,7 @@ CI 的閘門狀態由 `pr-gates.yml` summary job 以 `scripts/sarif_gate.py` 從
    - `el.innerHTML = params.get('q')` → `xss-innerhtml`（`g3-xss-pos-01`）；`textContent` → 無（`g3-xss-neg-01`）。
    - FastAPI 路由參數 `+` 拼接進 `HTMLResponse` → `xss-unescaped-render-py`（`g3-xss-py-pos-01`）；先 `html.escape()` → 無（`g3-xss-py-neg-01`）。
    - 同檔 helper `q = f"… '{name}'"; conn.execute(q)` → `sql-fstring-execute`（`g3-sql-helper-pos-01`）；字串常值相接、值以參數帶入 → 無（`g3-sql-helper-neg-01`）。
-   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。
+   - `["sh", "-c", "ping -c 1 " + host]` → `command-injection-shell-argv`（`g3-cmdi-shc-pos-01`）；指令是常值、`host` 以 `$1` 傳入 → 無（`g3-cmdi-shc-neg-01`）。`asyncio.create_subprocess_shell(f"…{host}")` → `command-injection`（`g3-cmdi-async-pos-01`）；`create_subprocess_exec` → 無（`g3-cmdi-async-neg-01`）。沒有來源的變數（`g3-cmdi-nosrc-pos-01`）、`os.system(cmd)`（`g3-cmdi-ossystem-pos-01`）→ `command-injection`；常值指令（`g3-cmdi-const-neg-01`）、經 `shlex.quote` 的變數（`g3-cmdi-quote-neg-01`）→ 無（#595）。
    - 路由參數進 `eval()` → `code-injection`（`g3-codeinj-pos-01`）；`ast.literal_eval()` → 無（`g3-codeinj-neg-01`）。
    - `opts = {"verify_signature": False}; jwt.decode(…, options=opts)` → `jwt-alg-none`（`g3-jwt-opts-pos-01`）；`opts` 沒有停用驗簽 → 無（`g3-jwt-opts-neg-01`）。
    - `const user = jwtDecode(…); if (user.role === 'admin')` → `jwt-alg-none`（`g3-jwt-decode-authz-pos-01`）；`const payload = jwt.decode(token); if (payload.exp)` → 無（`g3-jwt-decode-authz-neg-01`）。

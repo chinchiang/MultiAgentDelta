@@ -1,0 +1,20 @@
+id: g3-cmdi-nosrc-pos-01
+gate: G3
+domain: input_validation
+title: subprocess shell=True 拼接沒有可辨識來源的變數
+input:
+  kind: code
+  path: app/tools.py
+  snippet: |
+    import subprocess
+
+
+    def ping(host):
+        subprocess.run(f"ping -c 1 {host}", shell=True)
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.command-injection
+  policy_tier: blocking
+held_out: true
+notes: '#595 維護者決定：沒有可辨識的來源時，shell 指令字串只要含沒有淨化的變數就擋。'

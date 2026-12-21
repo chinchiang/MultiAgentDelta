@@ -91,7 +91,7 @@ def tracked_files(root: pathlib.Path) -> list[str]:
     git 失敗 → RuntimeError。巢狀 repo（例如 CI 的 _trusted/）會以目錄出現，由 problems 略過。"""
     try:
         r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"無法執行 git：{type(e).__name__}") from e
     if r.returncode != 0:

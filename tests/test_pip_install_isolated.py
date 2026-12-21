@@ -39,11 +39,11 @@ class LockedPipInstall(unittest.TestCase):
             fake.mkdir()
             (fake / "__init__.py").write_text("", encoding="utf-8")
             (fake / "__main__.py").write_text(f"print({SENTINEL!r})\n", encoding="utf-8")
-            p = subprocess.run([sys.executable, *flags, "-m", "pip", "--version"], cwd=d,
+            p = subprocess.run([sys.executable, "-X", "utf8", *flags, "-m", "pip", "--version"], cwd=d,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertNotIn(SENTINEL, p.stdout + p.stderr, f"受驗樹的 pip/ 取代了真正的 pip（旗標 {flags}）")
         with tempfile.TemporaryDirectory() as empty:   # 同樣的旗標在沒有假 pip 的目錄能不能執行 pip（CI 的 setup-python 有）
-            probe = subprocess.run([sys.executable, *flags, "-m", "pip", "--version"], cwd=empty,
+            probe = subprocess.run([sys.executable, "-X", "utf8", *flags, "-m", "pip", "--version"], cwd=empty,
                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         if probe.returncode != 0:
             self.skipTest(f"這個直譯器以旗標 {flags} 執行不了 pip（{probe.stderr.strip()[:120]}）：只驗證了假 pip 沒有被執行")

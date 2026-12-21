@@ -1,0 +1,18 @@
+id: g1-similarity-mature-neg-02
+gate: G1
+domain: dependency
+title: 名稱與熱門套件相近、但發布歷史顯示已成熟的 PyPI 套件不擋
+input:
+  kind: manifest
+  ecosystem: pypi
+  added: ["boto==2.49.0"]
+  integration: g1-similarity
+  registry_history: {first_published_days_ago: 5000, weekly_downloads: 0, releases: 80}
+expected:
+  should_flag: false
+  control_id: VS-G1-SLOPSQUAT
+  rule_id: vibesec.g1.hallucinated-package
+  policy_tier: blocking
+  gate_status: incomplete
+held_out: true
+notes: '#553：boto 與 boto3 相近；PyPI 沒有下載量，以首次發布與版本數判斷成熟 → advisory。閘門是 incomplete 而不是 fail：PyPI 的安裝 hook 尚無檢查（VS-G1-INSTALL-HOOK untested），與相似度無關。'

@@ -153,7 +153,7 @@ def gitleaks_scan(texts: dict[str, str], config: pathlib.Path = MASK_CONFIG) -> 
         # --ignore-gitleaks-allow：受測程式碼寫 `# gitleaks:allow` 就能讓金鑰不被遮罩、明文送雲端（同 g2_secrets 掃外部目標）
         r = subprocess.run([binary, "dir", str(src), "--config", str(config), "--no-banner",
                             "--report-format", "json", "--report-path", str(report), "--exit-code", "0",
-                            "--ignore-gitleaks-allow", "--log-level", "error"], capture_output=True, text=True, timeout=300)
+                            "--ignore-gitleaks-allow", "--log-level", "error"], capture_output=True, text=True, encoding="utf-8", timeout=300)
         if r.returncode != 0 or not report.is_file():
             raise PacketError(f"gitleaks 掃描失敗（exit {r.returncode}）：不產生審查包")
         return sorted({h["Secret"] for h in json.loads(report.read_text() or "[]") if h.get("Secret")})
@@ -281,7 +281,7 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
 def selftest() -> list[str]:
     fails: list[str] = []
     git = lambda d, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=d,
-                                       capture_output=True, check=True, text=True)
+                                       capture_output=True, check=True, text=True, encoding="utf-8")
     planted = "sk-" + "Z9" * 20
     K = b"selftest-fingerprint-pepper-0123456789"   # selftest 一律注入金鑰：不讀環境變數、不碰真的 ~/.config
     TRICKY = 'pa"ss\\word-' + "Q7" * 8   # 含 " 與 \：序列化會跳脫，json.dumps 後的比對抓不到

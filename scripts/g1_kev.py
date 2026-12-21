@@ -22,7 +22,7 @@
         路徑型的政策例外不套用）：為 advisory 時命中只警告、退出碼 0。
 """
 from __future__ import annotations
-import argparse, datetime, json, pathlib, re, sys
+import argparse, datetime, hashlib, json, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RULE = "vibesec.g1.kev-hit"
@@ -35,23 +35,59 @@ CVE = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 FALLBACK_URI = ".github/workflows/nightly-full.yml"
 
 
-def load_kev(path: pathlib.Path) -> tuple[dict[str, str | None], str | None]:
-    """回傳 ({CVE: dateAdded}, feed 發布時間)。發布時間寫進摘要，讓「下載失敗、改用舊快取」看得出來。
-    dateReleased 缺席、無法解析或超過 fetch_kev.MAX_CACHE_AGE_DAYS → ValueError（run() 記 incomplete）：
-    過期的清單比對不到之後才收錄的 CVE。不能只靠 fetch_kev.py——鏡像下載成功時它不檢查年齡，
-    步驟失敗時 Actions cache 還原的舊檔也會留著。"""
+def freshness(raw: bytes, data: dict, source: dict | None, now: datetime.datetime | None = None) -> tuple[dict, str | None]:
+    """feed 的新鮮度（#546）。回傳 (紀錄, 未完成原因 | None)。新鮮度與比對結果分開記錄：紀錄寫進摘要的 kev_feed_freshness。
+
+    - 本次從官方來源取得：fetch_kev.py 的來源紀錄（--kev-source）status=fetched、source 是官方來源、sha256 與讀到的
+      feed 相符、fetched_at 在 FRESH_FETCH_MAX_AGE_HOURS 內 → 依取得時間算新鮮。CISA 超過 MAX_CACHE_AGE_DAYS 沒更新時
+      只記警示（剛下載的就是最新的清單），不讓閘門 incomplete。
+    - 其他情況（沿用快取、沒有來源紀錄、紀錄讀不到或對不上這份 feed）→ 照舊以 dateReleased 判斷：缺席、無法解析或超過
+      MAX_CACHE_AGE_DAYS → 未完成。過期的清單比對不到之後才收錄的 CVE。"""
     sys.path.insert(0, str(ROOT / "scripts"))
-    from fetch_kev import MAX_CACHE_AGE_DAYS, _age_days
-    data = json.loads(path.read_text(encoding="utf-8"))
+    from fetch_kev import FRESH_FETCH_MAX_AGE_HOURS, MAX_CACHE_AGE_DAYS, OFFICIAL_SOURCES, _age_days
+    released = data.get("dateReleased")
+    age = _age_days(released, now) if released else None
+    rec = {"basis": "date_released", "date_released": released, "fetched_at": None, "source": None, "warning": None}
+    src = source if isinstance(source, dict) else {}
+    fetched_at = src.get("fetched_at")
+    fetch_age = _age_days(fetched_at, now) if isinstance(fetched_at, str) and fetched_at else None
+    if (src.get("status") == "fetched" and src.get("source") in OFFICIAL_SOURCES
+            and src.get("sha256") == hashlib.sha256(raw).hexdigest()
+            and fetch_age is not None and -1 / 24 <= fetch_age <= FRESH_FETCH_MAX_AGE_HOURS / 24):
+        rec.update(basis="fetched_at", fetched_at=fetched_at, source=src.get("source"))
+        if age is None or age > MAX_CACHE_AGE_DAYS:
+            rec["warning"] = (f"KEV feed 的 dateReleased（{released!r}）超過 {MAX_CACHE_AGE_DAYS:g} 天或無法解析，"
+                              f"但本次已從官方來源（{src.get('source')}）取得：CISA 尚未更新清單，以取得時間判斷新鮮度")
+        return rec, None
+    if age is None or age > MAX_CACHE_AGE_DAYS:
+        return rec, (f"KEV feed 過舊或發布時間無法判定（dateReleased {released!r}，上限 {MAX_CACHE_AGE_DAYS:g} 天；"
+                     f"不是本次從官方來源取得的 feed，以 dateReleased 判斷）")
+    return rec, None
+
+
+def load_kev(path: pathlib.Path, source: dict | None = None) -> tuple[dict[str, str | None], str | None]:
+    """回傳 ({CVE: dateAdded}, feed 發布時間)。發布時間寫進摘要，讓「下載失敗、改用舊快取」看得出來。
+    source：fetch_kev.py 的來源紀錄；新鮮度的判斷見 freshness()，不新鮮 → ValueError（run() 記 incomplete）。
+    不能只靠 fetch_kev.py——鏡像下載成功時它不檢查年齡，步驟失敗時留下的舊檔也還在。"""
+    kev, released, _ = load_kev_checked(path, source)
+    return kev, released
+
+
+def load_kev_checked(path: pathlib.Path, source: dict | None = None,
+                     now: datetime.datetime | None = None) -> tuple[dict[str, str | None], str | None, dict]:
+    """load_kev，另外回傳新鮮度紀錄。"""
+    raw = path.read_bytes()
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("KEV feed 不是 JSON 物件")
     vulns = data.get("vulnerabilities")
     if not isinstance(vulns, list) or not vulns:
         raise ValueError("KEV feed 沒有 vulnerabilities 清單")
-    age = _age_days(data.get("dateReleased")) if data.get("dateReleased") else None
-    if age is None or age > MAX_CACHE_AGE_DAYS:
-        raise ValueError(f"KEV feed 過舊或發布時間無法判定（dateReleased {data.get('dateReleased')!r}，"
-                         f"上限 {MAX_CACHE_AGE_DAYS:g} 天）")
+    rec, problem = freshness(raw, data, source, now)
+    if problem:
+        raise ValueError(problem)
     return ({v["cveID"]: v.get("dateAdded") for v in vulns if isinstance(v, dict) and v.get("cveID")},
-            data.get("dateReleased"))
+            data.get("dateReleased"), rec)
 
 
 def match_cves(m: dict) -> list[str]:
@@ -148,7 +184,7 @@ def to_sarif(hits: list[dict], vulns: list[dict] | None, policy: "Policy") -> di
     return gate_result.sarif({"name": TOOL_NAME, "version": TOOL_VERSION}, [rule, vrule], results)
 
 
-def run(grype_path: pathlib.Path, kev_path: pathlib.Path) -> tuple[dict, list[dict]]:
+def run(grype_path: pathlib.Path, kev_path: pathlib.Path, source: dict | None = None) -> tuple[dict, list[dict]]:
     """回傳 (摘要, 命中)。輸入有問題時摘要 status=incomplete、命中為空——呼叫端不得把它當成「沒有命中」。"""
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     base = {"rule_id": RULE, "checked_at": now}
@@ -157,7 +193,7 @@ def run(grype_path: pathlib.Path, kev_path: pathlib.Path) -> tuple[dict, list[di
     if not kev_path.is_file():
         return {**base, "status": "incomplete", "status_reason": f"缺 KEV feed：{kev_path}（下載失敗或快取不存在）"}, []
     try:
-        kev, released = load_kev(kev_path)
+        kev, released, fresh = load_kev_checked(kev_path, source)
         grype = json.loads(grype_path.read_text(encoding="utf-8"))
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
         return {**base, "status": "incomplete", "status_reason": f"輸入無法解析：{type(e).__name__}: {e}"}, []
@@ -166,7 +202,7 @@ def run(grype_path: pathlib.Path, kev_path: pathlib.Path) -> tuple[dict, list[di
         return {**base, "status": "incomplete", "status_reason": "grype 輸出沒有 matches 陣列（掃描未完成或格式不符）"}, []
     hits, vulns = find_hits(grype, kev), find_vulns(grype, kev)
     return {**base, "status": "fail" if hits else "pass", "status_reason": None, "kev_catalog_size": len(kev),
-            "kev_catalog_released": released,
+            "kev_catalog_released": released, "kev_feed_freshness": fresh,
             "matches_checked": len(grype.get("matches") or []), "hits": hits, "vulnerable": vulns}, hits
 
 
@@ -195,7 +231,9 @@ def report(summary, found, policy):
 
 def notes(summary, found):
     hits = summary.get("hits") or []
-    return [f"KEV 命中 {len(hits)} 筆（{', '.join(sorted({h['cve'] for h in hits}))}）"] if hits else []
+    out = [f"KEV 命中 {len(hits)} 筆（{', '.join(sorted({h['cve'] for h in hits}))}）"] if hits else []
+    warning = (summary.get("kev_feed_freshness") or {}).get("warning")
+    return out + ([warning] if warning else [])
 
 
 def selftest() -> list[str]:
@@ -336,18 +374,22 @@ def parse_args(argv) -> argparse.Namespace:
 
 def check_run(a: argparse.Namespace) -> gate_result.CheckRun:
     """KEV 的檢查執行（#245）；輸入都是檔案，沒有要注入的外部依賴（#246：四個 producer 同一個接縫）。"""
+    source = None
+    if a.kev_source:
+        try:
+            source = json.loads(pathlib.Path(a.kev_source).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            source = {"status": "unknown", "status_reason": f"來源紀錄無法讀取：{type(e).__name__}"}
+
     def with_source(summary):   # 附上 fetch_kev.py 的來源紀錄（政策讀不到時也附，看得出用了哪份 feed）
         if a.kev_source:
-            try:
-                summary["kev_source"] = json.loads(pathlib.Path(a.kev_source).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as e:
-                summary["kev_source"] = {"status": "unknown", "status_reason": f"來源紀錄無法讀取：{type(e).__name__}"}
+            summary["kev_source"] = source
         return summary
 
     # 生命週期（政策讀不到、摘要、SARIF 寫出或刪掉舊檔、併入 G1、依政策 tier 的退出碼）由檢查執行負責（#245）
     return gate_result.CheckRun(
         label="KEV", tool_name=TOOL_NAME, version=TOOL_VERSION, merge_into=("G1", KEV_CONTROL),
-        check=lambda policy: with_source(run(pathlib.Path(a.grype), pathlib.Path(a.kev_feed))[0]),
+        check=lambda policy: with_source(run(pathlib.Path(a.grype), pathlib.Path(a.kev_feed), source)[0]),
         findings=findings,
         to_sarif=lambda summary, found, policy: to_sarif(summary.get("hits") or [], summary.get("vulnerable") or [], policy),
         unreadable=lambda problem: with_source({"rule_id": RULE, "status": "incomplete", "status_reason": problem}),

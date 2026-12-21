@@ -35,6 +35,10 @@ executed:
   - g1-postinstall-pos-01
   - g1-rulesfile-neg-01
   - g1-rulesfile-pos-01
+  - g1-similarity-mature-neg-01
+  - g1-similarity-mature-neg-02
+  - g1-similarity-young-pos-01
+  - g1-similarity-young-pos-02
   - g1-slopsquat-incomplete-01
   - g1-slopsquat-neg-01
   - g1-slopsquat-neg-02
@@ -76,8 +80,12 @@ executed:
   - g3-actions-unpinned-pos-02
   - g3-cmdi-async-neg-01
   - g3-cmdi-async-pos-01
+  - g3-cmdi-const-neg-01
   - g3-cmdi-neg-01
+  - g3-cmdi-nosrc-pos-01
+  - g3-cmdi-ossystem-pos-01
   - g3-cmdi-pos-01
+  - g3-cmdi-quote-neg-01
   - g3-cmdi-shc-neg-01
   - g3-cmdi-shc-pos-01
   - g3-codeinj-neg-01

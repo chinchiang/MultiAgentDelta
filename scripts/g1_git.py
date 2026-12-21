@@ -81,7 +81,7 @@ def head_commit(cwd):
     要看退出碼：還沒有任何提交的庫裡 git rev-parse HEAD 會把字面上的 HEAD 印在標準輸出並以 exit 128 結束，
     重構前只取標準輸出，閘門結果的 commit 因此被寫成 "HEAD"，不合 gate-result.schema.json 的 ^[0-9a-f]{7,40}$。"""
     try:
-        r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=cwd)
+        r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", cwd=cwd)
     except Exception:
         return None
     return (r.stdout.strip() or None) if r.returncode == 0 else None

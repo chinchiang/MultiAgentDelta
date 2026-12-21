@@ -36,7 +36,7 @@ def gh_verify(sbom: pathlib.Path, repo: str, signer_workflow: str) -> tuple[int,
         raise FileNotFoundError("gh CLI 不存在")
     p = subprocess.run([gh, "attestation", "verify", str(sbom), "--repo", repo,
                         "--signer-workflow", signer_workflow, "--format", "json"],
-                       capture_output=True, text=True, timeout=180)
+                       capture_output=True, text=True, encoding="utf-8", timeout=180)
     return p.returncode, (p.stdout or "") + "\n" + (p.stderr or "")
 
 

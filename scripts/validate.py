@@ -556,7 +556,7 @@ def _check_rulings_and_selftests():
             for _gone in sorted(_has_st(CODE) - set(_selftest_tools)):
                 err(f"scripts/{_gone} 的 selftest 在受驗樹中被移除（default branch 有）")
             for _tool in _selftest_tools:
-                _r = subprocess.run([sys.executable, str(ROOT / "scripts" / _tool), "selftest"], capture_output=True, text=True)
+                _r = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / _tool), "selftest"], capture_output=True, text=True, encoding="utf-8")
                 if _r.returncode == 0: ok(f"{_tool} selftest")
                 else: err(f"{_tool} selftest 失敗：" + (_r.stdout + _r.stderr).strip()[:300])
             # tests/ 的 unittest：沒有 selftest 子命令的模組測試（例如 Bedrock 呼叫邊界），與 selftest 同一層級把關
@@ -576,8 +576,8 @@ def _check_rulings_and_selftests():
             if not (ROOT / "tests").is_dir():
                 err("缺 tests/ 目錄（unittest 無法執行；incomplete ≠ pass）")
             else:
-                _r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT,
-                                    capture_output=True, text=True)
+                _r = subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT,
+                                    capture_output=True, text=True, encoding="utf-8")
                 _ran = re.search(r"Ran (\d+) tests?", _r.stderr or "")
                 if _r.returncode != 0:
                     err("tests/ unittest 失敗：" + (_r.stdout + _r.stderr).strip()[-400:])
@@ -956,6 +956,10 @@ def _check_ci_invariants():
     for _f in sorted(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.yaml"), recursive=True)):
         for _i in _ci.module_runs_without_isolation(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
+    # 子程序的文字輸出一律以 UTF-8 讀寫，Windows 上的本機驗證才不會誤報（#557）
+    for _f in sorted(glob.glob(str(ROOT / "scripts/*.py")) + glob.glob(str(ROOT / "tests/*.py"))):
+        for _i, _m in _ci.subprocess_utf8_problems(pathlib.Path(_f).read_text(encoding="utf-8")):
+            err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: {_m}"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"
     _semgrep_rules = (((load_yaml(ROOT / "vibesec.yaml") or {}).get("gates") or {}).get("g3_sast_iac") or {}).get("semgrep_rules") or []
     if _pc.is_file():

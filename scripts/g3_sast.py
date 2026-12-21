@@ -253,9 +253,17 @@ def _relativize_runs(data: dict, copy: pathlib.Path) -> None:
                     art["uri"] = sarif_uri(uri)
 
 
+
+def _utf8_env() -> dict[str, str]:
+    """semgrep、checkov 都是 Python 程式：Windows（cp950 等 locale）下以 locale 讀含中文的規則檔會直接失敗（exit 2），
+    一律以 UTF-8 模式執行（#557）。"""
+    return {**os.environ, "PYTHONUTF8": "1"}
+
+
 def _version(binary: str, tool: str) -> str | None:
     try:
-        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60).stdout
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                             env=_utf8_env()).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"(\d+\.\d+\.\d+)", out)
@@ -277,7 +285,7 @@ def _run(tool: str, binary: str | None, cmd: list[str], cwd: pathlib.Path, sarif
     t0 = time.monotonic()
     try:
         p = subprocess.run([binary, *cmd], capture_output=True, text=True,
-                           encoding="utf-8", errors="surrogateescape", timeout=remaining, cwd=cwd)
+                           encoding="utf-8", errors="surrogateescape", timeout=remaining, cwd=cwd, env=_utf8_env())
     except subprocess.TimeoutExpired:
         row.update(state="timeout", duration_seconds=round(time.monotonic() - t0, 1), reason=f"{tool} 逾時")
         return row
@@ -560,7 +568,7 @@ def _selftest() -> list[str]:
         g, calls = run(repo)
         if not has_jobs(calls.get("semgrep", {}).get("argv", [])):
             fails.append(f"外部 full：semgrep 帶 -j {want_j}（得到 {calls.get('semgrep', {}).get('argv')}）")
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=repo).stdout.strip()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", cwd=repo).stdout.strip()
         if g["status"] != "pass" or g["commit"] != head or g["scope"] != "full" or set(calls) != set(TOOLS):
             fails.append(f"外部目標、三個工具都跑完且無發現 → pass，commit 取目標 HEAD（得到 {g['status']}，{sorted(calls)}）")
         if "exceptions" not in (g["status_reason"] or ""):
@@ -644,7 +652,7 @@ def _selftest() -> list[str]:
         elif argv[argv.index("--baseline-commit") + 1] != head or sg.get("head_parent") != head \
                 or sg.get("cwd") in (str(repo.resolve()), str(repo)) or sg.get("semgrepignores") != [".semgrepignore"]:
             fails.append(f"外部 diff：semgrep 在 clone 的副本執行、--baseline-commit 是受驗樹 HEAD 的 SHA、刪除已 commit（得到 {sg}）")
-        if subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=repo).stdout.strip() != head:
+        if subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", cwd=repo).stdout.strip() != head:
             fails.append("外部 diff：副本裡的 commit 不得改到受驗樹的 HEAD")
         g, _ = run(repo, bins=dict(bins, trivy=None))
         trow = next(t for t in g["tools"] if t["name"] == "trivy")
@@ -692,7 +700,7 @@ def _selftest() -> list[str]:
             fails.append("--target 不是 repo 根目錄 → incomplete")
         if any(p.is_relative_to(repo) for p in out.iterdir()):
             fails.append("輸出不得寫進被測專案")
-        if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, cwd=repo).stdout.strip():
+        if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", cwd=repo).stdout.strip():
             fails.append("掃描不得改動被測專案的工作目錄")
         # #310：copy_tracked 遇追蹤檔無法複製時 checkov 列 error、G3 incomplete，且保留前導空白／非 UTF-8 檔名
         (repo / "app/x.py").unlink(); (repo / "app/x.py").mkdir()

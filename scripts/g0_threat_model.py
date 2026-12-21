@@ -598,7 +598,7 @@ def selftest() -> list[str]:
             fails.append(f"覆蓋對照「{label}」應得 {sorted(want) or '無發現'}（advisory），得到 {[(f['rule_id'], f['policy_tier']) for f in got]}")
 
     git = lambda d, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=d,
-                                       capture_output=True, check=True, text=True)
+                                       capture_output=True, check=True, text=True, encoding="utf-8")
 
     def run(target, out, **kw):
         g = check(target, out, **kw)

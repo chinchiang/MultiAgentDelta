@@ -28,7 +28,7 @@ from env_guard import record as env_record  # noqa: E402
 
 def _git(target: pathlib.Path, *args: str) -> str | None:
     try:
-        r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=target)
+        r = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", cwd=target)
     except OSError:
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -61,7 +61,7 @@ def run_gitleaks(binary: str | None, target: pathlib.Path, sarif: pathlib.Path, 
         row["reason"] = "gitleaks binary not found in PATH"
         return row
     try:
-        row["version"] = subprocess.run([binary, "version"], capture_output=True, text=True,
+        row["version"] = subprocess.run([binary, "version"], capture_output=True, text=True, encoding="utf-8",
                                         timeout=30).stdout.strip().lstrip("v") or None
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -82,7 +82,7 @@ def run_gitleaks(binary: str | None, target: pathlib.Path, sarif: pathlib.Path, 
                 source = pathlib.Path(tmp) / "mirror.git"
                 try:
                     mirror = subprocess.run(["git", "clone", "-q", "--mirror", "--no-hardlinks", str(target), str(source)],
-                                            capture_output=True, text=True, errors="replace", timeout=timeout)
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
                 except subprocess.TimeoutExpired:
                     row.update(state="timeout", duration_seconds=round(time.monotonic() - t0, 1),
                                reason=f"gitleaks 副本：git clone --mirror 逾時（{timeout}s）")
@@ -102,7 +102,7 @@ def run_gitleaks(binary: str | None, target: pathlib.Path, sarif: pathlib.Path, 
                    "--log-opts=--text --all --full-history --diff-merges=remerge"]
             if external:
                 cmd += ["--ignore-gitleaks-allow", "--gitleaks-ignore-path", str(empty)]
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(1, deadline - time.monotonic()))
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=max(1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         row.update(state="timeout", duration_seconds=round(time.monotonic() - t0, 1),
                    reason=f"gitleaks 逾時（{timeout}s）")
@@ -235,7 +235,7 @@ def selftest() -> list[str]:
             except Exception as e:   # noqa: BLE001
                 fails.append(f"gitleaks SARIF {label} 不得讓 G2 崩潰（{type(e).__name__}: {e}）")
         g = run(repo, env={"FAKE_SARIF": sarif()})
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=repo).stdout.strip()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", cwd=repo).stdout.strip()
         if g["status"] != "pass" or g["commit"] != head or g["scope"] != "full":
             fails.append(f"外部目標無發現、.env 已忽略 → pass，commit 取目標 HEAD（得到 {g['status']}）")
         if "exceptions" not in (g["status_reason"] or ""):

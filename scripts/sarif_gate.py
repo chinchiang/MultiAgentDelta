@@ -716,7 +716,7 @@ def _envcheck_verdict_selftest() -> list[str]:
             envcheck, sarif_f, g2 = D / "g2-envcheck.json", D / "gitleaks.sarif", D / "g2-gate.json"
             sarif_f.write_text(json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": []}]}),
                                encoding="utf-8")
-            py = lambda *a, **kw: subprocess.run([sys.executable, "-I", *map(str, a)], capture_output=True, text=True,
+            py = lambda *a, **kw: subprocess.run([sys.executable, "-X", "utf8", "-I", *map(str, a)], capture_output=True, text=True, encoding="utf-8",
                                                  timeout=120, **kw)
             envcheck.write_text(py(tree / "scripts/env_guard.py", "--target", repo, "--json").stdout, encoding="utf-8")
             py(tree / "scripts/sarif_gate.py", "--gate", "G2", "--tool", f"gitleaks={sarif_f}", "--envcheck", envcheck, "--out", g2)

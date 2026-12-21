@@ -245,7 +245,8 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      [G3] 不可信資料流入 shell 指令執行（subprocess shell=True / os.system / os.popen / asyncio.create_subprocess_shell）。
+      [G3] 非常值的資料流入 shell 指令執行（subprocess shell=True / os.system / os.popen / asyncio.create_subprocess_shell）：
+      HTTP 參數、LLM 輸出，或任何沒有經過 shlex.quote／int 的變數。
       請改為 subprocess.run([...], shell=False) 傳陣列參數，並以 allow-list 驗證。
     metadata:
       cwe: "CWE-78"
@@ -280,7 +281,21 @@ rules:
       - pattern: $CLIENT.messages.create(...)
       - pattern: completion(...)
       - pattern: $LLM.invoke(...)
-      - pattern: $AGENT.run(...)
+      # agent.run(...) 的回傳值是 LLM 輸出；subprocess.run(...)、asyncio.run(...) 也是這個形狀，不算來源（#595：
+      # 以前 subprocess.run(...) 整個呼叫被當成受污染，參數裡的淨化函式也無效）
+      - patterns:
+          - pattern: $AGENT.run(...)
+          - metavariable-regex:
+              metavariable: $AGENT
+              regex: ^(?!subprocess$|asyncio$).*$
+      # 沒有可辨識的來源時，指令字串裡的任何變數都當成不可信（維護者決定：shell 指令字串只要不是常值就擋，#595）。
+      # 放在同一條規則而不是另一條：同一個 vibesec_rule_id 在同一行出現兩次會被報告彙整合併成一筆、與閘門計數不一致。
+      # 變數要經過 shlex.quote(...)／int(...) 才不算；整串都是常值不命中
+      - patterns:
+          - pattern: $NAME
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: ^[A-Za-z_][A-Za-z0-9_]*$
       - pattern: $TOOL_CALL.function.arguments
       - pattern: $TOOL_CALL.input
     pattern-sanitizers:
@@ -302,10 +317,9 @@ rules:
   # ===========================================================================
   # G3 — Command Injection：參數陣列裡自己叫 shell（taint，Python，#581）
   # subprocess.run(["sh", "-c", "ping " + host])：沒有 shell=True，但 -c 後面那一段仍由 shell 解讀。
-  # 沒有併進 vibesec.g3.command-injection：那條規則的來源含 $AGENT.run(...)，subprocess.run(...) 本身也符合，
-  # semgrep 會把整個呼叫（含裡面的每個參數）當成受污染，結果是任何 subprocess.run(<非常值>, shell=True) 都命中、
-  # 淨化函式也無效（semgrep 1.179.0 實測）。sh -c 的 sink 放進去會連帶把所有 subprocess.run(["bash", "-c", 變數]) 判成
-  # blocking，例如 scripts/run_evals.py 以設定檔裡的指令呼叫 bash -c。這裡用排除 subprocess 的來源清單，只在真的有污點流入時命中。
+  # 沒有併進 vibesec.g3.command-injection：那條規則把沒有來源的變數也當成不可信（#595 的決定），sh -c 的 sink 放進去
+  # 會把所有 subprocess.run(["bash", "-c", 變數]) 判成 blocking，例如 scripts/run_evals.py 以設定檔裡的指令呼叫 bash -c。
+  # 這條規則只在真的有 HTTP 參數或 LLM 輸出流入時命中。
   # ===========================================================================
   - id: vibesec.g3.command-injection-shell-argv
     mode: taint

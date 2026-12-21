@@ -1,0 +1,18 @@
+id: g1-similarity-mature-neg-01
+gate: G1
+domain: dependency
+title: 名稱與熱門套件相近、但 registry 顯示已成熟的 npm 套件不擋
+input:
+  kind: manifest
+  ecosystem: npm
+  added: ["preact@10.24.0"]
+  integration: g1-similarity
+  registry_history: {first_published_days_ago: 3600, weekly_downloads: 4000000, releases: 300}
+expected:
+  should_flag: false
+  control_id: VS-G1-SLOPSQUAT
+  rule_id: vibesec.g1.hallucinated-package
+  policy_tier: blocking
+  gate_status: pass
+held_out: false
+notes: '#553：preact 與 react 編輯距離 1；registry 顯示首次發布近十年、週下載百萬級 → 降為 advisory，閘門不因此 fail。'
