@@ -465,6 +465,14 @@ class SemgrepRlsIgnoresLineComments(unittest.TestCase):
         self.assertEqual(self.rules("alter table a disable row level security; alter table b disable row level security;\n"),
                          ["supabase-rls-disabled", "supabase-rls-disabled"])
 
+    def test_quoted_public_schema_is_recognised(self):
+        # #471：create table "public"."notes" 以前整個比對不到（漏報），加上 enable 也一樣對不上
+        self.assertEqual(self.rules('create table "public"."notes" (id bigint);\n'), ["supabase-table-without-rls"])
+        for enable in ('"public"."notes"', "public.notes", "notes", '"notes"'):
+            with self.subTest(enable):
+                self.assertEqual(self.rules(f'create table "public"."notes" (id bigint);\nalter table {enable} enable row level security;\n'), [])
+        self.assertEqual(self.rules('create table notes (id bigint);\nalter table "public"."notes" enable row level security;\n'), [])
+
     def test_commented_out_statements_are_not_findings(self):
         self.assertEqual(self.rules("-- create table old_notes (id bigint);\n-- alter table notes disable row level security;\n"), [])
 
@@ -727,3 +735,78 @@ class MoreAssistantRuleFiles(unittest.TestCase):
         for name in (".windsurf/rules/", ".roo/rules", ".aider.conf.yml", "prompts/"):
             with self.subTest(name):
                 self.assertIn(name, cov[UNICODE_CONTROL]["reason"])
+
+
+def rls_messages(files: dict) -> list[str]:
+    """files 寫成受測樹執行 G4 靜態檢查 → supabase-table-without-rls 的訊息（依檔名、行序）。"""
+    with tempfile.TemporaryDirectory() as d:
+        tree, out = pathlib.Path(d, "tree"), pathlib.Path(d, "out")
+        for rel, body in files.items():
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text(body, encoding="utf-8")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+        sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+    return sorted(r["message"]["text"] for r in sarif["runs"][0]["results"] if r["ruleId"] == NO_RLS)
+
+
+class RlsTableNamesAndMigrationOrder(unittest.TestCase):
+    """#471：表名去引號、補上預設 schema public 後比對；同一個 migrations 目錄中，建表之後（同檔或之後的檔案）啟用都算。"""
+    M = "supabase/migrations/"
+
+    def test_quoted_and_schema_qualified_names_are_the_same_table(self):
+        for create, enable in [('"public"."notes"', '"public"."notes"'), ('"public"."notes"', "notes"),
+                               ("notes", "public.notes"), ("public.notes", '"notes"'), ("Notes", "notes"),
+                               ('"Notes"', '"Notes"'), ("app.notes", "APP.Notes")]:
+            with self.subTest(create=create, enable=enable):
+                sql = f"create table {create} (id bigint);\nalter table {enable} enable row level security;\n"
+                self.assertEqual(rls_messages({self.M + "001.sql": sql}), [])
+
+    def test_different_tables_are_not_confused(self):
+        for create, enable in [('"Notes"', "notes"), ("private.notes", "notes"), ("notes", "private.notes"),
+                               ("notes", "notes_archive")]:
+            with self.subTest(create=create, enable=enable):
+                sql = f"create table {create} (id bigint);\nalter table {enable} enable row level security;\n"
+                self.assertEqual(len(rls_messages({self.M + "001.sql": sql})), 1)
+
+    def test_the_message_names_the_table_not_the_schema(self):
+        msgs = rls_messages({self.M + "001.sql": 'create table "public"."notes" (id bigint);\n'})
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("public.notes", msgs[0])
+        msgs = rls_messages({self.M + "001.sql": 'create table if not exists "App"."Notes" (id bigint);\n'})
+        self.assertIn('"App"."Notes"', msgs[0])
+
+    def test_alter_table_variants_count(self):
+        for enable in ("alter table only notes enable row level security;", "alter table if exists notes enable row level security;",
+                       "ALTER TABLE IF EXISTS ONLY public.notes ENABLE ROW LEVEL SECURITY;"):
+            with self.subTest(enable):
+                self.assertEqual(rls_messages({self.M + "001.sql": "create table notes (id bigint);\n" + enable + "\n"}), [])
+
+    def test_enabling_in_a_later_migration_counts(self):
+        files = {self.M + "20240101_create.sql": "create table notes (id bigint);\n",
+                 self.M + "20240102_rls.sql": "alter table public.notes enable row level security;\n"}
+        self.assertEqual(rls_messages(files), [])
+
+    def test_enabling_before_the_table_exists_does_not_count(self):
+        files = {self.M + "20240101_rls.sql": "alter table notes enable row level security;\n",
+                 self.M + "20240102_create.sql": "create table notes (id bigint);\n"}
+        self.assertEqual(len(rls_messages(files)), 1)
+        sql = "alter table notes enable row level security;\ncreate table notes (id bigint);\n"
+        self.assertEqual(len(rls_messages({self.M + "001.sql": sql})), 1, "同檔也要在建表之後")
+
+    def test_enabling_in_another_migrations_directory_does_not_count(self):
+        files = {"supabase/migrations/001.sql": "create table notes (id bigint);\n",
+                 "apps/web/supabase/migrations/002.sql": "alter table notes enable row level security;\n"}
+        self.assertEqual(len(rls_messages(files)), 1)
+
+    def test_recreating_a_table_needs_enabling_again(self):
+        files = {self.M + "001.sql": "create table notes (id bigint);\nalter table notes enable row level security;\n",
+                 self.M + "002.sql": "drop table notes;\ncreate table notes (id bigint, body text);\n"}
+        self.assertEqual(len(rls_messages(files)), 1)
+
+    def test_every_table_is_reported_where_it_was_created(self):
+        files = {self.M + "001.sql": "create table a (id bigint);\ncreate table b (id bigint);\n",
+                 self.M + "002.sql": "alter table a enable row level security;\n"}
+        hits, _ = scan(files)
+        self.assertEqual(hits, [(NO_RLS, self.M + "001.sql")])
+        self.assertIn("public.b", rls_messages(files)[0])

@@ -108,6 +108,27 @@ _DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$")
 SQL_AMBIGUOUS = re.compile(r"\\|\$[^\s$]*\$")
 
 
+# 表名（#471）：識別字可加雙引號（大小寫照原樣）或不加（Postgres 轉成小寫），可帶 schema；沒寫 schema 是 public。
+# 以前只抓 ["`]?[A-Za-z0-9_.]+：create table "public"."notes" 的表名被抓成 public，也和 alter table notes 對不上。
+_SQL_IDENT = r'(?:"(?:[^"]|"")+"|`[^`]+`|[A-Za-z_][\w$]*)'
+SQL_QNAME = rf'{_SQL_IDENT}(?:\s*\.\s*{_SQL_IDENT})?'
+SQL_CREATE = re.compile(rf'\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?({SQL_QNAME})', re.I)
+SQL_ENABLE = re.compile(rf'\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?({SQL_QNAME})\s+enable\s+row\s+level\s+security', re.I)
+SQL_DROP = re.compile(rf'\bdrop\s+table\s+(?:if\s+exists\s+)?({SQL_QNAME}(?:\s*,\s*{SQL_QNAME})*)', re.I)
+
+
+def sql_table_key(qname: str) -> tuple[str, str]:
+    """表名 → (schema, 表)：去掉引號（"" 還原成 "），沒加引號的轉小寫，沒寫 schema 補 public。"""
+    parts = [m.group(0) for m in re.finditer(_SQL_IDENT, qname)]
+    norm = [x[1:-1].replace('""', '"') if x[0] == '"' else x[1:-1] if x[0] == "`" else x.lower() for x in parts]
+    return (norm[0], norm[1]) if len(norm) == 2 else ("public", norm[0])
+
+
+def sql_table_label(key: tuple[str, str]) -> str:
+    """(schema, 表) → 顯示名稱：只有需要時才加引號（public.notes、"App"."Notes"）。"""
+    return ".".join(x if re.fullmatch(r"[a-z_][a-z0-9_$]*", x) else '"' + x.replace('"', '""') + '"' for x in key)
+
+
 def sql_code(body: str) -> str:
     """SQL 去掉註解（-- 到行尾、可巢狀的 /* */）後的內容；註解換成空白，換行保留。字串常值與帶引號識別字裡的 --、/* 不是註解。
     dollar-quoted 字串（$$…$$、$tag$…$tag$）整段保留：裡面的 --、/* 不是註解。
@@ -507,7 +528,15 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     # 兩個條件會重疊（supabase/migrations 也符合 **/migrations）→ 同一檔只看一次
     SQL_MIGRATIONS = 0   # 沒有任何 migration → ASVS5-V8.2 not_applicable（沒有可查的表，不是「已啟用 RLS」）
     RLS_IN_SCOPE = 0     # 有 Supabase 訊號、實際檢查了建表的 migration 數；0 → 沒有 RLS 靜態檢查的對象
-    for p in [f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")]:
+    # 「建表後啟用 RLS」以 migrations 目錄為範圍、依檔名排序（Supabase 以時間戳記開頭）判斷（#471；以前只看同一個檔案）：
+    # 建表之後（同檔較後的敘述、或之後的檔案）有 alter table … enable row level security 才算；之前的不算（表還不存在）。
+    # drop table 之後重建的表要再啟用一次。範圍＝路徑到最後一個 migrations 段（prisma 的 migrations/<name>/migration.sql 也算同一組）。
+    def _mig_root(f):
+        segs = f.split("/")
+        k = max(i for i, x in enumerate(segs[:-1]) if x == "migrations")
+        return "/".join(segs[:k + 1])
+    RLS_EVENTS = {}   # migrations 目錄 → [(檔案, 位置, 動作, 表, 這個檔案是否在 RLS 檢查範圍內)]
+    for p in sorted(f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")):
         if _skip(p): continue
         SQL_MIGRATIONS += 1
         body = _read(p, "ASVS5-V8.2")
@@ -517,14 +546,26 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         stmts = raw if SQL_AMBIGUOUS.search(raw) else body
         if re.search(r'disable\s+row\s+level\s+security', stmts, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
-        tables = list(dict.fromkeys(m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', stmts, re.I)))
-        if not ("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (tables and supabase_tree_signal())):
-            continue
-        RLS_IN_SCOPE += 1
-        for tbl in tables:
-            if not re.search(rf'alter\s+table\s+["`]?{re.escape(tbl)}["`]?\s+enable\s+row\s+level\s+security', body, re.I):
+        creates = [(m.start(), "create", sql_table_key(m.group(1))) for m in SQL_CREATE.finditer(stmts)]
+        in_scope = bool("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (creates and supabase_tree_signal()))
+        RLS_IN_SCOPE += in_scope
+        events = creates + [(m.start(), "enable", sql_table_key(m.group(1))) for m in SQL_ENABLE.finditer(body)] \
+            + [(m.start(), "drop", sql_table_key(t.group(0))) for m in SQL_DROP.finditer(body)
+               for t in re.finditer(SQL_QNAME, m.group(1))]
+        RLS_EVENTS.setdefault(_mig_root(p), []).extend((p, pos, act, key, in_scope) for pos, act, key in sorted(events))
+    for evs in RLS_EVENTS.values():
+        live = {}   # 表 → [建表的檔案, 是否已啟用, 建表檔是否在範圍內]
+        for p, _, act, key, in_scope in evs:
+            if act == "create":
+                live[key] = [p, False, in_scope]
+            elif act == "enable" and key in live:
+                live[key][1] = True
+            elif act == "drop":
+                live.pop(key, None)
+        for key, (p, enabled, in_scope) in live.items():
+            if in_scope and not enabled:
                 add("vibesec.g4.supabase-table-without-rls", "warning",
-                    f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
+                    f"{p}：資料表 {sql_table_label(key)} 建立後（同檔或同一個 migrations 目錄中之後的檔案）未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
     from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, tool_names as _tool_names
