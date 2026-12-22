@@ -22,7 +22,7 @@ import contextlib, pathlib, re, sys, tempfile
 MCP_RULE, MCP_CONTROL = "vibesec.g4.mcp-missing-resource-indicator", "VS-G4-MCP-RESOURCE-INDICATOR"
 # MCP 程式碼或設定的判定範圍與樣式：在 scripts/agent_signals.py（#379；G0 的交叉核對 #380 會用同一份）
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # 以 -I 單獨執行時，腳本目錄不在 sys.path
-from agent_signals import MCP_CTX, MCP_EXTS, MCP_SKIP  # noqa: E402
+from agent_signals import G4_SKIP, MCP_CTX, MCP_EXTS, TRUSTED_DIR, is_trusted_copy  # noqa: E402
 OAUTH_CTX = re.compile(r'oauth|authorization_endpoint|token_endpoint|grant_type|client_credentials|authorization_code|'
                        r'\bTokenVerifier\b|\bAuthSettings\b|\bverify_token\b|jwt\.(?:decode|verify)\b|\bjwtVerify\b|access_token|\bBearer\b', re.I)
 AUD_BIND = re.compile(r'\bresource\s*=\s*["\'\w]|["\']resource["\']\s*:|\bresource\s*:\s*(?![\s{\[])|\bresource_(?:server_)?url\b|'
@@ -34,9 +34,11 @@ def mcp_resource_check(root: pathlib.Path) -> tuple[list[tuple[str, int, str]], 
     """掃 root 下的 MCP 程式碼／設定。回傳 ([(路徑, 行號, 訊息)], VS-G4-MCP-RESOURCE-INDICATOR 的 coverage)。"""
     hits, mcp_files, oauth_files = [], 0, 0
     unassessed: list[str] = []   # 沒看到內容的候選檔（路徑與原因）：不得當成「沒有 MCP」（AGENTS.md 規則 2，#384）
+    trusted = is_trusted_copy(root)   # 只有受信任副本本身的 _trusted/ 略過（#327）
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root).as_posix()
-        if not rel.endswith(MCP_EXTS) or rel.startswith(MCP_SKIP) or "/node_modules/" in rel:
+        if not rel.endswith(MCP_EXTS) or rel.startswith(G4_SKIP) or "/node_modules/" in rel \
+                or (trusted and rel.startswith(TRUSTED_DIR + "/")):
             continue
         if f.is_symlink():   # 不跟隨（可能指向受驗樹之外，例如操作者本機的設定），但不得當成沒有：記為無法評估
             unassessed.append(f"{rel}（symlink，不跟隨）")

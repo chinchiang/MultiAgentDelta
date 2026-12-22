@@ -67,6 +67,7 @@ python3 scripts/run_evals.py --no-network                                       
   - `integration`：`expected.gate_status` 案例，依 `input.integration` 以受控情境執行 CI **同一支**判定程式，比對閘門結果 JSON：
     - `g1-registry-timeout`：`g1_slopcheck.py --gate` 經「接受連線但永不回應」的本機 HTTPS proxy 查 registry，查詢真的逾時（約 30 秒；不需外網）。
     - `g1-tree`（`kind: tree`）：把 `input.files` 寫成受驗樹，以 `g1_slopcheck.py --target` 全量掃描，跟掃外部專案的路徑相同。用來驗證只有不支援的生態系清單、或沒有任何清單時的閘門狀態（#316）；沒有 npm／PyPI 套件時不連網。
+    - `g4-tree`（`kind: tree`）：把 `input.files` 寫成受驗樹，以 CI 同一支 `g4_static.py --target` 掃描。LLM 審查控制在這一步一律 pending，閘門是 `incomplete`；以 `expected.coverage` 檢查靜態控制的狀態，例如沒有可分析的檔案時記 `not_applicable`、不是 `pass`（#327）。
     - `g5-endpoint-405`：staging workflow 中同一份 G5 api-probes 打本機 stub（`/openapi.json` 回 200、其餘一律 405）。
     - `g5-off-origin`：同上，但 stub 的 OIDC discovery `jwks_uri` 與 `/openapi.json` 的 `paths` 鍵（絕對 URL、`@host:port/…`）指向另一個埠的 canary 伺服器；canary 收到任何請求即記 incomplete（規則 8：探針只能打授權目標的同一來源）。
     - `g5-ssrf-denylist`：G5 api-probes 打只擋 `169.254.*` 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200，但不是 canary 的內容）。canary 沒有被明確拒絕、也沒有確認抓到，`ssrf_metadata` 必須記 `untested`，不得記 `pass`（#552）。

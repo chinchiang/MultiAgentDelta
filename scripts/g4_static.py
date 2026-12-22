@@ -117,6 +117,162 @@ def sql_code(body: str) -> str:
     return "".join(out)
 
 
+# ------------------------------------------------------------------ single-middleware-authz 的應用範圍（#313）
+def is_test_file(p: str) -> bool:
+    """測試檔：tests/ 目錄下、test_*.py、*_test.py。測試的 Depends 不是生產服務的路由層授權。"""
+    parts = p.split("/")
+    name = parts[-1]
+    return "tests" in parts[:-1] or name.startswith("test_") or name.endswith("_test.py")
+
+
+def _module_files(base: str, dotted: str) -> list[str]:
+    """base 目錄下 dotted 模組可能對應的檔案（a.b → a/b.py、a/b/__init__.py）。"""
+    rel = "/".join(x for x in [base, *dotted.split(".")] if x and x != ".")
+    return [rel + ".py", rel + "/__init__.py"] if rel else ["__init__.py"]
+
+
+def _imported_files(p: str, tree) -> set[str]:
+    """p 以 import／from … import 明確匯入、存在於受驗樹（目前目錄）的非測試 Python 檔。
+    絕對匯入依序以 p 所在目錄的每一層上層（含根目錄）為套件根解析：backend/app/main.py 的 from app.deps import x
+    對到 backend/app/deps.py。相對匯入（from .deps、from . import deps）以 p 的套件解析。"""
+    import ast
+    here = p.rsplit("/", 1)[0] if "/" in p else ""
+    parts = here.split("/") if here else []
+    roots = ["/".join(parts[:k]) for k in range(len(parts), -1, -1)]
+    cands: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                cands += [f for r in roots for f in _module_files(r, a.name)]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:   # 相對匯入：level 1 = p 所在的套件
+                up = parts[:len(parts) - (node.level - 1)] if node.level - 1 <= len(parts) else None
+                if up is None: continue
+                bases = ["/".join(up)]
+            else:
+                bases = roots
+            for b in bases:
+                mod = node.module or ""
+                cands += _module_files(b, mod) if mod else []
+                cands += [f for a in node.names for f in _module_files(b, f"{mod}.{a.name}" if mod else a.name)]
+    return {c for c in cands if c != p and not is_test_file(c) and os.path.isfile(c)}
+
+
+def in_app_scope(mw_file: str, other: str, imported: set[str]) -> bool:
+    """other 是否屬於 mw_file 所在的 FastAPI 應用：同目錄子樹，或是 mw_file 明確匯入的模組；測試檔一律不算。"""
+    if is_test_file(other):
+        return False
+    here = mw_file.rsplit("/", 1)[0] if "/" in mw_file else ""
+    return not here or other.startswith(here + "/") or other in imported
+
+
+# ------------------------------------------------------------------ missing-hitl：只看程式碼與設定值（#313）
+def _blank(text: str) -> str:
+    return "".join(c if c == "\n" else " " for c in text)
+
+
+def _strip_py(body: str) -> str:
+    """Python 去掉 # 註解（tokenize）與模組／類別／函式開頭的 docstring（ast）。ast.parse 失敗時仍去掉 # 註解；
+    tokenize 中途失敗時，已取得的註解照樣去掉。"""
+    import ast, io, tokenize
+    lines = body.splitlines(keepends=True)
+    spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(body).readline):
+            if t.type == tokenize.COMMENT:
+                spans.append((t.start, t.end))
+    except (tokenize.TokenError, SyntaxError):
+        pass
+
+    def chars(row: int, col: int) -> int:   # ast 的 col_offset 是 UTF-8 位元組 → 字元數
+        line = lines[row - 1] if 0 < row <= len(lines) else ""
+        return len(line.encode("utf-8")[:col].decode("utf-8", "ignore"))
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is not None:
+        for node in [tree, *(n for n in ast.walk(tree) if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)))]:
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                v = first.value
+                spans.append(((v.lineno, chars(v.lineno, v.col_offset)), (v.end_lineno, chars(v.end_lineno, v.end_col_offset))))
+    out = [list(x) for x in lines]
+    for (sr, sc), (er, ec) in spans:
+        for r in range(sr, er + 1):
+            if not 0 < r <= len(out): continue
+            lo, hi = (sc if r == sr else 0), (ec if r == er else len(out[r - 1]))
+            for k in range(lo, min(hi, len(out[r - 1]))):
+                if out[r - 1][k] not in "\r\n":
+                    out[r - 1][k] = " "
+    return "".join("".join(x) for x in out)
+
+
+def _strip_c_like(body: str, quotes: str, hash_comments: bool = False) -> str:
+    """去掉字串（quotes 內的引號；反斜線跳脫）以外的 // 行註解與 /* */ 區塊註解；hash_comments 時另去掉 # 行註解。
+    樣板字面值（`）可跨行；其他引號遇到換行即結束（未閉合的字串不吞掉後面的程式碼）。"""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch in quotes:
+            j = i + 1
+            while j < n and body[j] != ch:
+                if body[j] == "\\":
+                    j += 1
+                elif body[j] == "\n" and ch != "`":
+                    break
+                j += 1
+            out.append(body[i:j + 1]); i = j + 1
+        elif body.startswith("//", i) or (hash_comments and ch == "#"):
+            j = body.find("\n", i)
+            j = n if j < 0 else j
+            out.append(_blank(body[i:j])); i = j
+        elif body.startswith("/*", i):
+            j = body.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(_blank(body[i:j])); i = j
+        else:
+            out.append(ch); i += 1
+    return "".join(out)
+
+
+def _strip_yaml(body: str) -> str:
+    """YAML 去掉引號外的 # 註解（# 在行首或空白之後才是註解；引號只在純量開頭才算字串，don't 的 ' 不是）。"""
+    out = []
+    for line in body.splitlines(keepends=True):
+        q, cut, k = None, None, 0
+        while k < len(line):
+            c = line[k]
+            if q:
+                if q == '"' and c == "\\":
+                    k += 2; continue
+                if c == q:
+                    if q == "'" and line[k + 1:k + 2] == "'":
+                        k += 2; continue
+                    q = None
+            elif c in "\"'" and (k == 0 or line[k - 1] in " \t:-[{,"):
+                q = c
+            elif c == "#" and (k == 0 or line[k - 1] in " \t"):
+                cut = k; break
+            k += 1
+        out.append(line if cut is None else line[:cut] + _blank(line[cut:]))
+    return "".join(out)
+
+
+def hitl_code(path: str, body: str) -> str:
+    """missing-hitl 比對核准訊號用的內容：依副檔名去掉註解與純文件字串，程式碼識別字、呼叫與設定鍵值原樣保留（#313）。
+    以前整個檔案原文比對：註解或 docstring 寫了 confirm／approval 就讓高影響工具不報。"""
+    if path.endswith(".py"):
+        return _strip_py(body)
+    if path.endswith((".yml", ".yaml")):
+        return _strip_yaml(body)
+    if path.endswith(".json"):
+        return _strip_c_like(body, "\"'", hash_comments=True)
+    if path.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")):
+        return _strip_c_like(body, "\"'`")
+    return body
+
+
 def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = ROOT) -> None:
     """在目前目錄（受測專案根目錄）執行靜態檢查，結果寫到 REPORTS。主體逐行沿用原 pr-gates.yml 的 inline（純搬遷）。
     policy_root：阻擋政策所在的 repo（selftest 指向壞政策檔；不開命令列參數）。"""
@@ -146,21 +302,35 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         print(f"G4 static: incomplete（{problem}）")
         return
     run.mode = POLICY.mode   # 閘門結果與退出碼都依受信任政策的 mode（#201）
-    # _trusted/ 是 default branch 的判定程式副本，不是被掃描的專案內容
-    def _skip(p): return str(p).startswith(("_trusted/", "./_trusted/", ".git/")) or "/node_modules/" in str(p)
+    # _trusted/ 只在它就是本腳本所在的受信任樹（CI 的 default branch 判定程式副本）時略過（#327）：
+    # 受驗樹自己建的 _trusted/（本機 --target）、子目錄裡的 _trusted/ 都照常掃描，不能當藏身處。
+    # _skip、_files 與規則檔的 os.walk 用同一個判斷（_walk_dirs）
+    from agent_signals import TRUSTED_DIR, is_trusted_copy
+    TRUSTED_COPY = is_trusted_copy(".")
+    def _skip(p):
+        p = str(p)[2:] if str(p).startswith("./") else str(p)
+        return p.startswith(".git/") or "/node_modules/" in p or (TRUSTED_COPY and p.startswith(TRUSTED_DIR + "/"))
+    def _walk_dirs(root, dirs):
+        return [x for x in dirs if x not in (".git", "node_modules")
+                and not (TRUSTED_COPY and x == TRUSTED_DIR and os.path.normpath(root) == ".")]
     # 列檔一律用 os.walk：glob 的 ** 會跳過 .agents/、.cursor/ 等隱藏目錄，PR 把高危工具放進隱藏目錄就看不到
     def _files(*exts):
         out = []
         for root, dirs, files in os.walk("."):
-            dirs[:] = [x for x in dirs if x not in (".git", "node_modules", "_trusted")]
+            dirs[:] = _walk_dirs(root, dirs)
             for fn in files:
                 if fn.endswith(exts):
                     out.append(os.path.normpath(os.path.relpath(os.path.join(root, fn), ".")).replace(os.sep, "/"))
         return sorted(out)
     # 讀檔失敗（目錄名為 x.sql、指向目錄的 symlink、權限）不得讓整步崩潰而丟掉其他發現；
-    # 對應控制記 untested（沒看到內容不等於沒有問題），已有 blocking 發現照樣 fail
+    # 對應控制記 untested（沒看到內容不等於沒有問題），已有 blocking 發現照樣 fail。
+    # symlink 一律不跟隨（可能指向受驗樹以外，例如 CLAUDE.md -> 本機的其他檔案），視同無法確認內容（#313）；
+    # 經 g4_access.py 時 copy_tracked 已先剝除 symlink 並附註，這裡不會遇到
     READ_ERR = {}
     def _read(p, ctl):
+        if os.path.islink(p):
+            READ_ERR.setdefault(ctl, []).append(f"{p}（symlink，不跟隨）")
+            return None
         try:
             return pathlib.Path(p).read_text(encoding="utf-8", errors="replace")
         except Exception as e:
@@ -186,17 +356,16 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules"}
     rule_files = []
     for root, dirs, files in os.walk("."):
-        dirs[:] = [x for x in dirs if x not in (".git", "node_modules", "_trusted")]
+        dirs[:] = _walk_dirs(root, dirs)
         rel_root = os.path.relpath(root, ".")
         in_rules_dir = rel_root.startswith((".cursor/rules", ".clinerules"))
         for fn in files:
             if fn.endswith((".md", ".mdc")) or fn in RULE_NAMES or in_rules_dir:
                 rule_files.append(os.path.normpath(os.path.join(rel_root, fn)))
+    # 讀不到、損壞或任何 symlink → 控制 untested（#313；以前靜默略過，控制記 pass）
     for p in sorted(set(rule_files)):
-        fp = pathlib.Path(p)
-        if not fp.exists(): continue
-        try: text = fp.read_text(encoding="utf-8", errors="replace")
-        except Exception: continue
+        text = _read(p, "VS-G4-RULES-FILE-UNICODE")
+        if text is None: continue
         for i, hits in invisible_hits(text):
             add("vibesec.g4.rules-file-invisible-unicode", "error",
                 f"Rules File Backdoor：{p} 第 {i} 行含隱形 Unicode {hits}", p, i)
@@ -269,7 +438,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_SKIP, TOOL_CTX, tool_names as _tool_names
+    from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, tool_names as _tool_names
     # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
     # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
     # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
@@ -278,7 +447,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     def _registered(p, body, ctl):
         """body 註冊的工具名稱；順便記下這個檔案的 agent 訊號與抽到的名稱數。沒有工具註冊脈絡 → None。"""
         ctx = TOOL_CTX.search(body)
-        if ctx or (MCP_CTX.search(body) and not p.startswith(MCP_SKIP)):
+        if ctx or (MCP_CTX.search(body) and not p.startswith(G4_SKIP)):
             SIGNALS[ctl].append(p)
         if not ctx:
             return None
@@ -289,8 +458,11 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #    以前只要檔案出現 tool 字樣、且任一處提到 delete_user／execute_sql／drop_table 就報：分類工具名稱的正則、
     #    文件字串、測試資料都會誤報（例如 scripts/llm_observations.py 第 23 行判定高影響工具用的 HIGH_IMPACT，L3 下為 blocking）。
     DANGEROUS = re.compile(r'(delete_user|execute_sql|drop_table)', re.I)
+    # 每個控制要檢查的檔案集合（#327）：集合是空的 → 控制 not_applicable 並寫明找不到哪些檔案（以前記 pass，看起來像檢查過）
+    EXAMINED = {"VS-G4-RULES-FILE-UNICODE": len(set(rule_files)), "VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0, "ASVS5-V8.3": 0}
     for p in _files(*AGENT_CODE_EXTS):
         if _skip(p): continue
+        EXAMINED["VS-G4-AGENT-TOOL-ALLOWLIST"] += 1
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
         names = _registered(p, body, "VS-G4-AGENT-TOOL-ALLOWLIST") if body is not None else None
         if names is None: continue
@@ -314,10 +486,12 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     HITL_FILES = [f for f in HITL_FILES if not f.startswith("evals/cases/")]   # 評測 fixture（同 .semgrepignore 的 evals/）
     for p in HITL_FILES:
         if _skip(p): continue
+        EXAMINED["ASVS5-V2.3"] += 1
         body = _read(p, "ASVS5-V2.3")
         if body is None: continue
         names = _registered(p, body, "ASVS5-V2.3")
-        if names is None or HITL_SIGNAL.search(body):
+        # 核准訊號只看程式碼與設定值：註解與純文件字串裡的 confirm／approval 不算（#313）
+        if names is None or HITL_SIGNAL.search(hitl_code(p, body)):
             continue
         risky = [(n, i) for n, i in names if HI_TOOL.search(n)]
         if risky:
@@ -329,26 +503,31 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     # 4) 單層 middleware 授權（CVE-2025-29927 類）— advisory
     for p in [f for f in _files("middleware.ts") if f.rsplit("/", 1)[-1] == "middleware.ts"]:
         if _skip(p): continue
+        EXAMINED["ASVS5-V8.3"] += 1
         add("vibesec.g4.single-middleware-authz", "note",
             f"偵測到 Next.js {p}：請確認授權不只靠單層 middleware（CVE-2025-29927），資料層需獨立 authz", p, 1)
 
-    # 4b) FastAPI／Starlette：授權只做在 app middleware，路由與 router 都沒有授權依賴 → 同一規則（advisory）。
+    # 4b) FastAPI／Starlette：授權只做在 app middleware，所屬應用沒有任何路由或 router 授權依賴 → 同一規則（advisory）。
     #     「middleware 做授權」= @app.middleware("http") 函式或 BaseHTTPMiddleware 子類別內有授權訊號；
     #     「路由層授權」= 任何 Security()，或依賴名稱像授權的 Depends()（Depends(get_db) 這類不算）。
-    #     只要有路由層授權就不報：那已是兩層，是否涵蓋每條路由交給 LLM 審查（VS-G4-LLM-REVIEW）。
+    #     路由層授權按 middleware 所屬的應用分開看（#313；以前全專案一個布林，另一個服務或測試檔的 Depends 就讓所有 middleware 不報）：
+    #     範圍＝middleware 檔案所在目錄的子樹，加上該檔以 import／from … import 明確匯入的專案內模組；測試檔一律不算。
+    #     範圍內有路由層授權就不報：那已是兩層，是否涵蓋每條路由交給 LLM 審查（VS-G4-LLM-REVIEW）。
     import ast
     AUTH_SIGNAL = re.compile(r'authori[sz]ation|bearer|token|session|api[_-]?key|unauthori[sz]ed|forbidden|\b40[13]\b|HTTP_40[13]', re.I)
     AUTH_DEP = re.compile(r'auth|user|token|session|principal|permission|scope|login|verify|require|current|guard|role', re.I)
     def _name(n):
         return n.attr if isinstance(n, ast.Attribute) else n.id if isinstance(n, ast.Name) else ""
-    mw_hits, route_auth = [], False
+    mw_hits, route_auth_files, py_imports = [], set(), {}
     for p in _files(".py"):
         if _skip(p) or "site-packages/" in p or p.startswith(("venv/", ".venv/")): continue
         src = _read(p, "ASVS5-V8.3")
         if src is None: continue
         if not re.search(r'^\s*(from|import)\s+(fastapi|starlette)\b', src, re.M): continue
+        EXAMINED["ASVS5-V8.3"] += 1
         try: tree = ast.parse(src)
         except (SyntaxError, ValueError): continue
+        py_imports[p] = _imported_files(p, tree)
         funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         def _does_auth(node):
             # middleware 常把判斷交給同檔的 helper（例如 response = await guard(request)）：往下看一層
@@ -366,13 +545,15 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     mw_hits.append((p, node.lineno))
             elif isinstance(node, ast.Call):
                 fn = _name(node.func)
-                if fn == "Security" or (fn == "Depends" and node.args and AUTH_DEP.search(_name(node.args[0]))):
-                    route_auth = True
-    if not route_auth:
-        for p, line in mw_hits:
-            add("vibesec.g4.single-middleware-authz", "note",
-                f"FastAPI {p} 第 {line} 行的 middleware 含授權判斷，但沒有任何路由或 router 以 Depends／Security 檢查授權："
-                "middleware 被繞過或路由掛到其他 app 時沒有第二道檢查；路由或服務層需獨立 authz，資料層再加 owner filter", p, line)
+                if (fn == "Security" or (fn == "Depends" and node.args and AUTH_DEP.search(_name(node.args[0])))) \
+                        and not is_test_file(p):
+                    route_auth_files.add(p)
+    for p, line in mw_hits:
+        if any(in_app_scope(p, f, py_imports.get(p, set())) for f in route_auth_files):
+            continue
+        add("vibesec.g4.single-middleware-authz", "note",
+            f"FastAPI {p} 第 {line} 行的 middleware 含授權判斷，但所屬應用（同目錄子樹與它匯入的模組）沒有任何路由或 router 以 Depends／Security 檢查授權："
+            "middleware 被繞過或路由掛到其他 app 時沒有第二道檢查；路由或服務層需獨立 authz，資料層再加 owner filter", p, line)
 
     # 5) MCP OAuth 的 RFC 8707 resource indicator（docs/05 的六項靜態檢查之一 mcp_resource_indicator；docs/05 §7）— advisory。
     #    判定在受信任的 scripts/g4_mcp.py（與本機版 g4_access.py、run_evals.py 共用，只用標準函式庫）。
@@ -401,8 +582,22 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return "untested" if ctl in READ_ERR else "pass"
     def _why(ctl):
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
+    # 優先順序：有發現 → fail；有檔案讀不到 → untested；沒有任何要檢查的檔案 → not_applicable（附理由，#327）
+    NO_FILES = {"VS-G4-RULES-FILE-UNICODE": "沒有 Markdown（.md、.mdc）或 AI 助理規則檔（.cursorrules、.windsurfrules、.clinerules、"
+                                            ".cursor/rules/、.clinerules/）：隱形 Unicode 檢查無對象",
+                "ASVS5-V8.3": "沒有 Next.js middleware.ts，也沒有 import fastapi／starlette 的 Python 檔：單層 middleware 授權檢查無對象",
+                "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
+                "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："
+                              "高影響工具 HITL 檢查無對象"}
+    def _entry(ctl, *rule_ids):
+        state = _state(*rule_ids, ctl=ctl)
+        if state == "pass" and not EXAMINED[ctl]:
+            return {"control_id": ctl, "state": "not_applicable", "reason": NO_FILES[ctl]}
+        return {"control_id": ctl, "state": state, "reason": _why(ctl)}
     def _tool_entry(ctl, rule_id, what):
         state = _state(rule_id, ctl=ctl)
+        if state == "pass" and not EXAMINED[ctl]:
+            return _entry(ctl, rule_id)
         if state == "pass" and SIGNALS[ctl] and not NAMES[ctl]:
             shown = "、".join(SIGNALS[ctl][:3]) + (f" 等 {len(SIGNALS[ctl])} 個檔案" if len(SIGNALS[ctl]) > 3 else "")
             return {"control_id": ctl, "state": "untested",
@@ -419,9 +614,9 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                               "相依清單的 Supabase 套件、程式 import、SQL 中的 auth.uid() 等）：RLS 靜態檢查不適用"}
         return {"control_id": "ASVS5-V8.2", "state": "not_applicable", "reason": "沒有 supabase／migrations 的 .sql 檔，RLS 靜態檢查無對象"}
     entries = [
-        {"control_id": "VS-G4-RULES-FILE-UNICODE", "state": _state("vibesec.g4.rules-file-invisible-unicode"), "reason": None},
+        _entry("VS-G4-RULES-FILE-UNICODE", "vibesec.g4.rules-file-invisible-unicode"),
         _rls_entry(),
-        {"control_id": "ASVS5-V8.3", "state": _state("vibesec.g4.single-middleware-authz", ctl="ASVS5-V8.3"), "reason": _why("ASVS5-V8.3")},
+        _entry("ASVS5-V8.3", "vibesec.g4.single-middleware-authz"),
         _tool_entry("VS-G4-AGENT-TOOL-ALLOWLIST", "vibesec.g4.agent-tool-overexposure", "工具 allow-list"),
         _tool_entry("ASVS5-V2.3", "vibesec.g4.missing-hitl", "高影響工具是否有人工核准"),
         MCP_COV,
@@ -498,16 +693,20 @@ def selftest() -> list[str]:
 
     with tempfile.TemporaryDirectory() as d:
         D = pathlib.Path(d)
-        clean, risky, hidden = D / "clean", D / "risky", D / "hidden"
-        for t in (clean, risky, hidden):
+        clean, risky, hidden, local_trusted = D / "clean", D / "risky", D / "hidden", D / "local-trusted"
+        for t in (clean, risky, hidden, local_trusted):
             t.mkdir()
             (t / "README.md").write_text("沒有任何發現。\n", encoding="utf-8")
         (risky / "supabase/migrations").mkdir(parents=True)
         (risky / "supabase/migrations/001.sql").write_text(rls, encoding="utf-8")
-        # 受信任副本、.git、node_modules 不是受測內容：放在那裡的發現不得回報
-        for sub in ("_trusted", ".git", "node_modules/pkg"):
+        # .git、node_modules 不是受測內容：放在那裡的發現不得回報
+        for sub in (".git", "node_modules/pkg"):
             (hidden / sub / "supabase/migrations").mkdir(parents=True)
             (hidden / sub / "supabase/migrations/001.sql").write_text(rls, encoding="utf-8")
+        # 受驗樹自己建的 _trusted/（根目錄與子目錄）不是受信任副本：照常掃描，不能當藏身處（#327）
+        for sub in ("_trusted", "pkg/_trusted"):
+            (local_trusted / sub / "supabase/migrations").mkdir(parents=True)
+            (local_trusted / sub / "supabase/migrations/001.sql").write_text(rls, encoding="utf-8")
 
         # 參數：--target／--out 必填。mode 一律取自受信任政策（ADR 0002）：--mode 已移除（#203），傳了 → argparse exit 2
         for label, args in [("沒有參數", []), ("缺 --target", ["--out", D / "o0"]),
@@ -545,11 +744,42 @@ def selftest() -> list[str]:
                 fails.append(f"blocking 發現、政策 {mode} → exit {want}、mode 記 {mode} 並回報"
                              f"（exit {rc}，mode={(gate or {}).get('mode')}，發現 {hits}）")
 
-        # 排除：只出現在 _trusted／.git／node_modules 的發現不回報
+        # 排除：只出現在 .git／node_modules 的發現不回報
         rc = run("--target", hidden, "--out", D / "o3", cwd=D)
         hits, _ = outputs(D / "o3")
         if rc != 0 or hits is None or hits:
-            fails.append(f"_trusted／.git／node_modules 不得掃描（exit {rc}，發現 {hits}）")
+            fails.append(f".git／node_modules 不得掃描（exit {rc}，發現 {hits}）")
+        # 本機 --target 下受驗樹自己的 _trusted/：發現要回報（#327；以前任何名為 _trusted 的目錄都略過）
+        run("--target", local_trusted, "--out", D / "o3t", cwd=D)
+        hits, gate = outputs(D / "o3t")
+        n = len([r for r in json.loads((D / "o3t/g4-static.sarif").read_text(encoding="utf-8"))["runs"][0]["results"]
+                 if r["ruleId"] == "vibesec.g4.supabase-rls-disabled"]) if hits is not None else 0
+        if n != 2:
+            fails.append(f"受驗樹自己的 _trusted/ 與 pkg/_trusted/ 要照常掃描：應有 2 筆 supabase-rls-disabled（得到 {n} 筆）")
+        # 受信任副本本身（CI：腳本所在的樹就是目標根目錄的 _trusted）不掃：在副本內的發現不回報
+        import shutil
+        ci = D / "ci-workspace"
+        (ci / "app").mkdir(parents=True)
+        (ci / "app/README.md").write_text("沒有任何發現。\n", encoding="utf-8")
+        shutil.copytree(tree_script(real_mode).parent.parent, ci / "_trusted")
+        (ci / "_trusted/supabase/migrations").mkdir(parents=True)
+        (ci / "_trusted/supabase/migrations/001.sql").write_text(rls, encoding="utf-8")
+        rc = run("--target", ci, "--out", D / "o3c", cwd=D, script=ci / "_trusted/scripts/g4_static.py")
+        hits, _ = outputs(D / "o3c")
+        if rc != 0 or hits is None or hits:
+            fails.append(f"受信任副本（目標根目錄的 _trusted 就是腳本所在的樹）不得掃描（exit {rc}，發現 {hits}）")
+
+        # 沒有可分析的檔案（只有 Go）：四個控制記 not_applicable 並寫明找不到哪些檔案（#327；以前記 pass）
+        go = D / "go-only"
+        go.mkdir()
+        (go / "main.go").write_text("package main\n\nfunc main() {}\n", encoding="utf-8")
+        (go / "go.mod").write_text("module example.com/app\n\ngo 1.22\n", encoding="utf-8")
+        run("--target", go, "--out", D / "o-go", cwd=D)
+        cov = {c["control_id"]: c for c in (outputs(D / "o-go")[1] or {}).get("coverage", [])}
+        for ctl in ("VS-G4-RULES-FILE-UNICODE", "ASVS5-V8.3", "VS-G4-AGENT-TOOL-ALLOWLIST", "ASVS5-V2.3"):
+            c = cov.get(ctl) or {}
+            if c.get("state") != "not_applicable" or not (c.get("reason") or "").strip():
+                fails.append(f"只有 Go 檔：{ctl} → not_applicable 並附理由（得到 {c.get('state')}：{c.get('reason')}）")
 
         # 相對路徑的 --out 以呼叫端的 cwd 為準（腳本會切換到 --target，但輸出不得寫進受測專案）
         rc = run("--target", "clean", "--out", "rel-out", cwd=D)
