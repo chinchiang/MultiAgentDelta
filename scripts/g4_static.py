@@ -29,7 +29,15 @@ INVISIBLE = frozenset(["\u200b", ZWNJ, ZWJ, "\u2060", BOM, "\u00ad"]
                       + [chr(c) for c in range(0x202A, 0x202F)]      # U+202A–U+202E bidi
                       + [chr(c) for c in range(0x2066, 0x206A)]      # U+2066–U+2069 isolates
                       + [chr(c) for c in range(0x2061, 0x2065)]      # U+2061–U+2064 invisible operators
-                      + [chr(c) for c in range(0xE0000, 0xE0080)])   # Unicode Tag 字元
+                      + [chr(c) for c in range(0xE0000, 0xE0080)]    # Unicode Tag 字元
+                      + ["\u180e", "\u3164", "\u115f", "\u1160", "\uffa0"])   # 看似空白的填充字元（#470）：蒙古文母音分隔符、韓文填充字
+# 有合法用途、只在可疑脈絡回報的字元（#470）：
+#   bidi 標記 LRM、RLM、ALM：同一行有由右至左的文字（希伯來文、阿拉伯文等）時是正常排版，否則回報；
+#   變體選擇符（U+FE00–FE0F、U+E0100–E01EF）：緊接在一個看得見的字之後、單獨一個（emoji 的 VS16、漢字異體 IVS）是正常用法；
+#   連續兩個以上（可用來夾帶資料）、在行首、或接在空白與其他隱形字元之後 → 回報。
+BIDI_MARKS = frozenset(["\u200e", "\u200f", "\u061c"])
+_RTL = ((0x0590, 0x05FF), (0x0700, 0x07BF), (0xFB1D, 0xFB4F)) + ((0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
+                                                                 (0xFB50, 0xFDFF), (0xFE70, 0xFEFC))   # 希伯來、敘利亞、它拿＋阿拉伯
 # 合法用法只認三種（#588），其餘照舊回報：
 #   檔首的 BOM（整個檔案的第一個字元）；
 #   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（U+1F469 U+200D U+1F4BB、U+1F3F3 U+FE0F U+200D U+1F308 這類序列）；
@@ -60,16 +68,36 @@ def _legit_joiner(text: str, i: int) -> bool:
     return (_letter(prev, _ARABIC) and _letter(nxt, _ARABIC)) or (_letter(prev, _INDIC) and _letter(nxt, _INDIC))
 
 
+def _is_vs(ch: str) -> bool:
+    return len(ch) == 1 and (0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF)
+
+
+def _legit_vs(line: str, k: int) -> bool:
+    """line[k] 是變體選擇符：單獨一個、緊接在看得見的字之後（不是空白、其他變體選擇符或隱形字元）。"""
+    prev, nxt = line[k - 1:k], line[k + 1:k + 2]
+    return bool(prev) and not prev.isspace() and not _is_vs(prev) and prev not in INVISIBLE and prev not in BIDI_MARKS \
+        and not _is_vs(nxt)
+
+
 def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
     """[(行號, [碼位…])]：text 中不屬於合法用法的隱形 Unicode。"""
-    out, line, hits = [], 1, []
-    for i, ch in enumerate(text):
-        if ch == "\n":
-            if hits: out.append((line, hits))
-            line, hits = line + 1, []
-        elif ch in INVISIBLE and not (i == 0 and ch == BOM) and not (ch in (ZWJ, ZWNJ) and _legit_joiner(text, i)):
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        rtl = None   # 這一行有沒有由右至左的文字：只在遇到 bidi 標記時才算
+        hits = []
+        for k, ch in enumerate(line):
+            if ch in INVISIBLE:
+                if (n == 1 and k == 0 and ch == BOM) or (ch in (ZWJ, ZWNJ) and _legit_joiner(line, k)):
+                    continue
+            elif ch in BIDI_MARKS:
+                if rtl is None:
+                    rtl = any(_letter(c, _RTL) for c in line)
+                if rtl:
+                    continue
+            elif not (_is_vs(ch) and not _legit_vs(line, k)):
+                continue
             hits.append(hex(ord(ch)))
-    if hits: out.append((line, hits))
+        if hits: out.append((n, hits))
     return out
 
 
@@ -405,16 +433,23 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
 
     # 1) 隱形 Unicode 掃描（字元清單與合法用法的判斷：本檔的 INVISIBLE、invisible_hits）
     # 範圍依 docs/05 §6：所有 Markdown（含 .github/copilot-instructions.md、CLAUDE.md、AGENTS.md、SKILL.md）
-    # 加上無副檔名的 AI 助理規則檔（Cursor / Windsurf / Cline）
+    # 加上 AI 助理的規則檔：Cursor、Windsurf、Cline、Roo Code 的規則檔與規則目錄（目錄內任何檔案）、Aider 的設定檔，
+    # 以及任何一層 prompts/ 目錄下的 .txt（純文字 prompt，#470）
     # 用 os.walk 而非 glob：glob 的 ** 會跳過 .github/、.cursor/ 等隱藏目錄
-    RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules"}
+    RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".roorules", ".aider.conf.yml"}
+    def _rules_dir(segs: list[str]) -> bool:
+        """目錄（路徑各段）是否在 AI 助理的規則目錄內：.cursor/rules、.windsurf/rules、.clinerules、.roo/rules 或 .roo/rules-<mode>（任何一層）。"""
+        pairs = list(zip(segs, segs[1:]))
+        return ".clinerules" in segs or any(a in (".cursor", ".windsurf") and b == "rules" for a, b in pairs) \
+            or any(a == ".roo" and (b == "rules" or b.startswith("rules-")) for a, b in pairs)
     rule_files = []
     for root, dirs, files in os.walk("."):
         dirs[:] = _walk_dirs(root, dirs)
         rel_root = os.path.relpath(root, ".")
-        in_rules_dir = rel_root.startswith((".cursor/rules", ".clinerules"))
+        segs = [] if rel_root == "." else rel_root.split(os.sep)
+        in_rules_dir, in_prompts = _rules_dir(segs), "prompts" in segs
         for fn in files:
-            if fn.endswith((".md", ".mdc")) or fn in RULE_NAMES or in_rules_dir:
+            if fn.endswith((".md", ".mdc")) or fn in RULE_NAMES or in_rules_dir or (in_prompts and fn.endswith(".txt")):
                 rule_files.append(os.path.normpath(os.path.join(rel_root, fn)))
     # 讀不到、損壞或任何 symlink → 控制 untested（#313；以前靜默略過，控制記 pass）
     for p in sorted(set(rule_files)):
@@ -657,7 +692,8 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
     # 優先順序：有發現 → fail；有檔案讀不到 → untested；沒有任何要檢查的檔案 → not_applicable（附理由，#327）
     NO_FILES = {"VS-G4-RULES-FILE-UNICODE": "沒有 Markdown（.md、.mdc）或 AI 助理規則檔（.cursorrules、.windsurfrules、.clinerules、"
-                                            ".cursor/rules/、.clinerules/）：隱形 Unicode 檢查無對象",
+                                            ".roorules、.aider.conf.yml、.cursor/rules/、.windsurf/rules/、.clinerules/、.roo/rules*/、"
+                                            "prompts/ 下的 .txt）：隱形 Unicode 檢查無對象",
                 "ASVS5-V8.3": "沒有 Next.js middleware.ts，也沒有 import fastapi／starlette 的 Python 檔：單層 middleware 授權檢查無對象",
                 "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
                 "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："

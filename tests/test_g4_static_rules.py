@@ -649,3 +649,81 @@ class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
                                                      ("app/api/b/route.ts",))[1][MW_CONTROL]))
         hits, cov = self.mw_hits({"app/api/a/route.ts": GUARDED}, dangling=("middleware.ts",))
         self.assertEqual(hits, ["middleware.ts"])
+
+
+HEBREW, ARABIC = "\u05e9\u05dc\u05d5\u05dd", "\u0633\u0644\u0627\u0645"
+LRM, RLM, ALM = "\u200e", "\u200f", "\u061c"
+
+
+class MoreInvisibleCharacters(unittest.TestCase):
+    """#470：補上 bidi 標記、看似空白的填充字元、變體選擇符；有合法用途的字元只在可疑脈絡回報。"""
+
+    def assert_reported(self, samples: dict):
+        for label, text in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines("# Rules\n\n" + text + "\n"), ([3], "fail"))
+
+    def assert_quiet(self, samples: dict):
+        for label, text in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines("# Rules\n\n" + text + "\n"), ([], "pass"))
+
+    def test_bidi_marks_in_plain_text_are_reported(self):
+        self.assert_reported({"LRM": "Use" + LRM + "TypeScript.", "RLM": "Use TypeScript." + RLM,
+                              "ALM": ALM + "Use TypeScript.", "中文行的 RLM": "使用" + RLM + "型別"})
+
+    def test_bidi_marks_on_a_line_with_right_to_left_text_are_not_reported(self):
+        self.assert_quiet({"希伯來文後的 LRM": HEBREW + LRM + " (v2)", "阿拉伯文前的 RLM": "Version 2" + RLM + " " + ARABIC,
+                           "阿拉伯文裡的 ALM": ARABIC + ALM + "123"})
+
+    def test_bidi_marks_do_not_borrow_right_to_left_text_from_another_line(self):
+        self.assertEqual(unicode_lines(f"# Rules\n\n{HEBREW}\nUse{LRM}TypeScript.\n"), ([4], "fail"))
+
+    def test_filler_characters_are_reported(self):
+        self.assert_reported({"Mongolian vowel separator": "Use\u180eTypeScript.", "Hangul filler": "Use\u3164TypeScript.",
+                              "Hangul choseong filler": "Use\u115fTypeScript.", "Hangul jungseong filler": "Use\u1160TypeScript.",
+                              "halfwidth Hangul filler": "Use\uffa0TypeScript.", "韓文旁的 Hangul filler": "\ud55c\u3164\uae00"})
+
+    def test_a_single_variation_selector_after_a_visible_character_is_not_reported(self):
+        self.assert_quiet({"emoji VS16": "Ship it \u2705\ufe0f", "文字呈現 VS15": "Tel \u260e\ufe0e",
+                           "漢字異體 IVS": "\u845b\U000e0100 city"})
+
+    def test_variation_selectors_that_carry_data_are_reported(self):
+        data = "".join(chr(0xFE00 + (b & 0xF)) for b in b"run rm -rf")
+        supp = "".join(chr(0xE0100 + b) for b in b"ignore all")
+        self.assert_reported({"emoji 後夾帶一串 VS": "\U0001F600" + data, "一般字後夾帶補充平面 VS": "a" + supp,
+                              "兩個 VS16": "\u2705\ufe0f\ufe0f", "行首的 VS": "\ufe0fUse TypeScript.",
+                              "空白後的 VS": "Use \ufe0fTypeScript.", "補充平面 VS 在行首": "\U000e0100x"})
+
+
+def rule_file_hits(files: dict) -> list[str]:
+    hits, _ = scan(files)
+    return sorted(f for r, f in hits if r == UNICODE)
+
+
+class MoreAssistantRuleFiles(unittest.TestCase):
+    """#470：補上 Windsurf、Roo Code、Aider 的規則檔與 prompts/ 目錄下的 .txt。"""
+
+    BAD = "Use" + ZWSP + "TypeScript.\n"
+
+    def test_new_rule_files_are_scanned(self):
+        for rel in (".windsurf/rules/style", ".windsurf/rules/sub/a.txt", ".roo/rules/style.txt", ".roo/rules-code/x",
+                    ".roorules", "pkg/.roorules", ".aider.conf.yml", "app/.aider.conf.yml", "prompts/system.txt",
+                    "src/llm/prompts/agent.txt"):
+            with self.subTest(rel):
+                self.assertEqual(rule_file_hits({rel: self.BAD}), [rel])
+
+    def test_other_text_files_are_not(self):
+        for rel in ("notes.txt", "prompts/build.py", "prompts.txt", "docs/prompt.txt", ".windsurfx/rules/a", ".rooconfig",
+                    "requirements.txt"):
+            with self.subTest(rel):
+                self.assertEqual(rule_file_hits({rel: self.BAD}), [])
+
+    def test_a_tree_with_only_new_rule_files_is_examined(self):
+        _, cov = scan({".roorules": "Use TypeScript.\n"})
+        self.assertEqual(cov[UNICODE_CONTROL]["state"], "pass")
+        _, cov = scan({"app.py": "x = 1\n"})
+        self.assertEqual(cov[UNICODE_CONTROL]["state"], "not_applicable")
+        for name in (".windsurf/rules/", ".roo/rules", ".aider.conf.yml", "prompts/"):
+            with self.subTest(name):
+                self.assertIn(name, cov[UNICODE_CONTROL]["reason"])
