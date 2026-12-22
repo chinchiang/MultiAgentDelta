@@ -231,3 +231,45 @@ class SyftWorkingDirectoryTests(unittest.TestCase):
             self.assertNotEqual(pathlib.Path(lines[0]).resolve(), caller.resolve(), "syft 在呼叫端的工作目錄執行")
             self.assertEqual(lines[1:], [], f"syft 的工作目錄不是空的：{lines[1:]}")
             self.assertTrue((d / "out.json").is_file(), "相對路徑的輸出應寫到呼叫端解析的位置")
+
+
+class SbomDecodingAndDiamondTests(unittest.TestCase):
+    """#311 接縫 C：SBOM 核對與快篩共用清單解碼。含 BOM 的 UTF-16 與鑽石 -r 照常核對；亂碼或含 NUL 的鎖定檔記 incomplete
+    （以前 errors="ignore" 抽不出釘選套件，pinned 0 照樣 pass，或把鑽石 -r 誤報成循環）。"""
+
+    def setUp(self):
+        isolated_git_environment(self)
+
+    def check(self, files):
+        with TempRepo() as r:
+            for rel, data in files.items():
+                p = r.dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            r.commit()
+            try:
+                return g1_sbom.check(_bom("pkg:pypi/requests@2.31.0", "pkg:pypi/six@1.16.0"), r.dir)
+            except Exception as e:
+                self.fail(f"check 拋出未捕捉的例外：{type(e).__name__}: {e}")
+
+    def test_utf16_bom_lockfile_is_checked(self):
+        reqs = "requests==2.31.0\nsix==1.16.0\n"
+        for label, data in (("utf-16-le", b"\xff\xfe" + reqs.encode("utf-16-le")),
+                            ("utf-16-be", b"\xfe\xff" + reqs.encode("utf-16-be"))):
+            with self.subTest(label):
+                s = self.check({"requirements.txt": data})
+                self.assertEqual((s["status"], s["lockfiles"]["requirements.txt"]), ("pass", {"pinned": 2, "missing": []}))
+
+    def test_diamond_includes_are_checked(self):
+        s = self.check({"requirements.txt": b"-r a.txt\n-r b.txt\n", "a.txt": b"-r common.txt\nrequests==2.31.0\n",
+                        "b.txt": b"-r common.txt\n", "common.txt": b"six==1.16.0\n"})
+        self.assertEqual((s["status"], s["status_reason"]), ("pass", None))
+        self.assertEqual(s["lockfiles"]["requirements.txt"], {"pinned": 2, "missing": []})
+
+    def test_garbled_or_nul_lockfiles_are_incomplete(self):
+        for label, data in (("亂碼", b"requests==2.31.0\nevil\xe9==1.0.0\n"),
+                            ("NUL", "requests==2.31.0\n".encode("utf-16-le"))):
+            with self.subTest(label):
+                s = self.check({"requirements.txt": data})
+                self.assertEqual(s["status"], "incomplete")
+                self.assertIn("requirements.txt", s["status_reason"])
