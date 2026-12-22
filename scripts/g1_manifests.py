@@ -7,6 +7,8 @@
                                                不靜默略過（AGENTS.md 規則 2：拿不到證據就是未完成，不是通過）
   classify(path, *, view)        -> Classified  這個路徑算不算清單、有沒有解析器、是不是鎖定檔
   pep508(req)                                  PEP 508 需求字串 → (名稱, 鎖定版本)
+  read_text(path)                              清單／規則檔的文字：UTF-8（可含 BOM）或含 BOM 的 UTF-16；讀不到、無法解碼、
+                                               含 NUL → TextUnreadable（#311，以前 errors="ignore" 靜默丟掉位元組）
 
 分類有兩個檢視：view="screen" 是快篩選檔（含未釘選清單如 package.json、pyproject.toml、Pipfile、setup.py／setup.cfg，以及全部鎖定檔），
 view="sbom" 是 SBOM 核對（只看鎖定檔，不看 setup.py／setup.cfg／Pipfile）。兩者對尚無解析器的鎖定檔（pnpm-lock.yaml、yarn.lock、
@@ -87,6 +89,39 @@ def classify(path, *, view: str = "screen") -> Classified:
     return Classified(kind, is_lock, eco)
 
 
+# ---------------------------------------------------------------- 文字讀取（#311）
+
+class TextUnreadable(ValueError):
+    """清單或規則檔的文字拿不到：訊息是原因（不含路徑，呼叫端自己加）。"""
+
+
+_BOMS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+
+
+def read_text(path) -> str:
+    """清單與規則檔共用的文字讀取：標準 UTF-8、UTF-8 BOM、含 BOM 的 UTF-16 LE／BE（例如 Windows PowerShell 產出的
+    requirements.txt）。下列情況拋 TextUnreadable，呼叫端記未完成（AGENTS.md 規則 2），不靜默略過：
+      讀檔 OSError（權限不足、同名目錄、損壞的 symlink）；解碼失敗（非 UTF-8 的亂碼）；
+      解碼後含 NUL（無 BOM 的 UTF-16、UTF-32 或二進位檔：照 UTF-8 讀會變成夾著 \x00 的字，套件名稱比對不到）。
+    以前一律 read_text(errors="ignore")：UTF-16 的 requirements.txt 解成夾著 NUL 的字，一個套件都抽不出來，快篩照樣 pass。"""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise TextUnreadable(f"讀不到（{type(e).__name__}）") from e
+    enc = "utf-8"
+    for bom, name in _BOMS:
+        if data.startswith(bom):
+            enc, data = name, data[len(bom):]
+            break
+    try:
+        text = data.decode(enc)
+    except UnicodeDecodeError as e:
+        raise TextUnreadable(f"無法以 {enc} 解碼（只支援 UTF-8 與含 BOM 的 UTF-16）") from e
+    if "\x00" in text:
+        raise TextUnreadable("含 NUL 位元組（無 BOM 的 UTF-16／UTF-32 或二進位檔）")
+    return text
+
+
 # ---------------------------------------------------------------- 回傳形狀
 
 @dataclass(frozen=True)
@@ -151,19 +186,23 @@ REQ_INCLUDE = re.compile(r'^(?:-r|--requirement)(?:\s*=\s*|\s+|(?=[^\s-]))(\S+)'
 REQ_SOURCE = re.compile(r'^(-i|--index-url|--extra-index-url|-f|--find-links|--no-index)\b(?:\s*=\s*|\s+)?(\S*)')
 
 
-def _requirements(path, boundary, seen=None):
+def _requirements(path, boundary, ancestors=frozenset()):
     """requirements 檔（含 -r 遞迴引入）→ ([(名稱, 版本)], [無法驗證的條目])。
-    -r 的檔案相對於引入它的檔案；不存在、超出 boundary（目標專案根目錄）或循環引入 → 記入無法驗證。
+    -r 的檔案相對於引入它的檔案；不存在、超出 boundary（目標專案根目錄）、讀不到或無法解碼、循環引入 → 記入無法驗證。
+    循環只看目前遞迴路徑上的祖先（ancestors，#311）：鑽石型引入（requirements.txt 引入 a.txt 與 b.txt，兩者都引入
+    common.txt）照常展開，重複的套件由 parse_manifest 去重；以前跨分支共用一個 seen，第二次引入 common.txt 被誤報成循環。
     套件來源不是公開 PyPI（私有／額外 index、find-links、--no-index）→ 記入無法驗證：registry 檢查查的是 PyPI。
     -c／--constraint 只限制版本、不安裝套件，與其他選項（--hash、--pre…）一樣略過。"""
     path = Path(path)
-    seen = set() if seen is None else seen
     real = path.resolve()
-    if real in seen:
+    if real in ancestors:
         return [], [f"{path.name}: -r 循環引入，略過重複的檔案"]
-    seen.add(real)
+    try:
+        text = read_text(path)
+    except TextUnreadable as e:
+        return [], [f"{path.name}: {e}，其中的套件未檢查"]
     out, bad = [], []
-    for raw in path.read_text(errors="ignore").splitlines():
+    for raw in text.splitlines():
         line = raw.split(" #", 1)[0].strip().rstrip("\\").strip()
         m = REQ_INCLUDE.match(line)
         if m:
@@ -176,7 +215,7 @@ def _requirements(path, boundary, seen=None):
             elif not inc.is_file():
                 bad.append(f"{path.name}: -r {ref[:60]}（檔案不存在，其中的套件未檢查）")
             else:
-                e, b = _requirements(inc, boundary, seen)
+                e, b = _requirements(inc, boundary, ancestors | {real})
                 out += e; bad += b
             continue
         m = REQ_SOURCE.match(line)
@@ -195,34 +234,110 @@ def _requirements(path, boundary, seen=None):
 
 # ---------------------------------------------------------------- pyproject.toml、uv.lock、poetry.lock
 
-def _toml(path):
+def _toml(text):
     try:
         import tomllib
     except ImportError:  # Python < 3.11
         return None
     try:
-        return tomllib.loads(path.read_text(errors="ignore"))
+        return tomllib.loads(text)
     except Exception:
         return None
 
 
+def _str_list(table, key, where, bad):
+    """table[key] 應為字串陣列：缺席 → []；型別不對 → 記入 bad 並回 []（#312：不得當成沒有相依）。"""
+    if not isinstance(table, dict) or key not in table:
+        return []
+    v = table[key]
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        bad.append(f"{where}.{key} 不是字串陣列，其中的套件未檢查")
+        return []
+    return v
+
+
+def _table(parent, key, where, bad):
+    """parent[key] 應為表格（dict）：缺席 → {}；型別不對 → 記入 bad 並回 {}。"""
+    v = parent.get(key) if isinstance(parent, dict) else None
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        bad.append(f"{where + '.' if where else ''}{key} 不是表格，未檢查")
+        return {}
+    return v
+
+
+def public_pypi(url) -> bool:
+    """公開 PyPI 的 index（simple 或 JSON API，尾端斜線不計）。"""
+    return isinstance(url, str) and url.strip().rstrip("/") in _PUBLIC_PYPI
+
+
 def _pyproject_deps(data):
-    """PEP 621 [project]、[dependency-groups]（PEP 735）與 Poetry 的相依。不含 build-system。"""
-    reqs = []
+    """PEP 621 [project]、[dependency-groups]（PEP 735）、[build-system].requires（PEP 518）、uv 與 Poetry 的相依。
+    #312：補上建置相依、uv 的 dev-dependencies／override-dependencies，以及非公開來源（Poetry source、uv sources／index、
+    index-url／extra-index-url／find-links／no-index）：來源不是公開 PyPI 時 registry 檢查不代表實際安裝的套件 → 記入無法驗證。"""
+    reqs, bad = [], []
     proj = data.get("project") or {}
     reqs += proj.get("dependencies") or []
     for group in (proj.get("optional-dependencies") or {}).values():
         reqs += group or []
     for group in (data.get("dependency-groups") or {}).values():
         reqs += [r for r in (group or []) if isinstance(r, str)]   # 略過 {include-group = ...}
-    out, bad = [], []
+    # 建置相依：pip install . 時先從 index 安裝（examples/vulnapp 的 hatchling）；以前不看，換成仿冒名稱也不會被擋
+    reqs += _str_list(_table(data, "build-system", "", bad), "requires", "build-system", bad)
+    tool = _table(data, "tool", "", bad)
+    uv = _table(tool, "uv", "tool", bad)
+    reqs += _str_list(uv, "dev-dependencies", "tool.uv", bad)
+    reqs += _str_list(uv, "override-dependencies", "tool.uv", bad)   # 覆寫規格會被安裝：等同相依
+    for key in ("constraint-dependencies", "build-constraint-dependencies"):
+        _str_list(uv, key, "tool.uv", bad)   # 只限制版本、不安裝（同 requirements 的 -c）；型別錯仍記入
+    out = []
     for r in reqs:
         x = pep508(r)
         if x:
             out.append(x)
         elif x is False:
             bad.append(str(r))
-    poetry = (data.get("tool") or {}).get("poetry") or {}
+    # uv 的 index 與來源
+    indexes = {}
+    raw_idx = uv.get("index", [])
+    if not isinstance(raw_idx, list) or not all(isinstance(i, dict) for i in raw_idx):
+        bad.append("tool.uv.index 不是表格陣列，未檢查")
+        raw_idx = []
+    for i in raw_idx:
+        if i.get("name") is not None:
+            indexes[str(i["name"])] = i.get("url")
+        if not public_pypi(i.get("url")):
+            bad.append(f"tool.uv.index {i.get('name') or '?'}：{str(i.get('url'))[:80]}（不是公開 PyPI）")
+    if "index-url" in uv and not public_pypi(uv["index-url"]):
+        bad.append(f"tool.uv.index-url {str(uv['index-url'])[:80]}（不是公開 PyPI）")
+    for key in ("extra-index-url", "find-links"):
+        if uv.get(key):
+            bad.append(f"tool.uv.{key}（額外的套件來源，registry 檢查不代表實際安裝的套件）")
+    if uv.get("no-index") is True:
+        bad.append("tool.uv.no-index = true（不從 PyPI 安裝，registry 檢查不代表實際安裝的套件）")
+    for name, spec in _table(uv, "sources", "tool.uv", bad).items():
+        for one in (spec if isinstance(spec, list) else [spec]):
+            if not isinstance(one, dict):
+                bad.append(f"tool.uv.sources.{name} 不是表格，未檢查"); continue
+            # workspace = true（專案自己的 workspace 成員）沒有下列任何鍵，不記入
+            kinds = [k for k in ("git", "url", "path") if k in one]
+            if kinds:
+                bad.append(f"{name}（tool.uv.sources：{', '.join(kinds)}）")
+            elif "index" in one and not public_pypi(indexes.get(str(one["index"]))):
+                bad.append(f"{name}（tool.uv.sources：index {str(one['index'])[:40]} 不是公開 PyPI 或未宣告）")
+    # Poetry
+    poetry = _table(tool, "poetry", "tool", bad)
+    sources = {"pypi": True, "PyPI": True}
+    raw_src = poetry.get("source", [])
+    if not isinstance(raw_src, list) or not all(isinstance(x, dict) for x in raw_src):
+        bad.append("tool.poetry.source 不是表格陣列，未檢查")
+        raw_src = []
+    for src in raw_src:
+        ok = public_pypi(src.get("url"))
+        sources[str(src.get("name"))] = ok
+        if not ok:
+            bad.append(f"tool.poetry.source {src.get('name') or '?'}：{str(src.get('url'))[:80]}（不是公開 PyPI）")
     tables = [poetry.get("dependencies") or {}, poetry.get("dev-dependencies") or {}]
     tables += [(g or {}).get("dependencies") or {} for g in (poetry.get("group") or {}).values()]
     for table in tables:
@@ -231,10 +346,14 @@ def _pyproject_deps(data):
                 continue
             if isinstance(spec, dict) and any(k in spec for k in ("git", "url", "path", "file")):
                 bad.append(f"{name}（{', '.join(k for k in ('git', 'url', 'path', 'file') if k in spec)}）")
+            elif isinstance(spec, dict) and "source" in spec and not sources.get(str(spec["source"])):
+                bad.append(f"{name}（tool.poetry source {str(spec['source'])[:40]} 不是公開 PyPI 或未宣告）")
             else:
                 out.append((name, None))
     return out, bad
 
+
+_PUBLIC_PYPI = {"https://pypi.org/simple", "https://pypi.python.org/simple", "https://pypi.org/pypi"}
 
 PYPI_INDEXES = ("https://pypi.org/simple", "https://pypi.org/simple/", "https://pypi.org/pypi", "https://pypi.org/pypi/")
 
@@ -277,17 +396,18 @@ NPM_REGISTRIES = ("https://registry.npmjs.org/", "https://registry.yarnpkg.com/"
 SEMVER = re.compile(r"^\d+\.\d+\.\d+")
 
 
-def _npm_lock(path):
+def _npm_lock(path, text):
     """package-lock.json（lockfileVersion 1–3）→ ([(名稱, 版本, 是否直接相依)], [無法以 registry 驗證的條目])。
 
     v2/v3 讀 packages（鍵為 node_modules/…，名稱取最後一段；別名以 name 欄位為實名）；v1 遞迴讀 dependencies
     （別名寫成 version: npm:<實名>@<版本>）。略過 workspace 連結（link: true，即專案自己的程式碼）。
     resolved 不在 npm registry（git、file、tarball URL、私有 registry）或版本不是 semver 的條目，
     無法以 registry 驗證 → 回報給呼叫端記 incomplete，不當成已檢查。
-    直接相依：根目錄與 workspace 宣告的相依（v1 取同目錄的 package.json）；讀不到時全部視為直接相依（從嚴）。"""
+    直接相依：根目錄與 workspace 宣告的相依（v1 取同目錄的 package.json）；讀不到時全部視為直接相依（從嚴）。
+    text：parse_manifest 以 read_text 讀好的內容（讀不到已由呼叫端記入無法驗證）。"""
     try:
-        data = json.loads(Path(path).read_text(errors="ignore"))
-    except (OSError, ValueError):
+        data = json.loads(text)
+    except ValueError:
         return [], ["整份檔案無法解析"]
     out, bad = [], []
 
@@ -313,9 +433,9 @@ def _npm_lock(path):
                 key == f"node_modules/{short}" and short in direct)
         return out, bad
     try:
-        pj = json.loads(Path(path).with_name("package.json").read_text(errors="ignore"))
+        pj = json.loads(read_text(Path(path).with_name("package.json")))
         direct = set().union(*(set(pj.get(sec) or {}) for sec in DEP_SECTIONS))
-    except (OSError, ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError):   # TextUnreadable 是 ValueError；區段不是物件 → TypeError。都從嚴視為直接相依
         direct = None
 
     def walk(deps, prefix):
@@ -353,6 +473,82 @@ def _npm_spec(name, spec):
     return name, (m.group(1) if m else None), None
 
 
+# overrides／resolutions／bundleDependencies（#312）：這些欄位會改變實際安裝的版本或來源，以前完全不看——
+# 在 overrides 把相依換成 git URL 或仿冒名稱，快篩照樣 pass。
+NPM_NAME = re.compile(r"^(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*$", re.I)
+
+
+def _npm_key_name(key):
+    """overrides／resolutions 的鍵 → 套件實名：去掉版本選擇（pkg@^1、@scope/pkg@1）。"""
+    at = key.find("@", 1)
+    return key[:at] if at > 0 else key
+
+
+def _resolution_target(selector):
+    """yarn resolutions 的選擇器（pkg、a/**/pkg、a/@scope/pkg、**/pkg@1）→ 目標套件實名。"""
+    parts = [x for x in selector.split("/") if x]   # a/**/pkg 的 ** 不會是最後一段；只寫 ** 則名稱不合法 → bad
+    if len(parts) >= 2 and parts[-2].startswith("@"):
+        return _npm_key_name(parts[-2] + "/" + parts[-1])
+    return _npm_key_name(parts[-1]) if parts else ""
+
+
+def _npm_extra(j):
+    """package.json 的 overrides（npm，可巢狀；"." 是父層套件本身；"$pkg" 引用根相依）、resolutions（yarn）、
+    bundleDependencies／bundledDependencies → ([(實名, 鎖定版本)], [無法驗證的條目])。"""
+    out, bad = [], []
+    root_deps = {}
+    for sec in DEP_SECTIONS:
+        if isinstance(j.get(sec), dict):
+            root_deps.update(j[sec])
+
+    def spec_of(where, name, spec):
+        if spec.startswith("$"):
+            if spec[1:] in root_deps:
+                return   # 引用已宣告的根相依：那一筆已經檢查過
+        real, ver, why = _npm_spec(name, spec)
+        if why:
+            bad.append(f"{where}.{why}")
+        else:
+            out.append((real, ver))
+
+    def walk(node, parent, where):
+        if not isinstance(node, dict):
+            bad.append(f"{where} 不是物件，未檢查"); return
+        for key, val in node.items():
+            name = parent if key == "." else _npm_key_name(key)
+            if key == "." and parent is None:
+                bad.append(f"{where}.\".\" 沒有父層套件，未檢查"); continue
+            if not NPM_NAME.match(name or ""):
+                bad.append(f"{where}.{str(key)[:60]} 不是合法的套件名稱，未檢查"); continue
+            if isinstance(val, str):
+                spec_of(where, name, val)
+            elif isinstance(val, dict):
+                walk(val, name, f"{where}.{key}")
+            else:
+                bad.append(f"{where}.{key} 不是字串或物件，未檢查")
+
+    if "overrides" in j:
+        walk(j["overrides"], None, "overrides")
+    if "resolutions" in j:
+        res = j["resolutions"]
+        if not isinstance(res, dict):
+            bad.append("resolutions 不是物件，未檢查")
+        else:
+            for sel, val in res.items():
+                name = _resolution_target(str(sel))
+                if not isinstance(val, str) or not NPM_NAME.match(name):
+                    bad.append(f"resolutions.{str(sel)[:60]} 無法解析，未檢查"); continue
+                spec_of("resolutions", name, val)
+    for key in ("bundleDependencies", "bundledDependencies"):
+        if key not in j or isinstance(j[key], bool):
+            continue   # true：打包 dependencies 裡已宣告（已檢查）的套件
+        val = j[key]
+        if not isinstance(val, list) or not all(isinstance(x, str) and NPM_NAME.match(x) for x in val):
+            bad.append(f"{key} 不是布林值或合法套件名稱的陣列，未檢查"); continue
+        out += [(x, None) for x in val]
+    return out, bad
+
+
 # ---------------------------------------------------------------- 入口
 
 def _merge_direct(a, b):
@@ -375,14 +571,21 @@ def parse_manifest(paths, *, root) -> Parsed:
     out, bad, unparsed = [], [], []
     for p in paths:
         p = Path(p)
-        if not p.exists():
+        try:
+            p.lstat()
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError as e:   # 上層目錄沒有權限等：不能當成不存在（#311）
+            bad.append(f"{p.name}: 無法確認檔案（{type(e).__name__}），其中的套件未檢查"); continue
         if UNPARSED_RE.search(p.name):
             unparsed.append(str(p))
             continue
-        text = p.read_text(errors="ignore")
+        try:   # 損壞的 symlink、同名目錄、無法解碼、含 NUL → 未完成（#311；以前 errors="ignore" 或拋出未捕捉的 OSError）
+            text = read_text(p)
+        except TextUnreadable as e:
+            bad.append(f"{p.name}: {e}，其中的套件未檢查"); continue
         if p.name in ("package-lock.json", "npm-shrinkwrap.json"):
-            e, b = _npm_lock(p)
+            e, b = _npm_lock(p, text)
             out += [("npm", n, v, d) for n, v, d in e]
             bad += [f"{p.name}: {x}" for x in b]
         elif p.name == "package.json" or p.name.endswith(".json") and "package" in p.name:
@@ -402,15 +605,18 @@ def parse_manifest(paths, *, root) -> Parsed:
                         bad.append(f"{p.name} {sec}.{why}")
                     else:
                         out.append(("npm", real, ver, True))
+            e, b = _npm_extra(j)   # overrides、resolutions、bundleDependencies（#312）
+            out += [("npm", n, v, True) for n, v in e]
+            bad += [f"{p.name} {x}" for x in b]
         elif p.name == "pyproject.toml":
-            data = _toml(p)
+            data = _toml(text)
             if data is None:
                 bad.append(f"{p.name}: TOML 無法解析（或 tomllib 缺席）"); continue
             e, b = _pyproject_deps(data)
             out += [("pypi", n, v, True) for n, v in e]
             bad += [f"{p.name}: {x}" for x in b]
         elif p.name in ("uv.lock", "poetry.lock"):
-            data = _toml(p)
+            data = _toml(text)
             if data is None:
                 bad.append(f"{p.name}: TOML 無法解析（或 tomllib 缺席）"); continue
             e, b = _lock_packages(data)
@@ -433,4 +639,4 @@ def parse_manifest(paths, *, root) -> Parsed:
         else:
             seen[k] = len(uniq)
             uniq.append(Dep(eco, n, v, d))
-    return Parsed(tuple(uniq), tuple(bad), tuple(unparsed))
+    return Parsed(tuple(uniq), tuple(dict.fromkeys(bad)), tuple(unparsed))   # 鑽石型 -r 會讓同一筆原因出現兩次

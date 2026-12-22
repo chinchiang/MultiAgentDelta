@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate_result  # noqa: E402  閘門結果與自產 SARIF 骨架（不依賴 PyYAML）
 from gate_verdict import REQUIRED_CONTROLS, verdict  # noqa: E402  狀態判定的唯一來源（不依賴 PyYAML）
 from g1_git import GitFailure, SubprocessGit  # noqa: E402
-from g1_manifests import REQUIREMENTS_RE, classify, parse_manifest, pep508  # noqa: E402
+from g1_manifests import REQUIREMENTS_RE, TextUnreadable, classify, parse_manifest, pep508, read_text  # noqa: E402
 from g1_registry import Found, HttpRegistry, NotFound, Unavailable, Unknown, canon, valid_name  # noqa: E402
 
 if TYPE_CHECKING:       # 只給型別標註：快篩不在匯入時就要求 PyYAML（政策在 default_env 才載入）
@@ -520,7 +520,11 @@ def requirements_indirect(env, path, requires=None):
     """requirements*.txt 中由同檔其他套件宣告為相依的 (名稱小寫, 版本)，即間接相依，不做名稱相似度。"""
     requires = requires or env.registry.requires
     pins = []
-    for line in Path(path).read_text(errors="ignore").splitlines():
+    try:   # 同 parse_manifest 的解碼（#311）；讀不到由 parse_manifest 的 Parsed.bad 記未完成，這裡回空集合 → 全部從嚴視為直接相依
+        text = read_text(path)
+    except TextUnreadable:
+        return set()
+    for line in text.splitlines():
         x = pep508(line.split(" #", 1)[0])
         if x and x[1]:
             pins.append(x)
@@ -711,8 +715,8 @@ def self_install_hooks(env, path):
     p = Path(path)
     if p.name != "package.json":
         return None
-    try:
-        j = json.loads(p.read_text(errors="ignore"))
+    try:   # TextUnreadable 是 ValueError：讀不到由 parse_manifest 的 Parsed.bad 記未完成（#311）
+        j = json.loads(read_text(p))
     except ValueError:
         return None
     scripts = j.get("scripts") if isinstance(j, dict) else None
@@ -885,13 +889,17 @@ class RuleFileUnreadable(Exception):
 
 def rule_file_mentions(env, path):
     """agent 規則檔／markdown 中 `npm install X`、`pip install X`、`uv add X` 等提及的套件；安裝指令檔（is_install_command_file）
-    先把結尾是 \\ 的續行接起來再比對（RUN pip install a \\ b）。讀不到 → RuleFileUnreadable（不得當成沒有提及任何套件，
-    AGENTS.md 規則 2；以前 except OSError: return []）。"""
+    先把結尾是 \\ 的續行接起來再比對（RUN pip install a \\ b）。讀不到、無法解碼或含 NUL → RuleFileUnreadable（不得當成沒有
+    提及任何套件，AGENTS.md 規則 2；以前 except OSError: return []，亂碼與 UTF-16 以 errors="ignore" 靜默丟掉）。
+    解碼同清單（g1_manifests.read_text）：UTF-8、UTF-8 BOM、含 BOM 的 UTF-16（#311）。"""
     kind = "安裝指令檔" if is_install_command_file(path) else "規則檔"
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="ignore")
-    except OSError as e:
-        raise RuleFileUnreadable(f"{kind}讀不到，其中的套件未檢查：{path}（{type(e).__name__}）") from e
+        text = read_text(path)
+    except TextUnreadable as e:
+        cause = e.__cause__
+        why = f"讀不到，其中的套件未檢查：{path}（{type(cause).__name__}）" if isinstance(cause, OSError) \
+            else f"無法解碼，其中的套件未檢查：{path}（{e}）"
+        raise RuleFileUnreadable(kind + why) from e
     if kind == "安裝指令檔":
         text = re.sub(r"\\[ \t]*\r?\n", " ", text)
     out = []
