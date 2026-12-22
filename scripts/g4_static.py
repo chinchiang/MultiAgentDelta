@@ -269,6 +269,105 @@ def next_handler_authorized(code: str) -> bool:
     return bool(NEXT_AUTH_CALL.search(code) and NEXT_DENY.search(code))
 
 
+# ------------------------------------------------------------------ Express single-middleware（#472）
+NEXT_MW_NAMES = ("middleware.ts", "middleware.js", "middleware.mjs")
+# .js／.mjs 的 middleware 要有 Next.js 訊號才算（Express 專案常有 middleware.js 放 helper）；.ts 維持 #514 的判定
+NEXT_MW_SIGNAL = re.compile(r"""['"]next/server['"]|\bexport\s+(?:async\s+)?function\s+middleware\b|"""
+                            r"""\bexport\s+(?:const|let)\s+middleware\b|\bexport\s*\{[^}]*\bmiddleware\b""")
+EXPRESS_IMPORT = re.compile(r"""\brequire\s*\(\s*['"]express['"]\s*\)|\bfrom\s+['"]express['"]|\bimport\s+['"]express['"]""")
+EXPRESS_RECV = re.compile(r"""\b([A-Za-z_$][\w$]*)\s*=\s*(?:express\s*\(\s*\)|(?:express\s*\.\s*)?Router\s*\("""
+                          r"""|require\s*\(\s*['"]express['"]\s*\)\s*\.\s*Router\s*\()""")
+EXPRESS_VERBS = ("use", "get", "post", "put", "patch", "delete", "all")
+# 授權 middleware 的名稱（use() 或路由註冊的 middleware 參數中，字串以外的識別字；多段名稱看最後一段，不分大小寫）。
+# 掛載路由（authRouter、authRoutes、authController）與 author 開頭的名稱不算；require('./routes') 的 require 也不算。
+_AUTH_TOKEN = re.compile(r"auth|jwt|^require(?:user|login|session|role|admin|permission|scope)|^ensure(?:loggedin|login|user)"
+                         r"|^is(?:loggedin|admin)|^verify|^check(?:token|role|permission|scope)|^protect|^guard")
+_NOT_AUTH_TOKEN = re.compile(r"(?:router|routes?|controller)$|author(?!i[sz])")
+
+
+def express_auth_arg(skel: str) -> bool:
+    """參數（字串已換成空白）是否含授權 middleware 的名稱。"""
+    for tok in re.findall(r"[A-Za-z_$][\w$]*", skel):
+        t = tok.lower()
+        if _AUTH_TOKEN.search(t) and not _NOT_AUTH_TOKEN.search(t):
+            return True
+    return False
+EXPRESS_IDENTITY = re.compile(r"\breq\s*\.\s*(?:user|auth|session)\b|\bisAuthenticated\s*\(")
+
+
+def js_string_mask(code: str) -> bytearray:
+    """code（已去掉註解）中屬於字串常值（含引號、樣板字面值）的位置標 1。樣板字面值的 ${…} 也算字串（保守：不在其中找結構）。"""
+    mask, i, n = bytearray(len(code)), 0, len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "\"'`":
+            j = i + 1
+            while j < n and code[j] != ch:
+                if code[j] == "\\":
+                    j += 1
+                elif code[j] == "\n" and ch != "`":
+                    break
+                j += 1
+            mask[i:j + 1] = b"\x01" * (min(j + 1, n) - i)
+            i = j + 1
+        else:
+            i += 1
+    return mask
+
+
+def js_call_args(code: str, mask: bytearray, open_paren: int) -> list[tuple[int, int]] | None:
+    """code[open_paren] 是 '('：回傳頂層各參數的 (起, 迄) 位置；括號不成對 → None。"""
+    depth, start, out = 0, open_paren + 1, []
+    for k in range(open_paren, len(code)):
+        if mask[k]:
+            continue
+        c = code[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                out.append((start, k))
+                return [(a, b) for a, b in out if code[a:b].strip()]
+        elif c == "," and depth == 1:
+            out.append((start, k)); start = k + 1
+    return None
+
+
+def express_calls(code: str) -> list[tuple[str, int, list[tuple[str, str]]]] | None:
+    """Express 檔（已去掉註解）中 app／router 的 use 與路由註冊：[(動詞, 位置, [(參數原文, 去掉字串的參數)…])]。
+    不是 Express 檔（沒有在字串以外 require／import express）→ None。"""
+    mask = js_string_mask(code)
+    outside = lambda m: not mask[m.start()]
+    if not any(outside(m) for m in EXPRESS_IMPORT.finditer(code)):
+        return None
+    skel = "".join(" " if mask[k] else c for k, c in enumerate(code))
+    recv = {m.group(1) for m in EXPRESS_RECV.finditer(code) if outside(m)}
+    calls = []
+    if recv:
+        rx = re.compile(r"\b(" + "|".join(map(re.escape, sorted(recv))) + r")\s*\.\s*(" + "|".join(EXPRESS_VERBS) + r")\s*\(")
+        for m in rx.finditer(skel):
+            args = js_call_args(code, mask, m.end() - 1)
+            if args is not None:
+                calls.append((m.group(2), m.start(), [(code[a:b], skel[a:b]) for a, b in args]))
+    return calls
+
+
+def express_route_authorized(verb: str, args: list[tuple[str, str]]) -> bool:
+    """路由註冊（非 use）是否有路由層授權：path 與 handler 之間的 middleware 參數有授權名稱，
+    或最後的 handler 內檢查身分（req.user／req.auth／req.session、isAuthenticated()）並回 401／403。"""
+    if verb == "use" or len(args) < 2:
+        return False
+    mids, (raw_h, skel_h) = args[1:-1], args[-1]
+    return any(express_auth_arg(sk) for _, sk in mids) or bool(EXPRESS_IDENTITY.search(skel_h) and NEXT_DENY.search(raw_h))
+
+
+def js_test_file(p: str) -> bool:
+    """JS／TS 測試檔：tests／test／__tests__ 目錄下，或 *.test.*、*.spec.*。"""
+    parts = p.split("/")
+    return any(x in ("tests", "test", "__tests__") for x in parts[:-1]) or bool(re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", parts[-1]))
+
+
 # ------------------------------------------------------------------ missing-hitl：只看程式碼與設定值（#313）
 def _blank(text: str) -> str:
     return "".join(c if c == "\n" else " " for c in text)
@@ -640,11 +739,14 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #    （呼叫 session／auth 驗證，且失敗時回 401／403）→ 已是兩層，不報（#514；以前偵測到 middleware.ts 就一定報）。
     #    沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 無法確認有第二道檢查，照報。
     js_files = _files(*JS_EXTS)
-    for p in [f for f in _files("middleware.ts") if f.rsplit("/", 1)[-1] == "middleware.ts"]:
+    #    middleware.js／.mjs（#472）同樣檢查，但要有 Next.js 訊號（next/server、export 的 middleware），以免把 Express 的 helper 當成 Next.js。
+    for p in [f for f in js_files if f.rsplit("/", 1)[-1] in NEXT_MW_NAMES]:
         if _skip(p): continue
+        src = _read(p, "ASVS5-V8.3")
+        if src is not None and not p.endswith(".ts") and not NEXT_MW_SIGNAL.search(_strip_c_like(src, "\"'`")):
+            continue
         EXAMINED["ASVS5-V8.3"] += 1
         here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
-        src = _read(p, "ASVS5-V8.3")
         matchers = next_matchers(_strip_c_like(src, "\"'`")) if src is not None else None
         handlers = [(f, u) for f in js_files if f.startswith(here) and not _skip(f)
                     for u in [next_route_url(f[len(here):])] if u is not None]
@@ -655,6 +757,32 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         add("vibesec.g4.single-middleware-authz", "note",
             f"偵測到 Next.js {p}：涵蓋的 route handler 沒有全部自行驗授權（或讀不到、無法判定）；"
             "請確認授權不只靠單層 middleware（CVE-2025-29927），route 層與資料層需獨立 authz", p, 1)
+
+    # 4a) Express（#472）：app／router 以 use() 掛授權 middleware，而所屬應用（middleware 檔案所在目錄的子樹，測試檔除外）
+    #     沒有任何路由層授權 → 同一規則（advisory）。路由層授權＝路由註冊（get／post／…）的 middleware 參數有授權名稱，
+    #     或 handler 內檢查身分（req.user 等）並回 401／403。只看去掉註解、字串以外的程式結構；跨檔 helper 交給 LLM 審查。
+    ex_mw, ex_route_auth = [], set()
+    for p in js_files:
+        if _skip(p) or "node_modules/" in p or js_test_file(p): continue
+        src = _read(p, "ASVS5-V8.3")
+        if src is None: continue
+        code = _strip_c_like(src, "\"'`")
+        calls = express_calls(code)
+        if calls is None: continue
+        EXAMINED["ASVS5-V8.3"] += 1
+        for verb, pos, args in calls:
+            if verb == "use" and any(express_auth_arg(sk) for _, sk in args):
+                ex_mw.append((p, code.count("\n", 0, pos) + 1))
+            elif express_route_authorized(verb, args):
+                ex_route_auth.add(p)
+    for p, line in dict.fromkeys(ex_mw):
+        here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        if any(f == p or f.startswith(here) for f in ex_route_auth):
+            continue
+        add("vibesec.g4.single-middleware-authz", "note",
+            f"Express {p} 第 {line} 行以 use() 掛授權 middleware，但所屬應用（同目錄子樹）沒有任何路由層授權"
+            "（路由的授權 middleware 參數，或 handler 內檢查身分並回 401／403）：middleware 被繞過或路由掛到其他 app 時"
+            "沒有第二道檢查；路由或服務層需獨立 authz，資料層再加 owner filter", p, line)
 
     # 4b) FastAPI／Starlette：授權只做在 app middleware，所屬應用沒有任何路由或 router 授權依賴 → 同一規則（advisory）。
     #     「middleware 做授權」= @app.middleware("http") 函式或 BaseHTTPMiddleware 子類別內有授權訊號；
@@ -735,7 +863,8 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     NO_FILES = {"VS-G4-RULES-FILE-UNICODE": "沒有 Markdown（.md、.mdc）或 AI 助理規則檔（.cursorrules、.windsurfrules、.clinerules、"
                                             ".roorules、.aider.conf.yml、.cursor/rules/、.windsurf/rules/、.clinerules/、.roo/rules*/、"
                                             "prompts/ 下的 .txt）：隱形 Unicode 檢查無對象",
-                "ASVS5-V8.3": "沒有 Next.js middleware.ts，也沒有 import fastapi／starlette 的 Python 檔：單層 middleware 授權檢查無對象",
+                "ASVS5-V8.3": "沒有 Next.js middleware.ts／middleware.js、Express 程式，也沒有 import fastapi／starlette 的 Python 檔："
+                              "單層 middleware 授權檢查無對象",
                 "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
                 "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："
                               "高影響工具 HITL 檢查無對象"}

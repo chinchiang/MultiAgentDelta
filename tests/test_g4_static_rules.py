@@ -810,3 +810,107 @@ class RlsTableNamesAndMigrationOrder(unittest.TestCase):
         hits, _ = scan(files)
         self.assertEqual(hits, [(NO_RLS, self.M + "001.sql")])
         self.assertIn("public.b", rls_messages(files)[0])
+
+
+class NextJsMiddlewareJs(unittest.TestCase):
+    """#472：Next.js 的 middleware.js／.mjs（含 src/）與 middleware.ts 同樣檢查。"""
+
+    def test_js_middleware_is_checked(self):
+        for rel in ("middleware.js", "middleware.mjs", "src/middleware.js"):
+            with self.subTest(rel):
+                hits, cov = scan({rel: mw()})
+                self.assertEqual([f for r, f in hits if r == MW], [rel])
+                self.assertEqual(cov[MW_CONTROL]["state"], "fail")
+                here = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+                hits, cov = scan({rel: mw(), here + "app/api/admin/route.js": GUARDED})
+                self.assertEqual([f for r, f in hits if r == MW], [])
+                self.assertEqual(cov[MW_CONTROL]["state"], "pass")
+
+    def test_other_files_named_middleware_are_not_nextjs(self):
+        for rel in ("lib/middleware.cjs", "middleware.json", "src/auth/middleware.py"):
+            with self.subTest(rel):
+                self.assertEqual([f for r, f in scan({rel: "x = 1\n"})[0] if r == MW], [])
+        # Express 專案的 middleware.js（沒有 Next.js 訊號）不是 Next.js middleware
+        helper = "module.exports.requireAuth = (req, res, next) => req.user ? next() : res.sendStatus(401)\n"
+        self.assertEqual([f for r, f in scan({"middleware.js": helper})[0] if r == MW], [])
+
+
+EXPRESS_APP = ("const express = require('express')\nconst app = express()\n"
+               "app.use(express.json())\napp.use(requireAuth)\n")
+GET_OPEN = "app.get('/orders/:id', async (req, res) => {\n  res.json(await db.orders.find(req.params.id))\n})\n"
+
+
+class ExpressSingleMiddleware(unittest.TestCase):
+    """#472：Express 的 app／router 以 use() 掛授權 middleware，而所屬應用沒有任何路由層授權 → 報（advisory）。
+    路由層授權＝路由註冊帶授權 middleware 參數（app.get('/x', requireAuth, h)），或 handler 內檢查身分並回 401／403。"""
+
+    def mw_hits(self, files):
+        hits, cov = scan(files)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]["state"]
+
+    def test_global_auth_without_route_level_checks_is_reported(self):
+        self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + GET_OPEN}), (["server.js"], "fail"))
+
+    def test_import_syntax_and_router_and_ts(self):
+        for label, src in {
+            "ESM": "import express from 'express'\nconst app = express()\napp.use(authenticate)\n" + GET_OPEN,
+            "Router": "const { Router } = require('express')\nconst router = Router()\nrouter.use(verifyToken)\n"
+                      "router.get('/me', (req, res) => res.json(req.user))\n",
+            "express.Router": "const express = require('express')\nconst api = express.Router()\n"
+                              "api.use(passport.authenticate('jwt', { session: false }))\napi.post('/x', (req, res) => res.end())\n",
+            "path 前綴": "const express = require('express')\nconst app = express()\napp.use('/api', isAuthenticated)\n" + GET_OPEN,
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"src/app.ts": src})[0], ["src/app.ts"])
+
+    def test_route_level_auth_middleware_is_a_second_layer(self):
+        src = EXPRESS_APP + "app.get('/orders/:id', requireAuth, async (req, res) => res.json({}))\n"
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+        src = EXPRESS_APP + "app.delete('/orders/:id', [checkJwt, requireRole('admin')], (req, res) => res.end())\n"
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+
+    def test_handler_level_check_is_a_second_layer(self):
+        src = EXPRESS_APP + ("app.get('/orders/:id', async (req, res) => {\n"
+                             "  if (!req.user) return res.status(401).json({ error: 'unauthorized' })\n"
+                             "  res.json({})\n})\n")
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+
+    def test_route_level_auth_in_another_file_of_the_same_app_counts(self):
+        files = {"src/app.js": EXPRESS_APP + "app.use('/orders', require('./routes/orders'))\n",
+                 "src/routes/orders.js": "const router = require('express').Router()\n"
+                                         "router.get('/:id', requireAuth, (req, res) => res.json({}))\nmodule.exports = router\n"}
+        self.assertEqual(self.mw_hits(files), ([], "pass"))
+
+    def test_route_level_auth_elsewhere_does_not_count(self):
+        other = "const express = require('express')\nconst r = express.Router()\nr.get('/x', requireAuth, (q, s) => s.end())\n"
+        for label, rel in {"另一個應用": "admin/routes.js", "測試檔": "src/__tests__/app.test.js", "spec": "src/app.spec.ts"}.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"src/app.js": EXPRESS_APP + GET_OPEN, rel: other})[0], ["src/app.js"])
+
+    def test_not_the_single_middleware_pattern(self):
+        for label, files in {
+            "沒有授權 middleware": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                                 "app.use(express.json())\napp.use(cors())\n" + GET_OPEN},
+            "註解掉的 use": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                          "// app.use(requireAuth)\n" + GET_OPEN},
+            "不是 Express": {"server.js": "const app = createApp()\napp.use(requireAuth)\n" + GET_OPEN},
+            "字串裡的 express": {"server.js": "const s = \"require('express')\"\nconst app = express()\napp.use(requireAuth)\n"},
+            "掛載登入路由": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                          "app.use('/auth', authRouter)\napp.use('/authors', authorsController)\n"
+                                          "app.use(require('./routes'))\napp.use(express.json())\n" + GET_OPEN},
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_express_files_are_examined(self):
+        _, state = self.mw_hits({"server.js": "const express = require('express')\nconst app = express()\n" + GET_OPEN})
+        self.assertEqual(state, "pass")
+        _, cov = scan({"server.js": "console.log(1)\n"})
+        self.assertEqual(cov[MW_CONTROL]["state"], "not_applicable")
+        self.assertIn("Express", cov[MW_CONTROL]["reason"])
+        self.assertIn("middleware.js", cov[MW_CONTROL]["reason"])
+
+    def test_unreadable_route_file_in_scope_makes_it_untested(self):
+        hits, cov = scan({"src/app.js": EXPRESS_APP + GET_OPEN}, dangling=("src/routes/x.js",))
+        self.assertEqual([f for r, f in hits if r == MW], ["src/app.js"])
+        self.assertIn("src/routes/x.js", str(cov[MW_CONTROL]))
