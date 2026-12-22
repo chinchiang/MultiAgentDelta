@@ -512,12 +512,13 @@ class TextDecodingAndReadFailures(TmpTree):
         self.raw("requirements.txt", self.REQS.encode())
         real_lstat = pathlib.Path.lstat
 
-        def lstat(p, *a, **k):
+        def lstat(p):
             if p.name == "requirements.txt":
                 raise PermissionError(13, "Permission denied")
-            return real_lstat(p, *a, **k)
+            return real_lstat(p)
 
-        with mock.patch.object(pathlib.Path, "lstat", lstat), mock.patch.object(pathlib.Path, "stat", lstat):
+        # 只換 lstat：Python 3.11 的 Path.lstat 內部呼叫 self.stat(follow_symlinks=False)，連 stat 一起換會讓參數對不上
+        with mock.patch.object(pathlib.Path, "lstat", lstat):
             parsed = self.parse_safely("requirements.txt")
         self.assertUnchecked(parsed, "PermissionError")
 
