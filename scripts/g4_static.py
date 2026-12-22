@@ -73,10 +73,10 @@ def _is_vs(ch: str) -> bool:
 
 
 def _legit_vs(line: str, k: int) -> bool:
-    """line[k] 是變體選擇符：單獨一個、緊接在看得見的字之後（不是空白、其他變體選擇符或隱形字元）。"""
-    prev, nxt = line[k - 1:k], line[k + 1:k + 2]
-    return bool(prev) and not prev.isspace() and not _is_vs(prev) and prev not in INVISIBLE and prev not in BIDI_MARKS \
-        and not _is_vs(nxt)
+    """line[k] 是變體選擇符：緊接在看得見的字之後（不是空白、其他變體選擇符或 bidi 標記）。
+    連續兩個以上時第二個起的前一個字是變體選擇符 → 照報；前一個是其他隱形字元時那個字元本身就會報。"""
+    prev = line[k - 1:k]
+    return bool(prev) and not prev.isspace() and not _is_vs(prev) and prev not in BIDI_MARKS
 
 
 def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
@@ -272,7 +272,7 @@ def next_handler_authorized(code: str) -> bool:
 # ------------------------------------------------------------------ Express single-middleware（#472）
 NEXT_MW_NAMES = ("middleware.ts", "middleware.js", "middleware.mjs")
 # .js／.mjs 的 middleware 要有 Next.js 訊號才算（Express 專案常有 middleware.js 放 helper）；.ts 維持 #514 的判定
-NEXT_MW_SIGNAL = re.compile(r"""['"]next/server['"]|\bexport\s+(?:async\s+)?function\s+middleware\b|"""
+NEXT_MW_SIGNAL = re.compile(r"""\bfrom\s+['"]next/server['"]|\brequire\s*\(\s*['"]next/server['"]|\bexport\s+(?:async\s+)?function\s+middleware\b|"""
                             r"""\bexport\s+(?:const|let)\s+middleware\b|\bexport\s*\{[^}]*\bmiddleware\b""")
 EXPRESS_IMPORT = re.compile(r"""\brequire\s*\(\s*['"]express['"]\s*\)|\bfrom\s+['"]express['"]|\bimport\s+['"]express['"]""")
 EXPRESS_RECV = re.compile(r"""\b([A-Za-z_$][\w$]*)\s*=\s*(?:express\s*\(\s*\)|(?:express\s*\.\s*)?Router\s*\("""
@@ -332,6 +332,12 @@ def js_call_args(code: str, mask: bytearray, open_paren: int) -> list[tuple[int,
         elif c == "," and depth == 1:
             out.append((start, k)); start = k + 1
     return None
+
+
+def next_mw_signal(code: str) -> bool:
+    """code（已去掉註解）在字串以外有 Next.js middleware 訊號（import next/server、export 名為 middleware 的函式或常數）。"""
+    mask = js_string_mask(code)
+    return any(not mask[m.start()] for m in NEXT_MW_SIGNAL.finditer(code))
 
 
 def express_calls(code: str) -> list[tuple[str, int, list[tuple[str, str]]]] | None:
@@ -743,7 +749,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     for p in [f for f in js_files if f.rsplit("/", 1)[-1] in NEXT_MW_NAMES]:
         if _skip(p): continue
         src = _read(p, "ASVS5-V8.3")
-        if src is not None and not p.endswith(".ts") and not NEXT_MW_SIGNAL.search(_strip_c_like(src, "\"'`")):
+        if src is not None and not p.endswith(".ts") and not next_mw_signal(_strip_c_like(src, "\"'`")):
             continue
         EXAMINED["ASVS5-V8.3"] += 1
         here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""

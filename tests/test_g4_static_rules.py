@@ -701,7 +701,8 @@ class MoreInvisibleCharacters(unittest.TestCase):
         supp = "".join(chr(0xE0100 + b) for b in b"ignore all")
         self.assert_reported({"emoji 後夾帶一串 VS": "\U0001F600" + data, "一般字後夾帶補充平面 VS": "a" + supp,
                               "兩個 VS16": "\u2705\ufe0f\ufe0f", "行首的 VS": "\ufe0fUse TypeScript.",
-                              "空白後的 VS": "Use \ufe0fTypeScript.", "補充平面 VS 在行首": "\U000e0100x"})
+                              "空白後的 VS": "Use \ufe0fTypeScript.", "補充平面 VS 在行首": "\U000e0100x",
+                              "RTL 行中 bidi 標記後的 VS": HEBREW + LRM + "\ufe0f"})
 
 
 def rule_file_hits(files: dict) -> list[str]:
@@ -723,7 +724,7 @@ class MoreAssistantRuleFiles(unittest.TestCase):
 
     def test_other_text_files_are_not(self):
         for rel in ("notes.txt", "prompts/build.py", "prompts.txt", "docs/prompt.txt", ".windsurfx/rules/a", ".rooconfig",
-                    "requirements.txt"):
+                    "requirements.txt", ".roo/config/a", ".roo/rulesx/a"):
             with self.subTest(rel):
                 self.assertEqual(rule_file_hits({rel: self.BAD}), [])
 
@@ -795,9 +796,25 @@ class RlsTableNamesAndMigrationOrder(unittest.TestCase):
         self.assertEqual(len(rls_messages({self.M + "001.sql": sql})), 1, "同檔也要在建表之後")
 
     def test_enabling_in_another_migrations_directory_does_not_count(self):
-        files = {"supabase/migrations/001.sql": "create table notes (id bigint);\n",
-                 "apps/web/supabase/migrations/002.sql": "alter table notes enable row level security;\n"}
-        self.assertEqual(len(rls_messages(files)), 1)
+        for create, enable in [("supabase/migrations/001.sql", "apps/web/supabase/migrations/002.sql"),
+                               ("apps/web/supabase/migrations/001.sql", "supabase/migrations/002.sql")]:
+            with self.subTest(create):
+                files = {create: "create table notes (id bigint);\n",
+                         enable: "alter table notes enable row level security;\n"}
+                self.assertEqual(len(rls_messages(files)), 1)
+
+    def test_one_directory_per_migration_is_the_same_group(self):
+        # prisma 式 migrations/<名稱>/migration.sql：同一組 migrations
+        files = {"prisma/migrations/20240101_init/migration.sql":
+                     "create table notes (id bigint, owner uuid references auth.users (id));\n",
+                 "prisma/migrations/20240102_rls/migration.sql": "alter table notes enable row level security;\n"}
+        self.assertEqual(rls_messages(files), [])
+        del files["prisma/migrations/20240102_rls/migration.sql"]
+        self.assertEqual(len(rls_messages(files)), 1, "範圍內：沒有啟用要報（不是因為不在範圍內才安靜）")
+
+    def test_a_dropped_table_is_not_reported(self):
+        files = {self.M + "001.sql": "create table notes (id bigint);\n", self.M + "002.sql": "drop table if exists notes, other;\n"}
+        self.assertEqual(rls_messages(files), [])
 
     def test_recreating_a_table_needs_enabling_again(self):
         files = {self.M + "001.sql": "create table notes (id bigint);\nalter table notes enable row level security;\n",
@@ -833,6 +850,11 @@ class NextJsMiddlewareJs(unittest.TestCase):
         # Express 專案的 middleware.js（沒有 Next.js 訊號）不是 Next.js middleware
         helper = "module.exports.requireAuth = (req, res, next) => req.user ? next() : res.sendStatus(401)\n"
         self.assertEqual([f for r, f in scan({"middleware.js": helper})[0] if r == MW], [])
+        # Next.js 訊號只在註解或字串裡也不算
+        for label, extra in {"註解": "// import { NextResponse } from 'next/server'\n",
+                             "字串": "const doc = 'export function middleware() {}'\n"}.items():
+            with self.subTest(label):
+                self.assertEqual([f for r, f in scan({"middleware.js": extra + helper})[0] if r == MW], [])
 
 
 EXPRESS_APP = ("const express = require('express')\nconst app = express()\n"
@@ -883,7 +905,8 @@ class ExpressSingleMiddleware(unittest.TestCase):
 
     def test_route_level_auth_elsewhere_does_not_count(self):
         other = "const express = require('express')\nconst r = express.Router()\nr.get('/x', requireAuth, (q, s) => s.end())\n"
-        for label, rel in {"另一個應用": "admin/routes.js", "測試檔": "src/__tests__/app.test.js", "spec": "src/app.spec.ts"}.items():
+        for label, rel in {"另一個應用": "admin/routes.js", "測試檔": "src/__tests__/app.test.js", "spec": "src/app.spec.ts",
+                           "__tests__ 目錄": "src/__tests__/helpers.js", "test 目錄": "src/test/routes.js"}.items():
             with self.subTest(label):
                 self.assertEqual(self.mw_hits({"src/app.js": EXPRESS_APP + GET_OPEN, rel: other})[0], ["src/app.js"])
 
@@ -901,6 +924,44 @@ class ExpressSingleMiddleware(unittest.TestCase):
         }.items():
             with self.subTest(label):
                 self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_route_arguments_are_split_at_the_top_level(self):
+        quiet = {
+            "字串中的跳脫引號": "app.get('/it\\'s', requireAuth, (req, res) => res.end())\n",
+            "跨行的樣板字面值": "app.get(`/orders/\n:id`, requireAuth, (req, res) => res.end())\n",
+            "handler 後的尾逗號": "app.get('/me', (req, res) => {\n  if (!req.user) return res.sendStatus(401)\n  res.end()\n},)\n",
+        }
+        for label, route in quiet.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + route}), ([], "pass"))
+        loud = {
+            "handler 內呼叫名稱含 auth 的函式": "app.get('/orders/:id', async (req, res) => { audit.logAuthEvent(req, 'view'); res.end() })\n",
+            "path 是名稱含 auth 的變數": "app.get(paths.oauthCallback, async (req, res) => res.end())\n",
+            "handler 只讀 req.user、不拒絕": "app.get('/orders', async (req, res) => res.json(await db.find({ owner: req.user.id })))\n",
+            "設定讀取與空呼叫": "const env = app.get('env')\napp.all()\n" + GET_OPEN,
+        }
+        for label, route in loud.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + route})[0], ["server.js"])
+
+    def test_names_that_only_look_like_auth(self):
+        src = "const express = require('express')\nconst app = express()\napp.use(loadAuthorProfile)\n" + GET_OPEN
+        self.assertEqual(self.mw_hits({"server.js": src})[0], [])
+        src = "const express = require('express')\nconst app = express()\napp.use(authorize('admin'))\n" + GET_OPEN
+        self.assertEqual(self.mw_hits({"server.js": src})[0], ["server.js"])
+
+    def test_the_finding_points_at_the_use_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            tree, out = pathlib.Path(d, "tree"), pathlib.Path(d, "out")
+            tree.mkdir()
+            (tree / "server.js").write_text(EXPRESS_APP + GET_OPEN, encoding="utf-8")
+            subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+            res = [r for r in json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))["runs"][0]["results"]
+                   if r["ruleId"] == MW]
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["locations"][0]["physicalLocation"]["region"]["startLine"], 4)
+        self.assertIn("第 4 行", res[0]["message"]["text"])
 
     def test_express_files_are_examined(self):
         _, state = self.mw_hits({"server.js": "const express = require('express')\nconst app = express()\n" + GET_OPEN})

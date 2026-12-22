@@ -79,7 +79,8 @@ class LabListIsCoveredByTheSharedList(unittest.TestCase):
         self.assertEqual(self.lab('import re\n_HIGH_IMPACT_TOOL = re.compile(r"delete|nuke", re.I)\n'), ["nuke"])
 
     def test_an_unreadable_lab_list_is_reported(self):
-        for src in ("x = 1\n", "_HIGH_IMPACT_TOOL = re.compile(PATTERN)\n", "def broken(:\n"):
+        for src in ("x = 1\n", "_HIGH_IMPACT_TOOL = re.compile(PATTERN)\n", "def broken(:\n",
+                    "_HIGH_IMPACT_TOOL = re.compile(b'delete')\n", "_HIGH_IMPACT_TOOL = re.compile(1)\n"):
             with self.subTest(src):
                 got = self.lab(src)
                 self.assertEqual(len(got), 1)
