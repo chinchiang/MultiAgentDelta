@@ -167,6 +167,7 @@ held_in:
 - g4-hitl-pos-02
 - g4-mcp-resource-neg-01
 - g4-mcp-resource-pos-01
+- g4-nofiles-na-01
 - g4-owner-neg-02
 - g4-owner-neg-03
 - g4-owner-pos-01
@@ -214,21 +215,21 @@ held_in:
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 211
+  total: 212
   held_out_ratio: 0.39
   by_gate:
     G0: 21
     G1: 25
     G2: 11
     G3: 62
-    G4: 43
+    G4: 44
     G5: 26
     G6: 23
   by_domain:
     ai_agent_security: 54
     application_architecture: 12
     authentication: 22
-    authorization: 19
+    authorization: 20
     build_supply_chain: 6
     csp: 2
     data_integrity: 2
@@ -240,12 +241,13 @@ distribution:
     secret_exposure: 11
     xss: 7
   by_polarity:
-    neg: 97
+    neg: 98
     pos: 114
   incomplete_cases:
   - g1-similarity-mature-neg-02
   - g1-slopsquat-incomplete-01
   - g1-unsupported-incomplete-01
+  - g4-nofiles-na-01
   - g5-jwksorigin-incomplete-01
   - g5-ratelimit-incomplete-01
   - g5-ssrf-incomplete-01

@@ -181,6 +181,11 @@ class SingleMiddlewareScopedPerApp(unittest.TestCase):
                 hits, _ = scan({"svc_a/main.py": imp + MW_APP, "common/authz.py": ROUTE_AUTH})
                 self.assertNotIn(MW_RULE, [h[0] for h in hits])
 
+    def test_absolute_import_resolves_from_an_ancestor_package_root(self):
+        # svc/api/main.py 的 from shared.authz import … 對到 svc/shared/authz.py（套件根是 svc/，不是 repo 根目錄）
+        hits, _ = scan({"svc/api/main.py": "from shared.authz import router\n" + MW_APP, "svc/shared/authz.py": ROUTE_AUTH})
+        self.assertNotIn(MW_RULE, [h[0] for h in hits])
+
     def test_relative_import_resolves_within_the_package(self):
         hits, _ = scan({"pkg/app/main.py": "from ..shared import deps\n" + MW_APP, "pkg/shared/deps.py": ROUTE_AUTH})
         self.assertNotIn(MW_RULE, [h[0] for h in hits])
@@ -256,6 +261,8 @@ class MissingHitlIgnoresCommentsAndDocstrings(unittest.TestCase):
         self.assert_quiet("agent.yaml", HI_TOOL_YAML.replace("move money", "'needs approval # from ops'"))
         js = '{"tools": [{"type": "function", "name": "delete_account"}]}\n'
         self.assert_flagged("agent.json", "// confirm\n" + js)
+        self.assert_flagged("agent.json", "# confirm\n" + js)
+        self.assert_quiet("agent.yaml", HI_TOOL_YAML.replace("move money", '"ticket #12 needs approval"'))
         self.assert_quiet("agent.json", js.replace('"delete_account"', '"delete_account", "approval": "human"'))
 
     def test_hitl_code_keeps_line_structure(self):

@@ -132,7 +132,7 @@ def _module_files(base: str, dotted: str) -> list[str]:
 
 
 def _imported_files(p: str, tree) -> set[str]:
-    """p 以 import／from … import 明確匯入、存在於受驗樹（目前目錄）的非測試 Python 檔。
+    """p 以 import／from … import 明確匯入、存在於受驗樹（目前目錄）的 Python 檔。
     絕對匯入依序以 p 所在目錄的每一層上層（含根目錄）為套件根解析：backend/app/main.py 的 from app.deps import x
     對到 backend/app/deps.py。相對匯入（from .deps、from . import deps）以 p 的套件解析。"""
     import ast
@@ -155,13 +155,12 @@ def _imported_files(p: str, tree) -> set[str]:
                 mod = node.module or ""
                 cands += _module_files(b, mod) if mod else []
                 cands += [f for a in node.names for f in _module_files(b, f"{mod}.{a.name}" if mod else a.name)]
-    return {c for c in cands if c != p and not is_test_file(c) and os.path.isfile(c)}
+    return {c for c in cands if c != p and os.path.isfile(c)}
 
 
 def in_app_scope(mw_file: str, other: str, imported: set[str]) -> bool:
-    """other 是否屬於 mw_file 所在的 FastAPI 應用：同目錄子樹，或是 mw_file 明確匯入的模組；測試檔一律不算。"""
-    if is_test_file(other):
-        return False
+    """other 是否屬於 mw_file 所在的 FastAPI 應用：同目錄子樹，或是 mw_file 明確匯入的模組。
+    測試檔在收集路由層授權時就已排除（route_auth_files），這裡不重複判斷。"""
     here = mw_file.rsplit("/", 1)[0] if "/" in mw_file else ""
     return not here or other.startswith(here + "/") or other in imported
 
@@ -503,7 +502,6 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     # 4) 單層 middleware 授權（CVE-2025-29927 類）— advisory
     for p in [f for f in _files("middleware.ts") if f.rsplit("/", 1)[-1] == "middleware.ts"]:
         if _skip(p): continue
-        EXAMINED["ASVS5-V8.3"] += 1
         add("vibesec.g4.single-middleware-authz", "note",
             f"偵測到 Next.js {p}：請確認授權不只靠單層 middleware（CVE-2025-29927），資料層需獨立 authz", p, 1)
 
