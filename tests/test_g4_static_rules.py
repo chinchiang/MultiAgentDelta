@@ -843,6 +843,12 @@ class NextJsMiddlewareJs(unittest.TestCase):
                 self.assertEqual([f for r, f in hits if r == MW], [])
                 self.assertEqual(cov[MW_CONTROL]["state"], "pass")
 
+    def test_default_export_with_a_next_server_import_is_nextjs(self):
+        for imp in ("import { NextResponse } from 'next/server'\n", "const { NextResponse } = require('next/server')\n"):
+            with self.subTest(imp):
+                src = imp + "export default function (req) {\n  return NextResponse.next()\n}\n"
+                self.assertEqual([f for r, f in scan({"middleware.js": src})[0] if r == MW], ["middleware.js"])
+
     def test_other_files_named_middleware_are_not_nextjs(self):
         for rel in ("lib/middleware.cjs", "middleware.json", "src/auth/middleware.py"):
             with self.subTest(rel):
