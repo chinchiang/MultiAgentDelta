@@ -41,7 +41,7 @@ role: harness
    d. 解析原生輸出（SARIF：`runs[].results[]` + `tool.driver.rules[]`；JSON：各工具 adapter）→ 正規化為 Finding（§5）。
    e. ApplyPolicy：`exceptions`（欄位完整、未過期且 `rule_id` 相等、path 以 fnmatch 符合；G0 另須 `agent_id` 相同，且 agent 條目與政策樹的版本相同；diff 範圍的 G1／G2 不套用；外部專案不套用；讀取與比對一律經 `scripts/vibesec_policy.py` 的 `Policy.for_project(受驗樹, scope=…).classify`，見 docs/10、#163）→ `tier_overrides.<tier>` → `blocking` → `advisory` → `default_tier`。
    f. 決定資料分級（docs/08 §12），把需要審查的發現（G4 全部；其他閘門中 E1/E2 且 blocking 或 P0/P1 候選者）送 reviewer（§6）。
-   g. Score：CVSS v4.0 向量（工具提供或 reviewer 提議；reviewer 提議者 `notes` 標 `cvss proposed by reviewer, pending human confirmation`）、EPSS / KEV 查詢（失敗填 `null` + `notes`）、E 等級、validation_status、P 查表、`due_date`。
+   g. Score：CVSS v4.0 向量（工具提供或 reviewer 提議；reviewer 提議者 `notes` 標 `cvss proposed by reviewer, pending human confirmation`）、EPSS / KEV 查詢（失敗填 `null` + `notes`）、E 等級、validation_status。`priority` 與 `due_date` 由 `build_reports.py` 查表產生（docs/10 §5，#347），不自己查表、不改寫。
    h. 寫 `coverage[]`：本閘門適用控制逐一 `pass / fail / pending / untested / not_applicable(+reason)`。
    i. 推導 `status`，寫 `reports/gates/G<N>.json`，記 `finished_at`。
 6. **WriteReports**：先以 `scripts/gate_verdict.py enforce --json-out` 取得判定 JSON，再以 `scripts/build_reports.py`（報告彙整，docs/08 §9）產生 `reports/vibesec.sarif`、`reports/findings.json`、`reports/risk_register.json`、`reports/summary.md`。不手寫這四份；之後只補 `notes` 標記「待 harness 補」的欄位，補完把那段標記從 `notes` 刪掉；其他欄位不改。
@@ -74,7 +74,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 - `validation_status`：預設 `pending`；只有 E3 且（人工裁決或確定性實測）才 `confirmed`。
 - `policy_tier`：ApplyPolicy 結果。閘門已依 blocking-policy 例外降為 advisory 者沿用閘門結果，**不得升回 blocking**。
 - `exception`：閘門 finding 帶 `exception`（命中 blocking-policy 例外；固定五欄 `path_glob`、`reason`、`approved_by`、`expires`、`agent_id`，由 `vibesec_policy.ProjectPolicy.classify` 產生）→ 原樣搬進 Finding；沒有命中 → 省略（選填欄位，不填 `null`）。
-- `priority`：docs/10 §5 查表；pending 者在 `notes` 標 `candidate`。
+- `priority`、`due_date`：由 `build_reports.py` 依 docs/10 §5 查表產生，不得改寫；程式給 `null` 的也不補。不經 `build_reports.py` 的發現（`reports/raw/extra-findings.json`，#467）兩者填 `null`。pending 者是候選優先序，`notes` 的固定字樣見 docs/10 §5。
 - `location.kind`：architecture / prompt 進 risk register。`vibesec.sarif` 不依 kind 挑選：它是各工具 SARIF 的 `runs[]` 原樣串接（docs/10 §7），沒有工具 SARIF 的發現（G0、G4 審查）只在 findings.json。
 - 祕密：`title`、`description`、`evidence_refs[].note` 只留遮罩（至少遮住 8 個字元：16 字元以上留前 4 後 4，較短的少留或全遮）與 sha256 指紋。
 - 所有 `required` 欄位必須存在；用 `null` 不用省略。
@@ -82,7 +82,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 ## 6. 呼叫 reviewer 角色
 
 1. 組審查包：finding（去除 review 欄位）、相關程式片段（diff ±40 行與被引用檔案）、工具原生輸出片段、威脅模型相關元件、**catalog 片段**（可引用的 control_id / CWE 清單）。不含其他模型意見。
-2. 依 `config/providers.yaml rotation.roles[<role>]` 挑 provider：enabled、金鑰存在、`allowed_data_classes` 涵蓋該發現的資料分級。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需兩個不同 `family`。
+2. **挑選規則**（與 SKILL.md 步驟 2.6 相同）：依 `config/providers.yaml` `rotation.roles[<role>]` 的 family 順序，挑第一個可用的 provider：`enabled`、金鑰存在、`allowed_data_classes` 涵蓋該發現的資料分級；第二個 family 必須不是 anthropic（sub-agent 已經是 anthropic）；`confidential`／`pii` 仍只能用 `rotation.sensitive_data_providers`。`rotation.roles` 是偏好順序，沒有程式強制（#364）；高風險控制需要幾個 family 只看 `vibesec.yaml` `review.min_families_for_high_risk`。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需兩個不同 `family`。
 3. **Round 1**：對每個 (role, provider) 各呼叫一次，系統提示為 `config/harness/roles/<role>.md`，`temperature: 0`，要求輸出符合 §7 的 opinion JSON。記 `prompt_version`。
 4. 收齊後比對 verdict。全部一致 → 結束。否則進 **Round 2**（審查包加入其他 provider 的 rationale 與 cited_evidence，匿名為 `reviewer-<family>`），仍分歧 → **Round 3**，仍分歧 → `requires_human: true`，少數方 `minority: true`。
 5. 丟棄任何信心百分比；catalog 外的 ID 改 `null`；`confirm` 無 `cited_evidence` 視為 `uncertain`。

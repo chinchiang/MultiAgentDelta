@@ -32,6 +32,10 @@ _避免_：告警、issue、漏洞（漏洞是發現的一種，不是同義詞�
 由規則、位置與 commit 決定的發現識別碼 `VS-YYYYMMDD-<8 hex>`：日期取發現建立時間的 UTC 日期，hex 取 `sha256(rule_id ␀ path ␀ start_line ␀ commit)` 前 8 碼（`␀` 是 NUL、`null` 編成空字串）。同一個 commit、同一天重跑得到同一個 ID；由 `gate_result.py finding` 產生。
 _避免_：由模型產生或手拼的 ID
 
+**候選優先序（candidate priority）**：
+尚未確認（`validation_status: pending`）的發現，依查表得到的優先序。它決定分流的先後，不代表已經確認要在該期限內修復；確認或駁回後改成正式的優先序或 `null`。查表與 `notes` 的固定字樣見 docs/10 §5，由 `scripts/priority.py` 產生（#347）。
+_避免_：暫定優先序、預估優先序
+
 **控制覆蓋（coverage）**：
 閘門對每個控制的實測狀態：通過、失敗、未實測、待併入或不適用。
 _避免_：檢查清單、checklist
@@ -234,6 +238,10 @@ _Avoid_: alert, issue, vulnerability (a vulnerability is one kind of finding, no
 **Finding ID**:
 The finding identifier `VS-YYYYMMDD-<8 hex>`, determined by the rule, location, and commit: the date is the UTC date of the finding's creation time, and the hex is the first 8 characters of `sha256(rule_id ␀ path ␀ start_line ␀ commit)` (`␀` is NUL; `null` is encoded as an empty string). Rerunning on the same commit on the same day yields the same ID. Produced by `gate_result.py finding`.
 _Avoid_: IDs generated or assembled by a model
+
+**Candidate priority**:
+The priority that the lookup table gives a finding that is not yet confirmed (`validation_status: pending`). It sets the triage order; it does not mean the fix is confirmed to be due by that date. Once the finding is confirmed or refuted, it becomes a regular priority or `null`. The table and the fixed `notes` wording are in docs/10 §5, produced by `scripts/priority.py` (#347).
+_Avoid_: provisional priority, estimated priority
 
 **Coverage**:
 The tested state of each control in a gate: pass, fail, untested, pending merge, or not applicable.

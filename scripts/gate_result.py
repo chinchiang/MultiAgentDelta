@@ -430,6 +430,97 @@ def _finding_id(rule_id, path, start_line, commit, created_at) -> str:
     return f"VS-{_utc_date(created_at)}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
 
 
+# CVSS 向量的 metric 與允許值（依各版本規格）。v4.0：FIRST CVSS v4.0 Specification §7（Base、Threat、Environmental、
+# Supplemental，向量依此順序）；v3.1：FIRST CVSS v3.1 Specification §6（Base 依序在前；Temporal、Environmental 選填）
+_HLN, _XHLN = ("H", "L", "N"), ("X", "H", "L", "N")
+CVSS4_BASE = (("AV", ("N", "A", "L", "P")), ("AC", ("L", "H")), ("AT", ("N", "P")), ("PR", ("N", "L", "H")),
+              ("UI", ("N", "P", "A")), ("VC", _HLN), ("VI", _HLN), ("VA", _HLN), ("SC", _HLN), ("SI", _HLN), ("SA", _HLN))
+CVSS4_OPTIONAL = (("E", ("X", "A", "P", "U")),
+                  ("CR", ("X", "H", "M", "L")), ("IR", ("X", "H", "M", "L")), ("AR", ("X", "H", "M", "L")),
+                  ("MAV", ("X", "N", "A", "L", "P")), ("MAC", ("X", "L", "H")), ("MAT", ("X", "N", "P")),
+                  ("MPR", ("X", "N", "L", "H")), ("MUI", ("X", "N", "P", "A")), ("MVC", _XHLN), ("MVI", _XHLN),
+                  ("MVA", _XHLN), ("MSC", _XHLN), ("MSI", ("X", "S", "H", "L", "N")), ("MSA", ("X", "S", "H", "L", "N")),
+                  ("S", ("X", "N", "P")), ("AU", ("X", "N", "Y")), ("R", ("X", "A", "U", "I")), ("V", ("X", "D", "C")),
+                  ("RE", ("X", "L", "M", "H")), ("U", ("X", "Clear", "Green", "Amber", "Red")))
+CVSS31_BASE = (("AV", ("N", "A", "L", "P")), ("AC", ("L", "H")), ("PR", ("N", "L", "H")), ("UI", ("N", "R")),
+               ("S", ("U", "C")), ("C", _HLN), ("I", _HLN), ("A", _HLN))
+CVSS31_OPTIONAL = (("E", ("X", "U", "P", "F", "H")), ("RL", ("X", "O", "T", "W", "U")), ("RC", ("X", "U", "R", "C")),
+                   ("CR", ("X", "L", "M", "H")), ("IR", ("X", "L", "M", "H")), ("AR", ("X", "L", "M", "H")),
+                   ("MAV", ("X", "N", "A", "L", "P")), ("MAC", ("X", "L", "H")), ("MPR", ("X", "N", "L", "H")),
+                   ("MUI", ("X", "N", "R")), ("MS", ("X", "U", "C")), ("MC", ("X", "N", "L", "H")),
+                   ("MI", ("X", "N", "L", "H")), ("MA", ("X", "N", "L", "H")))
+_CVSS_SPECS = {"4.0": (CVSS4_BASE, CVSS4_OPTIONAL, True), "3.1": (CVSS31_BASE, CVSS31_OPTIONAL, False)}
+
+
+def cvss_vector_errors(vector: str) -> list[str]:
+    """CVSS 向量語法（#349 規則 2）：Base metric 全部出現且依規格順序、值合法；選填 metric 值合法；不重複、沒有規格外的 metric。
+    v4.0 的選填 metric 也要依規格順序；v3.1 的選填 metric 不限順序（規格只要求 Base 依序在前）。不算分數（#474）。"""
+    version = next((v for v in _CVSS_SPECS if vector.startswith(f"CVSS:{v}/")), None)
+    if version is None:
+        return [f"cvss_vector 開頭不是 CVSS:4.0/ 或 CVSS:3.1/（{vector!r}）"]
+    base, optional, ordered = _CVSS_SPECS[version]
+    allowed = dict(base + optional)
+    order = [m for m, _ in base + optional]
+    errs, seen = [], []
+    for part in vector[len(f"CVSS:{version}/"):].split("/"):
+        name, sep, value = part.partition(":")
+        if not sep or not name:
+            errs.append(f"CVSS {version} 向量的 {part!r} 不是 metric:值")
+            continue
+        if name not in allowed:
+            errs.append(f"CVSS {version} 沒有 metric {name}")
+            continue
+        if name in seen:
+            errs.append(f"CVSS {version} 的 metric {name} 重複")
+            continue
+        if value not in allowed[name]:
+            errs.append(f"CVSS {version} 的 {name}:{value} 不是合法值（允許 {'、'.join(allowed[name])}）")
+        seen.append(name)
+    names = [m for m, _ in base]
+    missing = [m for m in names if m not in seen]
+    if missing:
+        errs.append(f"CVSS {version} 缺 Base metric：{'、'.join(missing)}")
+    elif seen[:len(names)] != names:
+        errs.append(f"CVSS {version} 的 Base metric 順序不對（應為 {'/'.join(names)}）")
+    if ordered and not missing and seen != sorted(seen, key=order.index):
+        errs.append(f"CVSS {version} 的 metric 順序不對（應依規格順序：{'/'.join(m for m in order if m in seen)}）")
+    return errs
+
+
+def consistency_errors(f: dict) -> list[str]:
+    """發現欄位之間的一致性（#349）：回傳全部違反的規則，空清單 ＝ 一致。
+    不檢查：CVSS 分數與向量是否相符（需要計算器，#474）、KEV 與 priority（查表要看 exposure，#347）、
+    severity 與 cvss_score（分欄記錄，AGENTS.md 規則 4）、due_date 的值是否等於 created_at + SLA（#347）。"""
+    g = f.get
+    errs = []
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    version, vector, score = g("cvss_version"), g("cvss_vector"), g("cvss_score")
+    if (version is None) != (vector is None):                                        # 1
+        errs.append("cvss_version 與 cvss_vector 要同時有值或同時是 null")
+    elif vector is not None:
+        if not isinstance(vector, str) or not vector.startswith(f"CVSS:{version}/"):
+            errs.append(f"cvss_vector 的開頭要和 cvss_version 一致（CVSS:{version}/，得到 {vector!r}）")
+        else:
+            errs += cvss_vector_errors(vector)                                       # 2
+    if score is not None and vector is None:                                         # 3
+        errs.append("有 cvss_score 就必須有 cvss_vector")
+    if score is not None and not (num(score) and 0.0 <= score <= 10.0):              # 8
+        errs.append(f"cvss_score 要在 0.0–10.0（得到 {score!r}）")
+    if g("kev") is not None and g("kev_date") is None:                               # 4
+        errs.append("kev 不是 null 時 kev_date 必須有值（true：收錄日；false：查詢日）")
+    if g("kev") is None and g("kev_date") is not None:
+        errs.append("kev 是 null 時 kev_date 必須是 null")
+    if (g("epss") is None) != (g("epss_date") is None):                              # 5
+        errs.append("epss 與 epss_date 要同時有值或同時是 null")
+    if (g("epss") is not None or g("kev") is not None) and g("cve") is None:         # 6
+        errs.append("epss 或 kev 有值時 cve 必須有值")
+    if (g("priority") is None) != (g("due_date") is None):                           # 7
+        errs.append("priority 與 due_date 要同時有值或同時是 null")
+    if g("validation_status") == "refuted" and (g("priority") is not None or g("due_date") is not None):
+        errs.append("validation_status 是 refuted 時 priority 與 due_date 都必須是 null")
+    return errs
+
+
 def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, location=None, commit=None, created_at=None,
             description=None, control_id=None, cwe=None, cve=None, severity=None, cvss_version=None, cvss_vector=None,
             cvss_score=None, epss=None, epss_date=None, kev=None, kev_date=None, validation_status="pending",
@@ -479,6 +570,9 @@ def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, locat
               "retest_result": retest_result, "sources": sources, "created_at": created_at, "notes": notes})
     if exception is not None:
         f["exception"] = exception
+    errs = consistency_errors(f)
+    if errs:
+        raise ValueError("欄位不一致（#349）：" + "；".join(errs))
     return f
 
 

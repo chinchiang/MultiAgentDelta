@@ -17,7 +17,6 @@ MARKERS = ("x-vibesec-readers", "x-vibesec-pinned", "x-vibesec-pending")
 # 待處理的鍵：只減不增（#385 Q5）。新增鍵要登記成生效或鎖定值，不能先掛待處理
 PENDING_BASELINE = frozenset({
     "project.name", "project.owner",            # #318
-    "scoring.priority_sla_days",                 # #347
 })
 
 
