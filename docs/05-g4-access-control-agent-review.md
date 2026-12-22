@@ -104,7 +104,7 @@ create policy "todos_delete_own" on public.todos
 靜態檢查（`scripts/g4_static.py` 第 4 項）涵蓋兩種框架：
 
 - **Next.js**：看 `middleware.ts` 涵蓋的 route handler 有沒有自己的授權（#514；以前只要有 `middleware.ts` 就報）。
-  1. 涵蓋範圍：與 `middleware.ts` 同目錄的 `app/**/route.*` 與 `pages/api/**`（route group `(x)`、平行路由 `@slot` 不算路徑，動態區段 `[id]` 算一段），再以 `config.matcher` 篩選。matcher 只認字串、字串陣列與 `/:name`、`/:name*`、`/:name+`；沒有 matcher、正規表示式、物件寫法或變數 → 無法判定，從寬當成涵蓋所有 handler。
+  1. 涵蓋範圍：與 `middleware.ts` 同目錄的 `app/**/route.*` 與 `pages/api/**`（route group `(x)`、平行路由 `@slot` 不算路徑，動態區段 `[id]`、`[...slug]` 算一段），再以 `config.matcher` 篩選。matcher 只認字串、字串陣列與 `/:name`、`/:name*`、`/:name+`；沒有 matcher、正規表示式、物件寫法或變數 → 無法判定，從寬當成涵蓋所有 handler。
   2. handler 自行驗授權：去掉註解後，同時有 session／auth 驗證的呼叫（`getServerSession()`、`auth()`、`currentUser()`、`verify…()`、`requireAuth…()` 等）與拒絕回應（401、403、`unauthorized`、`forbidden`）。
   3. 涵蓋的 handler 全部自行驗授權 → 已是兩層，不報。沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 照報（讀不到另記 `untested`）。
   CVE-2025-29927 類型的繞過讓 middleware 整個失效，所以要的是 route 層自己的檢查；授權是否涵蓋每個 HTTP 方法與資料層 owner 綁定，交給 LLM 審查。`middleware.js` 與 Express 見 #472。

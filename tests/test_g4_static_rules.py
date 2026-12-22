@@ -566,6 +566,32 @@ class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
                 files = {"middleware.ts": mw(matcher), "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
                 self.assertEqual(self.mw_hits(files)[0], want)
 
+    def test_matcher_segment_semantics(self):
+        # :path+ 至少一段：/api/admin 本身不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/admin/:path+'"), "app/api/admin/route.ts": OPEN,
+                 "app/api/admin/x/route.ts": GUARDED}
+        self.assertEqual(self.mw_hits(files)[0], [])
+        # :path+ 可跨多段：/api/a/b 在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:path+'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+        # :id 只吃一段：/api/a/b 不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:id'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_one_undecidable_pattern_makes_the_whole_matcher_undecidable(self):
+        files = {"middleware.ts": mw("['/api/admin/:path*', '/api/(.*)']"), "app/api/admin/route.ts": GUARDED,
+                 "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_pages_and_layouts_are_not_route_handlers(self):
+        files = {"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/dashboard/page.tsx": OPEN,
+                 "pages/index.tsx": OPEN, "pages/_app.tsx": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_parallel_route_slots_are_not_part_of_the_url(self):
+        files = {"middleware.ts": mw("['/api/:path*']"), "app/api/a/route.ts": GUARDED, "app/@modal/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
     def test_matcher_in_a_comment_does_not_count(self):
         src = NEXT_MW + "// export const config = { matcher: ['/api/admin/:path*'] }\n"
         files = {"middleware.ts": src, "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
@@ -590,6 +616,9 @@ class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
         # 另一個 Next.js 應用（不同目錄）的 handler 有授權，不代表這個 middleware 涵蓋的 handler 有
         files = {"web/middleware.ts": mw(), "admin/app/api/x/route.ts": GUARDED}
         self.assertEqual(self.mw_hits(files)[0], ["web/middleware.ts"])
+        # 反過來：另一個應用（同長度的目錄名）沒有授權的 handler 不讓這個 middleware 被報
+        files = {"web/middleware.ts": mw(), "web/app/api/a/route.ts": GUARDED, "adm/app/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
 
     def test_both_an_auth_call_and_a_denial_are_required(self):
         cases = {

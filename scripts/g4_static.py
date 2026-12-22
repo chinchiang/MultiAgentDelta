@@ -176,19 +176,16 @@ NEXT_DENY = re.compile(r"\b40[13]\b|unauthori[sz]ed|forbidden", re.I)
 def next_route_url(rel: str) -> str | None:
     """Next.js route handler 相對於應用根目錄（middleware.ts 所在目錄）的路徑 → URL 路徑；不是 handler → None。
     app/**/route.<ext>：去掉 route group (x) 與平行路由 @slot；pages/api/**：去掉副檔名與 index。
-    動態區段 [id]、[...slug]、[[...slug]] 換成一個代表字 x（matcher 以一段比對）。"""
+    動態區段 [id]、[...slug] 原樣保留（不含 /，matcher 照一段比對）。呼叫端只傳 JS／TS 檔。"""
     parts = rel.split("/")
-    name = parts[-1]
-    if not name.endswith(JS_EXTS):
-        return None
-    stem = name.rsplit(".", 1)[0]
+    stem = parts[-1].rsplit(".", 1)[0]
     if parts[0] == "app" and stem == "route":
         segs = parts[1:-1]
     elif parts[:2] == ["pages", "api"]:
         segs = parts[1:-1] + ([] if stem == "index" else [stem])
     else:
         return None
-    segs = ["x" if x.startswith("[") else x for x in segs if not (x.startswith("(") and x.endswith(")")) and not x.startswith("@")]
+    segs = [x for x in segs if not (x.startswith("(") and x.endswith(")")) and not x.startswith("@")]
     return "/" + "/".join(segs)
 
 

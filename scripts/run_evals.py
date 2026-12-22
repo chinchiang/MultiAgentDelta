@@ -589,9 +589,9 @@ def g4_negative_check(case: dict, hits, err, cov: dict):
 
 
 def _g4_files(inp: dict) -> dict[str, str] | None:
-    """input.files（相對路徑 → 文字內容）；不是非空的 dict、路徑不是相對路徑或含 ..、內容不是字串 → None。"""
+    """input.files（相對路徑 → 文字內容）；不是 dict、路徑不是相對路徑或含 ..、內容不是字串 → None。空的 dict 回 {}（呼叫端當成不合法）。"""
     files = inp.get("files")
-    if not isinstance(files, dict) or not files:
+    if not isinstance(files, dict):
         return None
     for rel, body in files.items():
         pp = pathlib.PurePosixPath(str(rel))

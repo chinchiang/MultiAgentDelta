@@ -43,6 +43,10 @@ class NegativeCasesNeedAPassingControl(unittest.TestCase):
         self.assertEqual(run_evals.g4_negative_check(pos, set(), None, {}), (set(), None), "正例照舊只看規則")
         self.assertEqual(run_evals.g4_negative_check(neg, {MW}, None, {}), ({MW}, None), "反例命中是 FP，不改成 incomplete")
         self.assertEqual(run_evals.g4_negative_check(neg, None, "boom", {}), (None, "boom"))
+        unmapped = case(False, {"path": "a.py", "snippet": "x\n"}, rule="vibesec.g4.not-in-cwe-map")
+        hits, err = run_evals.g4_negative_check(unmapped, set(), None, {"ASVS5-V8.3": "pass"})
+        self.assertIsNone(hits)
+        self.assertIn("沒有對應的控制", err)
 
     def test_a_negative_case_with_nothing_to_examine_is_incomplete(self):
         # 沒有 FastAPI／Next.js 的檔：控制是 not_applicable，反例空洞地「沒命中」，不能算 TN
@@ -69,6 +73,21 @@ class MultiFileCases(unittest.TestCase):
         self.assertEqual(outcome(case(False, {"path": "middleware.ts + app/api/admin/route.ts", "files": files}))[0], "TN")
         files = {"middleware.ts": NEXT_MW, "app/api/admin/route.ts": OPEN}
         self.assertEqual(outcome(case(True, {"path": "middleware.ts + app/api/admin/route.ts", "files": files}))[0], "TP")
+
+    def test_placeholders_are_replaced_in_every_file(self):
+        from unittest import mock
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            repo = pathlib.Path(cmd[cmd.index("--target") + 1])
+            seen.update({p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8") for p in repo.rglob("*") if p.is_file()})
+            raise run_evals.subprocess.CalledProcessError(2, cmd)
+
+        c = case(False, {"path": "a.ts", "files": {"a.ts": "k = '{{SYNTHETIC_SECRET}}'\n", "b/c.ts": "{{SYNTHETIC_SECRET}}"}})
+        with mock.patch.object(run_evals.subprocess, "run", fake_run):
+            run_evals.G4StaticRunner().run(c)
+        self.assertEqual(seen, {"a.ts": f"k = '{run_evals.PLACEHOLDERS['{{SYNTHETIC_SECRET}}']}'\n",
+                                "b/c.ts": run_evals.PLACEHOLDERS["{{SYNTHETIC_SECRET}}"]})
 
     def test_bad_file_paths_are_not_handled(self):
         for bad in ({"../x.ts": "1"}, {"/abs.ts": "1"}, {"a.ts": 1}, ["a.ts"], {}):
