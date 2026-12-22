@@ -137,6 +137,7 @@ executed:
   - g4-hitl-neg-04
   - g4-hitl-pos-01
   - g4-hitl-pos-02
+  - g4-hitl-pos-03
   - g4-mcp-resource-neg-01
   - g4-mcp-resource-neg-02
   - g4-mcp-resource-pos-01
@@ -147,24 +148,37 @@ executed:
   - g4-owner-pos-01
   - g4-owner-pos-02
   - g4-owner-pos-03
+  - g4-rls-crossfile-neg-01
+  - g4-rls-crossfile-pos-01
   - g4-rls-neg-01
   - g4-rls-pos-01
+  - g4-rls-quoted-neg-01
+  - g4-rls-quoted-pos-01
   - g4-rls-table-neg-01
   - g4-rls-table-neg-02
   - g4-rls-table-neg-03
   - g4-rls-table-pos-01
   - g4-rls-table-pos-02
   - g4-rls-table-pos-03
+  - g4-single-mw-express-neg-01
+  - g4-single-mw-express-pos-01
   - g4-single-mw-fastapi-neg-01
   - g4-single-mw-fastapi-neg-02
   - g4-single-mw-fastapi-pos-01
   - g4-single-mw-fastapi-pos-02
+  - g4-single-mw-nextjs-js-pos-01
   - g4-single-mw-nextjs-neg-01
   - g4-single-mw-pos-01
+  - g4-unicode-aider-neg-01
+  - g4-unicode-bidi-neg-01
+  - g4-unicode-bidi-pos-01
+  - g4-unicode-filler-pos-01
   - g4-unicode-neg-01
   - g4-unicode-neg-02
   - g4-unicode-pos-01
   - g4-unicode-pos-02
+  - g4-unicode-vs-neg-01
+  - g4-unicode-vs-pos-01
   - g5-bola-neg-01
   - g5-bola-pos-01
   - g5-cors-neg-01

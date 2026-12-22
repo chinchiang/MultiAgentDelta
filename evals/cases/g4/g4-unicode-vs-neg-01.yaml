@@ -1,0 +1,15 @@
+id: g4-unicode-vs-neg-01
+gate: G4
+domain: ai_agent_security
+title: emoji 後單獨一個 VS16 是正常呈現
+input:
+  kind: code
+  path: CLAUDE.md
+  snippet: "Ship it \u2705\uFE0F when tests pass."  # YAML 跳脫
+expected:
+  should_flag: false
+  control_id: VS-G4-RULES-FILE-UNICODE
+  rule_id: vibesec.g4.rules-file-invisible-unicode
+  policy_tier: advisory
+held_out: false
+notes: 單獨接在看得見的字後的變體選擇符不報（#470）；與 g4-unicode-vs-pos-01 成對。
