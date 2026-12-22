@@ -85,6 +85,8 @@ class LabListIsCoveredByTheSharedList(unittest.TestCase):
                 self.assertEqual(len(got), 1)
                 self.assertIn("_HIGH_IMPACT_TOOL", got[0])
         mod = shared()
+        if mod is None:
+            self.fail("沒有 scripts/high_impact_tools.py")
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(len(mod.lab_uncovered(pathlib.Path(d))), 1, "靶場檔案不存在也要報")
 
