@@ -504,3 +504,148 @@ class EveryAgentCodeExtensionIsScanned(unittest.TestCase):
         import agent_signals
         code = {e for e in agent_signals.MCP_EXTS if e not in (".json", ".yaml", ".yml", ".toml")}
         self.assertLessEqual(code, set(agent_signals.AGENT_CODE_EXTS))
+
+
+MW = "vibesec.g4.single-middleware-authz"
+MW_CONTROL = "ASVS5-V8.3"
+NEXT_MW = ("import { NextResponse } from 'next/server'\n"
+           "export function middleware(req) {\n"
+           "  if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))\n"
+           "  return NextResponse.next()\n}\n")
+GUARDED = ("import { getServerSession } from 'next-auth'\n"
+           "export async function GET(req) {\n"
+           "  const session = await getServerSession()\n"
+           "  if (!session) return new Response('Unauthorized', { status: 401 })\n"
+           "  return Response.json({ ok: true })\n}\n")
+OPEN = "export async function GET() {\n  return Response.json({ secret: 42 })\n}\n"
+
+
+def mw(matcher=None):
+    """Next.js middleware.ts；matcher 為 None 時不寫 config（涵蓋所有路徑）。"""
+    return NEXT_MW + ("" if matcher is None else f"export const config = {{ matcher: {matcher} }}\n")
+
+
+class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
+    """#514：Next.js middleware.ts 涵蓋的每個 route handler（app/**/route.*、pages/api/**）都自行驗授權（呼叫 session／auth
+    驗證，失敗時回 401／403）→ 已是兩層，不報；任一個沒有、讀不到、或 matcher 無法判定時從寬涵蓋 → 照報。"""
+
+    def mw_hits(self, files, dangling=()):
+        hits, cov = scan(files, dangling)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]
+
+    def test_middleware_alone_is_reported(self):
+        self.assertEqual(self.mw_hits({"middleware.ts": mw()})[0], ["middleware.ts"])
+
+    def test_route_handler_with_its_own_authorization_is_not_reported(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED})
+        self.assertEqual(hits, [])
+        self.assertEqual(cov["state"], "pass")
+
+    def test_route_handler_without_authorization_is_reported(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/api/export/route.ts": OPEN})
+        self.assertEqual(hits, ["middleware.ts"])
+        self.assertEqual(cov["state"], "fail")
+
+    def test_handlers_outside_the_matcher_are_not_the_middlewares_business(self):
+        files = {"middleware.ts": mw("['/api/admin/:path*']"), "app/api/admin/users/[id]/route.ts": GUARDED,
+                 "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_matcher_variants(self):
+        cases = {
+            "'/api/admin/:path*'": [],                     # 字串
+            "['/dashboard', '/api/admin/:path*']": [],     # 陣列
+            "'/api/:path+'": ["middleware.ts"],            # /api/health 在涵蓋範圍內
+            "['/api/health']": ["middleware.ts"],
+            "'/api/:slug'": ["middleware.ts"],             # :name 吃一段，/api/health 涵蓋
+            "['/((?!_next|static).*)']": ["middleware.ts"],   # 正規表示式：無法判定 → 從寬涵蓋所有 handler
+            "[{ source: '/api/admin/:path*' }]": ["middleware.ts"],   # 物件寫法：無法判定
+        }
+        for matcher, want in cases.items():
+            with self.subTest(matcher):
+                files = {"middleware.ts": mw(matcher), "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
+                self.assertEqual(self.mw_hits(files)[0], want)
+
+    def test_matcher_segment_semantics(self):
+        # :path+ 至少一段：/api/admin 本身不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/admin/:path+'"), "app/api/admin/route.ts": OPEN,
+                 "app/api/admin/x/route.ts": GUARDED}
+        self.assertEqual(self.mw_hits(files)[0], [])
+        # :path+ 可跨多段：/api/a/b 在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:path+'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+        # :id 只吃一段：/api/a/b 不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:id'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_one_undecidable_pattern_makes_the_whole_matcher_undecidable(self):
+        files = {"middleware.ts": mw("['/api/admin/:path*', '/api/(.*)']"), "app/api/admin/route.ts": GUARDED,
+                 "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_pages_and_layouts_are_not_route_handlers(self):
+        files = {"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/dashboard/page.tsx": OPEN,
+                 "pages/index.tsx": OPEN, "pages/_app.tsx": OPEN, "app/api/admin/route.test.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_parallel_route_slots_are_not_part_of_the_url(self):
+        files = {"middleware.ts": mw("['/api/:path*']"), "app/api/a/route.ts": GUARDED, "app/@modal/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_matcher_in_a_comment_does_not_count(self):
+        src = NEXT_MW + "// export const config = { matcher: ['/api/admin/:path*'] }\n"
+        files = {"middleware.ts": src, "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_pages_api_route_groups_and_src_dir(self):
+        cases = {
+            "pages/api": {"middleware.ts": mw("['/api/admin/:path*']"), "pages/api/admin/[id].ts": GUARDED,
+                          "pages/api/hello.ts": OPEN},
+            "route group": {"middleware.ts": mw("['/api/admin/:path*']"), "app/(admin)/api/admin/route.ts": GUARDED,
+                            "app/(public)/api/hello/route.ts": OPEN},
+            "src/": {"src/middleware.ts": mw(), "src/app/api/admin/route.ts": GUARDED},
+            "index": {"middleware.ts": mw("['/api']"), "pages/api/index.ts": GUARDED, "pages/api/other.ts": OPEN},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits(files)[0], [])
+        hits, _ = self.mw_hits({"middleware.ts": mw("['/api/admin/:path*']"), "pages/api/admin/[id].ts": OPEN})
+        self.assertEqual(hits, ["middleware.ts"])
+
+    def test_handlers_of_another_app_do_not_count(self):
+        # 另一個 Next.js 應用（不同目錄）的 handler 有授權，不代表這個 middleware 涵蓋的 handler 有
+        files = {"web/middleware.ts": mw(), "admin/app/api/x/route.ts": GUARDED}
+        self.assertEqual(self.mw_hits(files)[0], ["web/middleware.ts"])
+        # 反過來：另一個應用（同長度的目錄名）沒有授權的 handler 不讓這個 middleware 被報
+        files = {"web/middleware.ts": mw(), "web/app/api/a/route.ts": GUARDED, "adm/app/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_both_an_auth_call_and_a_denial_are_required(self):
+        cases = {
+            "只有呼叫": "export async function GET() {\n  const s = await getServerSession()\n  return Response.json(s)\n}\n",
+            "只有 401": "export async function GET() {\n  return new Response('no', { status: 401 })\n}\n",
+            "授權寫在註解": "// const s = await getServerSession(); if (!s) return new Response(null, { status: 401 })\n" + OPEN,
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                hits, _ = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": body})
+                self.assertEqual(hits, ["middleware.ts"])
+
+    def test_common_auth_libraries_count(self):
+        bodies = {
+            "clerk": "import { auth } from '@clerk/nextjs/server'\nexport async function GET() {\n"
+                     "  const { userId } = await auth()\n  if (!userId) return new Response('Forbidden', { status: 403 })\n}\n",
+            "pages api": "export default async function handler(req, res) {\n  const user = await verifyToken(req)\n"
+                         "  if (!user) return res.status(401).json({ error: 'unauthorized' })\n}\n",
+        }
+        for label, body in bodies.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": body})[0], [])
+
+    def test_an_unreadable_handler_or_middleware_is_reported_and_untested(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/a/route.ts": GUARDED}, dangling=("app/api/b/route.ts",))
+        self.assertEqual(hits, ["middleware.ts"])
+        self.assertIn("app/api/b/route.ts", str(scan({"middleware.ts": mw(), "app/api/a/route.ts": GUARDED},
+                                                     ("app/api/b/route.ts",))[1][MW_CONTROL]))
+        hits, cov = self.mw_hits({"app/api/a/route.ts": GUARDED}, dangling=("middleware.ts",))
+        self.assertEqual(hits, ["middleware.ts"])

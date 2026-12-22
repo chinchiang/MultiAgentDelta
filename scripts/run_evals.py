@@ -574,9 +574,37 @@ def _fixture_path(inp: dict) -> str | None:
     return None if rel.is_absolute() or ".." in rel.parts else str(rel)
 
 
+def g4_negative_check(case: dict, hits, err, cov: dict):
+    """G4 反例只有在對應控制的 coverage 是 pass 時才算數（#515）；untested／not_applicable／缺席 → incomplete（不是 TN）。
+    以前只看 SARIF：讀檔失敗（untested）或沒有檢查對象（not_applicable）的反例都空洞地算 TN。正例與命中（FP）照舊。
+    對應控制＝規則在 cwe-map 的 control_ids 中、出現在 G4 coverage 的那些（MCP 規則另有 ASVS5-V10.1，coverage 只記 VS-G4-MCP-RESOURCE-INDICATOR）。"""
+    rule = case["expected"].get("rule_id")
+    if err or hits is None or case["expected"].get("should_flag") or rule in hits:
+        return hits, err
+    ctls = sorted(_rule_controls().get(rule, set()) & set(cov)) or sorted(_rule_controls().get(rule, set()))   # 缺席也列出控制名
+    bad = [f"{c} 覆蓋為 {cov.get(c) or '缺席'}" for c in ctls if cov.get(c) != "pass"]
+    if not ctls or bad:
+        return None, f"{'、'.join(bad) or f'{rule} 沒有對應的控制'}：反例沒有真的檢查到，不能算 TN"
+    return hits, err
+
+
+def _g4_files(inp: dict) -> dict[str, str] | None:
+    """input.files（相對路徑 → 文字內容）；不是 dict、路徑不是相對路徑或含 ..、內容不是字串 → None。空的 dict 回 {}（呼叫端當成不合法）。"""
+    files = inp.get("files")
+    if not isinstance(files, dict):
+        return None
+    for rel, body in files.items():
+        pp = pathlib.PurePosixPath(str(rel))
+        if pp.is_absolute() or ".." in pp.parts or not isinstance(body, str):
+            return None
+    return {str(k): v for k, v in files.items()}
+
+
 class G4StaticRunner(Runner):
     """執行 scripts/g4_static.py（G4 靜態檢查，與 g4_access.py 同一支）：把 fixture 寫到暫存 repo 的原路徑，再跑該腳本
-    （含腳本呼叫 scripts/g4_mcp.py 的 mcp_resource_indicator）。所有 SARIF 等級都算偵測（G4 的 single-middleware 本來就以 note 等級回報 advisory）。"""
+    （含腳本呼叫 scripts/g4_mcp.py 的 mcp_resource_indicator）。所有 SARIF 等級都算偵測（G4 的 single-middleware 本來就以 note 等級回報 advisory）。
+    fixture：input.snippet 寫到 input.path 的第一個路徑；或 input.files（路徑 → 內容）寫出多個檔（#514，Next.js middleware 與 route handler）。
+    反例另看 g4-gate.json 的 coverage（g4_negative_check，#515）。"""
     name = "g4-static"
     SCRIPT = ROOT / "scripts/g4_static.py"
 
@@ -597,29 +625,37 @@ class G4StaticRunner(Runner):
             return "找不到 scripts/g4_static.py"
         if exp.get("rule_id") not in self.rules:
             return f"{exp.get('rule_id')} 不由 G4 靜態檢查實作"
-        if inp.get("kind") not in ("code", "iac", "config") or not inp.get("snippet"):
-            return "需要 code／iac／config snippet"
+        if inp.get("kind") not in ("code", "iac", "config"):
+            return "需要 code／iac／config 案例"
+        if "files" in inp:
+            return None if _g4_files(inp) else "input.files 須是非空的（相對路徑 → 文字內容）"
+        if not inp.get("snippet"):
+            return "需要 snippet 或 files"
         if not _fixture_path(inp):
             return "input.path 無法對應單一檔案路徑"
         return None
 
     def run(self, case):
         inp = case["input"]
-        snippet = str(inp["snippet"])
-        for k, v in PLACEHOLDERS.items():
-            snippet = snippet.replace(k, v)
+        files = _g4_files(inp) if "files" in inp else {_fixture_path(inp): str(inp["snippet"])}
         with tempfile.TemporaryDirectory() as d:
             repo, out = pathlib.Path(d) / "repo", pathlib.Path(d) / "reports"   # 輸出在受測目錄以外，不成為掃描內容
-            target = repo / _fixture_path(inp)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(snippet, encoding="utf-8")
+            for rel, body in files.items():
+                for k, v in PLACEHOLDERS.items():
+                    body = body.replace(k, v)
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
             try:
                 subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
                                check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
                 sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+                gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"G4 靜態檢查執行失敗：{type(e).__name__}"
-        return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None
+        hits = {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}
+        cov = {c.get("control_id"): c.get("state") for c in gate.get("coverage") or [] if isinstance(c, dict)}
+        return g4_negative_check(case, hits, None, cov)
 
 
 def _implemented_by(tool: str) -> dict[str, set[str]]:

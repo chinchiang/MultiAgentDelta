@@ -103,7 +103,11 @@ create policy "todos_delete_own" on public.todos
 
 靜態檢查（`scripts/g4_static.py` 第 4 項）涵蓋兩種框架：
 
-- **Next.js**：只要有 `middleware.ts` 就提醒，因為 CVE-2025-29927 類型的繞過不看授權寫在哪裡。
+- **Next.js**：看 `middleware.ts` 涵蓋的 route handler 有沒有自己的授權（#514；以前只要有 `middleware.ts` 就報）。
+  1. 涵蓋範圍：與 `middleware.ts` 同目錄的 `app/**/route.*` 與 `pages/api/**`（route group `(x)`、平行路由 `@slot` 不算路徑，動態區段 `[id]`、`[...slug]` 算一段），再以 `config.matcher` 篩選。matcher 只認字串、字串陣列與 `/:name`、`/:name*`、`/:name+`；沒有 matcher、正規表示式、物件寫法或變數 → 無法判定，從寬當成涵蓋所有 handler。
+  2. handler 自行驗授權：去掉註解後，同時有 session／auth 驗證的呼叫（`getServerSession()`、`auth()`、`currentUser()`、`verify…()`、`requireAuth…()` 等）與拒絕回應（401、403、`unauthorized`、`forbidden`）。
+  3. 涵蓋的 handler 全部自行驗授權 → 已是兩層，不報。沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 照報（讀不到另記 `untested`）。
+  CVE-2025-29927 類型的繞過讓 middleware 整個失效，所以要的是 route 層自己的檢查；授權是否涵蓋每個 HTTP 方法與資料層 owner 綁定，交給 LLM 審查。`middleware.js` 與 Express 見 #472。
 - **FastAPI／Starlette**：以 `ast` 解析 import fastapi／starlette 的 `.py` 檔。下列兩個條件同時成立才報：
   1. `@app.middleware("http")` 函式或 `BaseHTTPMiddleware` 子類別內有授權訊號（Authorization 標頭、bearer、token、session、401／403 等）。授權交給同檔 helper 時（例如 `guard(request)`），檢查器會往下看一層。
   2. middleware 所屬的應用沒有任何路由層授權：沒有 `Security()`，也沒有依賴名稱像授權的 `Depends()`（`require_user`、`get_current_user`、`session` 等；`Depends(get_db)` 不算）。「所屬的應用」是 middleware 檔案所在目錄的子樹，加上該檔以 `import`／`from … import` 明確匯入的專案內模組（絕對匯入依序以檔案所在目錄的每一層上層為套件根解析，相對匯入以檔案所在的套件解析）。測試檔（`tests/` 目錄下、`test_*.py`、`*_test.py`）的 `Depends` 一律不算（#313；以前整個專案只看一個布林值，另一個服務或測試檔的 `Depends` 就讓所有 middleware 都不報）。
