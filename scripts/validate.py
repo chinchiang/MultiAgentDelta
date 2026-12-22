@@ -930,6 +930,9 @@ def _check_ci_invariants():
     _n_ci = 0
     # workflow 層級只給唯讀、寫入權限按 job 宣告
     for _name, _t in _wf.items():
+        # VIBESEC_VALIDATE_NO_TARGET_CODE 只給 pr-gates 的 repo-validate-trusted（#508；pr-gates 內由 trusted_validate_wiring 檢查）
+        if _name != "pr-gates.yml" and _ci.NO_TARGET_CODE_ENV in str(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: 設定了 {_ci.NO_TARGET_CODE_ENV}（只有 pr-gates 的 repo-validate-trusted 可以，#508）"); _n_ci += 1
         for _p in _ci.workflow_write_permissions(_t):
             err(f".github/workflows/{_name}: workflow 層級 permissions {_p}（寫入權限須在 job 層級宣告，#549）"); _n_ci += 1
         for _s in _ci.unpinned_uses(yaml.safe_load(_t) or {}):

@@ -1387,6 +1387,10 @@ def lockfile_check_wiring(pr_gates: dict) -> list[str]:
 TRUSTED_VALIDATE_JOB = "repo-validate-trusted"
 TRUSTED_VALIDATE_SCRIPT = "_trusted/scripts/validate.py"
 NO_TARGET_CODE_ENV = "VIBESEC_VALIDATE_NO_TARGET_CODE"
+# 受信任驗證 job 只能用 default branch（_trusted/）的鎖定安裝 action：PR head 的同名 composite action 是 PR 的程式
+TRUSTED_PIP_INSTALL_ACTION = "./_trusted/.github/actions/vibesec-pip-install"
+TRUSTED_REF_EXPR = ("${{ github.event.repository.default_branch && format('refs/heads/{0}', "
+                    "github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}")
 # 受信任驗證 job 裡會執行程式的其他指令：node 系列、以路徑執行的檔案（./x、scripts/x）、source／.
 _OTHER_EXEC = re.compile(r"(?:^|[\s;&|(`])(?:node|npm|npx|pnpm|yarn|deno|bun|source|\.)(?=\s)"
                          r"|(?:^|[\s;&|(`])\.{0,2}/?(?:scripts|tests|\.github)/\S+\.(?:py|sh|js|mjs|cjs)\b(?!\S)"
@@ -1428,7 +1432,9 @@ def trusted_validate_wiring(pr_gates: dict) -> list[str]:
     """受信任驗證 job（repo-validate-trusted，#508）不執行 PR 的任何程式。以前 default branch 的 validate.py 與 PR 版在同一個
     job，PR 的程式先跑，可以改寫 _trusted/、$GITHUB_PATH 或 site-packages，只改 scripts/ 就讓受信任檢查失去意義。檢查：
       - job 存在，permissions 是 {contents: read}，job 沒有 if，job 與步驟都沒有 continue-on-error，不引用 secrets／github.token；
-      - checkout 都是 persist-credentials: false；本地 action（uses: ./…）只能是 vibesec-pip-install（它以 -I 安裝 _trusted/ 的鎖定檔）；
+      - checkout 都是 persist-credentials: false；_trusted 的 checkout 取 default branch（與 vibesec-trusted 相同的運算式）；
+      - 本地 action（uses: ./…）只能是 _trusted/ 的 vibesec-pip-install（PR head 的同名 composite action 是 PR 的程式）；
+      - 其他 job 不得設定 VIBESEC_VALIDATE_NO_TARGET_CODE（PR 版 validate 帶上它就不跑 selftest 與 tests/）；
       - run 裡每個 python 呼叫都帶 -I，執行的只能是 _trusted/ 的腳本或 stdin（-）；不執行 node／npm、./x、scripts/x 這類 PR 的檔案；
       - 有一步以 -I 執行 _trusted/scripts/validate.py，且 env 設 VIBESEC_VALIDATE_NO_TARGET_CODE: "1"（不跑受驗樹的 selftest）。
     here-document 的內容是餵給 python3 -I - 的程式，不當成 shell 指令檢查。"""
@@ -1444,16 +1450,22 @@ def trusted_validate_wiring(pr_gates: dict) -> list[str]:
         out.append(f"{name}：job 有 continue-on-error：受信任檢查失敗不會讓檢查失敗")
     if _CREDENTIAL_EXPR.search(str(job)):
         out.append(f"{name}：引用了 secrets 或 github.token")
+    out += [f"{other}：設定了 {NO_TARGET_CODE_ENV}（只有 {name} 可以；PR 版 validate 帶上它就不跑 selftest 與 tests/）"
+            for other, j in (pr_gates.get("jobs") or {}).items() if other != name and NO_TARGET_CODE_ENV in str(j)]
     validate_ok = False
     for st in job.get("steps") or []:
         label = f"{name}「{st.get('name') or st.get('uses') or '?'}」"
         uses = str(st.get("uses") or "")
         if st.get("continue-on-error"):
             out.append(f"{label}有 continue-on-error：失敗不會讓檢查失敗")
-        if uses.startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+        with_ = st.get("with") if isinstance(st.get("with"), dict) else {}
+        if uses.startswith("actions/checkout@") and with_.get("persist-credentials") is not False:
             out.append(f"{label}沒有 persist-credentials: false")
-        if uses.startswith("./") and uses != PIP_INSTALL_ACTION:
-            out.append(f"{label}使用工作區的 action `{uses}`：只允許 {PIP_INSTALL_ACTION}")
+        if (uses.startswith("actions/checkout@") and str(with_.get("path") or "").strip("/") == "_trusted"
+                and str(with_.get("ref") or "").strip() != TRUSTED_REF_EXPR):
+            out.append(f"{label}的 ref 不是 default branch（與 .github/actions/vibesec-trusted 相同的運算式）")
+        if uses.startswith("./") and uses != TRUSTED_PIP_INSTALL_ACTION:
+            out.append(f"{label}使用工作區的 action `{uses}`：只允許 {TRUSTED_PIP_INSTALL_ACTION}")
         code = _strip_heredocs(_code_lines(st))
         for i in untrusted_script_runs(code):
             out.append(f"{label}執行 PR 的 scripts/：{code.splitlines()[i - 1].strip()[:80]}")
@@ -3118,9 +3130,10 @@ def _trusted_validate_selftest() -> list[str]:
     def wf(mut=None):
         job = {"permissions": {"contents": "read"}, "steps": [
             {"uses": "actions/checkout@" + "0" * 40, "with": {"persist-credentials": False}},
-            {"uses": "actions/checkout@" + "0" * 40, "with": {"path": "_trusted", "persist-credentials": False}},
+            {"uses": "actions/checkout@" + "0" * 40, "with": {"path": "_trusted", "ref": TRUSTED_REF_EXPR,
+                                                             "persist-credentials": False}},
             {"uses": SETUP_PYTHON_ACTION + "0" * 40},
-            {"uses": PIP_INSTALL_ACTION, "with": {"requirements": "requirements-ci.txt"}},
+            {"uses": TRUSTED_PIP_INSTALL_ACTION, "with": {"requirements": "requirements-ci.txt"}},
             {"name": "驗證", "env": {NO_TARGET_CODE_ENV: "1"},
              "run": "# 過渡說明 python3 scripts/x.py\nif ! grep -q X _trusted/scripts/validate.py; then echo w; fi\n"
                     f'VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I {TRUSTED_VALIDATE_SCRIPT}\n'},
@@ -3154,6 +3167,12 @@ def _trusted_validate_selftest() -> list[str]:
         ("沒有執行受信任的 validate", wf(lambda d, j: j["steps"].pop(4)), "沒有以 python3 -I 執行"),
         ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./.github/actions/vibesec-trusted"})),
          "使用工作區的 action"),
+        ("用 PR head 的 vibesec-pip-install", wf(lambda d, j: step(j, 3).update(uses=PIP_INSTALL_ACTION)), "使用工作區的 action"),
+        ("_trusted 取 PR 的 base", wf(lambda d, j: step(j, 1)["with"].update(ref="${{ github.base_ref }}")),
+         "ref 不是 default branch"),
+        ("_trusted 沒指定 ref（取 PR head）", wf(lambda d, j: step(j, 1)["with"].pop("ref")), "ref 不是 default branch"),
+        ("PR 版 validate 也帶 VIBESEC_VALIDATE_NO_TARGET_CODE", wf(lambda d, j: d["jobs"]["repo-validate"]["steps"][0].update(
+            env={NO_TARGET_CODE_ENV: "1"})), "repo-validate：設定了"),
         ("permissions 有寫入", wf(lambda d, j: j.update(permissions={"contents": "write"})), "permissions 必須是"),
         ("沒宣告 permissions", wf(lambda d, j: j.pop("permissions")), "permissions 必須是"),
         ("job 有 if", wf(lambda d, j: j.update({"if": "false"})), "job 有 if"),

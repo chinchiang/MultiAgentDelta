@@ -837,8 +837,10 @@ jobs:
           ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
           path: _trusted
           persist-credentials: false
+          # .github/actions：安裝用 default branch 的 vibesec-pip-install（PR head 的同名 composite action 是 PR 的程式）
           sparse-checkout: |
             scripts
+            .github/actions
             config
             schemas
             tests
@@ -849,9 +851,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      # 鎖定檔取自 _trusted/；安裝以 python3 -I -m pip 執行（.github/actions/vibesec-pip-install），不載入工作區的模組
-      - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+      # action 與鎖定檔都取自 _trusted/：PR head 的 .github/actions/vibesec-pip-install 是 PR 可以改的 composite action
+      # （改成多裝一個套件、改 site-packages），用它就等於在本 job 執行 PR 的程式。安裝以 python3 -I -m pip 執行，不載入工作區的模組
+      - name: 安裝 PyYAML / jsonschema（雜湊鎖定，default branch 的 action）
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 

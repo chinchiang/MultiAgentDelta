@@ -82,6 +82,35 @@ class TrustedValidateWiring(unittest.TestCase):
         got = ci.trusted_validate_wiring(self.wf)
         self.assertTrue(any("沒有受信任驗證 job" in m for m in got), got)
 
+    def test_trusted_job_installs_with_default_branch_action(self):
+        """鎖定安裝用 _trusted/ 的 composite action，PR head 的同名 action 是 PR 的程式；改回 PR head 的 → 報錯。"""
+        job = self.wf["jobs"][ci.TRUSTED_VALIDATE_JOB]
+        co = next(s for s in job["steps"] if (s.get("with") or {}).get("path") == "_trusted")
+        self.assertIn(".github/actions", co["with"]["sparse-checkout"].split())
+        pip = next(s for s in job["steps"] if "vibesec-pip-install" in str(s.get("uses")))
+        self.assertEqual(pip["uses"], ci.TRUSTED_PIP_INSTALL_ACTION)
+        pip["uses"] = ci.PIP_INSTALL_ACTION
+        got = ci.trusted_validate_wiring(self.wf)
+        self.assertTrue(any("使用工作區的 action" in m for m in got), got)
+
+    def test_trusted_checkout_must_be_default_branch(self):
+        co = next(s for s in self.wf["jobs"][ci.TRUSTED_VALIDATE_JOB]["steps"] if (s.get("with") or {}).get("path") == "_trusted")
+        for ref in ("${{ github.base_ref }}", "${{ github.head_ref }}", None):
+            with self.subTest(ref):
+                if ref is None:
+                    co["with"].pop("ref", None)
+                else:
+                    co["with"]["ref"] = ref
+                got = ci.trusted_validate_wiring(self.wf)
+                self.assertTrue(any("ref 不是 default branch" in m for m in got), got)
+
+    def test_flag_on_pr_validate_is_reported(self):
+        """PR 版 validate 帶上旗標就不跑 selftest 與 tests/：只有受信任 job 可以設定。"""
+        st = next(s for s in self.wf["jobs"]["repo-validate"]["steps"] if str(s.get("run") or "").strip() == "python3 scripts/validate.py")
+        st["env"] = {FLAG: "1"}
+        got = ci.trusted_validate_wiring(self.wf)
+        self.assertTrue(any(m.startswith("repo-validate：設定了") for m in got), got)
+
     def test_trusted_node_tests_run_before_any_pr_code(self):
         """repo-validate 裡以 default branch 測試檔測 PR 的 .js：排在本 job 所有 PR 程式之前，_trusted/ 不會先被改寫。"""
         steps = self.wf["jobs"]["repo-validate"]["steps"]
