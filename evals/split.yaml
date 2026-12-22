@@ -178,6 +178,7 @@ held_in:
 - g4-rls-table-neg-03
 - g4-single-mw-fastapi-neg-01
 - g4-single-mw-fastapi-pos-01
+- g4-single-mw-nextjs-neg-01
 - g4-single-mw-pos-01
 - g4-unicode-neg-01
 - g4-unicode-pos-01
@@ -215,21 +216,21 @@ held_in:
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 212
-  held_out_ratio: 0.39
+  total: 213
+  held_out_ratio: 0.38
   by_gate:
     G0: 21
     G1: 25
     G2: 11
     G3: 62
-    G4: 44
+    G4: 45
     G5: 26
     G6: 23
   by_domain:
     ai_agent_security: 54
     application_architecture: 12
     authentication: 22
-    authorization: 20
+    authorization: 21
     build_supply_chain: 6
     csp: 2
     data_integrity: 2
@@ -241,7 +242,7 @@ distribution:
     secret_exposure: 11
     xss: 7
   by_polarity:
-    neg: 98
+    neg: 99
     pos: 114
   incomplete_cases:
   - g1-similarity-mature-neg-02

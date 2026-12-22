@@ -1,0 +1,33 @@
+id: g4-single-mw-nextjs-neg-01
+gate: G4
+domain: authorization
+title: Next.js middleware 與 route handler 兩層都檢查授權
+input:
+  kind: code
+  path: middleware.ts + app/api/admin/route.ts
+  files:
+    middleware.ts: |
+      import { NextResponse } from 'next/server'
+      export function middleware(req) {
+        if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))
+        return NextResponse.next()
+      }
+      export const config = { matcher: ['/api/admin/:path*'] }
+    app/api/admin/route.ts: |
+      import { getServerSession } from 'next-auth'
+      import { db } from '@/lib/db'
+      export async function GET() {
+        const session = await getServerSession()
+        if (!session) return new Response('Unauthorized', { status: 401 })
+        return Response.json(await db.user.findMany())
+      }
+    app/api/health/route.ts: |
+      export async function GET() {
+        return Response.json({ ok: true })
+      }
+expected:
+  should_flag: false
+  control_id: ASVS5-V8.3
+  rule_id: vibesec.g4.single-middleware-authz
+held_out: false
+notes: matcher 涵蓋的 handler 都自行驗授權，已是兩層（#514）；/api/health 不在 matcher 內，不屬於這個 middleware。

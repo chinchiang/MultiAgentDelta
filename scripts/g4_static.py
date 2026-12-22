@@ -165,6 +165,64 @@ def in_app_scope(mw_file: str, other: str, imported: set[str]) -> bool:
     return not here or other.startswith(here + "/") or other in imported
 
 
+# ------------------------------------------------------------------ Next.js single-middleware：看 route 層（#514）
+JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+# route handler 自行驗授權＝呼叫 session／auth 驗證，且有拒絕（401／403）的回應；兩者缺一 → 不算
+NEXT_AUTH_CALL = re.compile(r"\b(?:auth|getServerSession|getSession|getServerAuthSession|currentUser|getUser|getToken"
+                            r"|requireAuth\w*|requireUser|requireSession|verify\w*|validateSession|checkAuth\w*|withAuth)\s*\(")
+NEXT_DENY = re.compile(r"\b40[13]\b|unauthori[sz]ed|forbidden", re.I)
+
+
+def next_route_url(rel: str) -> str | None:
+    """Next.js route handler 相對於應用根目錄（middleware.ts 所在目錄）的路徑 → URL 路徑；不是 handler → None。
+    app/**/route.<ext>：去掉 route group (x) 與平行路由 @slot；pages/api/**：去掉副檔名與 index。
+    動態區段 [id]、[...slug]、[[...slug]] 換成一個代表字 x（matcher 以一段比對）。"""
+    parts = rel.split("/")
+    name = parts[-1]
+    if not name.endswith(JS_EXTS):
+        return None
+    stem = name.rsplit(".", 1)[0]
+    if parts[0] == "app" and stem == "route":
+        segs = parts[1:-1]
+    elif parts[:2] == ["pages", "api"]:
+        segs = parts[1:-1] + ([] if stem == "index" else [stem])
+    else:
+        return None
+    segs = ["x" if x.startswith("[") else x for x in segs if not (x.startswith("(") and x.endswith(")")) and not x.startswith("@")]
+    return "/" + "/".join(segs)
+
+
+def next_matchers(code: str) -> list | None:
+    """middleware.ts（已去掉註解）的 config.matcher → 編譯好的 URL 正規表示式清單；沒有 matcher 或無法判定 → None（涵蓋所有路徑）。
+    只認字串與字串陣列，以及 path-to-regexp 的 /:name、/:name*、/:name+；其餘（正規表示式、物件寫法、變數）→ 無法判定。"""
+    m = re.search(r"\bmatcher\s*:\s*(\[[^\]]*\]|'[^'\n]*'|\"[^\"\n]*\")", code)
+    if not m:
+        return None
+    body = m.group(1)
+    pats = re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", body)
+    pats = [a or b for a, b in pats]
+    rest = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "", body)
+    if not pats or re.sub(r"[\s,\[\]]", "", rest):
+        return None
+    out = []
+    for pat in pats:
+        rx = ""
+        for seg in re.split(r"(/:\w+[*+]?)", pat):
+            if seg.startswith("/:"):
+                rx += "(?:/.*)?" if seg.endswith("*") else "/.+" if seg.endswith("+") else "/[^/]+"
+            elif re.search(r"[()?*{}+\\]", seg):
+                return None
+            else:
+                rx += re.escape(seg)
+        out.append(re.compile(rx + "/?"))
+    return out
+
+
+def next_handler_authorized(code: str) -> bool:
+    """route handler（已去掉註解）是否自行驗授權：呼叫 session／auth 驗證，且有 401／403 的拒絕回應。"""
+    return bool(NEXT_AUTH_CALL.search(code) and NEXT_DENY.search(code))
+
+
 # ------------------------------------------------------------------ missing-hitl：只看程式碼與設定值（#313）
 def _blank(text: str) -> str:
     return "".join(c if c == "\n" else " " for c in text)
@@ -500,10 +558,25 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                 f"請確認執行前有人工確認與稽核（若核准做在其他檔案，於 LLM 審查說明）", p, i)
 
     # 4) 單層 middleware 授權（CVE-2025-29927 類）— advisory
+    #    Next.js：middleware.ts 的 matcher 涵蓋的 route handler（同目錄下 app/**/route.*、pages/api/**）全都自行驗授權
+    #    （呼叫 session／auth 驗證，且失敗時回 401／403）→ 已是兩層，不報（#514；以前偵測到 middleware.ts 就一定報）。
+    #    沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 無法確認有第二道檢查，照報。
+    js_files = _files(*JS_EXTS)
     for p in [f for f in _files("middleware.ts") if f.rsplit("/", 1)[-1] == "middleware.ts"]:
         if _skip(p): continue
+        EXAMINED["ASVS5-V8.3"] += 1
+        here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        src = _read(p, "ASVS5-V8.3")
+        matchers = next_matchers(_strip_c_like(src, "\"'`")) if src is not None else None
+        handlers = [(f, u) for f in js_files if f.startswith(here) and not _skip(f)
+                    for u in [next_route_url(f[len(here):])] if u is not None]
+        covered = [f for f, u in handlers if matchers is None or any(rx.fullmatch(u) for rx in matchers)]
+        bodies = [_read(f, "ASVS5-V8.3") for f in covered]
+        if src is not None and covered and all(b is not None and next_handler_authorized(_strip_c_like(b, "\"'`")) for b in bodies):
+            continue
         add("vibesec.g4.single-middleware-authz", "note",
-            f"偵測到 Next.js {p}：請確認授權不只靠單層 middleware（CVE-2025-29927），資料層需獨立 authz", p, 1)
+            f"偵測到 Next.js {p}：涵蓋的 route handler 沒有全部自行驗授權（或讀不到、無法判定）；"
+            "請確認授權不只靠單層 middleware（CVE-2025-29927），route 層與資料層需獨立 authz", p, 1)
 
     # 4b) FastAPI／Starlette：授權只做在 app middleware，所屬應用沒有任何路由或 router 授權依賴 → 同一規則（advisory）。
     #     「middleware 做授權」= @app.middleware("http") 函式或 BaseHTTPMiddleware 子類別內有授權訊號；
