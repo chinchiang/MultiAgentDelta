@@ -52,6 +52,7 @@ import gate_result  # noqa: E402  每筆發現都由 gate_result.finding 產生�
 import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另寫一份
 import vibesec_policy  # noqa: E402  rule_gate、DIFF_UNEXEMPT_GATES：政策例外依閘門範圍判定（#532）
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
+import priority  # noqa: E402  P0–P3 查表與 due_date（docs/10 §5，#347）
 from gate_verdict import _cell, _load_gates, finalize  # noqa: E402  Markdown 跳脫、gate JSON 的 schema 驗證與最終判定只有一份
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -75,6 +76,8 @@ class Context:
     enabled_gates: tuple      # vibesec.yaml 中 enabled: true 的閘門 ID
     rule_controls: dict | None   # review_risk.rule_controls()：規則 → control_ids；None ＝ cwe-map 讀不到（高風險判斷從嚴）
     min_families: int         # vibesec.yaml review.min_families_for_high_risk（AGENTS.md 規則 6）
+    sla_days: dict | None = None      # vibesec.yaml scoring.priority_sla_days（priority.sla_days）；None ＝ 讀不到，不套預設值
+    sla_problem: str | None = None    # 讀不到的原因（summary.md 第 4 節與每筆發現的 notes，#347）
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
@@ -83,12 +86,14 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
         raise ValueError(f"scope 不合法：{scope!r}")
     rules = (sarif_gate._yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules") or {})
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
+    sla, sla_problem = priority.sla_days(cfg)   # 受信任樹的 scoring.priority_sla_days（#347）
     return Context(pol=sarif_gate.load_context(policy),
                    project_name=(((cfg or {}).get("project") or {}).get("name") or None),
                    projects={s: policy.for_project(project_root, scope=s) for s in sarif_gate.SCOPES}, scope=scope,
                    rules=rules, cwes=frozenset(gate_result.known_cwes()), cves=frozenset(gate_result.known_cves()), mode=policy.mode, risk_tier=policy.risk_tier,
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
-                   min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2))
+                   min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2),
+                   sla_days=sla, sla_problem=sla_problem)
 
 
 def enabled_gates(cfg: dict) -> list[str]:
@@ -384,7 +389,14 @@ def dependency_fields(result: dict, known_cves) -> dict:
             kev_date = datetime.date.fromisoformat(props["kev_date"]).isoformat()
         except ValueError:
             notes.append(f"kev_date：工具回報的 {props['kev_date']!r} 不是日期，填 null")
-    return {"anchor": anchor, "package": package, "version": version if package else None, "cve": usable[0] if usable else None,
+    cve = usable[0] if usable else None
+    # #349 的欄位一致性：kev 有值就要有 kev_date（false 是查詢日）與 cve。湊不齊時 kev、kev_date 填 null，工具回報的值寫進 notes，
+    # 發現照常輸出（不因此拒絕整筆發現、讓閘門 incomplete；KEV 命中與否仍由 rule_id 與 policy_tier 表達）
+    if kev is not None and (kev_date is None or cve is None):
+        why = "沒有 cve（不在 CVE 目錄）" if cve is None else ("沒有收錄日" if kev else "沒有查詢日")
+        notes.append(f"kev：工具回報 {str(kev).lower()}，但{why}，kev 與 kev_date 填 null（#349）")
+        kev, kev_date = None, None
+    return {"anchor": anchor, "package": package, "version": version if package else None, "cve": cve,
             "kev": kev, "kev_date": kev_date, "notes": notes}
 
 
@@ -797,7 +809,8 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
         ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict, gates)],
         ["## 3. 致命三要素（G0）", *_trifecta(g0_included, inputs.get("threat_model"))],
-        ["## 4. 發現（依 priority）", *_findings_table(findings_doc["findings"])],
+        ["## 4. 發現（依 priority）", *([f"priority／due_date 無法計算：{ctx.sla_problem}（不套用預設值，#347）"] if ctx.sla_problem else []),
+         *_findings_table(findings_doc["findings"])],
         ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates)],
         ["## 6. 需人工裁決", *_human_review(findings_doc["findings"], list(violations))],
         [exit_head, *exit_body],
@@ -813,6 +826,23 @@ def _mark_harness_todo(f: dict) -> None:
     harness 只補有這個標記的欄位，不改其他欄位（#318 brief）。"""
     if (f.get("location") or {}).get("kind") == "architecture" and "description" not in f:
         f["notes"] = _append_notes(f.get("notes"), HARNESS_TODO)
+
+
+def assign_priority(findings: list[dict], threat_model, ctx: Context) -> None:
+    """docs/10 §5 的查表（scripts/priority.py）：填 priority、due_date，固定字樣附在 notes（#347）。
+    exposure 取受驗樹的威脅模型（--threat-model）；授權類與發布信任類用 review_risk 的分類，不另寫清單。
+    SLA 讀不到 → priority、due_date 都是 null，notes 寫明原因（不套預設值，AGENTS.md 規則 2）。"""
+    exposure, exposure_note = priority.exposure_of(threat_model)
+    for f in findings:
+        if ctx.sla_days is None:
+            f["priority"], f["due_date"] = None, None
+            f["notes"] = _append_notes(f.get("notes"), f"priority：{ctx.sla_problem}，不套用預設值，priority 與 due_date 填 null（#347）")
+            continue
+        p, notes = priority.priority_for(f, exposure, review_risk.risk_class(f["rule_id"], ctx.rule_controls))
+        if f.get("kev") is True and exposure_note:   # exposure 只在 KEV 那一列被查
+            notes = [exposure_note, *notes]
+        f["priority"], f["due_date"] = p, priority.due_date(f["created_at"], p, ctx.sla_days)
+        f["notes"] = _append_notes(f.get("notes"), *notes)
 
 
 def build(inputs: dict, ctx: Context) -> dict:
@@ -869,6 +899,7 @@ def build(inputs: dict, ctx: Context) -> dict:
         commits = []
     merged: dict[str, int] = {}
     unique = _ordered_unique(findings, merged)
+    assign_priority(unique, inputs.get("threat_model"), ctx)
     for g, why in count_mismatches(unique, gates, merged).items():
         add(g, why)
     doc = {"schema": "schemas/finding.schema.json", "generated_at": finished[-1] if finished else None,

@@ -63,8 +63,8 @@ class CommittedProvidersTest(unittest.TestCase):
         self.assertEqual([n for n in cfg["providers"] if n.startswith("iec-")], [])
         rot = cfg["rotation"]
         self.assertEqual(rot["sensitive_data_providers"], ["intranet-deepseek", "intranet-glm", "lmstudio-local", "onprem_vllm"])
-        self.assertIn("intranet-deepseek", rot["fallback_order"])
-        self.assertIn("intranet-glm", rot["fallback_order"])
+        # #364：沒有讀取者的 fallback_order、high_risk_min_families 已刪除；高風險門檻只看 vibesec.yaml review.min_families_for_high_risk
+        self.assertEqual(sorted(rot), ["budget", "roles", "sensitive_data_providers"])
 
     def test_committed_config_has_no_problems(self):
         self.assertEqual(vibesec_providers.config_problems(committed()), [])

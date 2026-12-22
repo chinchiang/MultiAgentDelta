@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import build_reports  # noqa: E402
 import gate_result  # noqa: E402
+import priority  # noqa: E402
 import contextlib  # noqa: E402
 from vibesec_policy import load_policy, set_mode_line, temp_policy_root  # noqa: E402
 
@@ -82,7 +83,8 @@ class BuildFindingsTest(ReportsTestCase):
             "review": None, "retest_result": None,
             "sources": {"tool": "semgrep", "tool_version": "1.179.0"},
             "created_at": FINISHED,
-            "notes": "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）",
+            "notes": "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
+                     "；priority：severity 未知，無法查表，填 null（不猜測，#347）",   # severity 未知 → 查表第 10 列
         })
 
         validator = gate_result._finding_validator()
@@ -551,7 +553,7 @@ class OrderAndDuplicatesTest(ReportsTestCase):
         findings = build_reports.build(inputs, self.ctx)["findings"].get("findings") or []
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["sources"], {"tool": "checkov", "tool_version": "3.2.0"})   # 工具名稱排序最前面
-        self.assertEqual(findings[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+        self.assertEqual(findings[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0；" + priority.NO_SEVERITY_NOTE)
 
     def test_same_tool_reporting_twice_is_not_an_other_source(self):
         r = lambda: sarif_result("vibesec.g3.sql-string-concat", "app/db.py", 3)
@@ -562,7 +564,7 @@ class OrderAndDuplicatesTest(ReportsTestCase):
         mixed = {"gates": {"G3": gate_json("G3")},
                  "sarif": [self.entry("G3", "semgrep", "1.179.0", [r(), r()]), self.entry("G3", "checkov", "3.2.0", [r()])]}
         f = build_reports.build(mixed, self.ctx)["findings"].get("findings") or [{}]
-        self.assertEqual(f[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0")
+        self.assertEqual(f[0]["notes"], build_reports.SEVERITY_NOTE + "；其他來源：semgrep 1.179.0；" + priority.NO_SEVERITY_NOTE)
 
     def test_findings_are_sorted_by_gate_rule_path_and_line(self):
         g3 = [sarif_result("vibesec.g3.sql-string-concat", "b.py", 9), sarif_result("vibesec.g3.sql-string-concat", "b.py", 2),
@@ -733,12 +735,13 @@ class ReviewFindingsTest(ReportsTestCase):
             "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
             "epss": None, "epss_date": None, "kev": None, "kev_date": None,
             "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "blocking",
-            "priority": None, "owner": None, "due_date": None,
+            "priority": "P3", "owner": None, "due_date": "2027-03-03",   # 架構類、severity 未知 → 第 9 列 P3（候選），created_at + 90 天
             "location": {"kind": "architecture", "path": None, "start_line": None},
             "evidence_refs": [{"kind": "model_review", "ref": "reviews/g4/0123456.yaml"}],
             "review": {"opinions": OPINIONS, "requires_human": True, "ruling_ref": None},
             "retest_result": None, "sources": {"tool": "vibesec-g4-review", "tool_version": None},
-            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6；待 harness 補：description（攻擊情境、影響、缺失控制）",
+            "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6；待 harness 補：description（攻擊情境、影響、缺失控制）；"
+                                          + priority.CANDIDATE_NOTE,
         }])
         validator = gate_result._finding_validator()
         self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
@@ -837,11 +840,12 @@ class G0FindingsTest(ReportsTestCase):
             "severity": None, "cvss_version": None, "cvss_vector": None, "cvss_score": None,
             "epss": None, "epss_date": None, "kev": None, "kev_date": None,
             "evidence_grade": "E1", "validation_status": "pending", "policy_tier": "advisory",
-            "priority": None, "owner": None, "due_date": None,
+            "priority": "P3", "owner": None, "due_date": "2027-03-03",   # 架構類 → 第 9 列 P3（候選）
             "location": {"kind": "architecture", "path": "docs/threat-model.yaml#agent:a", "start_line": None},
             "evidence_refs": [{"kind": "tool_output", "ref": "docs/threat-model.yaml"}],
             "review": None, "retest_result": None, "sources": {"tool": "vibesec-g0", "tool_version": None},
-            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）", "exception": EXC_A,
+            "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）；"
+                                          + priority.CANDIDATE_NOTE, "exception": EXC_A,
         })
         validator = gate_result._finding_validator()
         for f in findings:
@@ -956,9 +960,9 @@ class RiskRegisterTest(ReportsTestCase):
         self.assertEqual(entries[0], {
             "finding_id": "VS-20261203-21d3d33f", "gate": "G0", "control_id": "VS-G0-LETHAL-TRIFECTA",
             "title": "Agent 致命三要素（私有資料 + 不受信任內容 + 對外通訊）同時成立且無任何 mitigation",
-            "policy_tier": "advisory", "priority": None, "severity": None, "evidence_grade": "E1",
-            "validation_status": "pending", "owner": None, "due_date": None, "retest_result": None,
-            "note": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）",
+            "policy_tier": "advisory", "priority": "P3", "severity": None, "evidence_grade": "E1",
+            "validation_status": "pending", "owner": None, "due_date": "2027-03-03", "retest_result": None,
+            "note": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）；" + priority.CANDIDATE_NOTE,
         })
 
     def test_note_only_when_finding_has_notes(self):
@@ -1172,8 +1176,9 @@ class SummaryMdSectionsTest(ReportsTestCase):
         self.assertEqual(md_section(md, 4), [
             "| ID | Gate | Rule | Priority | Tier | E | Status | Location |",
             "|---|---|---|---|---|---|---|---|",
+            # 依 priority 排序：G4 的架構類發現是 P3（候選），G3 的 severity 未知 → null 排最後（#347）
+            "| VS-20261005-9f3e2a1c | G4 | `vibesec.g4.missing-owner-filter` | P3 | blocking | E1 | pending | — |",
             "| VS-20261203-3ecca4c0 | G3 | `vibesec.g3.actions-curl-pipe-shell` | — | advisory | E1 | pending | `.github/workflows/ci.yml:8` |",
-            "| VS-20261005-9f3e2a1c | G4 | `vibesec.g4.missing-owner-filter` | — | blocking | E1 | pending | — |",
         ])
 
     def test_findings_none(self):

@@ -423,12 +423,18 @@
         },
         "priority_sla_days": {
           "type": "object",
-          "additionalProperties": {
-            "type": "integer",
-            "minimum": 0
+          "properties": {
+            "P0": {"type": "integer", "minimum": 0},
+            "P1": {"type": "integer", "minimum": 0},
+            "P2": {"type": "integer", "minimum": 0},
+            "P3": {"type": "integer", "minimum": 0}
           },
-          "x-vibesec-pending": "#347",
-          "description": "P0–P3 的修復天數；查表與 due_date 由 #347 實作，目前沒有讀取者"
+          "required": ["P0", "P1", "P2", "P3"],
+          "additionalProperties": false,
+          "x-vibesec-readers": [
+            "scripts/build_reports.py"
+          ],
+          "description": "P0–P3 的修復天數：build_reports 經 scripts/priority.py 計算 due_date（docs/10 §5，#347）。讀不到或不合法時 priority 與 due_date 填 null，不套用預設值"
         }
       },
       "required": [

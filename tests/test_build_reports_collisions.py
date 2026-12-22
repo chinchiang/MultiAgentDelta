@@ -115,7 +115,10 @@ class G1PackageAnchorTest(CollisionTestCase):
         self.assertEqual(sorted(by_cve, key=str), [IN_CATALOG[0], None])
         self.assertIn(NOT_IN_CATALOG, by_cve[None]["notes"])
         self.assertIn("規則 3", by_cve[None]["notes"])
-        self.assertTrue(by_cve[None]["kev"])
+        # #349 規則 6：kev 有值就要有 cve。cve 不在目錄 → kev、kev_date 填 null，工具回報的 true 寫進 notes（KEV 命中仍由 rule_id 表達）
+        self.assertEqual((by_cve[None]["kev"], by_cve[None]["kev_date"]), (None, None))
+        self.assertIn("kev：工具回報 true，但沒有 cve（不在 CVE 目錄）", by_cve[None]["notes"])
+        self.assertEqual((by_cve[IN_CATALOG[0]]["kev"], by_cve[IN_CATALOG[0]]["kev_date"]), (True, "2021-12-10"))
         self.assertEqual(self.mismatches(out), [])
 
     def test_known_vulnerability_results_take_the_first_catalogued_cve(self):
@@ -126,8 +129,13 @@ class G1PackageAnchorTest(CollisionTestCase):
                          self.kev_entry([], [vuln("GHSA-aaaa-bbbb-cccc", [NOT_IN_CATALOG, IN_CATALOG[2]], "a"),
                                              vuln("GHSA-dddd-eeee-ffff", [], "a")]))
         got = sorted((f["location"]["path"], f["cve"], f["kev"]) for f in out["findings"]["findings"])
-        self.assertEqual(got, [("package-lock.json#pkg:a@1.0.0;vuln:GHSA-aaaa-bbbb-cccc", IN_CATALOG[2], False),
-                               ("package-lock.json#pkg:a@1.0.0;vuln:GHSA-dddd-eeee-ffff", None, False)])
+        # #349 規則 4：kev 是 false 時 kev_date 要是查詢日。g1_kev 的已知漏洞結果只給 kev: false、沒有日期 → kev 填 null，原因寫進 notes
+        self.assertEqual(got, [("package-lock.json#pkg:a@1.0.0;vuln:GHSA-aaaa-bbbb-cccc", IN_CATALOG[2], None),
+                               ("package-lock.json#pkg:a@1.0.0;vuln:GHSA-dddd-eeee-ffff", None, None)])
+        notes = {f["location"]["path"]: f["notes"] for f in out["findings"]["findings"]}
+        self.assertIn("kev：工具回報 false，但沒有查詢日", notes["package-lock.json#pkg:a@1.0.0;vuln:GHSA-aaaa-bbbb-cccc"])
+        self.assertIn("kev：工具回報 false，但沒有 cve（不在 CVE 目錄）", notes["package-lock.json#pkg:a@1.0.0;vuln:GHSA-dddd-eeee-ffff"])
+        self.assertEqual(self.mismatches(out), [])
 
     def test_slopcheck_findings_on_one_manifest_are_separate(self):
         """g1_screen 的 SARIF：properties 有 package、version、ecosystem，沒有 CVE。"""

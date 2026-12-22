@@ -84,40 +84,59 @@
 
 ### 確定性查表
 
-輸入：`validation_status`、`severity`（CVSS 推導或工具提供）、`kev`、`exposure`（來自威脅模型 `system.exposure`：`public` / `partner` / `internal`；無威脅模型視為 `public`）、`secret_live`（G2 專用：金鑰經服務商 API 驗證仍有效且屬正式環境）。
+由 `scripts/priority.py` 實作，`scripts/build_reports.py` 對每筆發現呼叫（#347）；harness 不自己查表、不改寫結果，程式給 `null` 的也不補，由人處理。
+
+輸入：發現的 `validation_status`、`severity`（CVSS 推導或工具提供）、`kev`、`rule_id`、`location.kind`；`exposure`（受驗樹威脅模型的 `system.exposure`：`public` / `partner` / `internal`）；授權類與發布信任類的分類（`scripts/review_risk.py` 的 `risk_class`，與「高風險控制需要兩個 family」用同一份分類，查表不另寫清單）。
 
 | # | 條件（由上往下第一個符合） | priority |
 |---|---|---|
 | 1 | `validation_status = refuted` | `null` |
-| 2 | `secret_live = true` 且範圍為正式環境高權限 | P0 |
-| 3 | 已確認入侵跡象（人工標記） | P0 |
-| 4 | `kev = true` 且 `exposure ∈ {public, partner}` | P1 |
-| 5 | `validation_status = confirmed` 且 `severity ∈ {critical, high}` | P1 |
-| 6 | 授權類（BOLA/IDOR、跨租戶、單層 middleware 繞過）或發布信任類（幻覺套件、冷卻期違規、postinstall 外連）`confirmed` | P1 |
-| 7 | `validation_status = pending` 且 `severity ∈ {critical, high}` | P1（候選，1 工作日分流） |
-| 8 | `validation_status = confirmed` 且 `severity = medium` | P2 |
-| 9 | `validation_status = pending` 且 `severity = medium` | P2（候選） |
-| 10 | `severity ∈ {low, info}` 或架構強化項 | P3 |
+| 2 | `rule_id` 是 `vibesec.g2.hardcoded-secret` 或 `vibesec.g2.hardcoded-llm-key`（不論 `validation_status`） | P0（候選） |
+| 3 | `kev = true` 且 `exposure ∈ {public, partner}` | P1 |
+| 4 | `validation_status = confirmed` 且 `severity ∈ {critical, high}` | P1 |
+| 5 | 授權類或發布信任類（`review_risk.risk_class`）且 `confirmed` | P1 |
+| 6 | `validation_status = pending` 且 `severity ∈ {critical, high}` | P1（候選，1 工作日分流） |
+| 7 | `validation_status = confirmed` 且 `severity = medium` | P2 |
+| 8 | `validation_status = pending` 且 `severity = medium` | P2（候選） |
+| 9 | `severity ∈ {low, info}`，或 `location.kind = architecture`（架構強化項） | P3 |
+| 10 | 以上都不成立（例如 `severity: null` 的一般規則） | `null`（不猜測：不預設 P3，也不預設 P1） |
 
-`refuted` 放第一列：已反駁的發現不論其他欄位都是 `null`（以前放在最後一列，refuted 加 `secret_live` 會先命中 P0，#517）。
+- **`refuted` 放第一列**：已反駁的發現不論其他欄位都是 `null`（以前放在最後一列，被駁回的祕密會先命中 P0，#517）。
+- **第 2 列只限兩條祕密規則**：程式不知道金鑰是否有效、是否屬正式環境（`secret_live` 永遠未知），往嚴的方向一律 P0（候選）並寫明需人工確認。`.env` 的兩條規則（`vibesec.g2.env-committed`、`vibesec.g2.env-not-ignored`）不套用第 2 列，照一般查表。
+- **已確認入侵跡象**（人工標記）→ P0：沒有輸入來源，查表不含這一列，findings 的 `priority` 不反映它；入侵走 docs/03 的事故流程，標記管道見 #473。
+- **授權類、發布信任類**：範圍以 `review_risk` 的分類為準（授權類＝ASVS V8 的控制與 agent 工具過度授權；發布信任類＝幻覺套件、冷卻期違規、postinstall 外連等，見該檔的 `RELEASE_TRUST_RULES`）。改變範圍等於改變需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
+- **架構類靠順序避免壓成 P3**：`confirmed`、high 的架構類發現在第 4 列就是 P1，只有前面都不成立時才落到第 9 列。
+- **`exposure`**：沒有威脅模型、沒有 `system.exposure` 或值不合法 → 視為 `public`。只有第 3 列用到它，所以只在 `kev = true` 的發現的 `notes` 寫明。
 
-**KEV 的處理**（#517）：KEV 只在 `exposure ∈ {public, partner}` 時（第 4 列，不分驗證狀態）提升優先序；`internal` 曝險下 KEV 不另外加權，依驗證狀態與 `severity` 落到第 5–10 列。以前第 7 列是「`pending` 且 `severity ∈ {critical, high}` **或** `kev = true`」，沒有括號，照字面讀會讓 internal、KEV、medium 的發現 confirmed 時得 P2、pending 時反而得 P1。現在第 7 列不再含 KEV，**同一組輸入下 `pending` 不會比 `confirmed` 得到更高的優先序**：第 4 列兩者相同；critical／high 兩者都是 P1（pending 標候選）；medium 都是 P2；授權類與發布信任類只在 confirmed 時直接得 P1。
+**KEV 的處理**（#517）：KEV 只在 `exposure ∈ {public, partner}` 時（第 3 列，不分驗證狀態）提升優先序；`internal` 曝險下 KEV 不另外加權，依驗證狀態與 `severity` 落到第 4–10 列。以前 pending 那一列是「`pending` 且 `severity ∈ {critical, high}` **或** `kev = true`」，沒有括號，照字面讀會讓 internal、KEV、medium 的發現 confirmed 時得 P2、pending 時反而得 P1。現在第 6 列不含 KEV，**同一組輸入下 `pending` 不會比 `confirmed` 得到更高的優先序**：第 3 列兩者相同；critical／high 兩者都是 P1（pending 標候選）；medium 都是 P2；授權類與發布信任類只在 confirmed 時直接得 P1。
 
 查表不含 `evidence_grade`：E1 的 critical 仍是 P1 候選（進快速分流），這就是「低可信度不自動降級」的落實。
 
-範例（#347 實作的測試案例來源；未列的欄位為 `false`／不適用）：
+**`due_date`** ＝ `created_at` 的 UTC 日期 ＋ `vibesec.yaml` `scoring.priority_sla_days[priority]`；`priority` 是 `null` 時 `due_date` 也是 `null`。候選和已確認用同一個公式；分流 SLA（「1 工作日內分流」）只寫在文件，不寫進欄位、不計算工作日。`created_at` 取 gate JSON 的 `finished_at`，同一組輸入的輸出逐位元組相同。`priority_sla_days` 讀不到或不合法（P0–P3 都要是非負整數、不得有其他鍵）→ 不套用預設值：所有發現的 `priority`、`due_date` 都是 `null`，`notes` 與 summary.md 第 4 節寫明原因（AGENTS.md 規則 2）。
+
+**`notes` 的固定字樣**（`scripts/priority.py` 的常數；以「；」接在既有 `notes` 之後）：
+
+| 情況 | 字樣 |
+|---|---|
+| 候選（`pending` 且 `priority` 不是 `null`） | `priority 為候選優先序（validation_status: pending），確認或駁回後改成正式的優先序或 null` |
+| 第 2 列（祕密） | `secret_live 未驗證，需人工確認是否為正式環境的有效高權限金鑰` |
+| `kev = true` 且 `exposure` 未宣告 | `exposure 未宣告，視為 public` |
+| 第 10 列 | `priority：severity 未知，無法查表，填 null（不猜測，#347）` |
+| `priority_sla_days` 讀不到 | `priority：<原因>，不套用預設值，priority 與 due_date 填 null（#347）` |
+
+範例（`tests/test_priority.py` 逐列測試；未列的欄位為 `false`／不適用）：
 
 | 輸入 | 命中的列 | priority |
 |---|---|---|
-| `refuted`、`secret_live = true`、`kev = true`、critical、public | 1 | `null` |
-| `pending`、`kev = true`、medium、`exposure = public` | 4 | P1 |
-| `confirmed`、`kev = true`、medium、`exposure = internal` | 8 | P2 |
-| `pending`、`kev = true`、medium、`exposure = internal` | 9 | P2（候選） |
-| `pending`、high、`exposure = internal`、非 KEV | 7 | P1（候選） |
-| `confirmed`、幻覺套件（發布信任類）、low | 6 | P1 |
-| `pending`、幻覺套件（發布信任類）、low | 10 | P3 |
-
-`severity` 為 `null`（沒有 CVSS、工具也沒提供）且不符合第 1–6 列時，表中沒有任何一列符合，目前未定義；#347 實作時要決定，在那之前 `priority` 維持 `null`（`build_reports.py` 現況）。
+| `refuted`、`hardcoded-secret`、`kev = true`、critical、public | 1 | `null` |
+| `pending`、`kev = true`、medium、`exposure = public` | 3 | P1 |
+| `confirmed`、`kev = true`、medium、`exposure = internal` | 7 | P2 |
+| `pending`、`kev = true`、medium、`exposure = internal` | 8 | P2（候選） |
+| `pending`、high、`exposure = internal`、非 KEV | 6 | P1（候選） |
+| `confirmed`、幻覺套件（發布信任類）、low | 5 | P1 |
+| `pending`、幻覺套件（發布信任類）、low | 9 | P3（候選） |
+| `confirmed`、架構類、high | 4 | P1 |
+| `pending`、一般規則、`severity: null` | 10 | `null` |
 
 ## 6. Finding JSON 逐欄說明
 
