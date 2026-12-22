@@ -585,7 +585,7 @@ class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
 
     def test_pages_and_layouts_are_not_route_handlers(self):
         files = {"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/dashboard/page.tsx": OPEN,
-                 "pages/index.tsx": OPEN, "pages/_app.tsx": OPEN}
+                 "pages/index.tsx": OPEN, "pages/_app.tsx": OPEN, "app/api/admin/route.test.ts": OPEN}
         self.assertEqual(self.mw_hits(files)[0], [])
 
     def test_parallel_route_slots_are_not_part_of_the_url(self):
