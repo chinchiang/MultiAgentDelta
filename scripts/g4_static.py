@@ -530,15 +530,20 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #     檔案有 Agent 工具註冊脈絡、註冊的工具名稱有高影響動作（金流、刪除、部署、對外送信、改權限），
     #     且同檔案看不到任何人工核准訊號（confirm／approval／HITL／interrupt…）→ 回報。
     #     核准若做在其他檔案（框架設定、gateway）會誤報，所以是 advisory；跨檔確認交 LLM 審查（VS-G4-LLM-REVIEW）。
-    HI_TOOL = re.compile(r'(refund|transfer|payout|payment|charge|withdraw|wire|delete|drop|truncate|wipe|purge|destroy|'
-                         r'deploy|release|publish|send_(?:email|mail|sms|message)|grant|revoke|set_role)', re.I)
+    # 高影響工具樣式與 G6 excessive agency 共用（scripts/high_impact_tools.py，#556）。
+    # 受信任樹沒有這支模組（例如 default branch 尚未合併）→ ASVS5-V2.3 untested 並寫明原因，不讓整步崩潰（同 g4_mcp）。
+    try:
+        from high_impact_tools import HIGH_IMPACT as HI_TOOL
+    except Exception as e:
+        HI_TOOL = None
+        READ_ERR.setdefault("ASVS5-V2.3", []).append(f"scripts/high_impact_tools.py（{type(e).__name__}）")
     HITL_SIGNAL = re.compile(r'confirm|approv|human[_ -]?in[_ -]?the[_ -]?loop|\bhitl\b|interrupt\(|ask_user|'
                              r'require_?(?:human|review)|needs_?review|permission_mode|人工(?:確認|核准)', re.I)
     HITL_FILES = (_files(*AGENT_CODE_EXTS)
                   + [f for f in _files(".yml", ".yaml", ".json")
                      if not f.startswith(".github/")])   # workflow 的 deploy／release job 不是 Agent 工具
     HITL_FILES = [f for f in HITL_FILES if not f.startswith("evals/cases/")]   # 評測 fixture（同 .semgrepignore 的 evals/）
-    for p in HITL_FILES:
+    for p in HITL_FILES if HI_TOOL is not None else []:
         if _skip(p): continue
         EXAMINED["ASVS5-V2.3"] += 1
         body = _read(p, "ASVS5-V2.3")
