@@ -1145,13 +1145,14 @@ class IntegrationRunner(Runner):
       g5-ssrf-denylist     g5_api_probes.run_probes 打只擋 169.254 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200
                            但不是 canary 的內容）；canary 沒有被明確拒絕也沒確認抓到 → ssrf_metadata 不得記 pass（#552）
       g5-login-5xx         g5_api_probes.run_probes 打登入端點一律回 500 的本機 stub：沒有 429 也不能判缺速率限制（#552）
+      g4-tree              g4_static.py --target 掃描 input.files 寫出的受驗樹（沒有可分析的檔案 → not_applicable，#327）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
     run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
     SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g5-endpoint-405", "g5-off-origin", "g5-ssrf-denylist",
-                 "g5-login-5xx", "g6-gate")
+                 "g5-login-5xx", "g4-tree", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1176,7 +1177,7 @@ class IntegrationRunner(Runner):
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
         if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g5-endpoint-405": "G5",
-                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g6-gate": "G6"}[sc]:
+                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g4-tree": "G4", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
 
@@ -1194,7 +1195,7 @@ class IntegrationRunner(Runner):
     def _scenario(self, case):
         return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
                 "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
-                "g5-login-5xx": self._g5_login_5xx,
+                "g5-login-5xx": self._g5_login_5xx, "g4-tree": self._g4_tree,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
@@ -1426,6 +1427,26 @@ class IntegrationRunner(Runner):
         if missing:
             raise ValueError(f"tests.yaml 沒有 vibesec_check {sorted(missing)}")
         return rows
+
+    # -- G4：靜態檢查掃描一棵受驗樹（#327）--------------------------------------------
+    def _g4_tree(self, case):
+        """input.files（相對路徑 → 內容）寫成受驗樹，以 CI 同一支 g4_static.py --target 掃描。
+        LLM 審查控制在這一步一律 pending，閘門最多是 incomplete；案例以 expected.coverage 檢查各靜態控制的狀態。"""
+        files = case["input"].get("files") or {}
+        with tempfile.TemporaryDirectory() as d:
+            dp, out = pathlib.Path(d) / "tree", pathlib.Path(d) / "out"
+            for rel, text in files.items():
+                p = dp / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            dp.mkdir(exist_ok=True)
+            p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/g4_static.py"), "--target", str(dp),
+                                "--out", str(out)], capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT)
+            if not (out / "g4-gate.json").exists():
+                return None, f"g4_static 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
+            gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
+            sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+        return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None, gate
 
     def _g6_gate(self, case):
         fx = case["input"].get("fixture") or {}
