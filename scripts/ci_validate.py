@@ -3,10 +3,12 @@
 
 PR CI 跑三次 validate：
   1. PR 版本：                 python3 scripts/validate.py
-  2. 受信任樹版本驗受驗樹：    VIBESEC_PROJECT_ROOT=<受驗樹> python3 <受信任樹>/scripts/validate.py（抓版本錯開，#207、#235）
+  2. 受信任樹版本驗受驗樹：    VIBESEC_PROJECT_ROOT=<受驗樹> VIBESEC_VALIDATE_NO_TARGET_CODE=1 python3 -I <受信任樹>/scripts/validate.py
+     （抓版本錯開，#207、#235；CI 在獨立的 repo-validate-trusted job 執行，#508）
   3. PR 版本、mode 改成 enforce 的副本（抓依賴 repo 目前 mode 的 selftest，#223）
 workflow 文件第 5 步要求三次都 0 錯誤；以前本機只跑第 1 種。
-第 2 次受信任的只有檢查邏輯：validate 執行的 selftest 與 tests/ 的 unittest 一律是受驗樹的程式（#441）。
+第 2 次不執行受驗樹的程式（VIBESEC_VALIDATE_NO_TARGET_CODE=1，#508）：受驗樹的 selftest 與 tests/ 由第 1、3 次執行。
+受信任樹的 validate 還不認這個變數時（引入它的 PR 合併前），第 2 次照舊執行受驗樹的 selftest（#441），與 CI 一致。
 
 用法：
   python3 -I scripts/ci_validate.py --trusted /tmp/wt-main     # --trusted：受信任樹，通常是 workflow 第 0 步的 main worktree
@@ -23,6 +25,7 @@ PYTHON = sys.executable or "python3"
 TIMEOUT = 600   # 每次 validate 最多 10 分鐘（CI 的 repo-validate job 三次合計是 timeout-minutes: 20）
 # 三次 validate 都帶這個環境變數：validate 會跑所有 selftest，若任何地方意外又呼叫了本腳本的 main，就直接退出碼 2，不遞迴
 RUNNING = "VIBESEC_CI_VALIDATE_RUNNING"
+NO_TARGET_CODE = "VIBESEC_VALIDATE_NO_TARGET_CODE"   # 第 2 次不執行受驗樹的程式（#508）
 
 
 class Summary(NamedTuple):
@@ -134,7 +137,7 @@ def run_all(project: pathlib.Path, main_tree: pathlib.Path, *, runner, make_copy
         return 2, [f"--trusted {main_tree} 沒有 scripts/validate.py：不是受信任樹（通常是 workflow 第 0 步的 main worktree）"]
     environ = os.environ if environ is None else environ
     # 第 1、3 次不得被呼叫端的 VIBESEC_PROJECT_ROOT 誤導；三次都帶 RUNNING，讓巢狀的 ci_validate 停下來
-    base = {**{k: v for k, v in environ.items() if k != "VIBESEC_PROJECT_ROOT"}, RUNNING: "1"}
+    base = {**{k: v for k, v in environ.items() if k not in ("VIBESEC_PROJECT_ROOT", NO_TARGET_CODE)}, RUNNING: "1"}
     results, lines = [], []
 
     def run_one(label, cmd, cwd, env):
@@ -152,8 +155,10 @@ def run_all(project: pathlib.Path, main_tree: pathlib.Path, *, runner, make_copy
 
     run_one("PR 版", [PYTHON, str(project / "scripts/validate.py")], project, base)
     label = "受信任樹版驗受驗樹"
-    if "VIBESEC_PROJECT_ROOT" in main_validate.read_text(encoding="utf-8", errors="replace"):
-        run_one(label, [PYTHON, str(main_validate)], project, {**base, "VIBESEC_PROJECT_ROOT": str(project)})
+    main_text = main_validate.read_text(encoding="utf-8", errors="replace")
+    if "VIBESEC_PROJECT_ROOT" in main_text:
+        env2 = {**base, "VIBESEC_PROJECT_ROOT": str(project), **({NO_TARGET_CODE: "1"} if NO_TARGET_CODE in main_text else {})}
+        run_one(label, [PYTHON, "-I", str(main_validate)], project, env2)
     else:   # CI 遇到這種舊樹會警告並略過；本機 fail closed：它會去驗受信任樹本身，結果不代表受驗樹
         lines.extend([f"== {label}", "  無法判定：受信任樹的 validate.py 不認 VIBESEC_PROJECT_ROOT（會去驗受信任樹本身）"])
         results.append((label, None))
@@ -201,7 +206,7 @@ def selftest() -> list[str]:
         """outputs：{'pr'|'trusted'|'enforce': (退出碼, 輸出)}；依呼叫的 validate 判斷是哪一次。"""
         def runner(cmd, *, cwd, env):
             which = "trusted" if "TRUSTED" in str(cmd[-1]) else "enforce" if "COPY" in str(cwd) else "pr"
-            calls.append((which, pathlib.Path(cwd), env.get("VIBESEC_PROJECT_ROOT")))
+            calls.append((which, pathlib.Path(cwd), env.get("VIBESEC_PROJECT_ROOT"), env.get(NO_TARGET_CODE), cmd))
             return outputs[which]
         return runner
 
@@ -214,14 +219,16 @@ def selftest() -> list[str]:
         return make_copy
 
     def run_scenario(outputs, *, fail_copy=False, trusted="ok", environ=None):
-        """trusted：ok＝受信任樹的 validate 認得 VIBESEC_PROJECT_ROOT；old＝不認得；none＝沒有 validate；missing＝路徑不存在。"""
+        """trusted：ok＝受信任樹的 validate 認得 VIBESEC_PROJECT_ROOT 與 VIBESEC_VALIDATE_NO_TARGET_CODE；root＝只認得前者
+        （#508 之前）；old＝都不認得；none＝沒有 validate；missing＝路徑不存在。"""
         with tempfile.TemporaryDirectory() as d:
             proj, tr = pathlib.Path(d, "project"), pathlib.Path(d, "TRUSTED")
             (proj / "scripts").mkdir(parents=True)
             if trusted != "missing":
                 (tr / "scripts").mkdir(parents=True)
-            if trusted in ("ok", "old"):
-                (tr / "scripts/validate.py").write_text("ROOT = 'VIBESEC_PROJECT_ROOT'\n" if trusted == "ok" else "ROOT = '.'\n")
+            if trusted in ("ok", "root", "old"):
+                (tr / "scripts/validate.py").write_text({"ok": f"ROOT = 'VIBESEC_PROJECT_ROOT'\nX = '{NO_TARGET_CODE}'\n",
+                                                         "root": "ROOT = 'VIBESEC_PROJECT_ROOT'\n", "old": "ROOT = '.'\n"}[trusted])
             calls = []
             rc, lines = run_all(proj, tr, runner=fake(outputs, calls), make_copy=copier(fail_copy),
                                 environ={"PATH": "/usr/bin"} if environ is None else environ)
@@ -234,6 +241,16 @@ def selftest() -> list[str]:
         if [c[2] for c in calls] != [None, str(proj), None] or calls[1][1] != proj or calls[2][1] != proj.parent / "COPY":
             return f"只有第 2 次帶 VIBESEC_PROJECT_ROOT＝受驗樹；第 3 次在副本執行（得到 {calls}）"
     check("run_all：三次都 0 錯誤", t_run_ok)
+
+    def t_no_target_code():   # #508：第 2 次不執行受驗樹的程式；第 1、3 次照常（呼叫端設了也要拿掉）
+        for trusted, want in (("ok", "1"), ("root", None)):
+            rc, out, calls, proj, tr = run_scenario({"pr": (0, OK), "trusted": (0, OK), "enforce": (0, OK)}, trusted=trusted,
+                                                    environ={"PATH": "/usr/bin", NO_TARGET_CODE: "1"})
+            if [c[3] for c in calls] != [None, want, None]:
+                return f"trusted={trusted}：{NO_TARGET_CODE} 應只在第 2 次為 {want}（得到 {[c[3] for c in calls]}）"
+            if calls[1][4][1] != "-I":
+                return f"第 2 次應以 python -I 執行（得到 {calls[1][4]}）"
+    check(f"run_all：第 2 次帶 {NO_TARGET_CODE}=1 與 -I（#508）", t_no_target_code)
 
     def t_run_errors():
         rc, out, calls, proj, tr = run_scenario({"pr": (0, OK), "trusted": (1, BAD), "enforce": (0, OK)})
