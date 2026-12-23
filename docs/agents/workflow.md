@@ -45,6 +45,7 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 逐
 ```
 
 - 判準是 `compare_evals.py` exit 0，不是絕對數字。
+- PR 的 CI 另有「評測（離線子集，與 main 逐案比對）」job（#512）：以 main 的 `run_evals.py`、案例與 baseline 跑 PR head，用 `compare_evals.py --allow-new` 比對，既有案例的判定改變就失敗、新增案例只列出。它只跑 `--no-network --no-target`，需要網路或靶場的案例沒有驗到，所以不取代本機這一步。改到 `run_evals.py` 呼叫的腳本介面時，新介面要先以 prefactor PR 進 main（見「版本錯開」）。
 - `compare_evals.py` 逐欄完全比對、不正規化；評測輸出的可重現性由 `run_evals` 負責。整合層情境在隨機埠啟動的本機服務（G5 的 stub、canary，G1 的 proxy），位址在寫進案例列之前就換成 `<評測 stub>` 這類固定的佔位字串，所以同一份程式連跑兩次是逐案相同（#476）。出現每次執行都不同的值時，要修 `run_evals`，不是在比對時忽略。
 - `evals/baseline.yaml` 是 nightly 完整環境的契約。本機缺工具時，`run_evals --baseline` 一定會報退步、exit 1，這是正常的。
 - 兩邊全部都是 untested 時，比對結果也會是逐案相同，但這只代表環境沒有跑到那些案例。被比對的閘門要有實際執行的案例（summary 的 `executed` 大於 0）。
@@ -153,6 +154,7 @@ python3 scripts/compare_evals.py /tmp/ev-main.json /tmp/ev-branch.json   # 0 ide
 ```
 
 - The criterion is `compare_evals.py` exiting 0, not the absolute numbers.
+- PR CI also has an eval job, "評測（離線子集，與 main 逐案比對）" (#512): it runs the PR head with main's `run_evals.py`, cases, and baseline, then compares with `compare_evals.py --allow-new`, failing when an existing case changes outcome and only listing new cases. It runs `--no-network --no-target`, so cases that need the network or the target lab are not checked, and it does not replace this local step. When you change an interface that `run_evals.py` calls, land it on main first with a prefactor PR (see "Version skew").
 - `compare_evals.py` compares every field exactly, with no normalization; `run_evals` is responsible for reproducible output. Integration scenarios start local services on random ports (the G5 stub and canary, the G1 proxy), and their addresses are replaced with fixed placeholders such as `<評測 stub>` before they are written into case rows, so two runs of the same code compare as identical (#476). If a value changes from run to run, fix `run_evals` instead of ignoring the value when comparing.
 - `evals/baseline.yaml` is the contract for nightly's full environment. When local tools are missing, `run_evals --baseline` always reports regressions and exits 1; that is expected.
 - Two runs where every case is untested also compare as identical, but that only means the environment ran none of those cases. The gates under comparison must have executed cases (`executed` greater than 0 in the summary).

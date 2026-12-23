@@ -1326,6 +1326,56 @@ def _job_timeouts_selftest() -> list[str]:
     return fails
 
 
+EVALS_JOB = "evals"
+# evals job 的關鍵指令（整行比對；少了、被改寫或接上 `|| true` 都算沒有執行）
+EVALS_REQUIRED_LINES = (
+    'git -C _trusted archive HEAD | tar -x -C "$RUNNER_TEMP/ev/main"',
+    'git archive HEAD | tar -x -C "$RUNNER_TEMP/ev/pr"',
+    'cp _trusted/scripts/run_evals.py "$RUNNER_TEMP/ev/pr/scripts/run_evals.py"',
+    'cp -R _trusted/evals/. "$RUNNER_TEMP/ev/pr/evals/"',
+    'cd "$RUNNER_TEMP/ev/main" && python3 -X utf8 scripts/run_evals.py --no-network --no-target --json ../main.json --md /dev/null',
+    'cd "$RUNNER_TEMP/ev/pr" && python3 -X utf8 scripts/run_evals.py --no-network --no-target --json ../pr.json --md /dev/null',
+    'set -uo pipefail',
+    'python3 -I _trusted/scripts/compare_evals.py --allow-new "$RUNNER_TEMP/ev/main.json" "$RUNNER_TEMP/ev/pr.json" | tee "$RUNNER_TEMP/ev/compare.txt"',
+    'exit "$rc"',
+)
+
+
+def evals_job_wiring(pr_gates: dict) -> list[str]:
+    """pr-gates 的評測 job（#512）：以 default branch 的 run_evals.py 與案例跑 PR head，並以 default branch 的
+    compare_evals.py 和 main 逐案比對。這個 job 執行 PR 的程式，所以：permissions 是 {contents: read}、checkout 不保留
+    憑證、不引用 secrets／github.token；job 與步驟沒有 if、沒有 continue-on-error；EVALS_REQUIRED_LINES 依序各出現一次。"""
+    job = (pr_gates.get("jobs") or {}).get(EVALS_JOB)
+    if not isinstance(job, dict):
+        return [f"pr-gates.yml 沒有評測 job `{EVALS_JOB}`：PR 不跑評測，漏報／誤報要到 nightly 才會發現"]
+    name, out = EVALS_JOB, []
+    if job.get("permissions") != {"contents": "read"}:
+        out.append(f"{name}：permissions 必須是 {{contents: read}}（得到 {job.get('permissions')!r}）")
+    if "if" in job:
+        out.append(f"{name}：job 有 if，可能被略過")
+    if job.get("continue-on-error"):
+        out.append(f"{name}：job 有 continue-on-error")
+    if _CREDENTIAL_EXPR.search(str(job)):
+        out.append(f"{name}：引用了 secrets 或 github.token")
+    lines = []
+    for st in job.get("steps") or []:
+        label = f"{name}「{st.get('name') or st.get('uses') or '?'}」"
+        if "if" in st:
+            out.append(f"{label}有 if，可能被略過")
+        if st.get("continue-on-error"):
+            out.append(f"{label}有 continue-on-error")
+        if str(st.get("uses") or "").startswith("actions/checkout@") and (st.get("with") or {}).get("persist-credentials") is not False:
+            out.append(f"{label}沒有 persist-credentials: false")
+        lines += [ln.strip() for ln in _code_lines(st).splitlines()]
+    at = -1
+    for want in EVALS_REQUIRED_LINES:
+        if lines.count(want) != 1 or lines.index(want) <= at:
+            out.append(f"{name}：缺少指令、重複或順序不對：{want}")
+        else:
+            at = lines.index(want)
+    return out
+
+
 def lockfile_check_wiring(pr_gates: dict) -> list[str]:
     """PR 改了雜湊鎖定檔時，PR 版要實際以 --require-hashes 裝一次（#578）：閘門 job 只安裝 default branch 的版本，雜湊不符
     或裝不起來的鎖定檔要到合併後才壞。pr-gates.yml 恰有一個 job 以 `python3 -I scripts/lockfile_check.py check` 執行檢查，而且：
@@ -2124,6 +2174,7 @@ def selftest() -> list[str]:
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     fails += _lockfile_check_selftest()
     fails += _split_validate_selftest()
+    fails += _evals_job_selftest()
     fails += _artifact_digest_selftest()
     fails += _nightly_full_selftest()
     fails += _job_timeouts_selftest()
@@ -3124,6 +3175,42 @@ def _lockfile_check_selftest() -> list[str]:
         ("換掉的是別的檔案", wf(lambda d, j: step(j, 3)["env"].update(LOCKFILE_DRIVER="scripts/other.py")), "env.LOCKFILE_DRIVER"),
     ])
 
+
+
+def _evals_job_selftest() -> list[str]:
+    import copy
+    co = {"uses": "actions/checkout@" + "0" * 40, "with": {"persist-credentials": False}}
+    run = lambda name, lines: {"name": name, "run": "\n".join(lines)}
+    base = {"jobs": {EVALS_JOB: {"permissions": {"contents": "read"}, "steps": [
+        co, copy.deepcopy(co), run("樹", EVALS_REQUIRED_LINES[:4]), run("main", EVALS_REQUIRED_LINES[4:5]),
+        run("pr", EVALS_REQUIRED_LINES[5:6]), run("比對", EVALS_REQUIRED_LINES[6:])]}}}
+
+    def wf(mutate):
+        doc = copy.deepcopy(base)
+        mutate(doc, doc["jobs"].get(EVALS_JOB))
+        return doc
+
+    def line(i, old, new):
+        return lambda d, j: j["steps"][i].update(run=j["steps"][i]["run"].replace(old, new))
+
+    return _wiring_cases("evals_job_wiring", evals_job_wiring, [
+        ("接線正確", base, False),
+        ("沒有 evals job", wf(lambda d, j: d["jobs"].pop(EVALS_JOB)), "沒有評測 job"),
+        ("有寫入權限", wf(lambda d, j: j.update(permissions={"contents": "write"})), "permissions"),
+        ("job 有 if", wf(lambda d, j: j.update({"if": "false"})), "job 有 if"),
+        ("job continue-on-error", wf(lambda d, j: j.update({"continue-on-error": True})), "continue-on-error"),
+        ("引用 secrets", wf(lambda d, j: j.update(env={"T": "${{ secrets.X }}"})), "secrets 或 github.token"),
+        ("checkout 留下憑證", wf(lambda d, j: j["steps"][0]["with"].pop("persist-credentials")), "persist-credentials"),
+        ("步驟有 if", wf(lambda d, j: j["steps"][5].update({"if": "false"})), "有 if"),
+        ("步驟 continue-on-error", wf(lambda d, j: j["steps"][5].update({"continue-on-error": True})), "continue-on-error"),
+        ("用 PR 版的 run_evals", wf(line(2, "cp _trusted/scripts/run_evals.py", "echo")), "缺少指令"),
+        ("用 PR 版的案例", wf(line(2, "cp -R _trusted/evals/.", "echo")), "缺少指令"),
+        ("用 PR 版的 compare_evals", wf(line(5, "_trusted/scripts/compare_evals.py", "scripts/compare_evals.py")), "缺少指令"),
+        ("比對結果被吞掉", wf(line(5, 'exit "$rc"', "exit 0")), "缺少指令"),
+        ("比對接了 || true", wf(line(5, 'compare.txt"', 'compare.txt" || true')), "缺少指令"),
+        ("沒跑 PR head", wf(line(4, "../pr.json", "../main.json")), "缺少指令"),
+        ("順序顛倒", wf(lambda d, j: j["steps"].insert(2, j["steps"].pop(4))), "順序不對"),
+    ])
 
 
 def _split_validate_selftest() -> list[str]:

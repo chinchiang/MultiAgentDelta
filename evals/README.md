@@ -80,6 +80,8 @@ python3 scripts/run_evals.py --no-network                                       
 
 ## Nightly 退步偵測
 
+PR 另有 `pr-gates.yml` 的 `evals` job（#512）：只跑 `--no-network --no-target` 子集並與 main 逐案比對。
+
 `nightly-full.yml` 的 `evals` job 每晚執行 `run_evals.py --baseline evals/baseline.yaml`。以下任一情況會讓 job 失敗（退出碼 1）：
 
 - 出現任何 FP、FN 或 STATUS_WRONG（閘門狀態錯誤）；
