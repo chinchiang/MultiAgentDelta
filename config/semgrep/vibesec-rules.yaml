@@ -720,7 +720,7 @@ rules:
       - metavariable-pattern:
           metavariable: $ALGS
           patterns:
-            - pattern: '[..., "HS999", ...]'
+            - pattern: '[..., "HS256", ...]'
             - pattern: '[..., "RS256", ...]'
 
   - id: vibesec.g3.jwt-alg-confusion-js
