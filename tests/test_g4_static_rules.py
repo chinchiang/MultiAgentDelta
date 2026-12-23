@@ -843,6 +843,13 @@ class NextJsMiddlewareJs(unittest.TestCase):
                 self.assertEqual([f for r, f in hits if r == MW], [])
                 self.assertEqual(cov[MW_CONTROL]["state"], "pass")
 
+    def test_middleware_js_with_only_the_middleware_export_is_nextjs(self):
+        # 沒有 import next/server，只 export middleware：仍是 Next.js middleware（proxy 的訊號不適用於 middleware 檔）
+        for src in ("export function middleware(req) {\n  return Response.redirect('/login')\n}\n",
+                    "export const middleware = (req) => Response.redirect('/login')\n"):
+            with self.subTest(src):
+                self.assertEqual([f for r, f in scan({"middleware.js": src})[0] if r == MW], ["middleware.js"])
+
     def test_default_export_with_a_next_server_import_is_nextjs(self):
         for imp in ("import { NextResponse } from 'next/server'\n", "const { NextResponse } = require('next/server')\n"):
             with self.subTest(imp):
