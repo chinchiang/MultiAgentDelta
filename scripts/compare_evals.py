@@ -5,7 +5,9 @@
 逐欄完全比對、不正規化；兩邊的案例 ID 集合也必須相同。可重現性由 run_evals 負責：案例列沒有時間欄位，整合層情境在隨機埠
 啟動的本機服務位址也在寫出前換成固定的佔位字串（#476）。這裡不忽略任何每次執行都不同的值，出現時要修 run_evals。
 
-  python3 scripts/compare_evals.py <main.json> <branch.json>
+  python3 scripts/compare_evals.py [--allow-new] <main.json> <branch.json>
+    --allow-new（PR 的評測 job 用，#512）：只在分支的案例列出、不算差異；兩邊都有的案例只比判定（outcome），
+    其他欄位（例如訊息文字）不同不算。只在 main 的案例照樣是差異。
     0 逐案相同   1 有差異（印出案例 ID、不同欄位、兩邊的列）
     2 無法比對（檔案缺席、無法解析、缺 cases、cases 為空、案例缺 id 或 ID 重複；incomplete ≠ pass）
     兩邊的 summary（ALL 與各閘門）一律印出。
@@ -44,29 +46,35 @@ def load(path: pathlib.Path | str) -> tuple[dict[str, dict], dict]:
     return rows, summary if isinstance(summary, dict) else {}
 
 
-def differences(main: dict[str, dict], branch: dict[str, dict]) -> list[str]:
+def differences(main: dict[str, dict], branch: dict[str, dict], allow_new: bool = False) -> list[str]:
     """逐案比對（main、branch 是 load 的案例列）：只在一邊的案例、列不同的案例，各一項；空清單 = 逐案相同。"""
     show = lambda r: json.dumps(r, ensure_ascii=False, sort_keys=True)
     out = [f"只在 main：{cid}" for cid in sorted(set(main) - set(branch))]
-    out += [f"只在分支：{cid}" for cid in sorted(set(branch) - set(main))]
+    if not allow_new:
+        out += [f"只在分支：{cid}" for cid in sorted(set(branch) - set(main))]
     for cid in sorted(set(main) & set(branch)):
         a, b = main[cid], branch[cid]
-        if a != b:
+        if (a.get("outcome") != b.get("outcome")) if allow_new else a != b:
             fields = sorted(k for k in set(a) | set(b) if a.get(k, KeyError) != b.get(k, KeyError))
             out.append(f"{cid}（不同欄位：{'、'.join(fields)}）：\n  main  {show(a)}\n  分支  {show(b)}")
     return out
 
 
 def main(argv: list[str]) -> int:
+    allow_new = argv[:1] == ["--allow-new"]
+    argv = argv[1:] if allow_new else argv
     if len(argv) != 2:
         print(__doc__.strip(), file=sys.stderr); return 4
     try:
         (main_rows, main_sum), (branch_rows, branch_sum) = load(argv[0]), load(argv[1])
     except InputError as e:
         print(f"無法比對：{e}", file=sys.stderr); return 2
-    diffs = differences(main_rows, branch_rows)
+    diffs = differences(main_rows, branch_rows, allow_new)
     for d in diffs:
         print(d)
+    if allow_new:
+        for cid in sorted(set(branch_rows) - set(main_rows)):
+            print(f"新增案例（不算差異）：{cid}：{branch_rows[cid].get('outcome')}")
     for who, s in (("main", main_sum), ("分支", branch_sum)):
         print(f"{who} summary：" + ("（缺席）" if not s else ""))
         for k in sorted(s):   # ALL 依字母序排在 G0–G6 之前
@@ -140,6 +148,20 @@ def selftest() -> list[str]:
                                                  "summary": {"G2": {"TP": 1}, "ALL": {"TP": 1}}}))
         if rc != 0 or "  ALL：" not in out or "  G2：" not in out or out.index("  ALL：") > out.index("  G2："):
             fails.append(f"summary 要印出 ALL 與各閘門（ALL 在前）（得到 {out!r}）")
+        # --allow-new：新增不算差異、只比判定；少案例與判定改變仍是差異
+        for label, other, want in [
+            ("新增案例", doc(row("a"), row("b", "TN"), row("c", "FN")), 0),
+            ("訊息文字不同", doc(row("a", reason="x"), row("b", "TN")), 0),
+            ("判定改變", doc(row("a", "FN"), row("b", "TN")), 1),
+            ("少一個案例", doc(row("a")), 1),
+        ]:
+            rc, out = run("--allow-new", base_f, put("allow.json", other))
+            if rc != want:
+                fails.append(f"--allow-new「{label}」應 exit {want}（得到 {rc}）")
+            if label == "新增案例" and "新增案例（不算差異）：c：FN" not in out:
+                fails.append(f"--allow-new 要列出新增案例與判定（得到 {out!r}）")
+        if run("--allow-new", base_f)[0] != 4:
+            fails.append("--allow-new 參數不足應 exit 4")
         if run(base_f)[0] != 4:
             fails.append("參數不足應 exit 4（用法錯誤）")
     return fails

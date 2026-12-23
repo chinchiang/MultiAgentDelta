@@ -1109,7 +1109,7 @@ GATE_JOBS = {
                      "g4-access-control": ("G4",)},
     "staging-blackbox.yml": {"blackbox": ("G5", "G6")},
 }
-TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "summary"), "staging-blackbox.yml": ("notify",)}
+TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "evals", "summary"), "staging-blackbox.yml": ("notify",)}
 # nightly 是全量掃描，範圍與 PR 不同：timeout_seconds（PR 與本機範圍的上限）不適用，只要求每個 job 都設 timeout-minutes
 TIMEOUT_ANY_JOBS = ("nightly-full.yml",)
 
