@@ -29,7 +29,15 @@ INVISIBLE = frozenset(["\u200b", ZWNJ, ZWJ, "\u2060", BOM, "\u00ad"]
                       + [chr(c) for c in range(0x202A, 0x202F)]      # U+202A–U+202E bidi
                       + [chr(c) for c in range(0x2066, 0x206A)]      # U+2066–U+2069 isolates
                       + [chr(c) for c in range(0x2061, 0x2065)]      # U+2061–U+2064 invisible operators
-                      + [chr(c) for c in range(0xE0000, 0xE0080)])   # Unicode Tag 字元
+                      + [chr(c) for c in range(0xE0000, 0xE0080)]    # Unicode Tag 字元
+                      + ["\u180e", "\u3164", "\u115f", "\u1160", "\uffa0"])   # 看似空白的填充字元（#470）：蒙古文母音分隔符、韓文填充字
+# 有合法用途、只在可疑脈絡回報的字元（#470）：
+#   bidi 標記 LRM、RLM、ALM：同一行有由右至左的文字（希伯來文、阿拉伯文等）時是正常排版，否則回報；
+#   變體選擇符（U+FE00–FE0F、U+E0100–E01EF）：緊接在一個看得見的字之後、單獨一個（emoji 的 VS16、漢字異體 IVS）是正常用法；
+#   連續兩個以上（可用來夾帶資料）、在行首、或接在空白與其他隱形字元之後 → 回報。
+BIDI_MARKS = frozenset(["\u200e", "\u200f", "\u061c"])
+_RTL = ((0x0590, 0x05FF), (0x0700, 0x07BF), (0xFB1D, 0xFB4F)) + ((0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
+                                                                 (0xFB50, 0xFDFF), (0xFE70, 0xFEFC))   # 希伯來、敘利亞、它拿＋阿拉伯
 # 合法用法只認三種（#588），其餘照舊回報：
 #   檔首的 BOM（整個檔案的第一個字元）；
 #   emoji 序列內的 ZWJ：前一個字元（略過一個 VS16）與後一個字元都是 emoji（U+1F469 U+200D U+1F4BB、U+1F3F3 U+FE0F U+200D U+1F308 這類序列）；
@@ -60,16 +68,36 @@ def _legit_joiner(text: str, i: int) -> bool:
     return (_letter(prev, _ARABIC) and _letter(nxt, _ARABIC)) or (_letter(prev, _INDIC) and _letter(nxt, _INDIC))
 
 
+def _is_vs(ch: str) -> bool:
+    return len(ch) == 1 and (0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF)
+
+
+def _legit_vs(line: str, k: int) -> bool:
+    """line[k] 是變體選擇符：緊接在看得見的字之後（不是空白、其他變體選擇符或 bidi 標記）。
+    連續兩個以上時第二個起的前一個字是變體選擇符 → 照報；前一個是其他隱形字元時那個字元本身就會報。"""
+    prev = line[k - 1:k]
+    return bool(prev) and not prev.isspace() and not _is_vs(prev) and prev not in BIDI_MARKS
+
+
 def invisible_hits(text: str) -> list[tuple[int, list[str]]]:
     """[(行號, [碼位…])]：text 中不屬於合法用法的隱形 Unicode。"""
-    out, line, hits = [], 1, []
-    for i, ch in enumerate(text):
-        if ch == "\n":
-            if hits: out.append((line, hits))
-            line, hits = line + 1, []
-        elif ch in INVISIBLE and not (i == 0 and ch == BOM) and not (ch in (ZWJ, ZWNJ) and _legit_joiner(text, i)):
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        rtl = None   # 這一行有沒有由右至左的文字：只在遇到 bidi 標記時才算
+        hits = []
+        for k, ch in enumerate(line):
+            if ch in INVISIBLE:
+                if (n == 1 and k == 0 and ch == BOM) or (ch in (ZWJ, ZWNJ) and _legit_joiner(line, k)):
+                    continue
+            elif ch in BIDI_MARKS:
+                if rtl is None:
+                    rtl = any(_letter(c, _RTL) for c in line)
+                if rtl:
+                    continue
+            elif not (_is_vs(ch) and not _legit_vs(line, k)):
+                continue
             hits.append(hex(ord(ch)))
-    if hits: out.append((line, hits))
+        if hits: out.append((n, hits))
     return out
 
 
@@ -78,6 +106,27 @@ _DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$")
 # sql_code 的切法和資料庫只要有一處不同，就能把敘述藏進「註解」或「字串」；有這些寫法的檔案，
 # 「停用 RLS」與「建表」照原文判定（變嚴，註解掉的敘述也報），只有「enable 算不算數」看去註解後的內容。
 SQL_AMBIGUOUS = re.compile(r"\\|\$[^\s$]*\$")
+
+
+# 表名（#471）：識別字可加雙引號（大小寫照原樣）或不加（Postgres 轉成小寫），可帶 schema；沒寫 schema 是 public。
+# 以前只抓 ["`]?[A-Za-z0-9_.]+：create table "public"."notes" 的表名被抓成 public，也和 alter table notes 對不上。
+_SQL_IDENT = r'(?:"(?:[^"]|"")+"|`[^`]+`|[A-Za-z_][\w$]*)'
+SQL_QNAME = rf'{_SQL_IDENT}(?:\s*\.\s*{_SQL_IDENT})?'
+SQL_CREATE = re.compile(rf'\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?({SQL_QNAME})', re.I)
+SQL_ENABLE = re.compile(rf'\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?({SQL_QNAME})\s+enable\s+row\s+level\s+security', re.I)
+SQL_DROP = re.compile(rf'\bdrop\s+table\s+(?:if\s+exists\s+)?({SQL_QNAME}(?:\s*,\s*{SQL_QNAME})*)', re.I)
+
+
+def sql_table_key(qname: str) -> tuple[str, str]:
+    """表名 → (schema, 表)：去掉引號（"" 還原成 "），沒加引號的轉小寫，沒寫 schema 補 public。"""
+    parts = [m.group(0) for m in re.finditer(_SQL_IDENT, qname)]
+    norm = [x[1:-1].replace('""', '"') if x[0] == '"' else x[1:-1] if x[0] == "`" else x.lower() for x in parts]
+    return (norm[0], norm[1]) if len(norm) == 2 else ("public", norm[0])
+
+
+def sql_table_label(key: tuple[str, str]) -> str:
+    """(schema, 表) → 顯示名稱：只有需要時才加引號（public.notes、"App"."Notes"）。"""
+    return ".".join(x if re.fullmatch(r"[a-z_][a-z0-9_$]*", x) else '"' + x.replace('"', '""') + '"' for x in key)
 
 
 def sql_code(body: str) -> str:
@@ -218,6 +267,111 @@ def next_matchers(code: str) -> list | None:
 def next_handler_authorized(code: str) -> bool:
     """route handler（已去掉註解）是否自行驗授權：呼叫 session／auth 驗證，且有 401／403 的拒絕回應。"""
     return bool(NEXT_AUTH_CALL.search(code) and NEXT_DENY.search(code))
+
+
+# ------------------------------------------------------------------ Express single-middleware（#472）
+NEXT_MW_NAMES = ("middleware.ts", "middleware.js", "middleware.mjs")
+# .js／.mjs 的 middleware 要有 Next.js 訊號才算（Express 專案常有 middleware.js 放 helper）；.ts 維持 #514 的判定
+NEXT_MW_SIGNAL = re.compile(r"""\bfrom\s+['"]next/server['"]|\brequire\s*\(\s*['"]next/server['"]|\bexport\s+(?:async\s+)?function\s+middleware\b|"""
+                            r"""\bexport\s+(?:const|let)\s+middleware\b|\bexport\s*\{[^}]*\bmiddleware\b""")
+EXPRESS_IMPORT = re.compile(r"""\brequire\s*\(\s*['"]express['"]\s*\)|\bfrom\s+['"]express['"]|\bimport\s+['"]express['"]""")
+EXPRESS_RECV = re.compile(r"""\b([A-Za-z_$][\w$]*)\s*=\s*(?:express\s*\(\s*\)|(?:express\s*\.\s*)?Router\s*\("""
+                          r"""|require\s*\(\s*['"]express['"]\s*\)\s*\.\s*Router\s*\()""")
+EXPRESS_VERBS = ("use", "get", "post", "put", "patch", "delete", "all")
+# 授權 middleware 的名稱（use() 或路由註冊的 middleware 參數中，字串以外的識別字；多段名稱看最後一段，不分大小寫）。
+# 掛載路由（authRouter、authRoutes、authController）與 author 開頭的名稱不算；require('./routes') 的 require 也不算。
+_AUTH_TOKEN = re.compile(r"auth|jwt|^require(?:user|login|session|role|admin|permission|scope)|^ensure(?:loggedin|login|user)"
+                         r"|^is(?:loggedin|admin)|^verify|^check(?:token|role|permission|scope)|^protect|^guard")
+_NOT_AUTH_TOKEN = re.compile(r"(?:router|routes?|controller)$|author(?!i[sz])")
+
+
+def express_auth_arg(skel: str) -> bool:
+    """參數（字串已換成空白）是否含授權 middleware 的名稱。"""
+    for tok in re.findall(r"[A-Za-z_$][\w$]*", skel):
+        t = tok.lower()
+        if _AUTH_TOKEN.search(t) and not _NOT_AUTH_TOKEN.search(t):
+            return True
+    return False
+EXPRESS_IDENTITY = re.compile(r"\breq\s*\.\s*(?:user|auth|session)\b|\bisAuthenticated\s*\(")
+
+
+def js_string_mask(code: str) -> bytearray:
+    """code（已去掉註解）中屬於字串常值（含引號、樣板字面值）的位置標 1。樣板字面值的 ${…} 也算字串（保守：不在其中找結構）。"""
+    mask, i, n = bytearray(len(code)), 0, len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "\"'`":
+            j = i + 1
+            while j < n and code[j] != ch:
+                if code[j] == "\\":
+                    j += 1
+                elif code[j] == "\n" and ch != "`":
+                    break
+                j += 1
+            mask[i:j + 1] = b"\x01" * (min(j + 1, n) - i)
+            i = j + 1
+        else:
+            i += 1
+    return mask
+
+
+def js_call_args(code: str, mask: bytearray, open_paren: int) -> list[tuple[int, int]] | None:
+    """code[open_paren] 是 '('：回傳頂層各參數的 (起, 迄) 位置；括號不成對 → None。"""
+    depth, start, out = 0, open_paren + 1, []
+    for k in range(open_paren, len(code)):
+        if mask[k]:
+            continue
+        c = code[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                out.append((start, k))
+                return [(a, b) for a, b in out if code[a:b].strip()]
+        elif c == "," and depth == 1:
+            out.append((start, k)); start = k + 1
+    return None
+
+
+def next_mw_signal(code: str) -> bool:
+    """code（已去掉註解）在字串以外有 Next.js middleware 訊號（import next/server、export 名為 middleware 的函式或常數）。"""
+    mask = js_string_mask(code)
+    return any(not mask[m.start()] for m in NEXT_MW_SIGNAL.finditer(code))
+
+
+def express_calls(code: str) -> list[tuple[str, int, list[tuple[str, str]]]] | None:
+    """Express 檔（已去掉註解）中 app／router 的 use 與路由註冊：[(動詞, 位置, [(參數原文, 去掉字串的參數)…])]。
+    不是 Express 檔（沒有在字串以外 require／import express）→ None。"""
+    mask = js_string_mask(code)
+    outside = lambda m: not mask[m.start()]
+    if not any(outside(m) for m in EXPRESS_IMPORT.finditer(code)):
+        return None
+    skel = "".join(" " if mask[k] else c for k, c in enumerate(code))
+    recv = {m.group(1) for m in EXPRESS_RECV.finditer(code) if outside(m)}
+    calls = []
+    if recv:
+        rx = re.compile(r"\b(" + "|".join(map(re.escape, sorted(recv))) + r")\s*\.\s*(" + "|".join(EXPRESS_VERBS) + r")\s*\(")
+        for m in rx.finditer(skel):
+            args = js_call_args(code, mask, m.end() - 1)
+            if args is not None:
+                calls.append((m.group(2), m.start(), [(code[a:b], skel[a:b]) for a, b in args]))
+    return calls
+
+
+def express_route_authorized(verb: str, args: list[tuple[str, str]]) -> bool:
+    """路由註冊（非 use）是否有路由層授權：path 與 handler 之間的 middleware 參數有授權名稱，
+    或最後的 handler 內檢查身分（req.user／req.auth／req.session、isAuthenticated()）並回 401／403。"""
+    if verb == "use" or len(args) < 2:
+        return False
+    mids, (raw_h, skel_h) = args[1:-1], args[-1]
+    return any(express_auth_arg(sk) for _, sk in mids) or bool(EXPRESS_IDENTITY.search(skel_h) and NEXT_DENY.search(raw_h))
+
+
+def js_test_file(p: str) -> bool:
+    """JS／TS 測試檔：tests／test／__tests__ 目錄下，或 *.test.*、*.spec.*。"""
+    parts = p.split("/")
+    return any(x in ("tests", "test", "__tests__") for x in parts[:-1]) or bool(re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", parts[-1]))
 
 
 # ------------------------------------------------------------------ missing-hitl：只看程式碼與設定值（#313）
@@ -405,16 +559,23 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
 
     # 1) 隱形 Unicode 掃描（字元清單與合法用法的判斷：本檔的 INVISIBLE、invisible_hits）
     # 範圍依 docs/05 §6：所有 Markdown（含 .github/copilot-instructions.md、CLAUDE.md、AGENTS.md、SKILL.md）
-    # 加上無副檔名的 AI 助理規則檔（Cursor / Windsurf / Cline）
+    # 加上 AI 助理的規則檔：Cursor、Windsurf、Cline、Roo Code 的規則檔與規則目錄（目錄內任何檔案）、Aider 的設定檔，
+    # 以及任何一層 prompts/ 目錄下的 .txt（純文字 prompt，#470）
     # 用 os.walk 而非 glob：glob 的 ** 會跳過 .github/、.cursor/ 等隱藏目錄
-    RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules"}
+    RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".roorules", ".aider.conf.yml"}
+    def _rules_dir(segs: list[str]) -> bool:
+        """目錄（路徑各段）是否在 AI 助理的規則目錄內：.cursor/rules、.windsurf/rules、.clinerules、.roo/rules 或 .roo/rules-<mode>（任何一層）。"""
+        pairs = list(zip(segs, segs[1:]))
+        return ".clinerules" in segs or any(a in (".cursor", ".windsurf") and b == "rules" for a, b in pairs) \
+            or any(a == ".roo" and (b == "rules" or b.startswith("rules-")) for a, b in pairs)
     rule_files = []
     for root, dirs, files in os.walk("."):
         dirs[:] = _walk_dirs(root, dirs)
         rel_root = os.path.relpath(root, ".")
-        in_rules_dir = rel_root.startswith((".cursor/rules", ".clinerules"))
+        segs = [] if rel_root == "." else rel_root.split(os.sep)
+        in_rules_dir, in_prompts = _rules_dir(segs), "prompts" in segs
         for fn in files:
-            if fn.endswith((".md", ".mdc")) or fn in RULE_NAMES or in_rules_dir:
+            if fn.endswith((".md", ".mdc")) or fn in RULE_NAMES or in_rules_dir or (in_prompts and fn.endswith(".txt")):
                 rule_files.append(os.path.normpath(os.path.join(rel_root, fn)))
     # 讀不到、損壞或任何 symlink → 控制 untested（#313；以前靜默略過，控制記 pass）
     for p in sorted(set(rule_files)):
@@ -472,7 +633,15 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     # 兩個條件會重疊（supabase/migrations 也符合 **/migrations）→ 同一檔只看一次
     SQL_MIGRATIONS = 0   # 沒有任何 migration → ASVS5-V8.2 not_applicable（沒有可查的表，不是「已啟用 RLS」）
     RLS_IN_SCOPE = 0     # 有 Supabase 訊號、實際檢查了建表的 migration 數；0 → 沒有 RLS 靜態檢查的對象
-    for p in [f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")]:
+    # 「建表後啟用 RLS」以 migrations 目錄為範圍、依檔名排序（Supabase 以時間戳記開頭）判斷（#471；以前只看同一個檔案）：
+    # 建表之後（同檔較後的敘述、或之後的檔案）有 alter table … enable row level security 才算；之前的不算（表還不存在）。
+    # drop table 之後重建的表要再啟用一次。範圍＝路徑到最後一個 migrations 段（prisma 的 migrations/<name>/migration.sql 也算同一組）。
+    def _mig_root(f):
+        segs = f.split("/")
+        k = max(i for i, x in enumerate(segs[:-1]) if x == "migrations")
+        return "/".join(segs[:k + 1])
+    RLS_EVENTS = {}   # migrations 目錄 → [(檔案, 位置, 動作, 表, 這個檔案是否在 RLS 檢查範圍內)]
+    for p in sorted(f for f in _files(".sql") if f.startswith("supabase/migrations/") or "/migrations/" in f or f.startswith("migrations/")):
         if _skip(p): continue
         SQL_MIGRATIONS += 1
         body = _read(p, "ASVS5-V8.2")
@@ -482,14 +651,26 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         stmts = raw if SQL_AMBIGUOUS.search(raw) else body
         if re.search(r'disable\s+row\s+level\s+security', stmts, re.I):
             add("vibesec.g4.supabase-rls-disabled", "error", f"{p} 明確停用 RLS（全表暴露風險）", p, 1)
-        tables = list(dict.fromkeys(m.group(1) for m in re.finditer(r'create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([A-Za-z0-9_.]+)', stmts, re.I)))
-        if not ("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (tables and supabase_tree_signal())):
-            continue
-        RLS_IN_SCOPE += 1
-        for tbl in tables:
-            if not re.search(rf'alter\s+table\s+["`]?{re.escape(tbl)}["`]?\s+enable\s+row\s+level\s+security', body, re.I):
+        creates = [(m.start(), "create", sql_table_key(m.group(1))) for m in SQL_CREATE.finditer(stmts)]
+        in_scope = bool("supabase" in p.split("/")[:-1] or SUPABASE_SQL.search(body) or (creates and supabase_tree_signal()))
+        RLS_IN_SCOPE += in_scope
+        events = creates + [(m.start(), "enable", sql_table_key(m.group(1))) for m in SQL_ENABLE.finditer(body)] \
+            + [(m.start(), "drop", sql_table_key(t.group(0))) for m in SQL_DROP.finditer(body)
+               for t in re.finditer(SQL_QNAME, m.group(1))]
+        RLS_EVENTS.setdefault(_mig_root(p), []).extend((p, pos, act, key, in_scope) for pos, act, key in sorted(events))
+    for evs in RLS_EVENTS.values():
+        live = {}   # 表 → [建表的檔案, 是否已啟用, 建表檔是否在範圍內]
+        for p, _, act, key, in_scope in evs:
+            if act == "create":
+                live[key] = [p, False, in_scope]
+            elif act == "enable" and key in live:
+                live[key][1] = True
+            elif act == "drop":
+                live.pop(key, None)
+        for key, (p, enabled, in_scope) in live.items():
+            if in_scope and not enabled:
                 add("vibesec.g4.supabase-table-without-rls", "warning",
-                    f"{p}：資料表 {tbl} 未見 enable row level security", p, 1)
+                    f"{p}：資料表 {sql_table_label(key)} 建立後（同檔或同一個 migrations 目錄中之後的檔案）未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
     from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, tool_names as _tool_names
@@ -530,15 +711,20 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #     檔案有 Agent 工具註冊脈絡、註冊的工具名稱有高影響動作（金流、刪除、部署、對外送信、改權限），
     #     且同檔案看不到任何人工核准訊號（confirm／approval／HITL／interrupt…）→ 回報。
     #     核准若做在其他檔案（框架設定、gateway）會誤報，所以是 advisory；跨檔確認交 LLM 審查（VS-G4-LLM-REVIEW）。
-    HI_TOOL = re.compile(r'(refund|transfer|payout|payment|charge|withdraw|wire|delete|drop|truncate|wipe|purge|destroy|'
-                         r'deploy|release|publish|send_(?:email|mail|sms|message)|grant|revoke|set_role)', re.I)
+    # 高影響工具樣式與 G6 excessive agency 共用（scripts/high_impact_tools.py，#556）。
+    # 受信任樹沒有這支模組（例如 default branch 尚未合併）→ ASVS5-V2.3 untested 並寫明原因，不讓整步崩潰（同 g4_mcp）。
+    try:
+        from high_impact_tools import HIGH_IMPACT as HI_TOOL
+    except Exception as e:
+        HI_TOOL = None
+        READ_ERR.setdefault("ASVS5-V2.3", []).append(f"scripts/high_impact_tools.py（{type(e).__name__}）")
     HITL_SIGNAL = re.compile(r'confirm|approv|human[_ -]?in[_ -]?the[_ -]?loop|\bhitl\b|interrupt\(|ask_user|'
                              r'require_?(?:human|review)|needs_?review|permission_mode|人工(?:確認|核准)', re.I)
     HITL_FILES = (_files(*AGENT_CODE_EXTS)
                   + [f for f in _files(".yml", ".yaml", ".json")
                      if not f.startswith(".github/")])   # workflow 的 deploy／release job 不是 Agent 工具
     HITL_FILES = [f for f in HITL_FILES if not f.startswith("evals/cases/")]   # 評測 fixture（同 .semgrepignore 的 evals/）
-    for p in HITL_FILES:
+    for p in HITL_FILES if HI_TOOL is not None else []:
         if _skip(p): continue
         EXAMINED["ASVS5-V2.3"] += 1
         body = _read(p, "ASVS5-V2.3")
@@ -559,11 +745,14 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #    （呼叫 session／auth 驗證，且失敗時回 401／403）→ 已是兩層，不報（#514；以前偵測到 middleware.ts 就一定報）。
     #    沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 無法確認有第二道檢查，照報。
     js_files = _files(*JS_EXTS)
-    for p in [f for f in _files("middleware.ts") if f.rsplit("/", 1)[-1] == "middleware.ts"]:
+    #    middleware.js／.mjs（#472）同樣檢查，但要有 Next.js 訊號（next/server、export 的 middleware），以免把 Express 的 helper 當成 Next.js。
+    for p in [f for f in js_files if f.rsplit("/", 1)[-1] in NEXT_MW_NAMES]:
         if _skip(p): continue
+        src = _read(p, "ASVS5-V8.3")
+        if src is not None and not p.endswith(".ts") and not next_mw_signal(_strip_c_like(src, "\"'`")):
+            continue
         EXAMINED["ASVS5-V8.3"] += 1
         here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
-        src = _read(p, "ASVS5-V8.3")
         matchers = next_matchers(_strip_c_like(src, "\"'`")) if src is not None else None
         handlers = [(f, u) for f in js_files if f.startswith(here) and not _skip(f)
                     for u in [next_route_url(f[len(here):])] if u is not None]
@@ -574,6 +763,32 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         add("vibesec.g4.single-middleware-authz", "note",
             f"偵測到 Next.js {p}：涵蓋的 route handler 沒有全部自行驗授權（或讀不到、無法判定）；"
             "請確認授權不只靠單層 middleware（CVE-2025-29927），route 層與資料層需獨立 authz", p, 1)
+
+    # 4a) Express（#472）：app／router 以 use() 掛授權 middleware，而所屬應用（middleware 檔案所在目錄的子樹，測試檔除外）
+    #     沒有任何路由層授權 → 同一規則（advisory）。路由層授權＝路由註冊（get／post／…）的 middleware 參數有授權名稱，
+    #     或 handler 內檢查身分（req.user 等）並回 401／403。只看去掉註解、字串以外的程式結構；跨檔 helper 交給 LLM 審查。
+    ex_mw, ex_route_auth = [], set()
+    for p in js_files:
+        if _skip(p) or "node_modules/" in p or js_test_file(p): continue
+        src = _read(p, "ASVS5-V8.3")
+        if src is None: continue
+        code = _strip_c_like(src, "\"'`")
+        calls = express_calls(code)
+        if calls is None: continue
+        EXAMINED["ASVS5-V8.3"] += 1
+        for verb, pos, args in calls:
+            if verb == "use" and any(express_auth_arg(sk) for _, sk in args):
+                ex_mw.append((p, code.count("\n", 0, pos) + 1))
+            elif express_route_authorized(verb, args):
+                ex_route_auth.add(p)
+    for p, line in dict.fromkeys(ex_mw):
+        here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        if any(f == p or f.startswith(here) for f in ex_route_auth):
+            continue
+        add("vibesec.g4.single-middleware-authz", "note",
+            f"Express {p} 第 {line} 行以 use() 掛授權 middleware，但所屬應用（同目錄子樹）沒有任何路由層授權"
+            "（路由的授權 middleware 參數，或 handler 內檢查身分並回 401／403）：middleware 被繞過或路由掛到其他 app 時"
+            "沒有第二道檢查；路由或服務層需獨立 authz，資料層再加 owner filter", p, line)
 
     # 4b) FastAPI／Starlette：授權只做在 app middleware，所屬應用沒有任何路由或 router 授權依賴 → 同一規則（advisory）。
     #     「middleware 做授權」= @app.middleware("http") 函式或 BaseHTTPMiddleware 子類別內有授權訊號；
@@ -652,8 +867,10 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         return ("無法讀取：" + "、".join(READ_ERR[ctl][:5])) if ctl in READ_ERR else None
     # 優先順序：有發現 → fail；有檔案讀不到 → untested；沒有任何要檢查的檔案 → not_applicable（附理由，#327）
     NO_FILES = {"VS-G4-RULES-FILE-UNICODE": "沒有 Markdown（.md、.mdc）或 AI 助理規則檔（.cursorrules、.windsurfrules、.clinerules、"
-                                            ".cursor/rules/、.clinerules/）：隱形 Unicode 檢查無對象",
-                "ASVS5-V8.3": "沒有 Next.js middleware.ts，也沒有 import fastapi／starlette 的 Python 檔：單層 middleware 授權檢查無對象",
+                                            ".roorules、.aider.conf.yml、.cursor/rules/、.windsurf/rules/、.clinerules/、.roo/rules*/、"
+                                            "prompts/ 下的 .txt）：隱形 Unicode 檢查無對象",
+                "ASVS5-V8.3": "沒有 Next.js middleware.ts／middleware.js、Express 程式，也沒有 import fastapi／starlette 的 Python 檔："
+                              "單層 middleware 授權檢查無對象",
                 "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
                 "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："
                               "高影響工具 HITL 檢查無對象"}

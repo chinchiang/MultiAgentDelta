@@ -1,0 +1,15 @@
+id: g4-unicode-bidi-neg-01
+gate: G4
+domain: ai_agent_security
+title: 希伯來文說明後的 LRM 是正常排版
+input:
+  kind: code
+  path: AGENTS.md
+  snippet: "\u05E9\u05DC\u05D5\u05DD\u200E (v2)"  # YAML 跳脫
+expected:
+  should_flag: false
+  control_id: VS-G4-RULES-FILE-UNICODE
+  rule_id: vibesec.g4.rules-file-invisible-unicode
+  policy_tier: advisory
+held_out: false
+notes: 同一行有由右至左文字時 LRM／RLM 是正常排版（#470）；與 g4-unicode-bidi-pos-01 成對。

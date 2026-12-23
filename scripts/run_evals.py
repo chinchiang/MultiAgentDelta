@@ -565,7 +565,7 @@ def _workflow_step(prefix: str, workflow: str = "staging-blackbox.yml") -> str |
 def _fixture_path(inp: dict) -> str | None:
     """案例 input.path 的第一個實際路徑（保留目錄，掃描器靠目錄 glob 找檔）；「a + b」取 a。
     Dockerfile 沒有副檔名，另以檔名比對（checkov 依檔名 Dockerfile／*.Dockerfile 辨識 dockerfile framework）。"""
-    m = re.search(r"[\w.\-/]+\.(py|js|ts|tsx|jsx|sql|tf|ya?ml|json|md|mdc|toml)\b|\.(cursorrules|windsurfrules|clinerules)\b"
+    m = re.search(r"[\w.\-/]+\.(py|js|ts|tsx|jsx|sql|tf|ya?ml|json|md|mdc|toml|txt)\b|(?:[\w.\-]+/)*\.(cursorrules|windsurfrules|clinerules|roorules)\b"
                   r"|(?:[\w.\-]+/)*(?:[\w\-]+\.)?Dockerfile\b",
                   inp.get("path") or "")
     if not m:

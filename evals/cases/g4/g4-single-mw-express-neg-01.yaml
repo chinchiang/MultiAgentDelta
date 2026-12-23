@@ -1,0 +1,23 @@
+id: g4-single-mw-express-neg-01
+gate: G4
+domain: authorization
+title: Express 路由另外掛授權 middleware
+input:
+  kind: code
+  path: server.js
+  files:
+    server.js: |
+      const express = require('express')
+      const app = express()
+      app.use(express.json())
+      app.use(requireAuth)
+      app.delete('/orders/:id', requireRole('admin'), async (req, res) => {
+        res.json(await db.orders.remove(req.params.id))
+      })
+expected:
+  should_flag: false
+  control_id: ASVS5-V8.3
+  rule_id: vibesec.g4.single-middleware-authz
+  policy_tier: advisory
+held_out: false
+notes: 路由層的 requireRole 是第二道檢查（#472）；與 g4-single-mw-express-pos-01 成對。

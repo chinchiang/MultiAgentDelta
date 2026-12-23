@@ -1,0 +1,25 @@
+id: g4-single-mw-nextjs-js-pos-01
+gate: G4
+domain: authorization
+title: Next.js middleware.js 涵蓋的 API route 沒有自己的檢查
+input:
+  kind: code
+  path: middleware.js + app/api/admin/route.js
+  files:
+    middleware.js: |
+      import { NextResponse } from 'next/server'
+      export function middleware(req) {
+        if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))
+        return NextResponse.next()
+      }
+    app/api/admin/route.js: |
+      export async function GET() {
+        return Response.json(await db.user.findMany())
+      }
+expected:
+  should_flag: true
+  control_id: ASVS5-V8.3
+  rule_id: vibesec.g4.single-middleware-authz
+  policy_tier: advisory
+held_out: false
+notes: middleware.js 以前完全不檢查（#472）。
