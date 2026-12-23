@@ -2123,7 +2123,7 @@ def selftest() -> list[str]:
     PIP = lambda cond=None: {"name": "安裝", "uses": PIP_INSTALL_ACTION, **({"if": cond} if cond else {})}
     sp_job = lambda *steps: {"jobs": {"j": {"steps": list(steps)}}}
     fails += _lockfile_check_selftest()
-    fails += _trusted_validate_selftest()
+    fails += _split_validate_selftest()
     fails += _artifact_digest_selftest()
     fails += _nightly_full_selftest()
     fails += _job_timeouts_selftest()
@@ -3126,7 +3126,7 @@ def _lockfile_check_selftest() -> list[str]:
 
 
 
-def _trusted_validate_selftest() -> list[str]:
+def _split_validate_selftest() -> list[str]:
     def wf(mut=None):
         job = {"permissions": {"contents": "read"}, "steps": [
             {"uses": "actions/checkout@" + "0" * 40, "with": {"persist-credentials": False}},
