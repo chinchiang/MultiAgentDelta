@@ -1,0 +1,26 @@
+id: g4-single-mw-nextjs-proxy-neg-01
+gate: G4
+domain: authorization
+title: 名為 proxy.js 的 http-proxy 設定不是 Next.js proxy
+input:
+  kind: code
+  path: proxy.js + app/page.tsx + server.js
+  files:
+    proxy.js: |
+      const httpProxy = require('http-proxy')
+      module.exports = httpProxy.createProxyServer({ target: 'http://localhost:3000' })
+    app/page.tsx: |
+      export default function Page() {
+        return null
+      }
+    server.js: |
+      const express = require('express')
+      const app = express()
+      app.get('/health', (req, res) => res.end())
+expected:
+  should_flag: false
+  control_id: ASVS5-V8.3
+  rule_id: vibesec.g4.single-middleware-authz
+  policy_tier: advisory
+held_out: false
+notes: proxy.* 是常見檔名，要有 Next.js 訊號才算（#636）；與 g4-single-mw-nextjs-proxy-pos-01 成對。server.js 讓控制有檢查對象（pass），反例才算數。
