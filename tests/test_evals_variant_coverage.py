@@ -52,6 +52,10 @@ class VariantCoverageGaps(unittest.TestCase):
         got = self.gaps(PY + [empty, case("a.js", False, gate_status="incomplete")])
         self.assertIn("缺正例反例", got[0])
 
+    def test_other_rules_cases_do_not_count(self):
+        other = [case("a.js", True, rule_id="vibesec.g3.y"), case("a.js", False, rule_id="vibesec.g3.y")]
+        self.assertIn("缺正例反例", self.gaps(PY + other)[0])
+
     def test_rule_without_variants_is_left_to_validate(self):
         self.assertEqual(self.gaps([], RULES[:1]), [])
 
