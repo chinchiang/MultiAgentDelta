@@ -1,0 +1,20 @@
+id: g3-jwt-confusion-js-neg-01
+gate: G3
+domain: authentication
+title: jsonwebtoken 只接受 RS256
+input:
+  kind: code
+  path: server/auth.ts
+  snippet: |
+    import jwt from 'jsonwebtoken'
+
+    export function currentUser(token: string, publicKey: string) {
+      return jwt.verify(token, publicKey, { algorithms: ['RS256'] })
+    }
+expected:
+  should_flag: false
+  control_id: ASVS5-V9.1
+  rule_id: vibesec.g3.jwt-alg-confusion
+  policy_tier: advisory
+held_out: false
+notes: jwt-alg-confusion-js 的反例（#513）。
