@@ -113,6 +113,42 @@ def base_rule(rule_id: str) -> str:
     return re.sub(r"-(supabase-)?js$", "", rule_id)
 
 
+# semgrep 的語言名稱 → fixture 副檔名（語言變體的覆蓋檢查用，#513）
+SEMGREP_LANG_EXTS = {"python": (".py",), "javascript": (".js", ".jsx"), "typescript": (".ts", ".tsx")}
+
+
+def variant_coverage_gaps(cases: list[dict], rules: list[dict]) -> list[str]:
+    """有語言變體（-js、-supabase-js）的 semgrep 規則，逐一規則 ID 要有至少一正一反（#513），由 validate.py 呼叫。
+    base_rule 把變體歸回同一個 cwe-map ID，只看 cwe-map ID 時 JS 規則整條壞掉、由 Python 案例補齊正反例也看不出來。
+    案例算給哪個變體：expected.rule_id 相同，而且 fixture 副檔名屬於該規則的語言（與 SemgrepRunner 寫出的檔名相同）。
+    沒有變體的規則由 validate.py 原本的 cwe-map 檢查涵蓋。"""
+    groups: dict[str, list[dict]] = {}
+    for r in rules:
+        if isinstance(r, dict) and r.get("id"):
+            groups.setdefault(base_rule(r["id"]), []).append(r)
+    out = []
+    for base, members in sorted(groups.items()):
+        if len(members) < 2:
+            continue
+        for r in sorted(members, key=lambda m: m["id"]):
+            exts = tuple(e for lang in r.get("languages") or [] for e in SEMGREP_LANG_EXTS.get(lang, ()))
+            if not exts:
+                out.append(f"{r['id']}：語言 {r.get('languages')} 不在 SEMGREP_LANG_EXTS，無法判斷覆蓋")
+                continue
+            have = set()
+            for c in cases:
+                inp, exp = c.get("input") or {}, c.get("expected") or {}
+                if exp.get("rule_id") != base or exp.get("gate_status") is not None or not inp.get("snippet"):
+                    continue
+                name = _fixture_path(inp) or file_name_for(inp)
+                if name.endswith(exts):
+                    have.add(bool(exp.get("should_flag")))
+            if have != {True, False}:
+                missing = ("正例" if True not in have else "") + ("反例" if False not in have else "")
+                out.append(f"{r['id']} 缺{missing}（evals/cases 沒有對應語言的案例）")
+    return out
+
+
 def file_name_for(inp: dict) -> str:
     path = inp.get("path") or ""
     # 「a + b」這類多檔描述取第一個實際副檔名

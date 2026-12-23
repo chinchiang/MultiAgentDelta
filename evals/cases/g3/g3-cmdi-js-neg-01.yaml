@@ -1,0 +1,24 @@
+id: g3-cmdi-js-neg-01
+gate: G3
+domain: input_validation
+title: execFile 以參數陣列執行，不經 shell
+input:
+  kind: code
+  path: server/ping.js
+  snippet: |
+    const express = require('express')
+    const { execFile } = require('child_process')
+
+    const app = express()
+
+    app.get('/ping', (req, res) => {
+      execFile('ping', ['-c', '1', req.query.host])
+      res.send('ok')
+    })
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.command-injection
+  policy_tier: blocking
+held_out: false
+notes: command-injection-js 的反例（#513）。
