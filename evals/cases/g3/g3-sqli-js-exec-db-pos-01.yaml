@@ -1,0 +1,25 @@
+id: g3-sqli-js-exec-db-pos-01
+gate: G3
+domain: input_validation
+title: better-sqlite3 的 db.exec 執行拼接的 SQL
+input:
+  kind: code
+  path: server/db.js
+  snippet: |
+    const express = require('express')
+    const Database = require('better-sqlite3')
+    const db = new Database('app.db')
+
+    const app = express()
+
+    app.get('/x', (req, res) => {
+      db.exec(`delete from notes where id = ${req.query.id}`)
+      res.send('ok')
+    })
+expected:
+  should_flag: true
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.sql-string-concat
+  policy_tier: blocking
+held_out: false
+notes: '#640：收窄 exec 之後資料庫呼叫仍要報。'

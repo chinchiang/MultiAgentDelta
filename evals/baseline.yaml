@@ -81,6 +81,7 @@ executed:
   - g3-cmdi-async-neg-01
   - g3-cmdi-async-pos-01
   - g3-cmdi-const-neg-01
+  - g3-cmdi-js-exec-regexp-neg-01
   - g3-cmdi-js-neg-01
   - g3-cmdi-js-pos-01
   - g3-cmdi-neg-01
@@ -115,6 +116,9 @@ executed:
   - g3-sql-fstring-pos-02
   - g3-sql-helper-neg-01
   - g3-sql-helper-pos-01
+  - g3-sqli-js-exec-cp-neg-01
+  - g3-sqli-js-exec-db-pos-01
+  - g3-sqli-js-exec-regexp-neg-01
   - g3-sqli-neg-01
   - g3-sqli-neg-02
   - g3-sqli-pos-01

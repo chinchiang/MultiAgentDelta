@@ -142,8 +142,34 @@ rules:
               - pattern: $SEQ.query($Q, ...)
               - pattern: $DB.all($Q, ...)
               - pattern: $DB.run($Q, ...)
-              - pattern: $DB.exec($Q, ...)
               - pattern: $DB.prepare($Q, ...)
+          - focus-metavariable: $Q
+      # db.exec(sql)（better-sqlite3、sqlite3）。exec 這個名字 child_process 與 RegExp.prototype 也有：前者是指令注入
+      # （command-injection-js 報），後者不是注入（#640）
+      - patterns:
+          - pattern: $DB.exec($Q, ...)
+          - pattern-not: child_process.exec($Q, ...)
+          # `node:` 前綴的匯入，semgrep 不視為 child_process，另外排除
+          - pattern-not-inside: |
+              $DB = require("node:child_process")
+              ...
+          - pattern-not-inside: |
+              const { ..., exec, ... } = require("node:child_process")
+              ...
+          - pattern-not-inside: |
+              import * as $DB from "node:child_process"
+              ...
+          - metavariable-regex:
+              metavariable: $DB
+              regex: ^(?!.*child_process)
+          - pattern-not: /.../.exec(...)
+          - pattern-not-inside: |
+              $DB = /.../
+              ...
+          - pattern-not-inside: |
+              $DB = new RegExp(...)
+              ...
+          - pattern-not: new RegExp(...).exec(...)
           - focus-metavariable: $Q
       # sqlite 的 db.get(sql, …)：Map／Headers／URLSearchParams／HTTP client 也都有 .get，所以參數本身要看得出是 SQL
       # （2026-10-06 對 MultiAgentBeta 的 G3 掃描：sessions.get(token)、page.request.get(url) 兩筆皆為誤判）
@@ -480,9 +506,28 @@ rules:
           - pattern-either:
               - pattern: exec($CMD, ...)
               - pattern: execSync($CMD, ...)
-              - pattern: $CP.exec($CMD, ...)
+              # RegExp.prototype.exec 同名，不是指令執行（#640）
+              - patterns:
+                  - pattern: $CP.exec($CMD, ...)
+                  - pattern-not: /.../.exec(...)
+                  - pattern-not-inside: |
+                      $CP = /.../
+                      ...
+                  - pattern-not-inside: |
+                      $CP = new RegExp(...)
+                      ...
+                  - pattern-not: new RegExp(...).exec(...)
               - pattern: $CP.execSync($CMD, ...)
-              - pattern: $SHELL.exec($CMD, ...)
+              - patterns:
+                  - pattern: $SHELL.exec($CMD, ...)
+                  - pattern-not: /.../.exec(...)
+                  - pattern-not-inside: |
+                      $SHELL = /.../
+                      ...
+                  - pattern-not-inside: |
+                      $SHELL = new RegExp(...)
+                      ...
+                  - pattern-not: new RegExp(...).exec(...)
           - focus-metavariable: $CMD
 
   # ===========================================================================
