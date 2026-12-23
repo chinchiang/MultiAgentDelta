@@ -897,6 +897,16 @@ def _check_lab_tools():
         ok("靶場驗收的必要工具皆對應到閘門程式寫入的工具名稱")
 _check_lab_tools()
 
+# --- 高影響工具樣式（#556）：G4 與 G6 共用 scripts/high_impact_tools.py；靶場另列的片段都必須被共用清單涵蓋 ---
+def _check_high_impact_tools():
+    import high_impact_tools as _hi
+    _gap = _hi.lab_uncovered(ROOT)
+    if _gap:
+        err(f"靶場的高影響工具樣式不在 scripts/high_impact_tools.py 的共用清單內（G4／G6 不會當成高影響）：{'、'.join(_gap)}")
+    else:
+        ok("靶場的高影響工具樣式都在 G4／G6 共用的清單內")
+_check_high_impact_tools()
+
 # --- 雙語集合（判定在 scripts/bilingual.py，有 selftest；#178）：集合內的 Markdown 必須中英雙語，集合外只寫正體中文 ---
 def _check_bilingual():
     import bilingual as _bi

@@ -1,0 +1,15 @@
+id: g4-unicode-aider-neg-01
+gate: G4
+domain: ai_agent_security
+title: 乾淨的 Aider 設定檔
+input:
+  kind: config
+  path: .aider.conf.yml
+  snippet: "model: internal-llm\nauto-commits: false\n"
+expected:
+  should_flag: false
+  control_id: VS-G4-RULES-FILE-UNICODE
+  rule_id: vibesec.g4.rules-file-invisible-unicode
+  policy_tier: advisory
+held_out: false
+notes: .aider.conf.yml 是新掃描的檔案（#470）；沒有隱形字元時控制為 pass。

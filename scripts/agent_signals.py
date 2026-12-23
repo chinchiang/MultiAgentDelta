@@ -26,6 +26,19 @@ MCP_EXTS = (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".yaml", ".yml
 AGENT_CODE_EXTS = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 MCP_SKIP = (".git/", "node_modules/", ".github/", "evals/cases/", "_trusted/", "reports/")
 MCP_CTX = re.compile(r'^[ \t]*(?:from|import)\s+(?:fast)?mcp\b|["\']@modelcontextprotocol/|["\']mcpServers["\']\s*:|^[ \t]*mcpServers\s*:', re.M)
+TRUSTED_DIR = "_trusted"
+# G4 靜態檢查（g4_static、g4_mcp）的略過清單：MCP_SKIP 去掉 _trusted/。_trusted/ 只在 is_trusted_copy 成立時略過（#327）
+G4_SKIP = tuple(s for s in MCP_SKIP if s != TRUSTED_DIR + "/")
+
+
+def is_trusted_copy(root) -> bool:
+    """root（受驗樹根目錄）下的 _trusted 是不是本模組所在的受信任樹本身（CI 的 vibesec-trusted 取出的 default branch 副本）。
+    只有這時 G4 靜態檢查才略過 _trusted/（#327）：判斷不看環境變數也不只看目錄名，受驗樹自己建的 _trusted/、
+    子目錄裡的 _trusted/ 都照常掃描，不能當藏身處。"""
+    try:
+        return (pathlib.Path(root) / TRUSTED_DIR).resolve() == pathlib.Path(__file__).resolve().parent.parent
+    except (OSError, RuntimeError):
+        return False
 
 
 _QUOTES = "\"'`"

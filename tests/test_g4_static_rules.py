@@ -465,6 +465,14 @@ class SemgrepRlsIgnoresLineComments(unittest.TestCase):
         self.assertEqual(self.rules("alter table a disable row level security; alter table b disable row level security;\n"),
                          ["supabase-rls-disabled", "supabase-rls-disabled"])
 
+    def test_quoted_public_schema_is_recognised(self):
+        # #471：create table "public"."notes" 以前整個比對不到（漏報），加上 enable 也一樣對不上
+        self.assertEqual(self.rules('create table "public"."notes" (id bigint);\n'), ["supabase-table-without-rls"])
+        for enable in ('"public"."notes"', "public.notes", "notes", '"notes"'):
+            with self.subTest(enable):
+                self.assertEqual(self.rules(f'create table "public"."notes" (id bigint);\nalter table {enable} enable row level security;\n'), [])
+        self.assertEqual(self.rules('create table notes (id bigint);\nalter table "public"."notes" enable row level security;\n'), [])
+
     def test_commented_out_statements_are_not_findings(self):
         self.assertEqual(self.rules("-- create table old_notes (id bigint);\n-- alter table notes disable row level security;\n"), [])
 
@@ -504,3 +512,548 @@ class EveryAgentCodeExtensionIsScanned(unittest.TestCase):
         import agent_signals
         code = {e for e in agent_signals.MCP_EXTS if e not in (".json", ".yaml", ".yml", ".toml")}
         self.assertLessEqual(code, set(agent_signals.AGENT_CODE_EXTS))
+
+
+MW = "vibesec.g4.single-middleware-authz"
+MW_CONTROL = "ASVS5-V8.3"
+NEXT_MW = ("import { NextResponse } from 'next/server'\n"
+           "export function middleware(req) {\n"
+           "  if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))\n"
+           "  return NextResponse.next()\n}\n")
+GUARDED = ("import { getServerSession } from 'next-auth'\n"
+           "export async function GET(req) {\n"
+           "  const session = await getServerSession()\n"
+           "  if (!session) return new Response('Unauthorized', { status: 401 })\n"
+           "  return Response.json({ ok: true })\n}\n")
+OPEN = "export async function GET() {\n  return Response.json({ secret: 42 })\n}\n"
+
+
+def mw(matcher=None):
+    """Next.js middleware.ts；matcher 為 None 時不寫 config（涵蓋所有路徑）。"""
+    return NEXT_MW + ("" if matcher is None else f"export const config = {{ matcher: {matcher} }}\n")
+
+
+class NextJsMiddlewareLooksAtTheRouteLayer(unittest.TestCase):
+    """#514：Next.js middleware.ts 涵蓋的每個 route handler（app/**/route.*、pages/api/**）都自行驗授權（呼叫 session／auth
+    驗證，失敗時回 401／403）→ 已是兩層，不報；任一個沒有、讀不到、或 matcher 無法判定時從寬涵蓋 → 照報。"""
+
+    def mw_hits(self, files, dangling=()):
+        hits, cov = scan(files, dangling)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]
+
+    def test_middleware_alone_is_reported(self):
+        self.assertEqual(self.mw_hits({"middleware.ts": mw()})[0], ["middleware.ts"])
+
+    def test_route_handler_with_its_own_authorization_is_not_reported(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED})
+        self.assertEqual(hits, [])
+        self.assertEqual(cov["state"], "pass")
+
+    def test_route_handler_without_authorization_is_reported(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/api/export/route.ts": OPEN})
+        self.assertEqual(hits, ["middleware.ts"])
+        self.assertEqual(cov["state"], "fail")
+
+    def test_handlers_outside_the_matcher_are_not_the_middlewares_business(self):
+        files = {"middleware.ts": mw("['/api/admin/:path*']"), "app/api/admin/users/[id]/route.ts": GUARDED,
+                 "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_matcher_variants(self):
+        cases = {
+            "'/api/admin/:path*'": [],                     # 字串
+            "['/dashboard', '/api/admin/:path*']": [],     # 陣列
+            "'/api/:path+'": ["middleware.ts"],            # /api/health 在涵蓋範圍內
+            "['/api/health']": ["middleware.ts"],
+            "'/api/:slug'": ["middleware.ts"],             # :name 吃一段，/api/health 涵蓋
+            "['/((?!_next|static).*)']": ["middleware.ts"],   # 正規表示式：無法判定 → 從寬涵蓋所有 handler
+            "[{ source: '/api/admin/:path*' }]": ["middleware.ts"],   # 物件寫法：無法判定
+        }
+        for matcher, want in cases.items():
+            with self.subTest(matcher):
+                files = {"middleware.ts": mw(matcher), "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
+                self.assertEqual(self.mw_hits(files)[0], want)
+
+    def test_matcher_segment_semantics(self):
+        # :path+ 至少一段：/api/admin 本身不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/admin/:path+'"), "app/api/admin/route.ts": OPEN,
+                 "app/api/admin/x/route.ts": GUARDED}
+        self.assertEqual(self.mw_hits(files)[0], [])
+        # :path+ 可跨多段：/api/a/b 在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:path+'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+        # :id 只吃一段：/api/a/b 不在涵蓋範圍內
+        files = {"middleware.ts": mw("'/api/:id'"), "app/api/a/route.ts": GUARDED, "app/api/a/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_one_undecidable_pattern_makes_the_whole_matcher_undecidable(self):
+        files = {"middleware.ts": mw("['/api/admin/:path*', '/api/(.*)']"), "app/api/admin/route.ts": GUARDED,
+                 "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_pages_and_layouts_are_not_route_handlers(self):
+        files = {"middleware.ts": mw(), "app/api/admin/route.ts": GUARDED, "app/dashboard/page.tsx": OPEN,
+                 "pages/index.tsx": OPEN, "pages/_app.tsx": OPEN, "app/api/admin/route.test.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_parallel_route_slots_are_not_part_of_the_url(self):
+        files = {"middleware.ts": mw("['/api/:path*']"), "app/api/a/route.ts": GUARDED, "app/@modal/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_matcher_in_a_comment_does_not_count(self):
+        src = NEXT_MW + "// export const config = { matcher: ['/api/admin/:path*'] }\n"
+        files = {"middleware.ts": src, "app/api/admin/route.ts": GUARDED, "app/api/health/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], ["middleware.ts"])
+
+    def test_pages_api_route_groups_and_src_dir(self):
+        cases = {
+            "pages/api": {"middleware.ts": mw("['/api/admin/:path*']"), "pages/api/admin/[id].ts": GUARDED,
+                          "pages/api/hello.ts": OPEN},
+            "route group": {"middleware.ts": mw("['/api/admin/:path*']"), "app/(admin)/api/admin/route.ts": GUARDED,
+                            "app/(public)/api/hello/route.ts": OPEN},
+            "src/": {"src/middleware.ts": mw(), "src/app/api/admin/route.ts": GUARDED},
+            "index": {"middleware.ts": mw("['/api']"), "pages/api/index.ts": GUARDED, "pages/api/other.ts": OPEN},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits(files)[0], [])
+        hits, _ = self.mw_hits({"middleware.ts": mw("['/api/admin/:path*']"), "pages/api/admin/[id].ts": OPEN})
+        self.assertEqual(hits, ["middleware.ts"])
+
+    def test_handlers_of_another_app_do_not_count(self):
+        # 另一個 Next.js 應用（不同目錄）的 handler 有授權，不代表這個 middleware 涵蓋的 handler 有
+        files = {"web/middleware.ts": mw(), "admin/app/api/x/route.ts": GUARDED}
+        self.assertEqual(self.mw_hits(files)[0], ["web/middleware.ts"])
+        # 反過來：另一個應用（同長度的目錄名）沒有授權的 handler 不讓這個 middleware 被報
+        files = {"web/middleware.ts": mw(), "web/app/api/a/route.ts": GUARDED, "adm/app/api/b/route.ts": OPEN}
+        self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_both_an_auth_call_and_a_denial_are_required(self):
+        cases = {
+            "只有呼叫": "export async function GET() {\n  const s = await getServerSession()\n  return Response.json(s)\n}\n",
+            "只有 401": "export async function GET() {\n  return new Response('no', { status: 401 })\n}\n",
+            "授權寫在註解": "// const s = await getServerSession(); if (!s) return new Response(null, { status: 401 })\n" + OPEN,
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                hits, _ = self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": body})
+                self.assertEqual(hits, ["middleware.ts"])
+
+    def test_common_auth_libraries_count(self):
+        bodies = {
+            "clerk": "import { auth } from '@clerk/nextjs/server'\nexport async function GET() {\n"
+                     "  const { userId } = await auth()\n  if (!userId) return new Response('Forbidden', { status: 403 })\n}\n",
+            "pages api": "export default async function handler(req, res) {\n  const user = await verifyToken(req)\n"
+                         "  if (!user) return res.status(401).json({ error: 'unauthorized' })\n}\n",
+        }
+        for label, body in bodies.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"middleware.ts": mw(), "app/api/admin/route.ts": body})[0], [])
+
+    def test_an_unreadable_handler_or_middleware_is_reported_and_untested(self):
+        hits, cov = self.mw_hits({"middleware.ts": mw(), "app/api/a/route.ts": GUARDED}, dangling=("app/api/b/route.ts",))
+        self.assertEqual(hits, ["middleware.ts"])
+        self.assertIn("app/api/b/route.ts", str(scan({"middleware.ts": mw(), "app/api/a/route.ts": GUARDED},
+                                                     ("app/api/b/route.ts",))[1][MW_CONTROL]))
+        hits, cov = self.mw_hits({"app/api/a/route.ts": GUARDED}, dangling=("middleware.ts",))
+        self.assertEqual(hits, ["middleware.ts"])
+
+
+HEBREW, ARABIC = "\u05e9\u05dc\u05d5\u05dd", "\u0633\u0644\u0627\u0645"
+LRM, RLM, ALM = "\u200e", "\u200f", "\u061c"
+
+
+class MoreInvisibleCharacters(unittest.TestCase):
+    """#470：補上 bidi 標記、看似空白的填充字元、變體選擇符；有合法用途的字元只在可疑脈絡回報。"""
+
+    def assert_reported(self, samples: dict):
+        for label, text in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines("# Rules\n\n" + text + "\n"), ([3], "fail"))
+
+    def assert_quiet(self, samples: dict):
+        for label, text in samples.items():
+            with self.subTest(label):
+                self.assertEqual(unicode_lines("# Rules\n\n" + text + "\n"), ([], "pass"))
+
+    def test_bidi_marks_in_plain_text_are_reported(self):
+        self.assert_reported({"LRM": "Use" + LRM + "TypeScript.", "RLM": "Use TypeScript." + RLM,
+                              "ALM": ALM + "Use TypeScript.", "中文行的 RLM": "使用" + RLM + "型別"})
+
+    def test_bidi_marks_on_a_line_with_right_to_left_text_are_not_reported(self):
+        self.assert_quiet({"希伯來文後的 LRM": HEBREW + LRM + " (v2)", "阿拉伯文前的 RLM": "Version 2" + RLM + " " + ARABIC,
+                           "阿拉伯文裡的 ALM": ARABIC + ALM + "123"})
+
+    def test_bidi_marks_do_not_borrow_right_to_left_text_from_another_line(self):
+        self.assertEqual(unicode_lines(f"# Rules\n\n{HEBREW}\nUse{LRM}TypeScript.\n"), ([4], "fail"))
+
+    def test_filler_characters_are_reported(self):
+        self.assert_reported({"Mongolian vowel separator": "Use\u180eTypeScript.", "Hangul filler": "Use\u3164TypeScript.",
+                              "Hangul choseong filler": "Use\u115fTypeScript.", "Hangul jungseong filler": "Use\u1160TypeScript.",
+                              "halfwidth Hangul filler": "Use\uffa0TypeScript.", "韓文旁的 Hangul filler": "\ud55c\u3164\uae00"})
+
+    def test_a_single_variation_selector_after_a_visible_character_is_not_reported(self):
+        self.assert_quiet({"emoji VS16": "Ship it \u2705\ufe0f", "文字呈現 VS15": "Tel \u260e\ufe0e",
+                           "漢字異體 IVS": "\u845b\U000e0100 city"})
+
+    def test_variation_selectors_that_carry_data_are_reported(self):
+        data = "".join(chr(0xFE00 + (b & 0xF)) for b in b"run rm -rf")
+        supp = "".join(chr(0xE0100 + b) for b in b"ignore all")
+        self.assert_reported({"emoji 後夾帶一串 VS": "\U0001F600" + data, "一般字後夾帶補充平面 VS": "a" + supp,
+                              "兩個 VS16": "\u2705\ufe0f\ufe0f", "行首的 VS": "\ufe0fUse TypeScript.",
+                              "空白後的 VS": "Use \ufe0fTypeScript.", "補充平面 VS 在行首": "\U000e0100x",
+                              "RTL 行中 bidi 標記後的 VS": HEBREW + LRM + "\ufe0f"})
+
+
+def rule_file_hits(files: dict) -> list[str]:
+    hits, _ = scan(files)
+    return sorted(f for r, f in hits if r == UNICODE)
+
+
+class MoreAssistantRuleFiles(unittest.TestCase):
+    """#470：補上 Windsurf、Roo Code、Aider 的規則檔與 prompts/ 目錄下的 .txt。"""
+
+    BAD = "Use" + ZWSP + "TypeScript.\n"
+
+    def test_new_rule_files_are_scanned(self):
+        for rel in (".windsurf/rules/style", ".windsurf/rules/sub/a.txt", ".roo/rules/style.txt", ".roo/rules-code/x",
+                    ".roorules", "pkg/.roorules", ".aider.conf.yml", "app/.aider.conf.yml", "prompts/system.txt",
+                    "src/llm/prompts/agent.txt"):
+            with self.subTest(rel):
+                self.assertEqual(rule_file_hits({rel: self.BAD}), [rel])
+
+    def test_other_text_files_are_not(self):
+        for rel in ("notes.txt", "prompts/build.py", "prompts.txt", "docs/prompt.txt", ".windsurfx/rules/a", ".rooconfig",
+                    "requirements.txt", ".roo/config/a", ".roo/rulesx/a"):
+            with self.subTest(rel):
+                self.assertEqual(rule_file_hits({rel: self.BAD}), [])
+
+    def test_a_tree_with_only_new_rule_files_is_examined(self):
+        _, cov = scan({".roorules": "Use TypeScript.\n"})
+        self.assertEqual(cov[UNICODE_CONTROL]["state"], "pass")
+        _, cov = scan({"app.py": "x = 1\n"})
+        self.assertEqual(cov[UNICODE_CONTROL]["state"], "not_applicable")
+        for name in (".windsurf/rules/", ".roo/rules", ".aider.conf.yml", "prompts/"):
+            with self.subTest(name):
+                self.assertIn(name, cov[UNICODE_CONTROL]["reason"])
+
+
+def rls_messages(files: dict) -> list[str]:
+    """files 寫成受測樹執行 G4 靜態檢查 → supabase-table-without-rls 的訊息（依檔名、行序）。"""
+    with tempfile.TemporaryDirectory() as d:
+        tree, out = pathlib.Path(d, "tree"), pathlib.Path(d, "out")
+        for rel, body in files.items():
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text(body, encoding="utf-8")
+        subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+        sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+    return sorted(r["message"]["text"] for r in sarif["runs"][0]["results"] if r["ruleId"] == NO_RLS)
+
+
+class RlsTableNamesAndMigrationOrder(unittest.TestCase):
+    """#471：表名去引號、補上預設 schema public 後比對；同一個 migrations 目錄中，建表之後（同檔或之後的檔案）啟用都算。"""
+    M = "supabase/migrations/"
+
+    def test_quoted_and_schema_qualified_names_are_the_same_table(self):
+        for create, enable in [('"public"."notes"', '"public"."notes"'), ('"public"."notes"', "notes"),
+                               ("notes", "public.notes"), ("public.notes", '"notes"'), ("Notes", "notes"),
+                               ('"Notes"', '"Notes"'), ("app.notes", "APP.Notes")]:
+            with self.subTest(create=create, enable=enable):
+                sql = f"create table {create} (id bigint);\nalter table {enable} enable row level security;\n"
+                self.assertEqual(rls_messages({self.M + "001.sql": sql}), [])
+
+    def test_different_tables_are_not_confused(self):
+        for create, enable in [('"Notes"', "notes"), ("private.notes", "notes"), ("notes", "private.notes"),
+                               ("notes", "notes_archive")]:
+            with self.subTest(create=create, enable=enable):
+                sql = f"create table {create} (id bigint);\nalter table {enable} enable row level security;\n"
+                self.assertEqual(len(rls_messages({self.M + "001.sql": sql})), 1)
+
+    def test_the_message_names_the_table_not_the_schema(self):
+        msgs = rls_messages({self.M + "001.sql": 'create table "public"."notes" (id bigint);\n'})
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("public.notes", msgs[0])
+        msgs = rls_messages({self.M + "001.sql": 'create table if not exists "App"."Notes" (id bigint);\n'})
+        self.assertIn('"App"."Notes"', msgs[0])
+
+    def test_alter_table_variants_count(self):
+        for enable in ("alter table only notes enable row level security;", "alter table if exists notes enable row level security;",
+                       "ALTER TABLE IF EXISTS ONLY public.notes ENABLE ROW LEVEL SECURITY;"):
+            with self.subTest(enable):
+                self.assertEqual(rls_messages({self.M + "001.sql": "create table notes (id bigint);\n" + enable + "\n"}), [])
+
+    def test_enabling_in_a_later_migration_counts(self):
+        files = {self.M + "20240101_create.sql": "create table notes (id bigint);\n",
+                 self.M + "20240102_rls.sql": "alter table public.notes enable row level security;\n"}
+        self.assertEqual(rls_messages(files), [])
+
+    def test_enabling_before_the_table_exists_does_not_count(self):
+        files = {self.M + "20240101_rls.sql": "alter table notes enable row level security;\n",
+                 self.M + "20240102_create.sql": "create table notes (id bigint);\n"}
+        self.assertEqual(len(rls_messages(files)), 1)
+        sql = "alter table notes enable row level security;\ncreate table notes (id bigint);\n"
+        self.assertEqual(len(rls_messages({self.M + "001.sql": sql})), 1, "同檔也要在建表之後")
+
+    def test_enabling_in_another_migrations_directory_does_not_count(self):
+        for create, enable in [("supabase/migrations/001.sql", "apps/web/supabase/migrations/002.sql"),
+                               ("apps/web/supabase/migrations/001.sql", "supabase/migrations/002.sql")]:
+            with self.subTest(create):
+                files = {create: "create table notes (id bigint);\n",
+                         enable: "alter table notes enable row level security;\n"}
+                self.assertEqual(len(rls_messages(files)), 1)
+
+    def test_one_directory_per_migration_is_the_same_group(self):
+        # prisma 式 migrations/<名稱>/migration.sql：同一組 migrations
+        files = {"prisma/migrations/20240101_init/migration.sql":
+                     "create table notes (id bigint, owner uuid references auth.users (id));\n",
+                 "prisma/migrations/20240102_rls/migration.sql": "alter table notes enable row level security;\n"}
+        self.assertEqual(rls_messages(files), [])
+        del files["prisma/migrations/20240102_rls/migration.sql"]
+        self.assertEqual(len(rls_messages(files)), 1, "範圍內：沒有啟用要報（不是因為不在範圍內才安靜）")
+
+    def test_a_dropped_table_is_not_reported(self):
+        files = {self.M + "001.sql": "create table notes (id bigint);\n", self.M + "002.sql": "drop table if exists notes, other;\n"}
+        self.assertEqual(rls_messages(files), [])
+
+    def test_recreating_a_table_needs_enabling_again(self):
+        files = {self.M + "001.sql": "create table notes (id bigint);\nalter table notes enable row level security;\n",
+                 self.M + "002.sql": "drop table notes;\ncreate table notes (id bigint, body text);\n"}
+        self.assertEqual(len(rls_messages(files)), 1)
+
+    def test_every_table_is_reported_where_it_was_created(self):
+        files = {self.M + "001.sql": "create table a (id bigint);\ncreate table b (id bigint);\n",
+                 self.M + "002.sql": "alter table a enable row level security;\n"}
+        hits, _ = scan(files)
+        self.assertEqual(hits, [(NO_RLS, self.M + "001.sql")])
+        self.assertIn("public.b", rls_messages(files)[0])
+
+
+class NextJsMiddlewareJs(unittest.TestCase):
+    """#472：Next.js 的 middleware.js／.mjs（含 src/）與 middleware.ts 同樣檢查。"""
+
+    def test_js_middleware_is_checked(self):
+        for rel in ("middleware.js", "middleware.mjs", "src/middleware.js"):
+            with self.subTest(rel):
+                hits, cov = scan({rel: mw()})
+                self.assertEqual([f for r, f in hits if r == MW], [rel])
+                self.assertEqual(cov[MW_CONTROL]["state"], "fail")
+                here = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+                hits, cov = scan({rel: mw(), here + "app/api/admin/route.js": GUARDED})
+                self.assertEqual([f for r, f in hits if r == MW], [])
+                self.assertEqual(cov[MW_CONTROL]["state"], "pass")
+
+    def test_middleware_js_with_only_the_middleware_export_is_nextjs(self):
+        # 沒有 import next/server，只 export middleware：仍是 Next.js middleware（proxy 的訊號不適用於 middleware 檔）
+        for src in ("export function middleware(req) {\n  return Response.redirect('/login')\n}\n",
+                    "export const middleware = (req) => Response.redirect('/login')\n"):
+            with self.subTest(src):
+                self.assertEqual([f for r, f in scan({"middleware.js": src})[0] if r == MW], ["middleware.js"])
+
+    def test_default_export_with_a_next_server_import_is_nextjs(self):
+        for imp in ("import { NextResponse } from 'next/server'\n", "const { NextResponse } = require('next/server')\n"):
+            with self.subTest(imp):
+                src = imp + "export default function (req) {\n  return NextResponse.next()\n}\n"
+                self.assertEqual([f for r, f in scan({"middleware.js": src})[0] if r == MW], ["middleware.js"])
+
+    def test_other_files_named_middleware_are_not_nextjs(self):
+        for rel in ("lib/middleware.cjs", "middleware.json", "src/auth/middleware.py"):
+            with self.subTest(rel):
+                self.assertEqual([f for r, f in scan({rel: "x = 1\n"})[0] if r == MW], [])
+        # Express 專案的 middleware.js（沒有 Next.js 訊號）不是 Next.js middleware
+        helper = "module.exports.requireAuth = (req, res, next) => req.user ? next() : res.sendStatus(401)\n"
+        self.assertEqual([f for r, f in scan({"middleware.js": helper})[0] if r == MW], [])
+        # Next.js 訊號只在註解或字串裡也不算
+        for label, extra in {"註解": "// import { NextResponse } from 'next/server'\n",
+                             "字串": "const doc = 'export function middleware() {}'\n"}.items():
+            with self.subTest(label):
+                self.assertEqual([f for r, f in scan({"middleware.js": extra + helper})[0] if r == MW], [])
+
+
+NEXT_PROXY = ("import { NextResponse } from 'next/server'\n"
+              "export function proxy(req) {\n"
+              "  if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))\n"
+              "  return NextResponse.next()\n}\n")
+
+
+class NextJsProxy(unittest.TestCase):
+    """#636：Next.js 16 把 middleware 改名為 proxy（proxy.ts／proxy.js）。proxy.* 是常見檔名，所以要 Next.js 訊號，
+    且和 app／ 或 pages／ 同一層。判定與 middleware 相同：涵蓋的 route handler 全部自行驗授權才不報。"""
+
+    def hits(self, files):
+        hits, cov = scan(files)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]["state"]
+
+    def test_proxy_is_checked_like_middleware(self):
+        for rel in ("proxy.ts", "proxy.js", "src/proxy.ts"):
+            here = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+            with self.subTest(rel):
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "app/api/admin/route.ts": OPEN}), ([rel], "fail"))
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "app/api/admin/route.ts": GUARDED}), ([], "pass"))
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "pages/api/admin.js": OPEN})[0], [rel])
+
+    def test_every_documented_export_form_is_recognised(self):
+        for label, src in {
+            "export function proxy": "export function proxy(req) { return Response.next() }\n",
+            "export async function proxy": "export async function proxy(req) { return Response.next() }\n",
+            "export default function proxy": "export default function proxy(req) { return Response.next() }\n",
+            "export const proxy": "export const proxy = (req) => Response.next()\n",
+            "export { proxy }": "function proxy(req) { return Response.next() }\nexport { proxy }\n",
+            "export default 搭配 next/server": "import { NextResponse } from 'next/server'\nexport default function (req) { return NextResponse.next() }\n",
+            "require next/server": "const { NextResponse } = require('next/server')\nmodule.exports = (req) => NextResponse.next()\n",
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.hits({"proxy.ts": src, "app/page.tsx": "export default () => null\n"})[0], ["proxy.ts"])
+
+    def test_the_matcher_limits_what_proxy_covers(self):
+        src = NEXT_PROXY + "export const config = { matcher: ['/dashboard/:path*'] }\n"
+        files = {"proxy.ts": src, "app/dashboard/route.ts": GUARDED, "app/api/open/route.ts": OPEN}
+        self.assertEqual(self.hits(files), ([], "pass"))
+
+    def test_other_proxy_files_are_not_nextjs(self):
+        for label, files in {
+            "http-proxy 設定": {"proxy.js": "const httpProxy = require('http-proxy')\nmodule.exports = httpProxy.createProxyServer({})\n",
+                                "app/page.tsx": "export default () => null\n"},
+            "訊號只在註解": {"proxy.ts": "// export function proxy() {}\nexport default { target: 'http://localhost:3000' }\n",
+                             "app/page.tsx": "export default () => null\n"},
+            "訊號只在字串": {"proxy.ts": "const s = \"import x from 'next/server'\"\nexport default s\n",
+                             "app/page.tsx": "export default () => null\n"},
+            "旁邊沒有 app／pages": {"proxy.ts": NEXT_PROXY, "src/app/page.tsx": "export default () => null\n"},
+            "子目錄的 proxy": {"lib/proxy.ts": NEXT_PROXY, "app/api/admin/route.ts": OPEN},
+            "沒有 Next.js 專案": {"proxy.ts": NEXT_PROXY},
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.hits(files)[0], [])
+
+    def test_a_tree_with_only_proxy_is_examined(self):
+        _, state = self.hits({"proxy.ts": NEXT_PROXY, "app/api/admin/route.ts": GUARDED})
+        self.assertEqual(state, "pass")
+        _, cov = scan({"proxy.ts": "module.exports = {}\n", "app/page.tsx": "export default () => null\n"})
+        self.assertEqual(cov[MW_CONTROL]["state"], "not_applicable")
+        self.assertIn("proxy.ts", cov[MW_CONTROL]["reason"])
+
+    def test_an_unreadable_proxy_next_to_app_is_reported_and_untested(self):
+        hits, cov = scan({"app/api/admin/route.ts": GUARDED}, dangling=("proxy.ts",))
+        self.assertEqual([f for r, f in hits if r == MW], ["proxy.ts"])
+        self.assertEqual(cov[MW_CONTROL]["state"], "fail")
+        self.assertIn("proxy.ts", str(cov[MW_CONTROL]))
+
+
+EXPRESS_APP = ("const express = require('express')\nconst app = express()\n"
+               "app.use(express.json())\napp.use(requireAuth)\n")
+GET_OPEN = "app.get('/orders/:id', async (req, res) => {\n  res.json(await db.orders.find(req.params.id))\n})\n"
+
+
+class ExpressSingleMiddleware(unittest.TestCase):
+    """#472：Express 的 app／router 以 use() 掛授權 middleware，而所屬應用沒有任何路由層授權 → 報（advisory）。
+    路由層授權＝路由註冊帶授權 middleware 參數（app.get('/x', requireAuth, h)），或 handler 內檢查身分並回 401／403。"""
+
+    def mw_hits(self, files):
+        hits, cov = scan(files)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]["state"]
+
+    def test_global_auth_without_route_level_checks_is_reported(self):
+        self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + GET_OPEN}), (["server.js"], "fail"))
+
+    def test_import_syntax_and_router_and_ts(self):
+        for label, src in {
+            "ESM": "import express from 'express'\nconst app = express()\napp.use(authenticate)\n" + GET_OPEN,
+            "Router": "const { Router } = require('express')\nconst router = Router()\nrouter.use(verifyToken)\n"
+                      "router.get('/me', (req, res) => res.json(req.user))\n",
+            "express.Router": "const express = require('express')\nconst api = express.Router()\n"
+                              "api.use(passport.authenticate('jwt', { session: false }))\napi.post('/x', (req, res) => res.end())\n",
+            "path 前綴": "const express = require('express')\nconst app = express()\napp.use('/api', isAuthenticated)\n" + GET_OPEN,
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"src/app.ts": src})[0], ["src/app.ts"])
+
+    def test_route_level_auth_middleware_is_a_second_layer(self):
+        src = EXPRESS_APP + "app.get('/orders/:id', requireAuth, async (req, res) => res.json({}))\n"
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+        src = EXPRESS_APP + "app.delete('/orders/:id', [checkJwt, requireRole('admin')], (req, res) => res.end())\n"
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+
+    def test_handler_level_check_is_a_second_layer(self):
+        src = EXPRESS_APP + ("app.get('/orders/:id', async (req, res) => {\n"
+                             "  if (!req.user) return res.status(401).json({ error: 'unauthorized' })\n"
+                             "  res.json({})\n})\n")
+        self.assertEqual(self.mw_hits({"server.js": src}), ([], "pass"))
+
+    def test_route_level_auth_in_another_file_of_the_same_app_counts(self):
+        files = {"src/app.js": EXPRESS_APP + "app.use('/orders', require('./routes/orders'))\n",
+                 "src/routes/orders.js": "const router = require('express').Router()\n"
+                                         "router.get('/:id', requireAuth, (req, res) => res.json({}))\nmodule.exports = router\n"}
+        self.assertEqual(self.mw_hits(files), ([], "pass"))
+
+    def test_route_level_auth_elsewhere_does_not_count(self):
+        other = "const express = require('express')\nconst r = express.Router()\nr.get('/x', requireAuth, (q, s) => s.end())\n"
+        for label, rel in {"另一個應用": "admin/routes.js", "測試檔": "src/__tests__/app.test.js", "spec": "src/app.spec.ts",
+                           "__tests__ 目錄": "src/__tests__/helpers.js", "test 目錄": "src/test/routes.js"}.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"src/app.js": EXPRESS_APP + GET_OPEN, rel: other})[0], ["src/app.js"])
+
+    def test_not_the_single_middleware_pattern(self):
+        for label, files in {
+            "沒有授權 middleware": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                                 "app.use(express.json())\napp.use(cors())\n" + GET_OPEN},
+            "註解掉的 use": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                          "// app.use(requireAuth)\n" + GET_OPEN},
+            "不是 Express": {"server.js": "const app = createApp()\napp.use(requireAuth)\n" + GET_OPEN},
+            "字串裡的 express": {"server.js": "const s = \"require('express')\"\nconst app = express()\napp.use(requireAuth)\n"},
+            "掛載登入路由": {"server.js": "const express = require('express')\nconst app = express()\n"
+                                          "app.use('/auth', authRouter)\napp.use('/authors', authorsController)\n"
+                                          "app.use(require('./routes'))\napp.use(express.json())\n" + GET_OPEN},
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits(files)[0], [])
+
+    def test_route_arguments_are_split_at_the_top_level(self):
+        quiet = {
+            "字串中的跳脫引號": "app.get('/it\\'s', requireAuth, (req, res) => res.end())\n",
+            "跨行的樣板字面值": "app.get(`/orders/\n:id`, requireAuth, (req, res) => res.end())\n",
+            "handler 後的尾逗號": "app.get('/me', (req, res) => {\n  if (!req.user) return res.sendStatus(401)\n  res.end()\n},)\n",
+        }
+        for label, route in quiet.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + route}), ([], "pass"))
+        loud = {
+            "handler 內呼叫名稱含 auth 的函式": "app.get('/orders/:id', async (req, res) => { audit.logAuthEvent(req, 'view'); res.end() })\n",
+            "path 是名稱含 auth 的變數": "app.get(paths.oauthCallback, async (req, res) => res.end())\n",
+            "handler 只讀 req.user、不拒絕": "app.get('/orders', async (req, res) => res.json(await db.find({ owner: req.user.id })))\n",
+            "設定讀取與空呼叫": "const env = app.get('env')\napp.all()\n" + GET_OPEN,
+        }
+        for label, route in loud.items():
+            with self.subTest(label):
+                self.assertEqual(self.mw_hits({"server.js": EXPRESS_APP + route})[0], ["server.js"])
+
+    def test_names_that_only_look_like_auth(self):
+        src = "const express = require('express')\nconst app = express()\napp.use(loadAuthorProfile)\n" + GET_OPEN
+        self.assertEqual(self.mw_hits({"server.js": src})[0], [])
+        src = "const express = require('express')\nconst app = express()\napp.use(authorize('admin'))\n" + GET_OPEN
+        self.assertEqual(self.mw_hits({"server.js": src})[0], ["server.js"])
+
+    def test_the_finding_points_at_the_use_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            tree, out = pathlib.Path(d, "tree"), pathlib.Path(d, "out")
+            tree.mkdir()
+            (tree / "server.js").write_text(EXPRESS_APP + GET_OPEN, encoding="utf-8")
+            subprocess.run([sys.executable, "-X", "utf8", "-I", str(SCRIPT), "--target", str(tree), "--out", str(out)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+            res = [r for r in json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))["runs"][0]["results"]
+                   if r["ruleId"] == MW]
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["locations"][0]["physicalLocation"]["region"]["startLine"], 4)
+        self.assertIn("第 4 行", res[0]["message"]["text"])
+
+    def test_express_files_are_examined(self):
+        _, state = self.mw_hits({"server.js": "const express = require('express')\nconst app = express()\n" + GET_OPEN})
+        self.assertEqual(state, "pass")
+        _, cov = scan({"server.js": "console.log(1)\n"})
+        self.assertEqual(cov[MW_CONTROL]["state"], "not_applicable")
+        self.assertIn("Express", cov[MW_CONTROL]["reason"])
+        self.assertIn("middleware.js", cov[MW_CONTROL]["reason"])
+
+    def test_unreadable_route_file_in_scope_makes_it_untested(self):
+        hits, cov = scan({"src/app.js": EXPRESS_APP + GET_OPEN}, dangling=("src/routes/x.js",))
+        self.assertEqual([f for r, f in hits if r == MW], ["src/app.js"])
+        self.assertIn("src/routes/x.js", str(cov[MW_CONTROL]))

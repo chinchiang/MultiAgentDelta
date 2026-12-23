@@ -565,7 +565,7 @@ def _workflow_step(prefix: str, workflow: str = "staging-blackbox.yml") -> str |
 def _fixture_path(inp: dict) -> str | None:
     """案例 input.path 的第一個實際路徑（保留目錄，掃描器靠目錄 glob 找檔）；「a + b」取 a。
     Dockerfile 沒有副檔名，另以檔名比對（checkov 依檔名 Dockerfile／*.Dockerfile 辨識 dockerfile framework）。"""
-    m = re.search(r"[\w.\-/]+\.(py|js|ts|tsx|jsx|sql|tf|ya?ml|json|md|mdc|toml)\b|\.(cursorrules|windsurfrules|clinerules)\b"
+    m = re.search(r"[\w.\-/]+\.(py|js|ts|tsx|jsx|sql|tf|ya?ml|json|md|mdc|toml|txt)\b|(?:[\w.\-]+/)*\.(cursorrules|windsurfrules|clinerules|roorules)\b"
                   r"|(?:[\w.\-]+/)*(?:[\w\-]+\.)?Dockerfile\b",
                   inp.get("path") or "")
     if not m:
@@ -574,9 +574,37 @@ def _fixture_path(inp: dict) -> str | None:
     return None if rel.is_absolute() or ".." in rel.parts else str(rel)
 
 
+def g4_negative_check(case: dict, hits, err, cov: dict):
+    """G4 反例只有在對應控制的 coverage 是 pass 時才算數（#515）；untested／not_applicable／缺席 → incomplete（不是 TN）。
+    以前只看 SARIF：讀檔失敗（untested）或沒有檢查對象（not_applicable）的反例都空洞地算 TN。正例與命中（FP）照舊。
+    對應控制＝規則在 cwe-map 的 control_ids 中、出現在 G4 coverage 的那些（MCP 規則另有 ASVS5-V10.1，coverage 只記 VS-G4-MCP-RESOURCE-INDICATOR）。"""
+    rule = case["expected"].get("rule_id")
+    if err or hits is None or case["expected"].get("should_flag") or rule in hits:
+        return hits, err
+    ctls = sorted(_rule_controls().get(rule, set()) & set(cov)) or sorted(_rule_controls().get(rule, set()))   # 缺席也列出控制名
+    bad = [f"{c} 覆蓋為 {cov.get(c) or '缺席'}" for c in ctls if cov.get(c) != "pass"]
+    if not ctls or bad:
+        return None, f"{'、'.join(bad) or f'{rule} 沒有對應的控制'}：反例沒有真的檢查到，不能算 TN"
+    return hits, err
+
+
+def _g4_files(inp: dict) -> dict[str, str] | None:
+    """input.files（相對路徑 → 文字內容）；不是 dict、路徑不是相對路徑或含 ..、內容不是字串 → None。空的 dict 回 {}（呼叫端當成不合法）。"""
+    files = inp.get("files")
+    if not isinstance(files, dict):
+        return None
+    for rel, body in files.items():
+        pp = pathlib.PurePosixPath(str(rel))
+        if pp.is_absolute() or ".." in pp.parts or not isinstance(body, str):
+            return None
+    return {str(k): v for k, v in files.items()}
+
+
 class G4StaticRunner(Runner):
     """執行 scripts/g4_static.py（G4 靜態檢查，與 g4_access.py 同一支）：把 fixture 寫到暫存 repo 的原路徑，再跑該腳本
-    （含腳本呼叫 scripts/g4_mcp.py 的 mcp_resource_indicator）。所有 SARIF 等級都算偵測（G4 的 single-middleware 本來就以 note 等級回報 advisory）。"""
+    （含腳本呼叫 scripts/g4_mcp.py 的 mcp_resource_indicator）。所有 SARIF 等級都算偵測（G4 的 single-middleware 本來就以 note 等級回報 advisory）。
+    fixture：input.snippet 寫到 input.path 的第一個路徑；或 input.files（路徑 → 內容）寫出多個檔（#514，Next.js middleware 與 route handler）。
+    反例另看 g4-gate.json 的 coverage（g4_negative_check，#515）。"""
     name = "g4-static"
     SCRIPT = ROOT / "scripts/g4_static.py"
 
@@ -597,29 +625,37 @@ class G4StaticRunner(Runner):
             return "找不到 scripts/g4_static.py"
         if exp.get("rule_id") not in self.rules:
             return f"{exp.get('rule_id')} 不由 G4 靜態檢查實作"
-        if inp.get("kind") not in ("code", "iac", "config") or not inp.get("snippet"):
-            return "需要 code／iac／config snippet"
+        if inp.get("kind") not in ("code", "iac", "config"):
+            return "需要 code／iac／config 案例"
+        if "files" in inp:
+            return None if _g4_files(inp) else "input.files 須是非空的（相對路徑 → 文字內容）"
+        if not inp.get("snippet"):
+            return "需要 snippet 或 files"
         if not _fixture_path(inp):
             return "input.path 無法對應單一檔案路徑"
         return None
 
     def run(self, case):
         inp = case["input"]
-        snippet = str(inp["snippet"])
-        for k, v in PLACEHOLDERS.items():
-            snippet = snippet.replace(k, v)
+        files = _g4_files(inp) if "files" in inp else {_fixture_path(inp): str(inp["snippet"])}
         with tempfile.TemporaryDirectory() as d:
             repo, out = pathlib.Path(d) / "repo", pathlib.Path(d) / "reports"   # 輸出在受測目錄以外，不成為掃描內容
-            target = repo / _fixture_path(inp)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(snippet, encoding="utf-8")
+            for rel, body in files.items():
+                for k, v in PLACEHOLDERS.items():
+                    body = body.replace(k, v)
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
             try:
                 subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
                                check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
                 sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+                gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"G4 靜態檢查執行失敗：{type(e).__name__}"
-        return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None
+        hits = {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}
+        cov = {c.get("control_id"): c.get("state") for c in gate.get("coverage") or [] if isinstance(c, dict)}
+        return g4_negative_check(case, hits, None, cov)
 
 
 def _implemented_by(tool: str) -> dict[str, set[str]]:
@@ -1145,13 +1181,14 @@ class IntegrationRunner(Runner):
       g5-ssrf-denylist     g5_api_probes.run_probes 打只擋 169.254 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200
                            但不是 canary 的內容）；canary 沒有被明確拒絕也沒確認抓到 → ssrf_metadata 不得記 pass（#552）
       g5-login-5xx         g5_api_probes.run_probes 打登入端點一律回 500 的本機 stub：沒有 429 也不能判缺速率限制（#552）
+      g4-tree              g4_static.py --target 掃描 input.files 寫出的受驗樹（沒有可分析的檔案 → not_applicable，#327）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
     run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
     SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g5-endpoint-405", "g5-off-origin", "g5-ssrf-denylist",
-                 "g5-login-5xx", "g6-gate")
+                 "g5-login-5xx", "g4-tree", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1176,7 +1213,7 @@ class IntegrationRunner(Runner):
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
         if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g5-endpoint-405": "G5",
-                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g6-gate": "G6"}[sc]:
+                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g4-tree": "G4", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
 
@@ -1194,7 +1231,7 @@ class IntegrationRunner(Runner):
     def _scenario(self, case):
         return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
                 "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
-                "g5-login-5xx": self._g5_login_5xx,
+                "g5-login-5xx": self._g5_login_5xx, "g4-tree": self._g4_tree,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
@@ -1426,6 +1463,26 @@ class IntegrationRunner(Runner):
         if missing:
             raise ValueError(f"tests.yaml 沒有 vibesec_check {sorted(missing)}")
         return rows
+
+    # -- G4：靜態檢查掃描一棵受驗樹（#327）--------------------------------------------
+    def _g4_tree(self, case):
+        """input.files（相對路徑 → 內容）寫成受驗樹，以 CI 同一支 g4_static.py --target 掃描。
+        LLM 審查控制在這一步一律 pending，閘門最多是 incomplete；案例以 expected.coverage 檢查各靜態控制的狀態。"""
+        files = case["input"].get("files") or {}
+        with tempfile.TemporaryDirectory() as d:
+            dp, out = pathlib.Path(d) / "tree", pathlib.Path(d) / "out"
+            for rel, text in files.items():
+                p = dp / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            dp.mkdir(exist_ok=True)
+            p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/g4_static.py"), "--target", str(dp),
+                                "--out", str(out)], capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=ROOT)
+            if not (out / "g4-gate.json").exists():
+                return None, f"g4_static 沒有寫出閘門結果（exit {p.returncode}）：{self._clip((p.stderr or '').strip(), tail=True)}", None
+            gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
+            sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
+        return {r.get("ruleId") for run in sarif.get("runs", []) for r in run.get("results", [])}, None, gate
 
     def _g6_gate(self, case):
         fx = case["input"].get("fixture") or {}

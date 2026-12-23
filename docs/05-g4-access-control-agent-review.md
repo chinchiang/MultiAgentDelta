@@ -57,6 +57,8 @@ const { data } = await supabase.from('todos').select('*').eq('id', id).eq('user_
 
 靜態規則 `vibesec.g4.missing-owner-filter`（py）/ `-supabase-js`（advisory（L3 升 blocking），CWE-639；`-supabase-js` 的 semgrep 規則 `vibesec_rule_id` 對到 `missing-owner-filter`，等級跟它相同）；黑箱證實由 G5 `vibesec.g5.bola-cross-account`。
 
+這一項的靜態檢查由 G3 的 semgrep 規則負責：`config/semgrep/vibesec-rules.yaml` 的 `vibesec.g4.missing-owner-filter` 與 `vibesec.g4.missing-owner-filter-supabase-js`，經 `scripts/g3_sast.py`（CI 為 G3 job）執行。`scripts/g4_static.py` 沒有實作 owner binding，G4 gate JSON 也沒有它的覆蓋項（#327）；semgrep 沒涵蓋的語言、框架與既有程式碼，由 LLM 審查與人工檢查補足。
+
 ### 2. Supabase Row Level Security（`supabase_rls`）
 
 Supabase 前端直連資料庫，RLS 是唯一的資料層授權；新建表**預設不啟用**。
@@ -77,7 +79,14 @@ create policy "todos_delete_own" on public.todos
 -- 多租戶：改比 tenant_id = (auth.jwt() ->> 'tenant_id')::uuid
 ```
 
-規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（同一 migration 建表但無 enable，advisory（L3 升 blocking）；經 G3 回報時 semgrep 規則對到 `supabase-rls-disabled`，L3 同樣是 blocking，兩條路徑等級一致，#401）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
+規則：`vibesec.g4.supabase-rls-disabled`（`disable row level security`，advisory（L3 升 blocking），CWE-284）、`vibesec.g4.supabase-table-without-rls`（建表後沒有啟用 RLS，advisory（L3 升 blocking）；經 G3 回報時 semgrep 規則對到 `supabase-rls-disabled`，L3 同樣是 blocking，兩條路徑等級一致，#401）。`service_role` key 只能在伺服器端使用（G2 有專用規則）。
+
+G4 靜態檢查判斷「建表後有沒有啟用」的方式（#471）：
+
+- **表名**：去掉雙引號（大小寫照原樣），沒加引號的轉小寫（Postgres 的規則），沒寫 schema 的是 `public`。所以 `"public"."notes"`、`public.notes`、`notes` 是同一張表，`"Notes"` 和 `notes` 不是。以前 `create table "public"."notes"` 的表名被抓成 `public`。
+- **範圍與順序**：同一個 migrations 目錄（路徑到最後一個 `migrations` 段）的檔案依檔名排序（Supabase 以時間戳記開頭），建表之後（同檔較後的敘述，或之後的檔案）有 `alter table [if exists] [only] <表> enable row level security` 才算。建表之前的不算；`drop table` 之後重建的表要再啟用一次。以前只看同一個檔案，下一個 migration 才啟用就誤報（L3 為 blocking）。
+- **G3 的 semgrep 規則**一次只看一個檔，跨檔啟用仍會命中；它的 schema 寫成 `"public".` 也認得（以前整個比對不到）。
+- `using (true)` 這類形同沒有限制的 policy 目前沒有檢查：新規則的等級與 CWE 登記需要人決定（見 #471）。
 
 「建表未啟用 RLS」只在有 **Supabase 訊號**時啟用（#574）：Prisma、Flyway、Knex、Django 的 `migrations/*.sql` 也建表，但授權不靠 RLS。`scripts/g4_static.py` 認得的訊號：
 
@@ -99,12 +108,21 @@ create policy "todos_delete_own" on public.todos
 
 修法：三層都做——路由層（middleware，快速拒絕）、服務層（`assert_owner(user, resource)`）、資料層（RLS / `WHERE owner_id`）。規則 `vibesec.g4.single-middleware-authz`（advisory，CWE-287 / CWE-863）。
 
-靜態檢查（`scripts/g4_static.py` 第 4 項）涵蓋兩種框架：
+靜態檢查（`scripts/g4_static.py` 第 4 項）涵蓋三種框架：
 
-- **Next.js**：只要有 `middleware.ts` 就提醒，因為 CVE-2025-29927 類型的繞過不看授權寫在哪裡。
+- **Next.js**：看 `middleware.ts`、`middleware.js`、`middleware.mjs`（#472）涵蓋的 route handler 有沒有自己的授權（#514；以前只要有 `middleware.ts` 就報）。`.js`／`.mjs` 要有 Next.js 訊號（import `next/server`，或 export 名為 `middleware` 的函式或常數），以免把 Express 專案的 helper 檔當成 Next.js middleware。Next.js 16 把 middleware 改名為 proxy（#636）：`proxy.ts`、`proxy.js` 用同樣的判定，但這個檔名常見於 http-proxy 或開發伺服器的設定，所以不論副檔名都要 Next.js 訊號（import `next/server`，或 export 名為 `proxy` 的函式或常數，含 `export default function proxy`），而且要和 `app/` 或 `pages/` 同一層（官方規定的位置：專案根目錄或 `src/`）。讀不到的 `proxy.*` 只看位置，照報並記 `untested`。
+  1. 涵蓋範圍：與 `middleware.ts` 同目錄的 `app/**/route.*` 與 `pages/api/**`（route group `(x)`、平行路由 `@slot` 不算路徑，動態區段 `[id]`、`[...slug]` 算一段），再以 `config.matcher` 篩選。matcher 只認字串、字串陣列與 `/:name`、`/:name*`、`/:name+`；沒有 matcher、正規表示式、物件寫法或變數 → 無法判定，從寬當成涵蓋所有 handler。
+  2. handler 自行驗授權：去掉註解後，同時有 session／auth 驗證的呼叫（`getServerSession()`、`auth()`、`currentUser()`、`verify…()`、`requireAuth…()` 等）與拒絕回應（401、403、`unauthorized`、`forbidden`）。
+  3. 涵蓋的 handler 全部自行驗授權 → 已是兩層，不報。沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 照報（讀不到另記 `untested`）。
+  CVE-2025-29927 類型的繞過讓 middleware 整個失效，所以要的是 route 層自己的檢查；授權是否涵蓋每個 HTTP 方法與資料層 owner 綁定，交給 LLM 審查。
+- **Express**（#472）：在字串以外 `require('express')`／`import … from 'express'` 的 JS／TS 檔。以 `express()`、`Router()`、`express.Router()` 建立的 app／router：
+  1. 以 `use()` 掛授權 middleware：參數中有授權名稱的識別字（`requireAuth`、`authenticate`、`passport.authenticate`、`isAuthenticated`、`verifyToken`、`checkJwt`、`jwt` 等；掛載路由的 `authRouter`、`authController`、`require('./routes')`，以及 `author` 開頭的名稱不算）。
+  2. middleware 所屬的應用（檔案所在目錄的子樹；測試檔 `tests/`、`__tests__/`、`*.test.*`、`*.spec.*` 不算）沒有任何路由層授權：路由註冊（`get`／`post`／`put`／`patch`／`delete`／`all`）在 path 與 handler 之間的 middleware 參數有授權名稱，或 handler 內檢查身分（`req.user`、`req.auth`、`req.session`、`isAuthenticated()`）並回 401／403。
+
+  兩者成立 → 報。只看去掉註解、字串以外的程式結構；跨檔 helper 與 `router.route().get()` 這類鏈式寫法不在靜態檢查範圍，交給 LLM 審查。
 - **FastAPI／Starlette**：以 `ast` 解析 import fastapi／starlette 的 `.py` 檔。下列兩個條件同時成立才報：
   1. `@app.middleware("http")` 函式或 `BaseHTTPMiddleware` 子類別內有授權訊號（Authorization 標頭、bearer、token、session、401／403 等）。授權交給同檔 helper 時（例如 `guard(request)`），檢查器會往下看一層。
-  2. 整個專案沒有任何路由層授權：沒有 `Security()`，也沒有依賴名稱像授權的 `Depends()`（`require_user`、`get_current_user`、`session` 等；`Depends(get_db)` 不算）。
+  2. middleware 所屬的應用沒有任何路由層授權：沒有 `Security()`，也沒有依賴名稱像授權的 `Depends()`（`require_user`、`get_current_user`、`session` 等；`Depends(get_db)` 不算）。「所屬的應用」是 middleware 檔案所在目錄的子樹，加上該檔以 `import`／`from … import` 明確匯入的專案內模組（絕對匯入依序以檔案所在目錄的每一層上層為套件根解析，相對匯入以檔案所在的套件解析）。測試檔（`tests/` 目錄下、`test_*.py`、`*_test.py`）的 `Depends` 一律不算（#313；以前整個專案只看一個布林值，另一個服務或測試檔的 `Depends` 就讓所有 middleware 都不報）。
 
   有路由層授權就不報，因為那已經是兩層；每條路由是否都涵蓋，交給 LLM 審查（`VS-G4-LLM-REVIEW`）。純 ASGI middleware（自訂 `__call__`）與跨檔 helper 不在靜態檢查範圍內，同樣由 LLM 審查補足。
 
@@ -149,23 +167,27 @@ coverage `VS-G4-AGENT-TOOL-ALLOWLIST` 與 `ASVS5-V2.3`：有發現 → `fail`；
 
 高影響動作定義：刪除 / 不可逆變更、金流、對外送信 / 發布、部署、改權限、對正式 DB 寫入。要求：Agent 先產出「擬執行內容」→ 人工核准（含 diff 或 SQL 預覽）→ 才執行；核准票有時效；全部寫稽核日誌（`ASVS5-V16.1`、MAESTRO-L5）。缺 HITL → `vibesec.g4.missing-hitl`（advisory，CWE-250）。對應 threat-model 的 `agents[].high_impact_tools` 與 `mitigations: [human_in_the_loop]`。
 
-靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；程式碼為 `agent_signals.AGENT_CODE_EXTS`：py／ts／tsx／mts／cts／js／jsx／mjs／cjs（#602；allow-list lint 與 G0 的 tool 訊號用同一組），另加 yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`@function_tool`、`tools=[…]`／`tools:`、`register_tool`／`registerTool`、`server.tool("…")`、`tool({name: …})`、工具定義 dict 的 `"input_schema"` 或 `"type": "function"`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／deploy／publish／send_email／grant／revoke…），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
+靜態規則（啟發式，`scripts/g4_static.py`；工具註冊脈絡與工具名稱的樣式在 `scripts/agent_signals.py`；程式碼為 `agent_signals.AGENT_CODE_EXTS`：py／ts／tsx／mts／cts／js／jsx／mjs／cjs（#602；allow-list lint 與 G0 的 tool 訊號用同一組），另加 yml／yaml／json；其中 yml／yaml／json 略過 `.github/`，因為 workflow 的 deploy／release job 不是 Agent 工具；全部略過 `evals/cases/`）：檔案有 Agent 工具註冊脈絡（`@tool`、`@mcp.tool()`、`@function_tool`、`tools=[…]`／`tools:`、`register_tool`／`registerTool`、`server.tool("…")`、`tool({name: …})`、工具定義 dict 的 `"input_schema"` 或 `"type": "function"`），註冊的工具名稱屬高影響動作（refund／transfer／payment／delete／drop／remove／deploy／publish／send_email／grant／revoke／execute_sql…；樣式在 `scripts/high_impact_tools.py`，與 G6 的 excessive agency 共用同一份，靶場另列的清單由 `validate.py` 檢查都被涵蓋，#556），且**同一檔案**看不到人工核准訊號（confirm、approval、HITL、`interrupt(`、`ask_user`、`require_human`…）→ `vibesec.g4.missing-hitl`（advisory）。核准訊號只看程式碼與設定值（#313）：比對前依副檔名先去掉註解與純文件字串——`.py` 去掉 `#` 註解與模組／類別／函式開頭的 docstring（無法解析時仍去掉 `#` 註解）；ts／js 系列去掉字串與樣板字面值以外的 `//`、`/* */`；`.yml`／`.yaml` 去掉引號外的 `#` 註解；`.json` 去掉引號外的 `#`、`//`、`/* */`。識別字、函式呼叫與設定鍵值原樣保留，所以寫在註解或說明文字裡的「confirm」不再讓高影響工具不報。只看單一檔案：核准做在其他檔案（框架設定、gateway、policy engine）時會誤報，請在 LLM 審查（VS-G4-LLM-REVIEW）說明；反過來，同檔案出現核准字樣不代表核准真的擋在執行前，跨檔與執行順序的確認仍由 LLM 審查負責。
 
 ### 6. Rules File Backdoor：隱形 Unicode 掃描（`rules_file_unicode`）
 
-掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；無副檔名的 AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`；repo 根目錄的 `.cursor/rules/`、`.clinerules/` 目錄下的所有檔案（不限副檔名）。任何層級都略過 `.git/`、`node_modules/`、`_trusted/`。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版，不含合法用法的豁免）：
+掃描範圍（`scripts/g4_static.py`）：任何目錄的 `.md` 與 `.mdc`（含 `.github/copilot-instructions.md`、`AGENTS.md`、`SKILL.md`、`CLAUDE.md`）；AI 助理規則檔 `.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.aider.conf.yml`；任何一層的 `.cursor/rules/`、`.windsurf/rules/`、`.clinerules/`、`.roo/rules/`、`.roo/rules-<mode>/` 目錄下的所有檔案（不限副檔名）；任何一層 `prompts/` 目錄下的 `.txt`（純文字 prompt）（#470；以前規則目錄只認 repo 根目錄）。任何層級都略過 `.git/`、`node_modules/`。規則檔讀不到、或是 symlink（不跟隨，避免 `CLAUDE.md -> 其他檔案` 繞過檢查）→ `VS-G4-RULES-FILE-UNICODE` 記 `untested` 並列出路徑（#313；以前靜默略過，控制記 `pass`）。禁止下列字元（下方的 grep／Python 是手動檢查用的簡化版，不含合法用法的豁免）：
 
 | 類別 | 碼位 |
 |---|---|
 | 零寬 | U+200B（ZWSP）、U+200C（ZWNJ）、U+200D（ZWJ）、U+2060（WJ）、U+FEFF（BOM / ZWNBSP；只有檔案的第一個字元不算，其他位置照報） |
 | Bidi 控制 | U+202A–U+202E（LRE、RLE、PDF、LRO、RLO）、U+2066–U+2069（LRI、RLI、FSI、PDI） |
 | 其他 | U+00AD（soft hyphen）、U+2061–U+2064、Unicode Tag 區 U+E0000–U+E007F |
+| 看似空白的填充字元（#470） | U+180E（蒙古文母音分隔符）、U+3164（Hangul Filler）、U+115F、U+1160、U+FFA0 |
+| 依脈絡判定（#470） | Bidi 標記 U+200E（LRM）、U+200F（RLM）、U+061C（ALM）；變體選擇符 U+FE00–U+FE0F、U+E0100–U+E01EF |
 
 合法用法只認三種（#588，`scripts/g4_static.py` 的 `invisible_hits`），其餘照舊回報：
 
 - **檔首的 BOM**：整個檔案的第一個字元（Windows 編輯器存成 UTF-8 with BOM）。
 - **emoji 序列內的 ZWJ**：前一個字元（略過一個 U+FE0F）與後一個字元都是 emoji，例如 U+1F469 U+200D U+1F4BB（女性技術人員）、U+1F3F3 U+FE0F U+200D U+1F308（彩虹旗）。本文件以碼位表示，不放實際的序列。
 - **單字內的連接控制字元**：前後都是阿拉伯文字的 ZWNJ（波斯文、烏爾都文），或前後都是印度系文字（U+0900–U+0DFF）的 ZWNJ／ZWJ。
+- **由右至左文字行中的 bidi 標記**（#470）：LRM、RLM、ALM 所在的同一行有希伯來文、阿拉伯文等由右至左的字母時不報；只有 ASCII 或中文的行照報。
+- **單獨的變體選擇符**（#470）：緊接在看得見的字之後、只有一個（emoji 的 U+FE0F、漢字異體 IVS）不報。連續兩個以上（可逐位元組夾帶資料）、在行首、或接在空白與其他隱形字元之後照報。
 
 前後必須都是看得見的字：連續的零寬字元、夾在 ASCII 或中文之間的 ZWJ／ZWNJ、只有一側是 emoji 的 ZWJ、emoji 後面的 Tag 字元，以及 bidi 控制字元，都照報。
 
@@ -191,7 +213,7 @@ EOF
 
 MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canonical URI>`；MCP server 驗證 `aud` 等於自己，拒絕為其他資源簽發的 Token（防 token passthrough / confused deputy）。檢查：授權請求與 token 請求含 `resource` 參數；server 端驗 `aud`；不把上游 Token 原樣轉給下游 API。缺失 → `vibesec.g4.mcp-missing-resource-indicator`（advisory，CWE-863，`ASVS5-V10.1`）。
 
-靜態規則（啟發式，判定在 `scripts/g4_mcp.py`，MCP 程式碼或設定的判定範圍與樣式在 `scripts/agent_signals.py`；由 `scripts/g4_static.py` 呼叫；CI、本機／harness 版 `scripts/g4_access.py` 與 `run_evals.py` 都執行這同一支腳本，CI 與本機的 G4 gate JSON 都含此控制；受信任樹缺這支模組或執行失敗 → `untested` 並寫進 `status_reason`）：py / ts / tsx / js / mjs / cjs / json / yaml / yml / toml（`MCP_EXTS`）；略過開頭為 `.git/`、`node_modules/`、`.github/`、`evals/cases/`、`_trusted/`、`reports/` 的路徑（`MCP_SKIP`），`scripts/g4_mcp.py` 另外略過任何層級的 `node_modules/`；清單以程式為準；檔案是 MCP 程式碼或設定（`from mcp…`／`import mcp`／`fastmcp`、`"@modelcontextprotocol/…"`、`mcpServers` 鍵），同檔案有 OAuth／Token 驗證脈絡（oauth、`grant_type`、`token_endpoint`、`jwt.decode`、`TokenVerifier`、`AuthSettings`、`Bearer`…），且看不到 `resource=`／`resource:`／`resource_server_url`／`audience`／`aud` 綁定，或明確關掉 `verify_aud` → 回報。coverage `VS-G4-MCP-RESOURCE-INDICATOR`：有命中 → `fail`（另有無法評估的候選檔時寫進原因）；沒有命中，但範圍內有讀不到的檔案，或 symlink（不跟隨，避免讀到受驗樹之外的內容）→ `untested`，原因列出路徑與例外類型（沒看到內容不等於沒有 MCP，AGENTS.md 規則 2；#384）；沒有 MCP 程式碼或設定、或 MCP 未見 OAuth 流程（例如 stdio server）→ `not_applicable`（附理由）；MCP OAuth 檔案皆見綁定 → `pass`（啟發式；token passthrough 與驗證順序仍由 LLM 審查確認）。只看單一檔案：綁定做在共用 auth 模組時會誤報。
+靜態規則（啟發式，判定在 `scripts/g4_mcp.py`，MCP 程式碼或設定的判定範圍與樣式在 `scripts/agent_signals.py`；由 `scripts/g4_static.py` 呼叫；CI、本機／harness 版 `scripts/g4_access.py` 與 `run_evals.py` 都執行這同一支腳本，CI 與本機的 G4 gate JSON 都含此控制；受信任樹缺這支模組或執行失敗 → `untested` 並寫進 `status_reason`）：py / ts / tsx / js / mjs / cjs / json / yaml / yml / toml（`MCP_EXTS`）；略過開頭為 `.git/`、`node_modules/`、`.github/`、`evals/cases/`、`reports/` 的路徑（`agent_signals.G4_SKIP`）；`_trusted/` 只在它就是受信任副本本身時略過（見「自動化作法」，#327），`scripts/g4_mcp.py` 另外略過任何層級的 `node_modules/`；清單以程式為準；檔案是 MCP 程式碼或設定（`from mcp…`／`import mcp`／`fastmcp`、`"@modelcontextprotocol/…"`、`mcpServers` 鍵），同檔案有 OAuth／Token 驗證脈絡（oauth、`grant_type`、`token_endpoint`、`jwt.decode`、`TokenVerifier`、`AuthSettings`、`Bearer`…），且看不到 `resource=`／`resource:`／`resource_server_url`／`audience`／`aud` 綁定，或明確關掉 `verify_aud` → 回報。coverage `VS-G4-MCP-RESOURCE-INDICATOR`：有命中 → `fail`（另有無法評估的候選檔時寫進原因）；沒有命中，但範圍內有讀不到的檔案，或 symlink（不跟隨，避免讀到受驗樹之外的內容）→ `untested`，原因列出路徑與例外類型（沒看到內容不等於沒有 MCP，AGENTS.md 規則 2；#384）；沒有 MCP 程式碼或設定、或 MCP 未見 OAuth 流程（例如 stdio server）→ `not_applicable`（附理由）；MCP OAuth 檔案皆見綁定 → `pass`（啟發式；token passthrough 與驗證順序仍由 LLM 審查確認）。只看單一檔案：綁定做在共用 auth 模組時會誤報。
 
 ## 自動化作法
 
@@ -205,6 +227,10 @@ MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canoni
 本機 / harness：`python3 scripts/g4_access.py [--target <dir>] --out-dir reports/raw/G4 --gate reports/gates/G4.json`。
 
 - 靜態部分執行與 CI 同一支 `scripts/g4_static.py`（CI 以 `python3 -I _trusted/scripts/g4_static.py` 執行受信任樹的版本；`scripts/run_evals.py` 的 G4 評測也用它），在目標「追蹤中檔案」的暫存副本上跑（本機另含未追蹤、未被 `.gitignore` 排除的檔案，#568；工作目錄有未追蹤的檔時，審查紀錄視為過期、不採用——審查者沒看過它們；不跟隨 symlink、不把 `reports/` 寫進被測專案）。
+- 靜態檢查的共通規則（`scripts/g4_static.py`、`scripts/g4_mcp.py`）：
+  - **`_trusted/` 只略過受信任副本本身**（#327）：只有目標根目錄的 `_trusted`，而且解析後就是執行中腳本所在的樹（CI 的 `vibesec-trusted` 取出的 default branch 副本）時才略過。判斷不看環境變數；本機 `--target` 時受驗樹自己建的 `_trusted/`、任何子目錄裡的 `_trusted/` 都照常掃描，不能當藏身處。CI 另有保留路徑檢查：受驗樹有 `_trusted` 路徑時 `vibesec-trusted` 直接失敗。
+  - **讀不到的檔案與 symlink 記 `untested`**（#313）：符合某項檢查篩選條件的檔案讀取失敗、或是 symlink（一律不跟隨），對應控制記 `untested` 並列出路徑與原因；已有發現時照樣 `fail`。經 `scripts/g4_access.py` 時，`copy_tracked` 已先剝除 symlink 並在 `status_reason` 附註。
+  - **沒有可分析的檔案記 `not_applicable`**（#327）：控制要檢查的檔案集合是空的（例如只有 Go 的專案沒有 Markdown、程式碼檔、FastAPI 或 Next.js middleware）→ `VS-G4-RULES-FILE-UNICODE`、`ASVS5-V8.3`、`VS-G4-AGENT-TOOL-ALLOWLIST`、`ASVS5-V2.3` 記 `not_applicable` 並寫明找不到哪些檔案（以前記 `pass`，看起來像檢查過）。優先順序：有發現 → `fail`；有檔案讀不到 → `untested`；沒有檢查對象 → `not_applicable`。`ASVS5-V8.2` 與 `VS-G4-MCP-RESOURCE-INDICATOR` 維持各自的判定。
 - `VS-G4-LLM-REVIEW`：目標是本 repo 時與 CI 相同，由 `scripts/g4_review.py` 從 `reviews/g4/` 找對 HEAD 有效的紀錄（本機沒有 PR，不檢查 approve）。本機沒有 PR 可看，改要求紀錄與它引用的裁決都在受信任分支（`origin/HEAD` 或 `origin/main`）上有內容相同的檔案；只在本機 HEAD、有未提交的修改或取不到受信任分支 → 最高 `pending`（#503，見 `reviews/README.md`）。
 - `--target` 指向外部專案時，**不讀目標自己的 `reviews/g4/`、`rulings/`**——那是被測專案自己寫的，等於自證。外部專案的紀錄放在本 repo 的 `reviews/g4/external/<commit>.yaml`（2026-10-06 人工決定），格式、規則與核准方式同 `reviews/g4/`，裁決同樣放本 repo 的 `rulings/`。只有 `<commit>` 恰好是目標目前的 HEAD、目標追蹤中的檔案沒有未提交修改時才採用；紀錄尚未提交到本 repo 或 `recorded_by.handle` 空白 → 最高 `pending`。沒有可用紀錄 → `VS-G4-LLM-REVIEW` 維持 `pending`，G4 最多 `incomplete`（有靜態 blocking 則 `fail`）。細節見 `reviews/README.md`。
 

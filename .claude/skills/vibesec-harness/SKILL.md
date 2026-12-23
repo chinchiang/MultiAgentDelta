@@ -97,10 +97,10 @@ python3 scripts/g4_access.py --target "$TARGET" --out-dir reports/raw/G4 --gate 
 
 六項靜態檢查（docs/05「設定」列）中，上面的腳本涵蓋五項；`owner_binding` 部分由 G3 的 semgrep 規則 `vibesec.g4.missing-owner-filter`（`config/semgrep/vibesec-rules.yaml`，經 `g3_sast.py` 執行）涵蓋：只對 Python 有裝飾器的路由函式與 supabase-js，且給 `--base` 時 semgrep 只報新增的發現。下列各項在腳本與規則之外的細節，以 Grep / Read 在 `$TARGET` 內檢查：
 - `owner_binding`：ORM / SQL 查詢含 `id = ` 但同函式無 `owner_id|user_id|tenant_id` 綁定 → `vibesec.g4.missing-owner-filter`（G3 semgrep 沒涵蓋的語言與框架，以及 diff 掃描時的既有程式碼，都要以 Grep / Read 檢查）。
-- `supabase_rls`：`supabase/migrations/**` 有 `create table` 但無 `enable row level security` → `vibesec.g4.supabase-rls-disabled`。
-- `single_middleware_authz`：Next.js 有 `middleware.ts`，或 FastAPI 的 app middleware 做授權而沒有任何路由／router 授權依賴（`Depends`／`Security`）→ `vibesec.g4.single-middleware-authz`（腳本已涵蓋這兩種；其他框架以 Grep／Read 檢查）。
+- `supabase_rls`：`supabase/migrations/**` 有 `create table`，但同一個 migrations 目錄中建表之後沒有 `enable row level security`（表名去引號、補 `public`，#471）→ `vibesec.g4.supabase-table-without-rls`；`disable row level security` → `vibesec.g4.supabase-rls-disabled`。
+- `single_middleware_authz`：Next.js 的 `middleware.ts`／`.js`／`.mjs`，或 Next.js 16 的 `proxy.ts`／`.js`（#636）涵蓋的 route handler（`app/**/route.*`、`pages/api/**`）沒有全部自行驗授權（#514、#472，判定細節見 docs/05），或 Express 的 app／router 以 `use()` 掛授權 middleware、同一應用沒有路由層授權（#472），或 FastAPI 的 app middleware 做授權而沒有任何路由／router 授權依賴（`Depends`／`Security`）→ `vibesec.g4.single-middleware-authz`（腳本已涵蓋這兩種；其他框架以 Grep／Read 檢查）。
 - `agent_tool_allowlist`：Agent 工具定義含 `delete|drop|execute_sql|send_email|transfer` 且無 HITL 標記 → `vibesec.g4.agent-tool-overexposure`。
-- `rules_file_unicode`：`grep -P '[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{FEFF}]' .cursorrules AGENTS.md` → `vibesec.g4.rules-file-invisible-unicode`。
+- `rules_file_unicode`：`grep -P '[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{FEFF}]' .cursorrules AGENTS.md` → `vibesec.g4.rules-file-invisible-unicode`（腳本另含填充字元、變體選擇符與更多 AI 助理規則檔，並排除合法用法，見 docs/05 §6）。
 - `mcp_resource_indicator`：MCP server OAuth 設定無 `resource` 參數 → `vibesec.g4.mcp-missing-resource-indicator`。
 
 然後對所有 G4 發現與威脅模型執行 LLM 審查（步驟 2），角色 `architecture`、`identity-authz`。

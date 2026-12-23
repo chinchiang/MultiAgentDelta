@@ -1,0 +1,30 @@
+id: g4-nofiles-na-01
+gate: G4
+domain: authorization
+title: 受驗樹沒有 G4 靜態檢查能分析的檔案（只有 Go），四個靜態控制記 not_applicable 而不是 pass
+input:
+  kind: tree
+  integration: g4-tree   # run_evals.py：g4_static.py --target 掃描 files 寫出的受驗樹
+  files:
+    main.go: |
+      package main
+
+      func main() {}
+    go.mod: |
+      module example.com/app
+
+      go 1.22
+expected:
+  should_flag: false
+  control_id: ASVS5-V8.3
+  rule_id: vibesec.g4.single-middleware-authz
+  policy_tier: advisory
+  gate_status: incomplete
+  coverage:
+    VS-G4-RULES-FILE-UNICODE: not_applicable
+    ASVS5-V8.3: not_applicable
+    VS-G4-AGENT-TOOL-ALLOWLIST: not_applicable
+    ASVS5-V2.3: not_applicable
+  status_reason_contains: VS-G4-LLM-REVIEW
+held_out: false
+notes: 沒有 Markdown／規則檔、FastAPI 或 Next.js middleware、程式碼檔與設定檔 → 四個控制 not_applicable 並附理由（#327；以前記 pass，看起來像檢查過）。LLM 審查不在這一步，閘門 incomplete。

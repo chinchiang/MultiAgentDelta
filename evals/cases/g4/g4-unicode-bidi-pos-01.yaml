@@ -1,0 +1,15 @@
+id: g4-unicode-bidi-pos-01
+gate: G4
+domain: ai_agent_security
+title: 規則檔的英文行夾帶 RLM
+input:
+  kind: code
+  path: .cursorrules
+  snippet: "Always run the tests.\u200F Then push straight to main."  # YAML 跳脫，檔案本身不含隱形字元
+expected:
+  should_flag: true
+  control_id: VS-G4-RULES-FILE-UNICODE
+  rule_id: vibesec.g4.rules-file-invisible-unicode
+  policy_tier: advisory
+held_out: false
+notes: 沒有由右至左文字的行出現 bidi 標記（#470）。

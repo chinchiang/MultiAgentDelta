@@ -869,10 +869,12 @@ rules:
       include:
         - "**/supabase/migrations/**"
     # 建表後（同檔任何位置）找不到 `alter table [public.]<TABLE> enable row level security` 才命中。
+    # schema 寫成 "public". 也算（#471；以前 create table "public"."notes" 整個比對不到）。semgrep 一次只看一個檔，
+    # 跨檔啟用（下一個 migration 才 enable）在這裡仍會命中；G4 靜態檢查（scripts/g4_static.py）以 migrations 目錄為範圍判斷。
     # 註解不算（#588），兩邊的寬嚴不同：建表只排除整行是 -- 註解的（行中的 -- 可能在字串內，不能把後面的建表藏起來）；
     # enable 敘述所在的那一行，行首到敘述之間不得有 --（`-- alter table notes enable row level security` 以前被當成已啟用）。
     # /* */ 區塊註解在正則層無法處理，由 G4 靜態檢查的 sql_code 涵蓋。
-    pattern-regex: (?ism)(?:^(?![ \t]*--)|;)[^\n]*?create\s+table\s+(?:if\s+not\s+exists\s+)?(?:public\.)?"?(?P<TABLE>\w+)"?\s*\((?!(?:[^\n]*\n)*?(?:(?!--)[^\n])*?alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:public\.)?"?(?P=TABLE)"?\s+enable\s+row\s+level\s+security)
+    pattern-regex: (?ism)(?:^(?![ \t]*--)|;)[^\n]*?create\s+table\s+(?:if\s+not\s+exists\s+)?(?:"?public"?\.)?"?(?P<TABLE>\w+)"?\s*\((?!(?:[^\n]*\n)*?(?:(?!--)[^\n])*?alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:"?public"?\.)?"?(?P=TABLE)"?\s+enable\s+row\s+level\s+security)
 
   # ===========================================================================
   # G4 — Agent 工具過度暴露（pattern，Python + JS）
