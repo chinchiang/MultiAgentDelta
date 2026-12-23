@@ -1724,6 +1724,52 @@ def baseline_gaps(case_ids, baseline: dict | None) -> tuple[list[str], list[str]
     return sorted(listed - cases, key=str), sorted(cases - listed)
 
 
+# 既有案例裡決定「量什麼、期望什麼」的欄位（#511）。title、notes 是說明文字，可以改
+PROTECTED_CASE_KEYS = ("gate", "domain", "input", "expected", "held_out")
+
+
+def reference_gaps(ref_root: pathlib.Path, root: pathlib.Path) -> list[str]:
+    """受驗樹 root 的評測相對 default branch ref_root 只允許新增（#511），由 validate.py 呼叫：
+    既有案例不得刪除或改名、PROTECTED_CASE_KEYS 不得改變、baseline 的 executed 不得移出項目、evals/fixtures 的檔案不得刪改。
+    沒有例外清單：刻意修改屬於放寬檢查，須由人類在獨立 PR 決定（AGENTS.md 規則 1）。讀不到或解析失敗一律列為違規。"""
+    out: list[str] = []
+
+    def load(path):
+        try:
+            return load_yaml(path) or {}
+        except Exception as e:   # 解析失敗不得當成「沒有案例」（incomplete ≠ pass）
+            out.append(f"{path.name} 無法讀取或解析（{type(e).__name__}）")
+            return None
+
+    canon = lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    mine = {p.name: p for p in (root / "evals/cases").rglob("*.yaml")}
+    for ref in sorted((ref_root / "evals/cases").rglob("*.yaml")):
+        cid = ref.stem
+        if ref.name not in mine:
+            out.append(f"案例 {cid} 被刪除或改名（default branch 有此案例）")
+            continue
+        a, b = load(ref), load(mine[ref.name])
+        if a is None or b is None:
+            continue
+        changed = [k for k in PROTECTED_CASE_KEYS if canon(a.get(k)) != canon(b.get(k))]
+        if changed:
+            out.append(f"案例 {cid} 的 {'、'.join(changed)} 與 default branch 不同")
+    ref_bl = ref_root / "evals/baseline.yaml"
+    if ref_bl.is_file():
+        a, b = load(ref_bl), load(root / "evals/baseline.yaml")
+        if a is not None and b is not None:
+            gone = sorted(set(a.get("executed") or []) - set(b.get("executed") or []), key=str)
+            if gone:
+                out.append(f"evals/baseline.yaml 的 executed 移出了 {gone}")
+    for ref in sorted((ref_root / "evals/fixtures").rglob("*")):
+        if not ref.is_file():
+            continue
+        rel = ref.relative_to(ref_root)
+        if not (root / rel).is_file() or (root / rel).read_bytes() != ref.read_bytes():
+            out.append(f"{rel.as_posix()} 被刪除或修改（default branch 的案例輸入）")
+    return out
+
+
 def regressions_vs_baseline(rows: list[dict], baseline: dict) -> list[str]:
     """任何 FP／FN／閘門狀態錯誤都是退步；baseline 列出的案例若未實測（untested／incomplete）或不見了也是退步。"""
     by_id = {r["id"]: r for r in rows}

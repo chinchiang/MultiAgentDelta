@@ -494,6 +494,13 @@ def _check_evals():
         # 未實測時 nightly 不會失敗。不依賴 split.yaml，缺檔也照查（fail-closed）。沒有例外清單：要設例外屬於放寬，
         # 依 AGENTS.md 規則 1 由人類在獨立 PR 決定
         import run_evals as _evals
+        # 相對本腳本所在樹（CI 為 default branch）只允許新增（#511）：以上的檢查只看受驗樹內部一致，
+        # 同一個 PR 把案例、split、baseline 一起改弱仍會通過。驗自己時兩棵樹相同，一定沒有差異
+        _ref = _evals.reference_gaps(CODE.parent, ROOT)
+        for _g in _ref:
+            err(f"evals：{_g}；既有案例與 baseline 只允許新增，刻意修改須由人類在獨立 PR 決定（AGENTS.md 規則 1）")
+        if not _ref:
+            ok("evals 相對 default branch 只新增（案例、baseline、fixtures）")
         _bl_p = ROOT / "evals/baseline.yaml"
         if not _bl_p.exists():
             err("缺 evals/baseline.yaml")

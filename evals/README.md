@@ -89,4 +89,6 @@ python3 scripts/run_evals.py --no-network                                       
 
 任一 nightly job 失敗或被取消時，`notify` job 會開一張追蹤 issue（已有未關閉的就改成留言，不重複開），內容列出各 job 結果、相對 baseline 的退步清單和 run 連結；之後 nightly 恢復全綠時會自動留言並關閉。只在 `main` 上執行，分支上的手動試跑不會開 issue。
 
+**既有案例只允許新增**（#511）：`scripts/validate.py` 以 default branch 的版本比對受驗樹——案例不得刪除或改名，`gate`、`domain`、`input`、`expected`、`held_out` 不得改變，baseline 的 `executed` 不得移出項目，`evals/fixtures/` 的檔案不得刪改；`title`、`notes` 可以改。沒有繞過開關：要刻意修改（例如案例的期望寫錯），由人類開獨立 PR 決定，該 PR 的受信任驗證會照實轉紅。
+
 **每個案例都必須列在 baseline 裡**，沒有例外清單（#469）。新增案例時，除了 `evals/split.yaml`，也要把它的 ID 補進 `evals/baseline.yaml` 的 `executed`（維持排序，只新增），`scripts/validate.py` 會擋下漏列的案例。補之前，在有對應工具的環境確認它是 TP／TN：`run_evals.py --cases '<glob>'` 可以只跑這幾個案例。`run_evals.py --write-baseline <暫存檔>` 可以產生比對用的清單，但**不要直接覆蓋** `evals/baseline.yaml`：它只寫出本次是 TP／TN 的案例，本機缺工具時會漏掉案例，覆蓋上去就等於縮減 baseline。從 baseline 移除案例，或設例外，都等於放寬檢查，必須由人類在獨立 PR 中決定（AGENTS.md 規則 1）。
