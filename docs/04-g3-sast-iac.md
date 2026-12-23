@@ -162,6 +162,8 @@ semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；
 
 工作流對應：`pr-gates.yml`（`semgrep ci` 加 `--baseline-commit`，再加 Checkov 與 Trivy config）、`nightly-full.yml`（全量）；CodeQL 由 Code scanning default setup 執行。所有 SARIF 由 harness 合併進 `reports/vibesec.sarif`，`rule_id` 對 `config/catalogs/cwe-map.yaml` 補 CWE / control_id。
 
+**支援範圍**：本 repo 自訂的 semgrep 規則（`config/semgrep/vibesec-rules.yaml`）涵蓋 Python、JavaScript／TypeScript、Supabase SQL migration 與 GitHub Actions workflow；各規則支援的語言以該檔的 `languages` 為準。其他語言只靠 registry 規則集（`p/owasp-top-ten`、`p/security-audit`），沒有本 repo 的評測案例。IaC 由 Checkov 與 Trivy config 掃描。
+
 ## 工具與設定檔
 
 | 工具 | 用途 | 設定 |

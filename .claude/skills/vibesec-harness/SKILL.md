@@ -118,11 +118,22 @@ curl -sf -m 30 "$VIBESEC_TARGET_URL/healthz" || echo UNREACHABLE
 zap-baseline.py -t "$VIBESEC_TARGET_URL" -J reports/raw/G5/zap-baseline.json -c config/zap/api-scan.conf
 zap-api-scan.py -t "$VIBESEC_TARGET_URL/openapi.json" -f openapi -J reports/raw/G5/zap-api.json -c config/zap/api-scan.conf
 python3 scripts/g5_zap.py --report api=reports/raw/G5/zap-api.json --report baseline=reports/raw/G5/zap-baseline.json \
-  --conf config/zap/api-scan.conf --target "$VIBESEC_TARGET_URL" --out reports/raw/G5/g5-zap.json
+  --conf config/zap/api-scan.conf --target "$VIBESEC_TARGET_URL" --out reports/g5-zap.json
 # 報告缺席、沒有授權目標的 site 或沒給 --target → 該掃描 untested
 ```
 
-api-probes（用 `curl`，每個請求與回應存 `reports/raw/G5/api-probes/*.json`）：
+api-probes 由 `scripts/g5_api_probes.py` 執行（與 staging 同一支；讀 `reports/g5-zap.json`，寫 `reports/g5-gate.json` 與 `reports/g5-api-probes.sarif`）。不要改用手打 `curl` 代替：
+
+```bash
+TOKDIR=$(mktemp -d); HAS_A=false; HAS_B=false     # token 只寫進 0600 暫存檔，不進指令列與 log
+( umask 077; printf '%s' "${VIBESEC_TOKEN_A:-}" > "$TOKDIR/a"; printf '%s' "${VIBESEC_TOKEN_B:-}" > "$TOKDIR/b" )
+[ -n "${VIBESEC_TOKEN_A:-}" ] && HAS_A=true; [ -n "${VIBESEC_TOKEN_B:-}" ] && HAS_B=true
+VIBESEC_TOKEN_DIR="$TOKDIR" HAS_A=$HAS_A HAS_B=$HAS_B python3 scripts/g5_api_probes.py
+rm -rf "$TOKDIR"
+cp reports/g5-gate.json reports/gates/G5.json
+```
+
+它涵蓋的控制：
 - `bola_idor`：以 A 建資源取 id，以 B 的 token `GET /…/<id>`；200 且含 A 的資料 → `vibesec.g5.bola-cross-account`。缺任一 token → 此控制 `untested`，G5 `incomplete`。
 - `jwt_alg_none`：把 A 的 JWT header 改 `{"alg":"none"}`、去簽章後請求；200 → `vibesec.g5.jwt-alg-none`。
 - `jwt_alg_confusion`：以公鑰 PEM 為 HS256 密鑰簽署；200 → `vibesec.g5.jwt-alg-confusion`。公鑰依序從三個來源取得：`/.well-known/openid-configuration` 的 `jwks_uri`、`/.well-known/jwks.json`、`/jwks.json`。`jwks_uri` 要通過授權目標的同源檢查才排第一，不通過就記下原因、不抓取。在第一個含有 RSA 公鑰的來源取鑰，`kid` 相符的優先；拿不到 RSA 公鑰 → `untested`。實作是 `scripts/g5_api_probes.py` 的 `_ProbeSession.fetch_pem`，細節見 docs/06。
@@ -244,7 +255,7 @@ python3 scripts/build_reports.py --gate G0=reports/gates/G0.json ... --sarif G3:
 
 ```bash
 python3 scripts/gate_verdict.py enforce --trusted-root . \
-  --gate G1=reports/g1-gate.json --gate G2=reports/g2-gate.json ... --markdown-out reports/gate-status.md
+  --gate G1=reports/gates/G1.json --gate G2=reports/gates/G2.json ... --markdown-out reports/gate-status.md
 ```
 
 - `0`：shadow；或 enforce 且無 blocking 發現、無 blocking 閘門 incomplete。

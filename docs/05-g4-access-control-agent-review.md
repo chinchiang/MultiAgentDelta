@@ -234,6 +234,8 @@ MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canoni
 - `VS-G4-LLM-REVIEW`：目標是本 repo 時與 CI 相同，由 `scripts/g4_review.py` 從 `reviews/g4/` 找對 HEAD 有效的紀錄（本機沒有 PR，不檢查 approve）。本機沒有 PR 可看，改要求紀錄與它引用的裁決都在受信任分支（`origin/HEAD` 或 `origin/main`）上有內容相同的檔案；只在本機 HEAD、有未提交的修改或取不到受信任分支 → 最高 `pending`（#503，見 `reviews/README.md`）。
 - `--target` 指向外部專案時，**不讀目標自己的 `reviews/g4/`、`rulings/`**——那是被測專案自己寫的，等於自證。外部專案的紀錄放在本 repo 的 `reviews/g4/external/<commit>.yaml`（2026-10-06 人工決定），格式、規則與核准方式同 `reviews/g4/`，裁決同樣放本 repo 的 `rulings/`。只有 `<commit>` 恰好是目標目前的 HEAD、目標追蹤中的檔案沒有未提交修改時才採用；紀錄尚未提交到本 repo 或 `recorded_by.handle` 空白 → 最高 `pending`。沒有可用紀錄 → `VS-G4-LLM-REVIEW` 維持 `pending`，G4 最多 `incomplete`（有靜態 blocking 則 `fail`）。細節見 `reviews/README.md`。
 
+**支援範圍**：G4 靜態檢查（`scripts/g4_static.py`）是針對特定技術的啟發式：Supabase RLS（SQL migration 與呼叫端程式碼）、單層 middleware 授權（Next.js、FastAPI／Starlette；Express 只用來判斷控制是否適用）、Agent 工具 allow-list 與 HITL（Python、JavaScript／TypeScript）、MCP resource indicator 與隱形 Unicode。其他框架的授權要靠 LLM 審查與人工確認，靜態檢查的 `pass` 不代表已涵蓋。
+
 ## 工具與設定檔
 
 | 用途 | 檔案 / 工具 |

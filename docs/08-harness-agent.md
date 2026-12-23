@@ -95,8 +95,8 @@ PR 事件固定順序 **G1 → G2 → G3 → G4**；staging 事件 **G5 → G6**
 - **G1 必須最先跑**（`gates.g1_supply_chain.order: first`）：惡意套件的 `postinstall`（Node）或 `setup.py`（Python）會在**安裝瞬間**執行。Nx s1ngularity 與 Shai-Hulud 蠕蟲就是在 postinstall 呼叫本機 Claude / Gemini CLI 刮憑證。若先跑 G3 的 Semgrep 或先 `npm ci` 以便測試，等於先讓惡意程式跑過一遍再來掃它。因此 G1 的四層檢查（Registry 健康度、名稱相似度、安裝 Hook 靜態檢查、冷卻期）要在**任何會觸發安裝的步驟之前**完成；harness 在 G1 通過前不得執行 `npm install`、`pip install`、`uv sync`。
 - **G2 第二**：全 Git 歷史祕密掃描不依賴安裝，且一旦命中要先撤銷憑證，越早知道越好。
 - **G3 第三**：SAST / IaC 需要原始碼，不需安裝；污點分析較耗時。
-- **G4 最後**：靜態存取控制檢查加 LLM 審查，依賴 G3 的結果（例如已知的 sink）做輸入。
-- **G5 → G6**：兩者都打靶場；G5 先確認目標可達、取得雙帳號 session，G6 的 Stored XSS via AI Output 也會用到 G5 建立的帳號。
+- **G4 最後**：靜態存取控制檢查加 LLM 審查，排在 G3 之後執行；`g4_static.py`、`g4_access.py` 不讀 G3 的結果。
+- **G5 → G6**：兩者都打靶場；G5 先確認目標可達、取得雙帳號 session。G6 不使用帳號 token（staging 在 G5 結束即刪除）。
 - **G0** 在設計、重大變更與導入 agent 時由人主持（docs/01「觸發時機與性質」），不在 PR 管線的關鍵路徑上，但其產物（威脅模型）是 ResolveTier 的輸入。
 
 harness **不得**因 `vibesec.yaml` 該閘門 `tools` 中第一個工具缺席就跳到下一個閘門：每個必要工具（G5／G6 取自 `vibesec.yaml` 的 `tools`，與 GLOSSARY.md「靶場驗收」同義；其餘閘門固定如下）都要跑，並在 gate JSON 的 `tools[]` 逐一記錄；**任一**必要工具缺席、逾時或失敗，閘門就是 `incomplete`（AGENTS.md 規則 2），不能用其他工具的結果補過去。各閘門：G1 是 `syft`、`grype`（`trivy` 例外：PR 的 trivy fs 只上傳 Code Scanning，不併入 G1 判定，也不記入 G1 gate 的 `tools[]`，docs/02）；G2 是 `gitleaks`；G3 是 `semgrep`、`checkov`、`trivy-config`；G4 沒有 `tools`，必要的是靜態檢查腳本與兩個不同 family 的審查 provider；G5 是 `zap-baseline`、`zap-api-scan`、`api-probes`；G6 是 `promptfoo`、`garak`（G5／G6 任一缺席、逾時或失敗，該掃描或該層記 `untested`，閘門 `incomplete`）。最終判定也不採信自報的 `pass`／`pending`：`tools[]` 有工具 `missing`／`error`／`timeout`，閘門至少是 `incomplete`（§8、#491）。
@@ -170,7 +170,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 
 ## 6. Diff-aware 與 full
 
-- G1、G3 在 PR 事件只處理 `git diff --name-only <base>...HEAD` 的檔案（G3 的 semgrep 以 `--baseline-commit` 只報新增的發現）；G1 另外比對 lockfile 的新增 / 升版項目。G4 的靜態檢查在 CI 掃整棵樹（`scope: full`）。
+- PR 事件只有 Semgrep 與 G1 是 diff-aware：Semgrep 以 `--baseline-commit` 只報新增的發現，G1 處理 `git diff --name-only <base>...HEAD` 的清單並比對 lockfile 的新增 / 升版項目。G3 IaC（Checkov、Trivy config）與 G4 靜態檢查掃整棵樹。
 - G2 在 PR 掃 `base..HEAD`（本 PR 新增的 commit），nightly 掃全歷史：祕密可能在舊 commit。
 - 各閘門的實際範圍寫在各閘門文件的「觸發時機與性質」；以前 `vibesec.yaml` 的 `diff_aware` 沒有讀取者，#386 刪除。
 - G5、G6 沒有 diff 概念，永遠對目標全量。
@@ -196,7 +196,7 @@ shadow 的意思是「不擋」，不是「少做」。shadow 與 enforce 執行
 | 外部 API 失敗（npm registry、OSV、EPSS、KEV） | `error` | G1 `incomplete` | `registry.npmjs.org returned 503 for 3/12 packages` | EPSS / KEV 失敗只影響欄位（填 `null`），不影響閘門狀態；Registry 健康度查不到則影響 G1 狀態 |
 | 缺 Token（`VIBESEC_TOKEN_B` 未設） | `api-probes: error` | G5 `incomplete` | `雙帳號測試需兩個 token（has_a=True, has_b=False）；缺 token 的 BOLA/JWT 檢查記為 untested` | `bola_idor` 控制 `untested`；其他 G5 檢查可照跑但閘門整體仍 `incomplete` |
 | 目標不可達（`VIBESEC_TARGET_URL` 連線逾時或 5xx） | `zap-baseline: error` | G5 / G6 `incomplete` | `GET https://staging.example/healthz timed out after 30s` | 不得把「目標沒回應」當成「沒有漏洞」 |
-| 威脅模型缺席 | — | G0 `incomplete` | `docs/templates/threat-model.yaml not found` | 其他閘門照跑；`risk_tier` 標「未核對」 |
+| 威脅模型缺席 | — | G0 `incomplete` | `docs/threat-model.yaml not found` | 其他閘門照跑；`risk_tier` 標「未核對」 |
 | Provider 全部不可用 | — | G4 `incomplete`；其他閘門中需審查的發現 `validation_status: pending` | `no provider reachable; 0/2 families for high-risk controls` | 確定性發現不受影響 |
 | 靶場啟動失敗（本地 `uvicorn` 起不來） | — | G5 / G6 `incomplete` | `target failed to start: port 8000 refused` | — |
 | Catalogs 缺席 | — | 各閘門照跑，但所有 `control_id` / `cwe` 為 `null`；最終判定至少 `incomplete` | 在 `notes` 記 `config/catalogs missing` | coverage 無法對應控制，不得標 `pass`；標 `pending`（待併入）的控制在最終判定視同未實測，閘門因此至少 `incomplete`（#518：以前寫「不算 incomplete」，與最終判定矛盾） |
@@ -227,7 +227,7 @@ staging 的失敗通知（`.github/scripts/staging-issue.js`）不自行判定�
 
 | 檔案 | 內容 | 消費者 |
 |---|---|---|
-| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；所有 run 都移除 `snippet` 與 `contextRegion`（路徑與行列保留），祕密類 result（G2 的 run 的每一筆，以及其他 run 中對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的，#536；規則 tags 含寫死憑證類 CWE 的，#564）的 `message` 改成固定文字（`scripts/sarif_redact.py`）；不含 vibesec 自有欄位（見 docs/10 §7） | GitHub Code Scanning |
+| `reports/vibesec.sarif` | SARIF 2.1.0：各工具 SARIF 的 `runs[]` 原樣串接，依閘門與工具名稱排序，每個 run 的 `properties.vibesec_gate` 記閘門；所有 run 都移除 `snippet` 與 `contextRegion`（路徑與行列保留），祕密類 result（G2 的 run 的每一筆，以及其他 run 中對到 `vibesec.g2.*`、`gitleaks:*` 或 cwe-map 中 `gate: G2` 規則的，#536；規則 tags 含寫死憑證類 CWE 的，#564）的 `message` 改成固定文字（`scripts/sarif_redact.py`）；不含 vibesec 自有欄位（見 docs/10 §7） | `vibesec-pr-summary` artifact、harness |
 | `reports/findings.json` | `{ "findings": [Finding...] }`，全部發現，含 `review.opinions[]` | 人工分流、evals、儀表板 |
 | `reports/risk_register.json` | `location.kind: architecture` 與 `prompt` 的發現，加上 G0 的 open threats | AppSec / 治理 |
 | `reports/gates/G<N>.json` | 每道閘門一個 gate result | CI、coverage 計算 |

@@ -146,6 +146,8 @@ G0 本身是人工活動，但 harness 做四件確定性檢查：
 
 LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提出遺漏的威脅候選，標 `evidence_grade: E0/E1`，由人決定是否收進 `threats[]`。
 
+**支援範圍**：威脅模型是 YAML（`schemas/threat-model.schema.json`），與受測專案的程式語言無關。切腳的可驗證證據目前只支援 `claude_permission`（Claude Code 設定檔的 `permissions`）。
+
 ## 工具與設定檔
 
 | 用途 | 檔案 / 工具 |

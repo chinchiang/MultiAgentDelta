@@ -50,9 +50,9 @@ flowchart TB
   subgraph LOCAL["開發者本機"]
     PC["pre-commit<br/>gitleaks protect · semgrep<br/>g1_slopcheck --staged · env_guard"]
     subgraph HARN["Claude Code：/vibesec-harness skill"]
-      HG["閘門腳本<br/>g1_slopcheck · g1_sbom · grype/trivy<br/>g2_secrets · g3_sast · g4_access<br/>g5_zap · api-probes · promptfoo/garak → g6_gate<br/>g6_cost_probe · g0_threat_model"]
+      HG["閘門腳本<br/>g1_slopcheck · g1_sbom · grype/trivy<br/>g2_secrets · g3_sast · g4_access<br/>g5_zap · api-probes · promptfoo/garak → g6_gate<br/>g6_cost_probe · g6_observe · g0_threat_model<br/>g4_static（經 g4_access 呼叫）"]
       HR["多模型審查<br/>4 個 reviewer sub-agents（anthropic）<br/>review_packet → review_provider（第二 family）"]
-      HS["評分與組裝<br/>E0–E3 · CVSS v4 / EPSS / KEV 分欄 · P0–P3"]
+      HS["彙整與評分<br/>gate_verdict → build_reports<br/>E0–E3 · P0–P3 · CVSS v4 / EPSS / KEV 分欄<br/>（EPSS 尚未併入 finding，#348）"]
     end
   end
 
@@ -60,7 +60,7 @@ flowchart TB
     PRG["pr-gates.yml（每個 PR，diff-aware）<br/>G1 → G2 → G3 SAST ∥ G3 IaC；G4 接在 G3 SAST 之後<br/>＋ repo-validate（validate.py）＋ repo-validate-trusted ＋ summary 彙整"]
     RRT["review-record-trust.yml<br/>外部 G4 紀錄與人工裁決不得自證"]
     NF["nightly-full.yml（每日）<br/>Semgrep 全量 · G2 全 Git 歷史（gitleaks）<br/>G1 全量：SBOM/Grype/Trivy/KEV/維護度/provenance<br/>G3 IaC 全量與 G3 全量判定 · G4 靜態檢查全量<br/>evals（run_evals.py vs baseline）"]
-    SB["staging-blackbox.yml（每週）<br/>G5：ZAP + api-probes（雙帳號 BOLA、JWT、SSRF…）<br/>G6：promptfoo eval/redteam + garak + 成本探針 → g6_gate"]
+    SB["staging-blackbox.yml（每週）<br/>G5：ZAP + api-probes（雙帳號 BOLA、JWT、SSRF…）<br/>G6：promptfoo eval/redteam + garak + 成本探針 + 觀測層（g6_observe）→ g6_gate"]
   end
 
   PBC["pr-base-changed.yml（不讀 repo）<br/>PR 的目標分支改變 → pr-gates 結果作廢、須重跑"]
@@ -87,7 +87,7 @@ flowchart TB
   REP -- "g4-review.yaml 由人確認後複製提交" --> RV
   REP -- "requires_human 發現" --> RU
   RV & RU -- "g4_review.py gate（以 default branch 的判定程式，取到 _trusted/）" --> PRG
-  RV --> RRT
+  RV -- "只檢查 external/" --> RRT
   PBC -. "結果作廢" .-> PRG
 ```
 
@@ -111,7 +111,7 @@ flowchart LR
   end
   S3["步驟 3<br/>finding 組裝與評分<br/>schema 驗證"]
   S4["步驟 4<br/>寫 reports/"]
-  S5["步驟 5：exit code<br/>shadow → 0（照常記錄）<br/>enforce → 1 blocking · 2 incomplete（G1/G2）"]
+  S5["步驟 5：exit code<br/>shadow → 0（照常記錄）<br/>enforce → 1 blocking · 2 不知道（預設 G1/G2 未完成等，docs/08 §8）"]
   S0 --> S1 --> S2 --> S3 --> S4 --> S5
 ```
 
@@ -120,9 +120,9 @@ flowchart LR
 ## 快速上手
 
 1. 複製 `docs/templates/threat-model.yaml` 填寫 G0，決定 `risk_tier`（L1 / L2 / L3）並寫入 `vibesec.yaml`。
-2. 把 `.github/workflows/` 的五條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/target-profiles.yaml` 新增該目標的受測服務宣告（沒有宣告時 G5 大多數檢查是 `untested`，docs/06），在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
+2. 把 `.github/workflows/` 的五條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/target-profiles.yaml` 新增該目標的受測服務宣告（沒有宣告時 G5 大多數檢查是 `untested`，docs/06），目標不是本機靶場時，另以獨立 PR 把它的網域加進 `config/targets.yaml`（預設只允許本機；沒加會被 `scripts/target_guard.py` 拒絕，G5／G6 記 `incomplete`，AGENTS.md 規則 8）；在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
 3. 在 Claude Code 中執行 `/vibesec-harness`：harness agent 會依 `vibesec.yaml` 執行閘門、呼叫四個 reviewer sub-agent，並把報告寫到 `reports/`。
-4. 試點期維持 `mode: shadow`（只報告）；驗收後改 `mode: enforce`，命中 `config/policy/blocking-policy.yaml` 的發現即擋 PR。
+4. 試點期維持 `mode: shadow`（只報告）。改 `mode: enforce` 前要做到三件事：啟用 branch protection 的 required status checks（#315；沒有它，只改 `mode` 會讓 job 變紅，但不擋合併）、完成 docs/08 §5.1 的觀察期、以獨立 PR 由人切換。
 5. 要驗證黑箱閘門，先啟動靶場：`uv run --project examples/vulnapp uvicorn app.main:app --port 8000`。
 
 ## 目錄導覽
@@ -130,6 +130,8 @@ flowchart LR
 | 路徑 | 內容 |
 |---|---|
 | `vibesec.yaml` | 主設定：模式、風險分級、各閘門參數、審查與評分規則 |
+| `GLOSSARY.md` | 領域詞彙（中英） |
+| `docs/adr/`、`docs/agents/`、`docs/research/` | 架構決策紀錄、給 AI 協作者的作業規範（含 `AGENTS.md` 英文譯本）、研究筆記 |
 | `docs/00-overview.md` | 四大病徵 → G0–G6 映射、雙軌架構、三大工程原則、責任歸屬 |
 | `docs/01`–`07` | G0 威脅建模、G1 供應鏈、G2 機密、G3 SAST/IaC、G4 存取控制與 Agent 審查、G5 DAST/API、G6 AI 紅隊 |
 | `docs/08-harness-agent.md` | harness 狀態機、閘門順序、模式、exit code、incomplete 語意 |
@@ -140,12 +142,12 @@ flowchart LR
 | `docs/13-roadmap-governance-compliance.md` | 12 個月路線圖、ASVS 5.0 / NIST AI RMF / EU CRA / CSL-PIPL 對齊、MAESTRO 對接 |
 | `docs/templates/` | G0 威脅模型模板、G0 報告模板、finding 與 risk register 範例、g4-review 與人工裁決範例 |
 | `schemas/` | `finding`、`gate-result`、`threat-model`、`g4-review`、`human-ruling`、`target-profile`、`blocking-policy` JSON Schema |
-| `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示 |
+| `config/` | 各工具可直接使用的設定：Semgrep 規則、gitleaks（含審查包用的 `gitleaks-packet.toml`）、Checkov、slopsquat 清單、ZAP、promptfoo、garak、blocking 政策、catalogs、providers、harness 角色提示、授權目標（`targets.yaml`）、受測服務宣告（`target-profiles.yaml`）、G0 範本指紋（`g0/`）、nightly 預期未完成清單（`nightly/`） |
 | `.claude/skills/vibesec-harness/` | `/vibesec-harness` skill：harness agent 的操作流程 |
 | `.claude/agents/` | 四個 reviewer sub-agent：architecture、appsec、identity、supplychain |
-| `.github/workflows/` | `pr-gates.yml`（G1–G4 diff-aware）、`nightly-full.yml`（全量 + evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6，打已授權目標；未設定則打內建靶場）、`review-record-trust.yml`（外部 G4 紀錄與人工裁決不得自證）、`pr-base-changed.yml`（PR 的目標分支改變時標示 pr-gates 結果作廢，#368） |
+| `.github/workflows/` | `pr-gates.yml`（G1–G4；只有 Semgrep 與 G1 是 diff-aware，其餘掃全樹）、`nightly-full.yml`（全量 + evals；CodeQL 由 Code scanning default setup 執行）、`staging-blackbox.yml`（G5 + G6，打已授權目標；未設定則打內建靶場）、`review-record-trust.yml`（外部 G4 紀錄與人工裁決不得自證）、`pr-base-changed.yml`（PR 的目標分支改變時標示 pr-gates 結果作廢，#368） |
 | `examples/vulnapp/` | 刻意有漏洞的 FastAPI 靶場（BOLA、JWT alg:none、SSRF、Prompt Injection、Stored XSS、Denial of Wallet） |
-| `evals/` | 評測案例格式與種子案例（正例 / 反例、held_out） |
+| `evals/` | 評測案例（正例 / 反例、held_out）、baseline 與 fixtures；格式與數量見 `evals/README.md` |
 | `scripts/` | 各閘門的判定程式（`g0_*`–`g6_*`）、多模型審查（`review_packet.py`、`review_provider.py`）、人工裁決（`ruling.py`）、評測（`run_evals.py`）、政策查詢（`vibesec_policy.py`）、KEV 取得（`fetch_kev.py`）、目標與環境把關（`target_guard.py`、`env_guard.py`）、SARIF 判定（`sarif_gate.py`）與自我驗證（`validate.py`） |
 | `reviews/`、`rulings/` | 人確認後提交的 G4 LLM 審查紀錄與人工裁決（harness、模型、bot 不得寫入） |
 
@@ -156,6 +158,9 @@ MultiAgentDelta/
 ├── AGENTS.md                      # AI 協作者規範（不可違反的規則、命名慣例；唯一來源，只寫正體中文；英文譯本 docs/agents/rules.en.md）
 ├── CLAUDE.md                      # 只有 @AGENTS.md 一行，讓 Claude Code 載入 AGENTS.md
 ├── README.md
+├── GLOSSARY.md                    # 領域詞彙（中英）
+├── .gitleaksignore
+├── requirements-{ci,evals,garak}.in/.txt  # CI、評測、garak 的雜湊鎖定相依
 ├── vibesec.yaml                   # 主設定：mode、risk_tier、G0–G6 參數、審查與評分規則
 ├── .pre-commit-config.yaml        # 本機：gitleaks / semgrep / g1_slopcheck / env_guard
 ├── .semgrepignore
@@ -190,6 +195,9 @@ MultiAgentDelta/
 │   ├── harness/                   # harness 系統提示與 4 個角色 prompt（sub-agent 與外部 provider 共用）
 │   ├── slopsquat/                 # G1：allowlist、blacklist、冷卻期、popular npm/PyPI 清單
 │   ├── gitleaks.toml              # G2
+│   ├── gitleaks-packet.toml       # 審查包遮罩用
+│   ├── g0/                        # G0 範本指紋
+│   ├── nightly/                   # nightly 預期的未完成原因
 │   ├── semgrep/vibesec-rules.yaml # G3 自訂規則
 │   ├── checkov/                   # G3 IaC：設定與自訂檢查（IMDSv2、CORS 萬用字元）
 │   ├── zap/                       # G5：API scan 設定、雙帳號 context
@@ -228,18 +236,55 @@ MultiAgentDelta/
 │   ├── review_provider.py         # 呼叫第二個 family 的模型（資料分級把關）
 │   ├── ruling.py                  # 人工裁決：request / check / apply
 │   ├── run_evals.py               # 評測：召回率 / 精確率，對照 baseline
+│   ├── gate_result.py             # 閘門結果與 finding 的唯一寫法
+│   ├── gate_verdict.py            # 閘門判定與 exit code（全 repo 唯一一份規則）
+│   ├── build_reports.py           # 報告彙整：findings.json、risk_register.json、vibesec.sarif、summary.md
+│   ├── priority.py                # P0–P3 與 due_date 查表
+│   ├── sarif_redact.py            # SARIF 祕密遮罩
+│   ├── sarif_notifications.py     # 工具沒跑完的通知
+│   ├── nightly_expected.py        # nightly 預期外的未完成原因
+│   ├── artifact_guard.py          # 同名 artifact 檢查
+│   ├── vibesec_mode.py            # mode 解析
+│   ├── vibesec_config.py          # vibesec.yaml 鍵登記檢查
+│   ├── vibesec_providers.py       # provider 送出判斷（規則 7）
+│   ├── vibesec_provenance.py      # 審查包來源標記
+│   ├── policy_dates.py            # 例外到期日解析
+│   ├── cve_catalog.py             # CVE 目錄核對
+│   ├── semgrep_registry.py        # semgrep registry 規則集下載與雜湊
+│   ├── fetch_gitleaks.py          # 取得釘選版本的 gitleaks
+│   ├── lockfile_check.py          # PR 版鎖定檔實裝檢查
+│   ├── g5_api_probes.py           # G5：雙帳號黑箱探針
+│   ├── target_profile.py          # 受測服務宣告 loader
+│   ├── g6_promptfoo_config.py     # G6：依宣告產生 promptfoo 設定
+│   ├── g6_redteam_provider.py     # G6：redteam 評分 provider 挑選
+│   ├── garak_config.py            # G6：依宣告產生 garak 設定
+│   ├── egress_proxy.py            # G6：第三方工具的出口代理
+│   ├── g6_observe.py              # G6：工具事件與用量觀測
+│   ├── llm_observations.py        # G6：觀測正規化
+│   ├── high_impact_tools.py       # 高影響工具名稱樣式（G4、G6）
+│   ├── compare_evals.py           # 評測逐案比對
+│   ├── compare_ci.py              # PR 與基準 PR 的 CI 比對
+│   ├── prepare_comparison.py      # 三組比較：盲測輸入
+│   ├── compare_reviews.py         # 三組比較：評分
+│   ├── ci_validate.py             # 本機重現 repo-validate
+│   ├── ci_invariants.py           # CI 接線不變式
+│   ├── bilingual.py               # 雙語集合檢查
+│   ├── reviewer_prompts.py        # reviewer 角色提示不變條件
+│   ├── rule_refs.py               # 規則引用檢查
 │   └── validate.py                # 本 repo 自我驗證
-├── tests/                         # unittest（validate.py 會執行），目前涵蓋 Bedrock provider、G1 清單解析、HTTPS 傳輸層、套件登錄庫與套件判定、Git 接縫（含真 git 的契約測試）、快篩的範圍解析（Request／Env／resolve_scope）
+├── tests/                         # unittest（validate.py 會執行），涵蓋各閘門判定、CI 接線、審查信任與評測
 ├── schemas/                       # finding、gate-result、threat-model、g4-review、human-ruling、target-profile
 ├── docs/
 │   ├── 00-overview.md … 13-roadmap-governance-compliance.md
+│   ├── adr/ · agents/ · research/
 │   ├── threat-model.yaml          # 本 repo 的真實威脅模型（G0 輸入）
 │   └── templates/                 # 威脅模型、G0 報告、finding、risk register、g4-review、裁決範例
 ├── evals/
 │   ├── README.md
 │   ├── baseline.yaml              # 評測基準線（nightly 對照）
 │   ├── split.yaml                 # 案例切分（含 held_out）
-│   └── cases/g0 … g6/             # 正例 / 反例 / incomplete 案例
+│   ├── cases/g0 … g6/             # 正例 / 反例 / incomplete 案例
+│   └── fixtures/
 ├── examples/vulnapp/              # 刻意有漏洞的 FastAPI 靶場（只能打靶場）
 │   ├── app/{main.py,llm_stub.py}
 │   ├── seed_users.json
@@ -258,7 +303,7 @@ MultiAgentDelta/
 
 1. **分層阻擋（Blocking vs Advisory）**：高確定性發現（硬編碼金鑰、幻覺或冷卻期未滿套件、未參數化 SQL、JWT alg:none、雙帳號 BOLA 實證、KEV 命中）為 blocking；需人工判斷的架構建議為 advisory。
 2. **輸出標準化（SARIF）**：所有工具輸出統一為 SARIF 2.1.0 上傳 GitHub Code Scanning，並對照 CWE；架構類發現進 risk register。
-3. **差異感知（Diff-Aware）**：PR 階段只掃變更；夜間全量補齊。
+3. **差異感知（Diff-Aware）**：PR 階段 Semgrep 與 G1 只看變更，G3 IaC 與 G4 掃全樹；夜間全量補齊。
 
 ## 來源與對齊
 
