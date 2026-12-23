@@ -869,6 +869,82 @@ jobs:
           fi
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I _trusted/scripts/validate.py
 
+  # 評測（#512）：改 semgrep 規則或 g4_static 讓案例變成漏報／誤報時，PR 上就要看到，不用等到隔天 nightly。
+  # main 與 PR head 各匯出一棵乾淨的樹；PR 那棵覆蓋上 default branch 的 run_evals.py、既有案例、baseline 與 fixtures
+  # （PR 新增的案例保留），兩邊用同一組參數各跑一次，以 default branch 的 compare_evals.py 逐案比對判定：既有案例的
+  # 判定改變 → 失敗；新增案例只列出。--no-network --no-target：需要網路或靶場的案例兩邊都是 untested，不算通過。
+  # 這是 repo 自身的品質檢查，不是 G1–G4 閘門：直接以退出碼失敗，不納入 shadow 模式的豁免。
+  # 受測的是 PR 的程式，所以本 job 會執行它（和 repo-validate 一樣）：權限唯讀、不保留憑證、不使用 secrets。它擋的是
+  # 意外退步；刻意偽造結果的改動靠 code review。scripts/ci_invariants.py evals_job_wiring 把關接法。
+  evals:
+    name: 評測（離線子集，與 main 逐案比對）
+    needs: [g1-supply-chain]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 取出 default branch（_trusted/）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 semgrep / checkov / PyYAML（雜湊鎖定，default branch 的 action 與鎖定檔）
+        uses: ./_trusted/.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-evals.txt
+
+      # G6 的 javascript 斷言由 run_evals.py 交給 node 執行（#516）；版本與 nightly 相同（#613）
+      - name: Setup Node.js（釘選版本，#613）
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      # 兩棵樹在執行任何 PR 程式之前建好。工具缺一個就直接失敗：兩邊都 untested 時比對會是「相同」
+      - name: 準備 main 與 PR head 的樹
+        id: trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v semgrep checkov node
+          gitleaks="$(python3 -I _trusted/scripts/fetch_gitleaks.py)"
+          echo "VIBESEC_GITLEAKS=$gitleaks" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ev/main" "$RUNNER_TEMP/ev/pr"
+          git -C _trusted archive HEAD | tar -x -C "$RUNNER_TEMP/ev/main"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/ev/pr"
+          cp _trusted/scripts/run_evals.py "$RUNNER_TEMP/ev/pr/scripts/run_evals.py"
+          mkdir -p "$RUNNER_TEMP/ev/pr/evals"
+          cp -R _trusted/evals/. "$RUNNER_TEMP/ev/pr/evals/"
+
+      - name: 執行評測（main）
+        shell: bash
+        run: cd "$RUNNER_TEMP/ev/main" && python3 -X utf8 scripts/run_evals.py --no-network --no-target --json ../main.json --md /dev/null
+
+      - name: 執行評測（PR head）
+        shell: bash
+        run: cd "$RUNNER_TEMP/ev/pr" && python3 -X utf8 scripts/run_evals.py --no-network --no-target --json ../pr.json --md /dev/null
+
+      - name: 與 main 逐案比對
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 -I _trusted/scripts/compare_evals.py --allow-new "$RUNNER_TEMP/ev/main.json" "$RUNNER_TEMP/ev/pr.json" | tee "$RUNNER_TEMP/ev/compare.txt"
+          rc=$?
+          { echo '## 評測逐案比對（--no-network --no-target）'; echo '```'; cat "$RUNNER_TEMP/ev/compare.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
   # 鎖定檔安裝檢查（#578）：閘門 job 一律安裝 default branch（_trusted/）的鎖定檔，所以 PR 改了 requirements-*.txt
   # （例如 Dependabot 的升版）時，PR CI 驗的仍是舊版本；雜湊不符或裝不起來的鎖定檔要到合併後才壞。這個 job 把 PR 版的
   # 鎖定檔以 --require-hashes 裝進暫存的 venv 並跑冒煙測試（scripts/lockfile_check.py）；沒有變更鎖定檔時直接結束。

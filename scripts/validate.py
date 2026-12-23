@@ -1127,6 +1127,9 @@ def _check_ci_invariants():
         # PR 改了鎖定檔時，PR 版要在無權限的 job 裡實際以 --require-hashes 裝一次（#578）
         for _m in _ci.lockfile_check_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#578）"); _n_ci += 1
+        # PR 上跑離線評測並與 main 逐案比對（#512）
+        for _m in _ci.evals_job_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
+            err(f".github/workflows/pr-gates.yml：{_m}（#512）"); _n_ci += 1
         # default branch 的 validate.py 在獨立的 job 執行，那個 job 不執行 PR 的任何程式（#508）
         for _m in _ci.trusted_validate_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#508）"); _n_ci += 1
