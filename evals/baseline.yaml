@@ -168,6 +168,8 @@ executed:
   - g4-single-mw-fastapi-pos-02
   - g4-single-mw-nextjs-js-pos-01
   - g4-single-mw-nextjs-neg-01
+  - g4-single-mw-nextjs-proxy-neg-01
+  - g4-single-mw-nextjs-proxy-pos-01
   - g4-single-mw-pos-01
   - g4-unicode-aider-neg-01
   - g4-unicode-bidi-neg-01

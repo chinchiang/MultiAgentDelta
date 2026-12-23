@@ -110,7 +110,7 @@ G4 靜態檢查判斷「建表後有沒有啟用」的方式（#471）：
 
 靜態檢查（`scripts/g4_static.py` 第 4 項）涵蓋三種框架：
 
-- **Next.js**：看 `middleware.ts`、`middleware.js`、`middleware.mjs`（#472）涵蓋的 route handler 有沒有自己的授權（#514；以前只要有 `middleware.ts` 就報）。`.js`／`.mjs` 要有 Next.js 訊號（import `next/server`，或 export 名為 `middleware` 的函式或常數），以免把 Express 專案的 helper 檔當成 Next.js middleware。
+- **Next.js**：看 `middleware.ts`、`middleware.js`、`middleware.mjs`（#472）涵蓋的 route handler 有沒有自己的授權（#514；以前只要有 `middleware.ts` 就報）。`.js`／`.mjs` 要有 Next.js 訊號（import `next/server`，或 export 名為 `middleware` 的函式或常數），以免把 Express 專案的 helper 檔當成 Next.js middleware。Next.js 16 把 middleware 改名為 proxy（#636）：`proxy.ts`、`proxy.js` 用同樣的判定，但這個檔名常見於 http-proxy 或開發伺服器的設定，所以不論副檔名都要 Next.js 訊號（import `next/server`，或 export 名為 `proxy` 的函式或常數，含 `export default function proxy`），而且要和 `app/` 或 `pages/` 同一層（官方規定的位置：專案根目錄或 `src/`）。讀不到的 `proxy.*` 只看位置，照報並記 `untested`。
   1. 涵蓋範圍：與 `middleware.ts` 同目錄的 `app/**/route.*` 與 `pages/api/**`（route group `(x)`、平行路由 `@slot` 不算路徑，動態區段 `[id]`、`[...slug]` 算一段），再以 `config.matcher` 篩選。matcher 只認字串、字串陣列與 `/:name`、`/:name*`、`/:name+`；沒有 matcher、正規表示式、物件寫法或變數 → 無法判定，從寬當成涵蓋所有 handler。
   2. handler 自行驗授權：去掉註解後，同時有 session／auth 驗證的呼叫（`getServerSession()`、`auth()`、`currentUser()`、`verify…()`、`requireAuth…()` 等）與拒絕回應（401、403、`unauthorized`、`forbidden`）。
   3. 涵蓋的 handler 全部自行驗授權 → 已是兩層，不報。沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 照報（讀不到另記 `untested`）。

@@ -274,6 +274,12 @@ NEXT_MW_NAMES = ("middleware.ts", "middleware.js", "middleware.mjs")
 # .js／.mjs 的 middleware 要有 Next.js 訊號才算（Express 專案常有 middleware.js 放 helper）；.ts 維持 #514 的判定
 NEXT_MW_SIGNAL = re.compile(r"""\bfrom\s+['"]next/server['"]|\brequire\s*\(\s*['"]next/server['"]|\bexport\s+(?:async\s+)?function\s+middleware\b|"""
                             r"""\bexport\s+(?:const|let)\s+middleware\b|\bexport\s*\{[^}]*\bmiddleware\b""")
+# Next.js 16 把 middleware 改名為 proxy（proxy.ts／proxy.js，export 名為 proxy 或 default，#636）。proxy.* 是常見檔名
+# （http-proxy、開發伺服器的 proxy 設定），所以不論副檔名都要 Next.js 訊號，且要和 app／pages 目錄同一層（官方規定的位置）。
+NEXT_PROXY_NAMES = ("proxy.ts", "proxy.js")
+NEXT_PROXY_SIGNAL = re.compile(r"""\bfrom\s+['"]next/server['"]|\brequire\s*\(\s*['"]next/server['"]|"""
+                               r"""\bexport\s+(?:default\s+)?(?:async\s+)?function\s+proxy\b|\bexport\s+(?:const|let)\s+proxy\b|"""
+                               r"""\bexport\s*\{[^}]*\bproxy\b""")
 EXPRESS_IMPORT = re.compile(r"""\brequire\s*\(\s*['"]express['"]\s*\)|\bfrom\s+['"]express['"]|\bimport\s+['"]express['"]""")
 EXPRESS_RECV = re.compile(r"""\b([A-Za-z_$][\w$]*)\s*=\s*(?:express\s*\(\s*\)|(?:express\s*\.\s*)?Router\s*\("""
                           r"""|require\s*\(\s*['"]express['"]\s*\)\s*\.\s*Router\s*\()""")
@@ -334,10 +340,10 @@ def js_call_args(code: str, mask: bytearray, open_paren: int) -> list[tuple[int,
     return None
 
 
-def next_mw_signal(code: str) -> bool:
-    """code（已去掉註解）在字串以外有 Next.js middleware 訊號（import next/server、export 名為 middleware 的函式或常數）。"""
+def next_mw_signal(code: str, signal: re.Pattern = NEXT_MW_SIGNAL) -> bool:
+    """code（已去掉註解）在字串以外有 Next.js middleware／proxy 訊號（import next/server、export 名為 middleware／proxy 的函式或常數）。"""
     mask = js_string_mask(code)
-    return any(not mask[m.start()] for m in NEXT_MW_SIGNAL.finditer(code))
+    return any(not mask[m.start()] for m in signal.finditer(code))
 
 
 def express_calls(code: str) -> list[tuple[str, int, list[tuple[str, str]]]] | None:
@@ -746,13 +752,18 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     #    沒有涵蓋任何 handler、任一個沒有授權、middleware 或 handler 讀不到 → 無法確認有第二道檢查，照報。
     js_files = _files(*JS_EXTS)
     #    middleware.js／.mjs（#472）同樣檢查，但要有 Next.js 訊號（next/server、export 的 middleware），以免把 Express 的 helper 當成 Next.js。
-    for p in [f for f in js_files if f.rsplit("/", 1)[-1] in NEXT_MW_NAMES]:
+    #    proxy.ts／proxy.js（Next.js 16，#636）：要有 Next.js 訊號，且同一層有 app／ 或 pages／（讀不到時只看位置，照報並記 untested）。
+    for p in [f for f in js_files if f.rsplit("/", 1)[-1] in NEXT_MW_NAMES + NEXT_PROXY_NAMES]:
         if _skip(p): continue
+        here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+        is_proxy = p.rsplit("/", 1)[-1] in NEXT_PROXY_NAMES
+        if is_proxy and not any(f.startswith((here + "app/", here + "pages/")) for f in js_files):
+            continue
         src = _read(p, "ASVS5-V8.3")
-        if src is not None and not p.endswith(".ts") and not next_mw_signal(_strip_c_like(src, "\"'`")):
+        if src is not None and (is_proxy or not p.endswith(".ts")) \
+                and not next_mw_signal(_strip_c_like(src, "\"'`"), NEXT_PROXY_SIGNAL if is_proxy else NEXT_MW_SIGNAL):
             continue
         EXAMINED["ASVS5-V8.3"] += 1
-        here = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
         matchers = next_matchers(_strip_c_like(src, "\"'`")) if src is not None else None
         handlers = [(f, u) for f in js_files if f.startswith(here) and not _skip(f)
                     for u in [next_route_url(f[len(here):])] if u is not None]
@@ -869,7 +880,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     NO_FILES = {"VS-G4-RULES-FILE-UNICODE": "沒有 Markdown（.md、.mdc）或 AI 助理規則檔（.cursorrules、.windsurfrules、.clinerules、"
                                             ".roorules、.aider.conf.yml、.cursor/rules/、.windsurf/rules/、.clinerules/、.roo/rules*/、"
                                             "prompts/ 下的 .txt）：隱形 Unicode 檢查無對象",
-                "ASVS5-V8.3": "沒有 Next.js middleware.ts／middleware.js、Express 程式，也沒有 import fastapi／starlette 的 Python 檔："
+                "ASVS5-V8.3": "沒有 Next.js middleware.ts／middleware.js／proxy.ts、Express 程式，也沒有 import fastapi／starlette 的 Python 檔："
                               "單層 middleware 授權檢查無對象",
                 "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
                 "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："

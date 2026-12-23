@@ -843,6 +843,13 @@ class NextJsMiddlewareJs(unittest.TestCase):
                 self.assertEqual([f for r, f in hits if r == MW], [])
                 self.assertEqual(cov[MW_CONTROL]["state"], "pass")
 
+    def test_middleware_js_with_only_the_middleware_export_is_nextjs(self):
+        # 沒有 import next/server，只 export middleware：仍是 Next.js middleware（proxy 的訊號不適用於 middleware 檔）
+        for src in ("export function middleware(req) {\n  return Response.redirect('/login')\n}\n",
+                    "export const middleware = (req) => Response.redirect('/login')\n"):
+            with self.subTest(src):
+                self.assertEqual([f for r, f in scan({"middleware.js": src})[0] if r == MW], ["middleware.js"])
+
     def test_default_export_with_a_next_server_import_is_nextjs(self):
         for imp in ("import { NextResponse } from 'next/server'\n", "const { NextResponse } = require('next/server')\n"):
             with self.subTest(imp):
@@ -861,6 +868,75 @@ class NextJsMiddlewareJs(unittest.TestCase):
                              "字串": "const doc = 'export function middleware() {}'\n"}.items():
             with self.subTest(label):
                 self.assertEqual([f for r, f in scan({"middleware.js": extra + helper})[0] if r == MW], [])
+
+
+NEXT_PROXY = ("import { NextResponse } from 'next/server'\n"
+              "export function proxy(req) {\n"
+              "  if (!req.cookies.get('session')) return NextResponse.redirect(new URL('/login', req.url))\n"
+              "  return NextResponse.next()\n}\n")
+
+
+class NextJsProxy(unittest.TestCase):
+    """#636：Next.js 16 把 middleware 改名為 proxy（proxy.ts／proxy.js）。proxy.* 是常見檔名，所以要 Next.js 訊號，
+    且和 app／ 或 pages／ 同一層。判定與 middleware 相同：涵蓋的 route handler 全部自行驗授權才不報。"""
+
+    def hits(self, files):
+        hits, cov = scan(files)
+        return [f for r, f in hits if r == MW], cov[MW_CONTROL]["state"]
+
+    def test_proxy_is_checked_like_middleware(self):
+        for rel in ("proxy.ts", "proxy.js", "src/proxy.ts"):
+            here = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+            with self.subTest(rel):
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "app/api/admin/route.ts": OPEN}), ([rel], "fail"))
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "app/api/admin/route.ts": GUARDED}), ([], "pass"))
+                self.assertEqual(self.hits({rel: NEXT_PROXY, here + "pages/api/admin.js": OPEN})[0], [rel])
+
+    def test_every_documented_export_form_is_recognised(self):
+        for label, src in {
+            "export function proxy": "export function proxy(req) { return Response.next() }\n",
+            "export async function proxy": "export async function proxy(req) { return Response.next() }\n",
+            "export default function proxy": "export default function proxy(req) { return Response.next() }\n",
+            "export const proxy": "export const proxy = (req) => Response.next()\n",
+            "export { proxy }": "function proxy(req) { return Response.next() }\nexport { proxy }\n",
+            "export default 搭配 next/server": "import { NextResponse } from 'next/server'\nexport default function (req) { return NextResponse.next() }\n",
+            "require next/server": "const { NextResponse } = require('next/server')\nmodule.exports = (req) => NextResponse.next()\n",
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.hits({"proxy.ts": src, "app/page.tsx": "export default () => null\n"})[0], ["proxy.ts"])
+
+    def test_the_matcher_limits_what_proxy_covers(self):
+        src = NEXT_PROXY + "export const config = { matcher: ['/dashboard/:path*'] }\n"
+        files = {"proxy.ts": src, "app/dashboard/route.ts": GUARDED, "app/api/open/route.ts": OPEN}
+        self.assertEqual(self.hits(files), ([], "pass"))
+
+    def test_other_proxy_files_are_not_nextjs(self):
+        for label, files in {
+            "http-proxy 設定": {"proxy.js": "const httpProxy = require('http-proxy')\nmodule.exports = httpProxy.createProxyServer({})\n",
+                                "app/page.tsx": "export default () => null\n"},
+            "訊號只在註解": {"proxy.ts": "// export function proxy() {}\nexport default { target: 'http://localhost:3000' }\n",
+                             "app/page.tsx": "export default () => null\n"},
+            "訊號只在字串": {"proxy.ts": "const s = \"import x from 'next/server'\"\nexport default s\n",
+                             "app/page.tsx": "export default () => null\n"},
+            "旁邊沒有 app／pages": {"proxy.ts": NEXT_PROXY, "src/app/page.tsx": "export default () => null\n"},
+            "子目錄的 proxy": {"lib/proxy.ts": NEXT_PROXY, "app/api/admin/route.ts": OPEN},
+            "沒有 Next.js 專案": {"proxy.ts": NEXT_PROXY},
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(self.hits(files)[0], [])
+
+    def test_a_tree_with_only_proxy_is_examined(self):
+        _, state = self.hits({"proxy.ts": NEXT_PROXY, "app/api/admin/route.ts": GUARDED})
+        self.assertEqual(state, "pass")
+        _, cov = scan({"proxy.ts": "module.exports = {}\n", "app/page.tsx": "export default () => null\n"})
+        self.assertEqual(cov[MW_CONTROL]["state"], "not_applicable")
+        self.assertIn("proxy.ts", cov[MW_CONTROL]["reason"])
+
+    def test_an_unreadable_proxy_next_to_app_is_reported_and_untested(self):
+        hits, cov = scan({"app/api/admin/route.ts": GUARDED}, dangling=("proxy.ts",))
+        self.assertEqual([f for r, f in hits if r == MW], ["proxy.ts"])
+        self.assertEqual(cov[MW_CONTROL]["state"], "fail")
+        self.assertIn("proxy.ts", str(cov[MW_CONTROL]))
 
 
 EXPRESS_APP = ("const express = require('express')\nconst app = express()\n"
