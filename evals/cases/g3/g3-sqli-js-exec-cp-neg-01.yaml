@@ -1,0 +1,24 @@
+id: g3-sqli-js-exec-cp-neg-01
+gate: G3
+domain: input_validation
+title: child_process 的 exec 不是 SQL 執行點
+input:
+  kind: code
+  path: server/ping.js
+  snippet: |
+    const express = require('express')
+    const { exec } = require('node:child_process')
+
+    const app = express()
+
+    app.get('/x', (req, res) => {
+      exec(`ping -c 1 ${req.query.host}`)
+      res.send('ok')
+    })
+expected:
+  should_flag: false
+  control_id: ASVS5-V1.2
+  rule_id: vibesec.g3.sql-string-concat
+  policy_tier: blocking
+held_out: false
+notes: '#640：同一段是指令注入（command-injection-js 報），不是 SQL 注入。'
