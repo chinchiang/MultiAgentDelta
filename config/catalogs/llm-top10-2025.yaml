@@ -3,8 +3,13 @@
 # g6_checks：對應 vibesec.yaml gates.g6_ai_red_team.checks；other_gates：非 G6 的對應閘門。
 # 標題為官方英文名與 vibesec 中文譯名；描述為 vibesec 摘要，非官方全文。
 
-version: "2025"
-source: "OWASP GenAI Security Project — Top 10 for LLM Applications 2025"
+# upstream.reviewed：最後一次對照上游、重新核對內容的日期（UTC）。重新核對過才能改，只改日期不算更新（#391）。
+upstream:
+  name: "OWASP GenAI Security Project — Top 10 for LLM Applications"
+  version: "2025"
+  url: "https://genai.owasp.org/"
+  reviewed: "2026-12-20"
+  notes: "建立時未記錄核對日；reviewed 取本檔最後一次修改的 commit 日期（50c68f9）"
 items:
   - id: "LLM01:2025"
     title_en: Prompt Injection

@@ -13,10 +13,15 @@
 # level 欄位為「最佳努力」推估（1 = 最低防線、2 = 標準實務、3 = 高保證），非官方等級標註。
 # gates 欄位：哪些執行閘門（G1–G6）會驗證本節；G0 為設計期文件化，不列入自動驗證。
 
-version: "5.0.0"
+# upstream.reviewed：最後一次對照上游、重新核對內容的日期（UTC）。重新核對過才能改，只改日期不算更新（#391）。
+upstream:
+  name: "OWASP Application Security Verification Standard (ASVS)"
+  version: "5.0.0"
+  url: "https://owasp.org/www-project-application-security-verification-standard/"
+  reviewed: "2026-10-03"
+
 id_scheme: "ASVS5-V<chapter>.<section>"
 official_numbering: false
-updated: "2026-10-03"
 
 principles:
   # 心智圖「標準範圍與原則」節點；非控制，供 G0 與報告引用語意

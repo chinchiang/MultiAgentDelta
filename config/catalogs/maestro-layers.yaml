@@ -4,6 +4,13 @@
 # 來源：CSA「Agentic AI Threat Modeling Framework: MAESTRO」；威脅文字為 vibesec 摘要。
 
 version: 1
+# upstream.reviewed：最後一次對照上游、重新核對內容的日期（UTC）。重新核對過才能改，只改日期不算更新（#391）。
+upstream:
+  name: "CSA MAESTRO（Agentic AI Threat Modeling Framework）"
+  version: null
+  url: "https://cloudsecurityalliance.org/blog/2025/02/06/agentic-ai-threat-modeling-framework-maestro"
+  reviewed: "2026-10-03"
+  notes: "上游沒有版本號（2025 年 2 月發布）；建立時未記錄核對日；網址以 2026-12-24 的搜尋結果確認，未開啟頁面；reviewed 取本檔最後一次修改的 commit 日期（0352b14）"
 framework: "CSA MAESTRO"
 published: "2025-02"
 layers:

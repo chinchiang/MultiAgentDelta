@@ -13,8 +13,13 @@
 #   blocking 規則（blocking-policy.yaml）只接受自動實作，review／not_implemented 都不算（否則政策會擋、實際不會擋）。
 
 version: 1
-updated: "2026-10-03"
-cwe_source: "MITRE CWE 4.x（含 CWE Top 25 2025 排名註記）"
+# upstream.reviewed：最後一次對照上游、重新核對內容的日期（UTC）。重新核對過才能改，只改日期不算更新（#391）。
+upstream:
+  name: "MITRE CWE（含 CWE Top 25 2025 排名註記）"
+  version: null
+  url: "https://cwe.mitre.org/"
+  reviewed: "2026-10-03"
+  notes: "建立時未記錄確切版本（原記為 4.x）"
 
 # CWE 名稱表：docs 與報告中出現的每個 CWE 都必須在此有名稱
 cwes:
