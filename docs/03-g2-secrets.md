@@ -108,6 +108,8 @@ python3 scripts/g2_secrets.py --target ../MultiAgentBeta --out-dir reports/raw/G
 
 GitHub 原生 Secret Scanning + Push Protection 若可用，開啟後與 gitleaks 並行（互補：GitHub 有合作夥伴驗證金鑰是否有效）。
 
+**支援範圍**：gitleaks 比對文字樣式，不分程式語言；`.env` 防護看檔名與 Git 追蹤狀態。
+
 ## 工具與設定檔
 
 | 工具 | 用途 | 設定 |

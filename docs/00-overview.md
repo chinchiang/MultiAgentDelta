@@ -90,7 +90,7 @@
 
 ### 5.2 輸出標準化（SARIF）
 
-- 所有程式位置類發現統一輸出 **SARIF 2.1.0**（`reports/vibesec.sarif`），並以 `config/catalogs/cwe-map.yaml` 對照 CWE。這份彙整 SARIF 由 harness 寫在本機 `reports/`，不會上傳。上傳 GitHub Code Scanning 的是 CI 各閘門的工具 SARIF，每個工具一個分類（例如 `vibesec-g1-grype`、`vibesec-g3-semgrep`）。目前沒有 GitLab 整合。
+- 所有程式位置類發現統一輸出 **SARIF 2.1.0**（`reports/vibesec.sarif`），並以 `config/catalogs/cwe-map.yaml` 對照 CWE。這份彙整 SARIF 由 harness 寫在本機 `reports/`；PR 的 summary job 也用同一支 `scripts/build_reports.py` 產生，放進 `vibesec-pr-summary` artifact。兩者都不上傳 Code Scanning。上傳 GitHub Code Scanning 的是 CI 各閘門的工具 SARIF，每個工具一個分類（例如 `vibesec-g1-grype`、`vibesec-g3-semgrep`）。目前沒有 GitLab 整合。
 - 架構類發現（沒有單一程式位置）進 `reports/risk_register.json`。
 - 每筆 finding 同時符合 `schemas/finding.schema.json`：`control_id`、`cwe`、`cve`、CVSS v4.0 向量、EPSS + 查詢日、KEV + 日期、`evidence_grade`、`validation_status`、`priority`、`owner`、`due_date`、`evidence_refs`、`retest_result` 分欄，**不混算**（AGENTS.md 規則 4、5）。
 - 工具原生規則保留原名並加前綴：`gitleaks:`、`semgrep:`、`trivy:`、`grype:`、`checkov:`、`zap:`、`promptfoo:`、`garak:`。

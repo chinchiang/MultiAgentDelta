@@ -24,7 +24,7 @@ Vibe Coding 產生的程式碼有兩個傳統工具難以覆蓋的面向：AI �
 | **Socket / DevSentinel** | — | 行為分析 / 惡意套件 / Slopsquatting | 商業 / 免費層 | 安裝前驗證存在性、下載量、冷卻期 |
 | **SlopCheck / SlopScan** | — | Markdown、`.cursorrules`、`AGENTS.md` | 開源 / API | Agent 規則檔中捏造套件名 |
 
-G1 的四層快篩（存在性、相似度、安裝 Hook、冷卻期）以純 stdlib Python 實作於 `scripts/g1_slopcheck.py`，由 `pr-gates.yml` 呼叫，再接 Syft + Grype/Trivy 做 SBOM 與 CVE。詳見 `docs/02-g1-supply-chain.md`。
+G1 的四層快篩（存在性、相似度、安裝 Hook、冷卻期）以 Python 實作於 `scripts/g1_screen.py`（命令列入口 `scripts/g1_slopcheck.py`），由 `pr-gates.yml` 呼叫，再接 Syft + Grype/Trivy 做 SBOM 與 CVE。詳見 `docs/02-g1-supply-chain.md`。
 
 ## 三、Secrets
 
