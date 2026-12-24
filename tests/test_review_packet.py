@@ -42,6 +42,9 @@ class Mask(unittest.TestCase):
         self.assertEqual(rp.residual_hits(value, [SECRET]), [SECRET])
         self.assertEqual(rp.residual_hits(rp.mask_obj(value, [SECRET], PEPPER), [SECRET]), [])
 
+    def test_secret_only_in_key_is_found(self):
+        self.assertEqual(rp.residual_hits({SECRET: 1}, [SECRET]), [SECRET])
+
     def test_fingerprint_depends_on_pepper(self):
         self.assertNotEqual(rp.fingerprint(SECRET, PEPPER), rp.fingerprint(SECRET, b"other"))
 
