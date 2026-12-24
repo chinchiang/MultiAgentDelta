@@ -250,6 +250,7 @@ MultiAgentDelta/
 │   ├── vibesec_provenance.py      # 審查包來源標記
 │   ├── policy_dates.py            # 例外到期日解析
 │   ├── cve_catalog.py             # CVE 目錄核對
+│   ├── catalog_freshness.py       # 目錄的上游資訊與核對期限
 │   ├── semgrep_registry.py        # semgrep registry 規則集下載與雜湊
 │   ├── fetch_gitleaks.py          # 取得釘選版本的 gitleaks
 │   ├── lockfile_check.py          # PR 版鎖定檔實裝檢查
