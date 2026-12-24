@@ -5,7 +5,7 @@
 以便在部分檔案尚未產出時仍能先行驗證已存在者。
 """
 from __future__ import annotations
-import json, os, sys, glob, re, pathlib
+import datetime, json, os, sys, glob, re, pathlib
 
 # 受驗的樹：預設是本腳本所在的 repo。CI 另以 default branch 的 validate.py 驗 PR head（VIBESEC_PROJECT_ROOT），
 # 讓 PR 不能先削弱 validate.py 再轉綠（第一輪審查 C1）
@@ -265,6 +265,13 @@ def _check_catalogs():
             _p = cve_catalog.reference_problems(_cves, _cve_files, ROOT)
             for m in _p: err(m)
             if not _p: ok(f"文件／設定／workflow 引用的 CVE 皆在 cve-references.yaml（{len(_cve_files)} 檔）")
+
+        # 目錄的上游資訊與核對日期（#391）：缺欄位是錯誤，太久沒對照上游是警告。期限寫在 catalog_freshness.py
+        import catalog_freshness
+        _e, _w = catalog_freshness.check(ROOT / "config/catalogs", datetime.datetime.now(datetime.timezone.utc).date())
+        for m in _e: err(m)
+        for m in _w: warn(m)
+        if not _e: ok("catalogs 皆有 upstream 與合法的 reviewed 日期")
 
         # 範例 finding 的 control_id/cwe 一致性
         ex = ROOT / "docs/templates/finding.example.json"
