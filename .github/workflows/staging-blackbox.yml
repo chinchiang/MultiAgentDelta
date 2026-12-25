@@ -85,7 +85,7 @@ jobs:
 
       - name: Install uv
         continue-on-error: true
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: 決定目標、授權檢查並啟動靶場（未設定 vars.VIBESEC_TARGET_URL 時）
         id: target
@@ -241,7 +241,7 @@ jobs:
       - name: Upload G5 api-probes SARIF
         if: always() && hashFiles('reports/g5-api-probes.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g5-api-probes.sarif
           category: vibesec-g5-api-probes
@@ -492,7 +492,7 @@ jobs:
       - name: Upload G6 SARIF
         if: always() && hashFiles('reports/g6.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: reports/g6.sarif
           category: vibesec-g6-ai-red-team
