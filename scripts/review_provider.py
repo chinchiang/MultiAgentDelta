@@ -262,16 +262,23 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
         why = f"無法驗證來源標記：{e}"
     if why:
         return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None, "round": None,
                 "note": f"審查包沒有有效的來源標記：{why}（未送出任何內容，AGENTS.md 規則 7）"}
+    kind = packet[provenance.FIELD]["kind"]
     packet = provenance.strip(packet)   # 標記只給本機驗證用，不送給模型（verify 已確認是 JSON 物件）
+    # 輪次只取自審查包（#501）：review_packet 寫入、來源標記涵蓋；評測審查包沒有輪次
+    round_no = packet.get("round")
+    if kind == "review-packet" and (type(round_no) is not int or round_no not in (1, 2, 3)):
+        return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None, "round": None,
+                "note": "審查包沒有有效的輪次：請以 review_packet.py build --round N 重新產生（未送出任何內容）"}
     declared = packet.get("data_class")
     if declared is not None and declared not in DATA_CLASSES:
         raise ValueError(f"審查包的 data_class {declared!r} 不是 {'／'.join(DATA_CLASSES)} 之一")
     if declared is not None and DATA_CLASSES.index(declared) > DATA_CLASSES.index(data_class):
         data_class = declared   # 取較嚴格者：--data-class 不能把審查包自己宣告的分級往下降（規則 7）
     out = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-           "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None}
+           "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None, "round": round_no}
     # enabled、allowed_data_classes、confidential／pii 只走 sensitive_data_providers：判斷在 vibesec_providers.may_send（#356）
     config = vibesec_providers.load_config(root)
     allowed, why = vibesec_providers.may_send(config, provider, data_class)
@@ -416,7 +423,7 @@ def selftest() -> list[str]:
         from vibesec_provenance import PEPPER_ENV, seal
         PK, home = "p" * 40, str(root)
         env = {"K": "sk-secret-123", PEPPER_ENV: PK, "HOME": home}
-        pk = seal({"finding": {"id": "VS-20260101-00000000"}}, "review-packet", PK.encode())
+        pk = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 1}, "review-packet", PK.encode())
         r = call("ok", "architecture", "internal", pk, root, env)
         if r["state"] != "ran" or r["opinion"].get("verdict") != "confirm": fails.append(f"正常呼叫應 ran：{r}")
         if "confidence" in (r["opinion"] or {}): fails.append("confidence 欄位應被丟棄")
@@ -443,6 +450,23 @@ def selftest() -> list[str]:
                 fails.append(f"來源標記「{label}」→ refused、note 含「{want}」與「未送出任何內容」、不得連線（得到 {r['state']}、"
                              f"{r['note']!r}、送出 {len(seen) - n} 次）")
             n = len(seen)
+        # 輪次（#501）：只取自審查包、由來源標記涵蓋；review-packet 沒有有效輪次 → refused
+        later = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 2}, "review-packet", PK.encode())
+        r = call("ok", "architecture", "internal", later, root, env)
+        if r["state"] != "ran" or r.get("round") != 2: fails.append(f"輸出的 round 要取自審查包：{r.get('state')} {r.get('round')!r}")
+        n = len(seen)
+        for label, packet, want in [
+            ("竄改輪次", {**later, "round": 1}, "內容在標記後被改過"),
+            ("沒有輪次", seal({"finding": {}}, "review-packet", PK.encode()), "有效的輪次"),
+            ("輪次超出範圍", seal({"finding": {}, "round": 4}, "review-packet", PK.encode()), "有效的輪次"),
+            ("輪次是布林", seal({"finding": {}, "round": True}, "review-packet", PK.encode()), "有效的輪次"),
+        ]:
+            r = call("ok", "architecture", "internal", packet, root, env)
+            if r["state"] != "refused" or want not in (r["note"] or "") or len(seen) != n:
+                fails.append(f"輪次「{label}」→ refused 且不得送出（得到 {r['state']}、{r['note']!r}）")
+            n = len(seen)
+        r = call("ok", "architecture", "internal", seal({"finding": {}}, "eval-fixture", PK.encode()), root, env)
+        if r["state"] != "ran" or r.get("round") is not None: fails.append("評測審查包沒有輪次：照常送出、round 為 null")
         n = len(seen)
         r = call("pub", "architecture", "internal", pk, root, env)
         if r["state"] != "refused" or len(seen) != n: fails.append("分級不允許 → refused 且不得送出")
@@ -492,7 +516,7 @@ def selftest() -> list[str]:
         r = call("notemp", "architecture", "internal", pk, root, env)
         if r["state"] != "ran" or "temperature" not in (r["note"] or ""): fails.append(f"不接受 temperature → 調整後 ran 並註記：{r}")
         # 輸出契約：G4 審查包要 {opinions, general}；不符重試一次，再不符 error，不改寫模型輸出
-        g4 = seal({"findings": [], "output": '回傳 {"opinions": [], "general": {"summary": "…", "concerns": []}}'}, "review-packet", PK.encode())
+        g4 = seal({"findings": [], "round": 1, "output": '回傳 {"opinions": [], "general": {"summary": "…", "concerns": []}}'}, "review-packet", PK.encode())
         r = call("flip", "architecture", "internal", g4, root, env)
         if r["state"] != "ran" or calls.get("flip") != 2 or "重試一次" not in (r["note"] or "") or "general" not in (r["opinion"] or {}):
             fails.append(f"第一次形狀不符 → 重試一次後 ran 並註記：{r}")
@@ -540,7 +564,7 @@ def selftest() -> list[str]:
         from vibesec_provenance import PEPPER_ENV, seal
         PK = "p" * 40
         env = {PEPPER_ENV: PK, "HOME": str(root)}   # 不給任何 provider 金鑰：通過分級判斷的也停在 missing、不連線
-        pk = seal({"finding": {"id": "VS-20260101-00000000"}, "data_class": "confidential"}, "review-packet", PK.encode())
+        pk = seal({"finding": {"id": "VS-20260101-00000000"}, "data_class": "confidential", "round": 1}, "review-packet", PK.encode())
         receivers = lambda: sorted(n for n in vibesec_providers.load_config(root)["providers"]
                                    if call(n, "architecture", "confidential", pk, root, env)["state"] != "refused")
         before = receivers()

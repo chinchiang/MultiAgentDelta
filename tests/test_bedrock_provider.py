@@ -22,7 +22,7 @@ class Bedrock(unittest.TestCase):
                   'model':'test-model','enabled':True,'allowed_data_classes':['internal'],'timeout_seconds':9}
         (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
         self.env = {'AWS_ACCESS_KEY_ID':'synthetic-access','AWS_SECRET_ACCESS_KEY':'synthetic-secret','AWS_SESSION_TOKEN':'synthetic-token'}
-        self.packet = {'output_contract':'finding-opinion'}
+        self.packet = {'output_contract':'finding-opinion', 'round':1}
         # 來源標記（#329）：本檔驗的是 Bedrock 憑證邊界；每次呼叫都封上有效標記，指紋金鑰以 env 注入、HOME 指向暫存目錄
         self.prov_key = 'p' * 40
 
