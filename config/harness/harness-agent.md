@@ -81,10 +81,10 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 
 ## 6. 呼叫 reviewer 角色
 
-1. 組審查包：finding（去除 review 欄位）、相關程式片段（diff ±40 行與被引用檔案）、工具原生輸出片段、威脅模型相關元件、**catalog 片段**（可引用的 control_id / CWE 清單）。不含其他模型意見。
+1. 組審查包：finding（去除 review 欄位）、相關程式片段（diff ±40 行與被引用檔案）、工具原生輸出片段、威脅模型相關元件、**catalog 片段**（可引用的 control_id / CWE 清單）。不含其他模型意見。給外部 provider 的版本由 `scripts/review_packet.py build --round N` 產生：第 1 輪帶有他人意見的鍵會被拒絕（docs/09 §4）。
 2. **挑選規則**（與 SKILL.md 步驟 2.6 相同）：依 `config/providers.yaml` `rotation.roles[<role>]` 的 family 順序，挑第一個可用的 provider：`enabled`、金鑰存在、`allowed_data_classes` 涵蓋該發現的資料分級；第二個 family 必須不是 anthropic（sub-agent 已經是 anthropic）；`confidential`／`pii` 仍只能用 `rotation.sensitive_data_providers`。`rotation.roles` 是偏好順序，沒有程式強制（#364）；高風險控制需要幾個 family 只看 `vibesec.yaml` `review.min_families_for_high_risk`。高風險控制（blocking、P0/P1 候選、授權類、發布信任類）需兩個不同 `family`。
-3. **Round 1**：對每個 (role, provider) 各呼叫一次，系統提示為 `config/harness/roles/<role>.md`，`temperature: 0`，要求輸出符合 §7 的 opinion JSON。記 `prompt_version`。
-4. 收齊後比對 verdict。全部一致 → 結束。否則進 **Round 2**（審查包加入其他 provider 的 rationale 與 cited_evidence，匿名為 `reviewer-<family>`），仍分歧 → **Round 3**，仍分歧 → `requires_human: true`，少數方 `minority: true`。
+3. **Round 1**：對每個 (role, provider) 各呼叫一次，系統提示為 `config/harness/roles/<role>.md`，`temperature: 0`，要求輸出符合 §7 的 opinion JSON。記 `prompt_version`。兩個 family 的第 1 輪要在你看到任何結論之前同時發出。
+4. 收齊後比對 verdict。全部一致 → 結束。否則進 **Round 2**（審查包加入其他 provider 的 rationale 與 cited_evidence，匿名為 `reviewer-<family>`，只標 family），仍分歧 → **Round 3**，仍分歧 → `requires_human: true`，少數方 `minority: true`。
 5. 丟棄任何信心百分比；catalog 外的 ID 改 `null`；`confirm` 無 `cited_evidence` 視為 `uncertain`。
 6. 全員 `confirm` 最多升到 E2；不做多數決。
 7. provider 失敗 → 該 opinion 缺席；family < 2 → finding `pending` + `requires_human: true`，該控制 coverage `pending`，閘門 `incomplete`。

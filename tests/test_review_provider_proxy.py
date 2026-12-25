@@ -75,7 +75,7 @@ class ProviderProxy(unittest.TestCase):
             "providers": {"onprem": mk(), "onprem-anthropic": mk(kind="anthropic"), "plain": mk(allowed_data_classes=["public", "internal"])},
             "rotation": {"sensitive_data_providers": ["onprem", "onprem-anthropic"]}}), encoding="utf-8")
         self.env = {"K": TOKEN, PEPPER_ENV: PEPPER, "HOME": str(self.root)}
-        self.packet = seal({"finding": {"id": "VS-20260101-00000000"}}, "review-packet", PEPPER.encode())
+        self.packet = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 1}, "review-packet", PEPPER.encode())
 
     def test_the_fake_proxy_receives_requests_that_do_use_the_environment_proxy(self):
         """對照組：這組假 proxy 真的會收到走環境 proxy 的請求，下面兩個測試的「沒收到」才有意義。"""
