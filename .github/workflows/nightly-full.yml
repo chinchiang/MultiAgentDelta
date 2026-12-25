@@ -62,7 +62,7 @@ jobs:
           # 原始 SARIF 寫在 $RUNNER_TEMP（不在 reports/）：semgrep 的 region.snippet 帶比對到的原文（含金鑰，#564 實測），
           # 只有經 sarif_redact.py 改寫後的版本才放進 reports/、上傳 code scanning 與 artifact（AGENTS.md 規則 7）
           RAW="$RUNNER_TEMP/semgrep-full.raw.sarif"
-          semgrep scan --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
+          semgrep scan --disable-nosem --max-target-bytes=0 -j 4 --timeout 30 "${args[@]}" \
             --sarif --output "$RAW"
           code=$?
           set -e
