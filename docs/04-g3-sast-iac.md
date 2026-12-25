@@ -116,7 +116,7 @@ CONFIGS=$(python3 -I scripts/semgrep_registry.py fetch --out /tmp/semgrep-rules 
 args=(); while IFS= read -r c; do args+=(--config "$c"); done <<< "$CONFIGS"
 # -j 4：與 scripts/g3_sast.py 的 SEMGREP_MAX_JOBS 一致。CI 另加 --exclude _trusted，並以 `|| true` 吞退出碼
 # （工具失敗改由 SARIF 缺席／自報失敗判 incomplete）
-semgrep ci --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
+semgrep ci --disable-nosem --max-target-bytes=0 -j 4 --timeout 30 "${args[@]}" \
   --sarif --output reports/semgrep.sarif --baseline-commit origin/main
 python3 -I scripts/semgrep_registry.py annotate --sarif reports/semgrep.sarif --record reports/semgrep-rulesets.json
 
@@ -127,7 +127,7 @@ checkov -d . --config-file config/checkov/.checkov.yaml          # 輸出 report
 trivy config . --format sarif --output reports/trivy-config.sarif # 本機示意；CI 的 trivy config 未設 severity 過濾
 
 # ---- 夜間全量（nightly-full.yml；規則集同樣先 fetch，args 的組法同上）----
-semgrep scan --disable-nosem --max-target-bytes=0 -j 4 "${args[@]}" \
+semgrep scan --disable-nosem --max-target-bytes=0 -j 4 --timeout 30 "${args[@]}" \
   --sarif --output reports/semgrep-full.sarif
 # CodeQL：CI 由 GitHub Code scanning default setup 執行（語言 python、actions；query suite default）。以下為本機等價。
 # .github/scripts/*.js 目前不在 default setup 的分析語言內；要掃 JS 另建 --language=javascript-typescript 的 database。
@@ -157,6 +157,8 @@ python3 scripts/g3_sast.py --target ../MultiAgentBeta [--base <ref>] --out-dir r
 registry 規則集（`p/owasp-top-ten`、`p/security-audit`）由 `scripts/semgrep_registry.py` 下載一次、算出 SHA-256，再把**同一份檔案**交給 `--config`，不再讓 semgrep 自己在執行時下載（#374）。以前同一份程式碼在不同時間掃描，G3 的結果時有時無（nightly 11/23 與 11/24 掃同一個 commit，`validate.py:520` 的 `tainted-env-args` 一次有、一次沒有），卻沒有任何紀錄能分辨是規則集變了，還是 semgrep 不穩定；另外下載一份來算雜湊也沒用，因為 semgrep 會自己再下載一次，兩次的內容可能不同。名稱、SHA-256、位元組數與下載時間寫到 `<out-dir>/semgrep-rulesets.json` 並印進 log；任一份下載失敗、HTTP 狀態不是 200，或內容不是 semgrep 規則檔，semgrep 就記 error、G3 記 `incomplete`，不退回 `--config p/<名稱>`。內容不是 UTF-8 或不是規則檔時，原因會附上收到的位元組數與前 200 bytes（以 bytes 的 repr 轉義成一行），從 log 就能分辨收到的是錯誤頁、空內容還是別的東西。規則集不收進 repo（registry 規則多半採 Semgrep Rules License，公開 repo 重新散布可能不被允許）。本機的 `g3_sast.py`、`pr-gates.yml` 與 `nightly-full.yml` 都用這個方式：CI 下載到 `$RUNNER_TEMP`（工作區之外），紀錄同時寫進 SARIF 每個 run 的 `properties.vibesec_semgrep_rulesets` 並以 artifact 上傳（`reports/semgrep-rulesets.json`）。取得失敗時，pr-gates 不執行 semgrep、沒有 SARIF，G3 記 `incomplete`；nightly 的 job 變紅。`scripts/ci_invariants.py` 的 `semgrep_registry_wiring` 擋下 workflow 再出現 `--config p/`，也要求 semgrep 帶 `-j`，數值取自 `scripts/g3_sast.py` 的 `SEMGREP_MAX_JOBS`。`.pre-commit-config.yaml` 仍直接用 registry，沒有記錄雜湊。三處的規則集都必須等於 `vibesec.yaml` 的 `semgrep_rules`：workflow 由 `ci_invariants.semgrep_ruleset_drift` 比對每一次 `semgrep_registry.py fetch` 的參數（以集合比對，因為 semgrep 合併所有 `--config`，順序不影響結果；重複的項目與「沒有任何 fetch」也報錯，#387），pre-commit 由 `precommit_semgrep_drift` 比對；不一致時 `validate.py` 報錯。
 
 semgrep 的平行數一律帶 `-j min(CPU 核心數, 4)`（`SEMGREP_MAX_JOBS`；`os.cpu_count()` 讀不到時用 1），本 repo 與外部專案、full 與 diff 模式都一樣（#344）。semgrep 1.179.0 的預設平行數是全部核心；在 32 核心的機器上掃多個檔案時，約一半的執行會無訊息 `exit 2`（G3 記 `incomplete`），`-j` 不大於 8 時實測不會發生。上限取 4，與 CI runner 的 4 vCPU 一致。CI 的 `pr-gates.yml`、`nightly-full.yml` 也帶 `-j 4`（#374），由 `ci_invariants` 確認它跟 `SEMGREP_MAX_JOBS` 一致。
+
+單一規則對單一檔案的逾時一律 `--timeout 30`（`SEMGREP_RULE_TIMEOUT`），本機、兩個 workflow 與 pre-commit 相同。預設 5 秒不夠：`vibesec.g3.command-injection` 掃 `scripts/ci_invariants.py` 單獨跑就約 4 秒，平行掃描時超過；同一檔案 3 條規則逾時（`--timeout-threshold` 預設 3），其餘規則會跳過該檔。
 
 外部專案也不套用本 repo blocking-policy 的 `exceptions`；`checkov:skip=`／`bridgecrew:skip=`、`trivy:ignore`／`tfsec:ignore` 行內註解工具一定會採信 → 列進 `status_reason`。`config/checkov/.checkov.yaml` 的 `skip-path`（`node_modules`、`.venv`、`venv`、`dist`、`build` 這幾個完整目錄名，錨定的 regex，#548）對所有目標相同。
 

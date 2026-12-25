@@ -45,6 +45,9 @@ INLINE_SUPPRESSIONS = r"checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore
 # semgrep 1.179.0 的預設平行數是全部核心；32 核心的機器上掃多檔約一半會無訊息 exit 2，-j ≤ 8 實測不會（#344）。
 # 上限取 4：與 CI runner（4 vCPU）一致
 SEMGREP_MAX_JOBS = 4
+# semgrep 單一規則對單一檔案的逾時（秒）。預設 5 秒不夠：command-injection 掃 scripts/ci_invariants.py 單獨跑就約 4 秒，
+# 平行掃描時超過；同一檔案 3 條規則逾時，semgrep 還會讓其餘規則跳過該檔。workflow 與 pre-commit 用同一個值
+SEMGREP_RULE_TIMEOUT = 30
 
 
 def semgrep_jobs(cpus: int | None) -> int:
@@ -344,6 +347,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
         # --max-target-bytes=0：semgrep 預設靜默跳過 >1 MB 的檔案；改成照掃，逾時由 sarif_gate 記 incomplete
         cmd += ["--sarif", "--output", str(sarifs["semgrep"]), "--metrics=off", "--disable-version-check", "--quiet",
                 "--max-target-bytes=0", "-j", str(semgrep_jobs(os.cpu_count())),
+                "--timeout", str(SEMGREP_RULE_TIMEOUT),
                 # 本 repo 與外部專案一律不採信 `# nosemgrep`（#442；理由見模組 docstring 與 docs/04）
                 "--disable-nosem"]
         with tempfile.TemporaryDirectory(prefix="vibesec-g3-") as tmp:

@@ -30,6 +30,7 @@ repos:
                                           # 沒有記錄 SHA-256（g3_sast 與 CI 經 scripts/semgrep_registry.py），結果可能與 CI 不同（#374）
           - "--error"
           - "--disable-nosem"   # 與 CI 一致：`# nosemgrep` 不採信
+          - "--timeout=30"   # 與 scripts/g3_sast.py 的 SEMGREP_RULE_TIMEOUT 一致
           - "--skip-unknown-extensions"
           - "--quiet"
 

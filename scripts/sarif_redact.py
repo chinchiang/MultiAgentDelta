@@ -146,6 +146,8 @@ def rewrite(src: pathlib.Path, dst: pathlib.Path) -> str | None:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(text)
+            # mkstemp 建出 0600：nightly 的 semgrep 在容器內以 root 寫檔，runner 主機的 hashFiles 讀不到就整步失敗
+            os.chmod(tmp, 0o644)   # 內容已遮罩
             os.replace(tmp, dst)
         except BaseException:
             pathlib.Path(tmp).unlink(missing_ok=True)
@@ -226,6 +228,8 @@ def selftest() -> list[str]:
         if rewrite(src, dst) is not None or fake in dst.read_text(encoding="utf-8") \
                 or json.loads(src.read_text(encoding="utf-8")) != orig:
             fails.append("rewrite：寫出改寫後的檔案、原始檔不變")
+        if os.name != "nt" and dst.stat().st_mode & 0o644 != 0o644:
+            fails.append("rewrite：寫出的檔案要讓其他使用者讀得到（容器外的 hashFiles）")
         bad = D / "bad.sarif"
         bad.write_text("{", encoding="utf-8")
         dst2 = D / "out/none.sarif"
