@@ -21,7 +21,6 @@ coverage:
 # 來源：main nightly 2026-12-17（run 50120737433）semgrep 全量 job log 的工具通知清單。
 tool_notifications:
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/actions/vibesec-pip-install/action.yml, issue: 457}
-  - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/actions/vibesec-trusted/action.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/nightly-full.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-base-changed.yml, issue: 457}
   - {tool: semgrep, rule: "yaml.github-actions.security.gha-curl-pipe-shell.gha-curl-pipe-shell", file: .github/workflows/pr-gates.yml, issue: 457}
