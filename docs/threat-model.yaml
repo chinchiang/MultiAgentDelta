@@ -28,7 +28,7 @@ components:
   - { id: c-ci-pr,       name: pr-gates（G1–G4、repo-validate；pull_request 觸發）,  kind: ci,               zone: z-runner }
   - { id: c-ci-nightly,  name: nightly-full（Semgrep 全量、全量 G1、g1-attest SBOM 簽章、g2-history 全歷史祕密掃描、評測、notify）, kind: ci, zone: z-runner }
   - { id: c-ci-staging,  name: staging-blackbox（目標授權檢查、G5 ZAP＋探針、G6 promptfoo／garak／成本探針、notify）, kind: ci, zone: z-runner }
-  - { id: c-lab,         name: 靶場 examples/vulnapp（runner 內 0.0.0.0:8000）,      kind: api,              zone: z-runner }
+  - { id: c-lab,         name: 靶場 examples/vulnapp（runner 內 127.0.0.1:8000）,    kind: api,              zone: z-runner }
   - { id: c-target,      name: 外部授權目標（vars.VIBESEC_TARGET_URL，僅 admin 可設）, kind: external_service, zone: z-internet }
   - { id: c-llm,         name: LLM provider（Anthropic／OpenAI API；多模型審查另用 Google Gemini）, kind: llm,              zone: z-vendor, maestro_layer: 1 }
   - { id: c-registries,  name: 套件與情資來源（npm、PyPI、deps.dev、CISA KEV、FIRST EPSS、grype DB）, kind: external_service, zone: z-vendor }
@@ -275,8 +275,8 @@ threats:
     category: STRIDE-I
     target: c-lab
     description: 刻意有漏洞的靶場被部署或對外暴露。
-    mitigation: 只在 CI runner 內啟動（短命 runner），探針經 127.0.0.1；無部署步驟。殘留：綁 0.0.0.0。
-    status: accepted
+    mitigation: 只在 CI runner 內啟動（短命 runner），綁定 127.0.0.1（不對外介面監聽），探針經 127.0.0.1；無部署步驟。
+    status: mitigated
     gate: G5
   - id: t-single-family-review
     category: MAESTRO-L7

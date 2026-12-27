@@ -495,8 +495,8 @@ def _flag_value_on_line(code: str, cmd: str, flag: str) -> str | None:
 
 
 def _promptfoo_config_arg(code: str, subcommand: str) -> str | None:
-    """`npx … promptfoo@<版本> <subcommand> -c <設定>` 的設定路徑。"""
-    m = re.search(rf'promptfoo@[^"\s]*"?\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
+    """`npx … promptfoo@<版本> <subcommand> -c <設定>` 或鎖定安裝的 `…/promptfoo <subcommand> -c <設定>` 的設定路徑。"""
+    m = re.search(rf'(?:promptfoo@[^"\s]*|/promptfoo)"?\s+{subcommand}\s+-c\s+("[^"]*"|[^\s;)]+)', code)
     return m.group(1).strip('"') if m else None
 
 
@@ -629,7 +629,7 @@ def blackbox_egress_wiring(staging: dict) -> list[str]:
         if _flag_value_on_line(code, EGRESS_CALL, "--log") != EGRESS_LOGS[layer]:
             out.append(f"「{prefix}」步驟的出口代理 --log 不是 {EGRESS_LOGS[layer]}")
         if layer == "promptfoo":
-            run = next((ln for ln in code.splitlines() if re.search(r"promptfoo@[^\s]*\s+eval\s", ln)), "")
+            run = next((ln for ln in code.splitlines() if re.search(r'(?:promptfoo@[^\s]*|/promptfoo"?)\s+eval\s', ln)), "")
             if not all(re.search(rf'\b{v}="\$PROXY"', run) for v in ("HTTP_PROXY", "HTTPS_PROXY")) \
                     or "npm_config_offline=true" not in run:
                 out.append(f"「{prefix}」步驟的 promptfoo eval 沒有在同一行設 HTTP_PROXY／HTTPS_PROXY=\"$PROXY\" 與 "
@@ -2725,6 +2725,10 @@ def selftest() -> list[str]:
     pf_wiring = globals().get("g6_promptfoo_wiring")
     for label, wf, want_bad in [
         ("依宣告產生設定", pf_wf(), False),
+        ("鎖定安裝二進位檔", pf_wf(
+            eval_run=eval_ok.replace('npx --yes "promptfoo@${V}"', '"$PF_DIR/node_modules/.bin/promptfoo"'),
+            red_run=red_ok.replace('npx --yes "promptfoo@${V}"', '"$PF_DIR/node_modules/.bin/promptfoo"'),
+        ), False),
         ("直接讀受信任樹的範本", pf_wf(eval_run=eval_ok.replace("eval -c t.yaml", "eval -c _trusted/config/promptfoo/tests.yaml")), "-c"),
         ("沒有產生程式", pf_wf(eval_run='npx --yes "promptfoo@${V}" eval -c t.yaml\n'), "依受測服務宣告產生"),
         ("退出碼 3 也往下執行", pf_wf(eval_run=eval_ok.replace('3) echo "未宣告"; exit 0 ;;', "3) ;;")), "退出碼"),
@@ -2781,6 +2785,10 @@ def selftest() -> list[str]:
             {"name": "G6 garak（LLM）", "run": gk}, {"name": "G6 彙整（x）", "run": gate}, *extra]}}}
     fails += _wiring_cases("blackbox_egress_wiring", blackbox_egress_wiring, [
         ("接線正確", eg_wf(), False),
+        ("promptfoo 鎖定安裝二進位檔且前有 notice", eg_wf(
+            pf='echo "::notice::G6 promptfoo eval 未執行"\n'
+               + pf_ok.replace('npx --yes "promptfoo@${V}"', '"$PF_DIR/node_modules/.bin/promptfoo"'),
+        ), False),
         ("ZAP API Scan 沒有 -O", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "")), "-O"),
         ("-O 只在註解裡", eg_wf(zap=zap_ok.replace(' -O "${VIBESEC_TARGET_URL%/}"', "") + "# -O x\n"), "-O"),
         ("改回 ZAP action", eg_wf(extra=[{"name": "ZAP Baseline", "uses": "zaproxy/action-baseline@" + "0" * 40}]),

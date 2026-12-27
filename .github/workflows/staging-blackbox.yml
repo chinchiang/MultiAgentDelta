@@ -114,7 +114,7 @@ jobs:
           if [ "$LAB" = "true" ]; then
             echo "未設定 vars.VIBESEC_TARGET_URL → 啟動 examples/vulnapp 靶場（僅打靶場）"
             export PATH="$HOME/.local/bin:$PATH"
-            nohup uv run --project examples/vulnapp uvicorn app.main:app --host 0.0.0.0 --port 8000 > reports/_vulnapp.log 2>&1 &
+            nohup uv run --frozen --project examples/vulnapp uvicorn app.main:app --host 127.0.0.1 --port 8000 > reports/_vulnapp.log 2>&1 &
             # wait-for-ready
             for i in $(seq 1 30); do
               if curl -sf http://127.0.0.1:8000/openapi.json >/dev/null 2>&1 || curl -sf http://127.0.0.1:8000/ >/dev/null 2>&1; then
