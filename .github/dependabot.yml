@@ -41,3 +41,20 @@ updates:
     commit-message:
       prefix: "deps(pip)"
     open-pull-requests-limit: 5
+
+  # G6 staging-blackbox 的 promptfoo npm 鎖定檔（config/promptfoo/package-lock.json，以 npm ci --ignore-scripts 安裝）。
+  # 升版須同時更新 staging-blackbox.yml 的 PROMPTFOO_VERSION（validate.py 會比對）。
+  - package-ecosystem: npm
+    directory: /config/promptfoo
+    schedule:
+      interval: weekly
+      day: monday
+      timezone: Asia/Taipei
+    cooldown:
+      default-days: 14
+    groups:
+      promptfoo-cli:
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps(npm)"
+    open-pull-requests-limit: 5
