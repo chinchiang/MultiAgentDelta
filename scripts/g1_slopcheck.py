@@ -213,10 +213,10 @@ def selftest():
             fails.append(f"blocking 與 diff 旗標命令列契約不符（exit {code}，calls={rec_diff.calls}，err={err.getvalue()!r}）")
 
         # 無解析器鎖定檔（--manifest）→ exit 2、標準輸出形狀 2 含 incomplete_checks／untested_controls、無法完成結果行
-        (D / "yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
+        (D / "bun.lock").write_text("{}\n", encoding="utf-8")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(["g1_slopcheck.py", "--target", str(D), "--manifest", "yarn.lock"],
+            code = main(["g1_slopcheck.py", "--target", str(D), "--manifest", "bun.lock"],
                         policy_root=pr, registry=rec)
         inc_doc = json.loads(out.getvalue())
         if code != 2 or not inc_doc.get("incomplete_checks") or not inc_doc.get("untested_controls") \

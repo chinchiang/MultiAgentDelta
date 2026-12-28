@@ -39,9 +39,10 @@ class Classify(unittest.TestCase):
         # 從 g1_slopcheck selftest 搬來：Pipfile／setup.py 是尚無解析器的 manifest；npm-shrinkwrap 是可解析的
         self.assertEqual(gm.classify("setup.py").kind, "unparsed")
         self.assertEqual(gm.classify("npm-shrinkwrap.json").kind, "parsed")
-        for name in ("pnpm-lock.yaml", "yarn.lock", "Pipfile", "Pipfile.lock", "setup.py", "setup.cfg", "sub/yarn.lock"):
+        for name in ("Pipfile", "Pipfile.lock", "setup.py", "setup.cfg", "sub/bun.lock"):
             self.assertEqual(gm.classify(name).kind, "unparsed", name)
-        for name in ("package.json", "package-lock.json", "pyproject.toml", "uv.lock", "poetry.lock", "requirements.txt"):
+        for name in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "sub/yarn.lock",
+                     "pyproject.toml", "uv.lock", "poetry.lock", "requirements.txt"):
             self.assertEqual(gm.classify(name).kind, "parsed", name)
 
     def test_screen_unsupported_ecosystems(self):
@@ -56,7 +57,8 @@ class Classify(unittest.TestCase):
                 c = gm.classify(path)
                 self.assertEqual((c.kind, c.ecosystem), ("unsupported", eco), path)
         # 既有分類不變；相近但不是慣例檔名的不算
-        for name, kind in (("package.json", "parsed"), ("requirements.txt", "parsed"), ("pnpm-lock.yaml", "unparsed"),
+        for name, kind in (("package.json", "parsed"), ("requirements.txt", "parsed"), ("pnpm-lock.yaml", "parsed"),
+                           ("yarn.lock", "parsed"), ("bun.lock", "unparsed"),
                            ("docs/go.mod.md", "other"), ("mygo.mod", "other"), ("Cargo.toml.bak", "other"),
                            ("environment.yml.example", "other"), ("notes.csproj.txt", "other")):
             self.assertEqual(gm.classify(name).kind, kind, name)
@@ -98,22 +100,21 @@ class Classify(unittest.TestCase):
 
     def test_sbom_view(self):
         # 從 g1_sbom selftest 搬來
-        for name in ("Pipfile.lock", "sub/bun.lock", "bun.lockb", "pdm.lock", "pylock.toml", "pylock.dev.toml",
-                     "pnpm-lock.yaml", "yarn.lock"):
+        for name in ("Pipfile.lock", "sub/bun.lock", "bun.lockb", "pdm.lock", "pylock.toml", "pylock.dev.toml"):
             self.assertEqual(gm.classify(name, view="sbom").kind, "unparsed", name)
-        for name in ("docs/pylock-notes.md", "Pipfile.lock.bak"):
+        for name in ("pnpm-lock.yaml", "yarn.lock", "app/npm-shrinkwrap.json", "requirements/base.txt",
+                     "locks/python-requirements.txt"):
+            self.assertEqual(gm.classify(name, view="sbom").kind, "parsed", name)
+        for name in ("docs/pylock-notes.md", "Pipfile.lock.bak", "docs/notes.txt"):
             self.assertEqual(gm.classify(name, view="sbom").kind, "other", name)
-        self.assertEqual(gm.classify("app/npm-shrinkwrap.json", view="sbom").kind, "parsed")
-        self.assertEqual(gm.classify("requirements/base.txt", view="sbom").kind, "parsed")
-        self.assertEqual(gm.classify("docs/notes.txt", view="sbom").kind, "other")
-        self.assertEqual(gm.classify("locks/python-requirements.txt", view="sbom").kind, "parsed")
 
     def test_is_lock(self):
-        for name in ("package-lock.json", "npm-shrinkwrap.json", "uv.lock", "poetry.lock", "requirements.lock.txt",
+        for name in ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock",
+                     "uv.lock", "poetry.lock", "requirements.lock.txt",
                      "requirements/base.txt", "locks/python-requirements.txt"):
             self.assertTrue(gm.classify(name).is_lock, name)
             self.assertTrue(gm.classify(name, view="sbom").is_lock, name)
-        for name in ("package.json", "pyproject.toml", "pnpm-lock.yaml", "docs/notes.txt"):
+        for name in ("package.json", "pyproject.toml", "bun.lock", "docs/notes.txt"):
             self.assertFalse(gm.classify(name).is_lock, name)
 
     def test_screen_and_sbom_share_unparsed_lockfiles_while_only_screen_includes_non_locks(self):
@@ -401,7 +402,7 @@ class UnparsedAndUnknown(TmpTree):
 
     def test_unparsed_manifests_are_reported_by_the_parser_itself(self):
         # 這個切片新增：以前 parse_manifest 悄悄略過、main 再自己用 UNPARSED_RE 找出來補記
-        a = self.write("a/pnpm-lock.yaml", "lockfileVersion: 9\n")
+        a = self.write("a/Pipfile.lock", "{}\n")
         b = self.write("b/setup.py", "from setuptools import setup\n")
         d = self.write("c/bun.lock", "{}\n")
         e = self.write("c/bun.lockb", "bin\n")
@@ -423,6 +424,116 @@ class UnparsedAndUnknown(TmpTree):
         self.write("b/requirements.txt", "Requests==2.31.0\nhttpx==0.27.0\n")
         p = gm.parse_manifest([self.D / "a/requirements.txt", self.D / "b/requirements.txt"], root=self.D)
         self.assertEqual([(d.name, d.version) for d in p.entries], [("requests", "2.31.0"), ("httpx", "0.27.0")])
+
+
+class PnpmLock(TmpTree):
+    def test_v9_and_v6_direct_scoped_peer_and_non_registry(self):
+        f = self.write("pnpm-lock.yaml", """\
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      express:
+        specifier: ^4.21.0
+        version: 4.21.2
+      '@scope/ui':
+        specifier: ^1.2.0
+        version: 1.2.3
+packages:
+  express@4.21.2:
+    resolution: {integrity: sha512-aaa}
+  '@scope/ui@1.2.3(react@18.3.1)':
+    resolution: {integrity: sha512-bbb}
+  /lodash@4.17.21:
+    resolution: {integrity: sha512-ccc}
+  evil-tarball@1.0.0:
+    resolution: {tarball: https://evil.example/evil-1.0.0.tgz}
+  evil-git@1.0.0:
+    resolution: {type: git, repo: https://github.com/org/repo.git}
+""")
+        p = gm.parse_manifest([f], root=self.D)
+        self.assertEqual(p.unparsed, ())
+        self.assertEqual(
+            [(d.name, d.version, d.direct) for d in p.entries],
+            [("express", "4.21.2", True), ("@scope/ui", "1.2.3", True), ("lodash", "4.17.21", False)],
+        )
+        self.assertEqual(len(p.bad), 2, p.bad)
+        self.assertTrue(any("evil-tarball" in b for b in p.bad))
+        self.assertTrue(any("evil-git" in b for b in p.bad))
+
+    def test_missing_lockfile_version_is_bad(self):
+        f = self.write("pnpm-lock.yaml", "packages:\n  express@4.21.2: {}\n")
+        p = gm.parse_manifest([f], root=self.D)
+        self.assertEqual(p.entries, ())
+        self.assertTrue(any("lockfileVersion" in b for b in p.bad))
+
+
+class YarnLock(TmpTree):
+    def test_classic_v1_scoped_alias_direct_and_non_registry(self):
+        self.write("package.json", '{"dependencies": {"express": "^4.21.0", "@scope/pkg": "^1.0.0"}}')
+        f = self.write("yarn.lock", """\
+# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
+# yarn lockfile v1
+
+express@^4.21.0, express@~4.21.2:
+  version "4.21.2"
+  resolved "https://registry.yarnpkg.com/express/-/express-4.21.2.tgz#abc"
+  integrity sha512-aaa
+
+"@scope/pkg@^1.0.0":
+  version "1.0.5"
+  resolved "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.5.tgz"
+
+lodash@^4.17.21:
+  version "4.17.21"
+  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"
+
+"my-alias@npm:real-pkg@^2.0.0":
+  version "2.1.0"
+  resolved "https://registry.npmjs.org/real-pkg/-/real-pkg-2.1.0.tgz"
+
+evil-pkg@https://evil.example/evil.tgz:
+  version "1.0.0"
+  resolved "https://evil.example/evil.tgz"
+""")
+        p = gm.parse_manifest([f], root=self.D)
+        self.assertEqual(p.unparsed, ())
+        self.assertEqual(
+            [(d.name, d.version, d.direct) for d in p.entries],
+            [("express", "4.21.2", True), ("@scope/pkg", "1.0.5", True),
+             ("lodash", "4.17.21", False), ("real-pkg", "2.1.0", False)],
+        )
+        self.assertTrue(any("evil-pkg" in b for b in p.bad), p.bad)
+
+    def test_berry_v2_npm_workspace_and_non_registry(self):
+        self.write("package.json", '{"dependencies": {"express": "^4.21.0"}}')
+        f = self.write("yarn.lock", """\
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"my-app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "my-app@workspace:."
+
+"express@npm:^4.21.0":
+  version: 4.21.2
+  resolution: "express@npm:4.21.2"
+
+"patched-pkg@patch:foo@npm%3A1.0.0#./x.patch":
+  version: 1.0.0
+  resolution: "patched-pkg@patch:foo@npm%3A1.0.0#./x.patch"
+""")
+        p = gm.parse_manifest([f], root=self.D)
+        self.assertEqual(p.unparsed, ())
+        self.assertEqual([(d.name, d.version, d.direct) for d in p.entries], [("express", "4.21.2", True)])
+        self.assertTrue(any("patched-pkg" in b for b in p.bad), p.bad)
+
+    def test_malformed_yarn_lock_is_bad(self):
+        f = self.write("yarn.lock", "not a valid lockfile\n")
+        p = gm.parse_manifest([f], root=self.D)
+        self.assertEqual(p.entries, ())
+        self.assertTrue(any("無法解析" in b for b in p.bad))
 
 
 if __name__ == "__main__":

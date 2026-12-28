@@ -11,8 +11,8 @@
                                                含 NUL → TextUnreadable（#311，以前 errors="ignore" 靜默丟掉位元組）
 
 分類有兩個檢視：view="screen" 是快篩選檔（含未釘選清單如 package.json、pyproject.toml、Pipfile、setup.py／setup.cfg，以及全部鎖定檔），
-view="sbom" 是 SBOM 核對（只看鎖定檔，不看 setup.py／setup.cfg／Pipfile）。兩者對尚無解析器的鎖定檔（pnpm-lock.yaml、yarn.lock、
-bun.lock、bun.lockb、Pipfile.lock、pdm.lock、pylock*.toml）一致標為 unparsed（#269），對 UNSUPPORTED_ECOSYSTEMS 的檔案一致標為
+view="sbom" 是 SBOM 核對（只看鎖定檔，不看 setup.py／setup.cfg／Pipfile）。兩者對尚無解析器的鎖定檔（bun.lock、bun.lockb、
+Pipfile.lock、pdm.lock、pylock*.toml）一致標為 unparsed（#269），對 UNSUPPORTED_ECOSYSTEMS 的檔案一致標為
 unsupported（#316、#398）。
 """
 from __future__ import annotations
@@ -28,16 +28,16 @@ from pathlib import Path
 REQUIREMENTS_RE = re.compile(r'(?:[^/]*requirements[^/]*|(?:^|/)requirements/(?:[^/]+/)*[^/]+)\.txt$')
 # SBOM 核對看的是「鎖定檔」（與 REQUIREMENTS_RE 一致：檔名含 requirements 的 .txt（locks/python-requirements.txt），
 # 或 requirements/ 目錄下的 .txt（requirements/base.txt））；LOCKFILE_RE 與 LOCK_UNPARSED_RE 兩條原樣取自 g1_sbom.py 重構前的 LOCKFILE 與 UNPARSED
-LOCKFILE_RE = re.compile(r"(?:(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|uv\.lock|poetry\.lock)"
+LOCKFILE_RE = re.compile(r"(?:(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|uv\.lock|poetry\.lock)"
                          r"|[^/]*requirements[^/]*\.txt|(?:^|/)requirements/(?:[^/]+/)*[^/]+\.txt)$")
 # npm／PyPI 生態系中尚無解析器的鎖定檔：裡面釘選的套件無法逐一核對是否出現在 SBOM，快篩亦無法逐一檢查套件 → incomplete（不是 pass，#269）。
 _NEW_UNPARSED_LOCKS = r"(?:bun\.lockb?|pdm\.lock|pylock(?:\.[^/]+)?\.toml)"
-LOCK_UNPARSED_RE = re.compile(rf"(?:^|/)(?:pnpm-lock\.yaml|yarn\.lock|Pipfile\.lock|{_NEW_UNPARSED_LOCKS})$")
+LOCK_UNPARSED_RE = re.compile(rf"(?:^|/)(?:Pipfile\.lock|{_NEW_UNPARSED_LOCKS})$")
 
 MANIFEST_RE = re.compile(r'(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile(\.lock)?|setup\.py|setup\.cfg)$'
                          rf'|(?:^|/){_NEW_UNPARSED_LOCKS}$|' + REQUIREMENTS_RE.pattern)
 # 有 manifest 樣式但尚無解析器的檔（比對檔名）：其中的套件無法逐一檢查 → incomplete（不是 pass；以前 Pipfile／setup.py／bun.lock／pdm.lock／pylock*.toml 不被當無解析器清單）
-UNPARSED_RE = re.compile(r'(pnpm-lock\.yaml|yarn\.lock|Pipfile(\.lock)?|setup\.py|setup\.cfg)$'
+UNPARSED_RE = re.compile(r'(Pipfile(\.lock)?|setup\.py|setup\.cfg)$'
                          rf'|^{_NEW_UNPARSED_LOCKS}$')
 
 # npm／PyPI 以外生態系的慣例清單檔（#316）：repo 尚未支援這些生態系，其中的套件沒有被檢查 → 快篩記 incomplete（不是 pass）。
@@ -549,6 +549,274 @@ def _npm_extra(j):
     return out, bad
 
 
+# ---------------------------------------------------------------- pnpm-lock.yaml、yarn.lock
+
+def _unquote(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+def _split_yaml_kv(line: str) -> tuple[str, str]:
+    """切分 YAML 的 `key: value`（處理帶引號的鍵，如 `'@scope/pkg@1.0.0':`）。"""
+    s = line.strip()
+    if s and s[0] in ("'", '"'):
+        q = s[0]
+        end = s.find(q, 1)
+        if end > 0 and end + 1 < len(s) and s[end + 1] == ":":
+            return s[1:end], s[end + 2:].strip()
+    k, sep, v = s.partition(":")
+    return (_unquote(k), v.strip()) if sep else ("", "")
+
+
+_PNPM_NONREG_VER = re.compile(r"^(file:|https?:|git\+|github:|gitlab:|bitbucket:|ssh:|patch:)")
+_PNPM_LOCAL_VER = re.compile(r"^(link:|workspace:)")
+
+
+def _pnpm_pkg_key(raw_key: str) -> tuple[str, str] | None:
+    """pnpm-lock.yaml `packages:` 的鍵 → (套件名, 版本)；支援 v9（pkg@1.2.3、@s/p@1.2.3(peer)）、
+    v6（/pkg@1.2.3）與 v5（/pkg/1.2.3、/@s/p/1.2.3）。無法辨識或非 registry 鍵回 None。"""
+    key = _unquote(raw_key).lstrip("/")
+    if not key or _PNPM_NONREG_VER.match(key) or _PNPM_LOCAL_VER.match(key):
+        return None
+    # 去掉 peer 相依後綴（v6/v9 的 `(...)` 或 v5 的 `_peer@...`）
+    key = key.split("(", 1)[0]
+    if "_" in key and "@" in key.split("_", 1)[1]:
+        key = key.split("_", 1)[0]
+    name, sep, ver = key.rpartition("@")
+    if sep and name and (not key.startswith("@") or "/" in name):
+        if NPM_NAME.match(name) and SEMVER.match(ver):
+            return name, ver
+    # v5 斜線分隔：pkg/1.2.3 或 @scope/pkg/1.2.3
+    name, sep, ver = key.rpartition("/")
+    if sep and name and NPM_NAME.match(name) and SEMVER.match(ver):
+        return name, ver
+    return None
+
+
+def _pnpm_lock(path, text: str):
+    """pnpm-lock.yaml（v5 / v6 / v9，純 stdlib）→ ([(名稱, 版本, 是否直接相依)], [無法驗證的條目])。
+    缺少 lockfileVersion → 整份無法解析；resolution 含非 npm registry tarball／git／directory → 記入 bad。"""
+    lines = text.splitlines()
+    has_version = False
+    section = None
+    sub_sec = None
+    imp_dep_sec = None
+    direct: set[str] = set()
+    saw_direct_section = False
+    pkg_blocks: list[tuple[str, list[str]]] = []
+    cur_pkg: tuple[str, list[str]] | None = None
+    out, bad = [], []
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            if cur_pkg is not None:
+                pkg_blocks.append(cur_pkg)
+                cur_pkg = None
+            k, v = _split_yaml_kv(raw)
+            section, sub_sec, imp_dep_sec = k, None, None
+            if k == "lockfileVersion" and _unquote(v):
+                has_version = True
+            elif k in DEP_SECTIONS:
+                saw_direct_section = True
+            continue
+        if section == "importers":
+            if indent == 2:
+                sub_sec, imp_dep_sec = _split_yaml_kv(raw)[0], None
+            elif indent == 4 and sub_sec is not None:
+                k, _ = _split_yaml_kv(raw)
+                imp_dep_sec = k if k in DEP_SECTIONS else None
+                if imp_dep_sec:
+                    saw_direct_section = True
+            elif indent == 6 and imp_dep_sec:
+                k, v = _split_yaml_kv(raw)
+                if k:
+                    direct.add(k)
+                    vv = _unquote(v)
+                    if vv and _PNPM_NONREG_VER.match(vv):
+                        bad.append(f"importers.{sub_sec}.{k}: {vv[:60]}")
+            elif indent == 8 and imp_dep_sec:
+                k, v = _split_yaml_kv(raw)
+                vv = _unquote(v)
+                if k == "version" and vv and _PNPM_NONREG_VER.match(vv):
+                    bad.append(f"importers.{sub_sec}: {vv[:60]}")
+        elif section in DEP_SECTIONS and indent == 2:
+            k, v = _split_yaml_kv(raw)
+            if k:
+                direct.add(k)
+                vv = _unquote(v)
+                if vv and _PNPM_NONREG_VER.match(vv):
+                    bad.append(f"{section}.{k}: {vv[:60]}")
+        elif section == "packages":
+            if indent == 2:
+                if cur_pkg is not None:
+                    pkg_blocks.append(cur_pkg)
+                k, _ = _split_yaml_kv(raw)
+                cur_pkg = (k, [])
+            elif indent >= 4 and cur_pkg is not None:
+                cur_pkg[1].append(raw)
+    if cur_pkg is not None:
+        pkg_blocks.append(cur_pkg)
+    if not has_version:
+        return [], ["整份檔案無法解析（缺少 lockfileVersion）"]
+
+    for raw_key, body in pkg_blocks:
+        # 檢查 resolution 是否指向非 npm registry（支援多行與行內 `{tarball: ..., type: git, repo: ...}`）
+        nonreg = None
+        kvs: list[tuple[str, str]] = []
+        for b in body:
+            bk, bv = _split_yaml_kv(b)
+            if bk == "resolution" and bv.startswith("{") and bv.endswith("}"):
+                for item in bv[1:-1].split(","):
+                    ik, iv = _split_yaml_kv(item)
+                    if ik:
+                        kvs.append((ik, _unquote(iv)))
+            elif bk:
+                kvs.append((bk, _unquote(bv)))
+        for bk, bv_u in kvs:
+            if bk == "tarball" and bv_u and not bv_u.startswith(NPM_REGISTRIES):
+                nonreg = f"{raw_key}（tarball 非公開 npm registry）"; break
+            if bk == "type" and bv_u in ("git", "directory"):
+                nonreg = f"{raw_key}（resolution.type={bv_u}）"; break
+            if bk == "repo" and bv_u:
+                nonreg = f"{raw_key}（git repo）"; break
+        if nonreg:
+            bad.append(nonreg)
+            continue
+        parsed = _pnpm_pkg_key(raw_key)
+        if parsed is None:
+            if not _PNPM_LOCAL_VER.match(_unquote(raw_key).lstrip("/")):
+                bad.append(raw_key)
+            continue
+        name, ver = parsed
+        is_direct = (name in direct) if saw_direct_section else None
+        out.append((name, ver, is_direct))
+    return out, bad
+
+
+def _yarn_descriptor_name_spec(header: str) -> tuple[str, str] | None:
+    """Yarn Classic v1 區塊標頭（如 `"@scope/pkg@^1.0.0", "@scope/pkg@~1.0.2":`）→ (實名, 版本規格)。"""
+    h = header.rstrip(":").strip()
+    # 取第一個逗號前的 descriptor（忽略引號內逗號）
+    in_q = None
+    first = h
+    for i, ch in enumerate(h):
+        if ch in ('"', "'"):
+            in_q = None if in_q == ch else (ch if in_q is None else in_q)
+        elif ch == "," and in_q is None:
+            first = h[:i]
+            break
+    desc = _unquote(first)
+    if not desc:
+        return None
+    if "@npm:" in desc:
+        _, _, rest = desc.partition("@npm:")
+        real, rsep, rspec = rest.rpartition("@")
+        if rsep and real and (not rest.startswith("@") or "/" in real):
+            return real, rspec
+        return rest, ""
+    name, sep, spec = desc.rpartition("@")
+    if not sep or not name:
+        return None
+    return name, spec
+
+
+_YARN_BERRY_NPM = re.compile(r"^(.+)@npm:(.+)$")
+
+
+def _yarn_lock(path, text: str):
+    """yarn.lock（Classic v1 與 Berry v2+，純 stdlib）→ ([(名稱, 版本, 是否直接相依)], [無法驗證的條目])。
+    略過 Berry `@workspace:` 本專案條目；非 npm registry 來源（git、file、https tarball、patch、portal）記入 bad。"""
+    try:
+        pj = json.loads(read_text(Path(path).with_name("package.json")))
+        direct = set().union(*(set(pj.get(sec) or {}) for sec in DEP_SECTIONS))
+    except (ValueError, AttributeError, TypeError):
+        direct = None
+
+    blocks: list[tuple[str, list[str]]] = []
+    cur: tuple[str, list[str]] | None = None
+    has_v1_header = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            if "yarn lockfile v1" in s.lower():
+                has_v1_header = True
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            if cur is not None:
+                blocks.append(cur)
+                cur = None
+            if s.endswith(":"):
+                cur = (s, [])
+            else:
+                return [], ["整份檔案無法解析"]
+        elif cur is not None:
+            cur[1].append(raw)
+        else:
+            return [], ["整份檔案無法解析"]
+    if cur is not None:
+        blocks.append(cur)
+    if not blocks and not has_v1_header:
+        return [], ["整份檔案無法解析"]
+
+    out, bad = [], []
+    for header, body in blocks:
+        if header.rstrip(":").strip() == "__metadata":
+            continue
+        ver, resolved, resolution = "", "", ""
+        for b in body:
+            if len(b) - len(b.lstrip(" ")) != 2:
+                continue
+            bs = b.strip()
+            # Berry: `key: value`；Classic v1: `key "value"` 或 `key value`
+            if ":" in bs and (bs.split(":", 1)[0].strip() in ("version", "resolution", "resolved")):
+                k, _, v = bs.partition(":")
+            else:
+                parts = bs.split(None, 1)
+                k, v = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            val = _unquote(v)
+            if k == "version":
+                ver = val
+            elif k == "resolved":
+                resolved = val
+            elif k == "resolution":
+                resolution = val
+        if resolution:
+            if "@workspace:" in resolution:
+                continue
+            m = _YARN_BERRY_NPM.match(resolution)
+            if not m:
+                bad.append(f"{header.rstrip(':')}（非 npm registry：{resolution[:60]}）")
+                continue
+            name, rver = m.group(1), m.group(2)
+            final_ver = ver or rver
+            if not NPM_NAME.match(name) or not SEMVER.match(final_ver):
+                bad.append(header.rstrip(":"))
+                continue
+            out.append((name, final_ver, True if direct is None else (name in direct)))
+        else:
+            parsed = _yarn_descriptor_name_spec(header)
+            if parsed is None:
+                bad.append(header.rstrip(":"))
+                continue
+            name, spec = parsed
+            if (resolved and not resolved.startswith(NPM_REGISTRIES)) \
+                    or NPM_NONREGISTRY.match(spec) \
+                    or not NPM_NAME.match(name) or not SEMVER.match(ver):
+                bad.append(header.rstrip(":"))
+                continue
+            out.append((name, ver, True if direct is None else (name in direct)))
+    return out, bad
+
+
 # ---------------------------------------------------------------- 入口
 
 def _merge_direct(a, b):
@@ -586,6 +854,14 @@ def parse_manifest(paths, *, root) -> Parsed:
             bad.append(f"{p.name}: {e}，其中的套件未檢查"); continue
         if p.name in ("package-lock.json", "npm-shrinkwrap.json"):
             e, b = _npm_lock(p, text)
+            out += [("npm", n, v, d) for n, v, d in e]
+            bad += [f"{p.name}: {x}" for x in b]
+        elif p.name == "pnpm-lock.yaml":
+            e, b = _pnpm_lock(p, text)
+            out += [("npm", n, v, d) for n, v, d in e]
+            bad += [f"{p.name}: {x}" for x in b]
+        elif p.name == "yarn.lock":
+            e, b = _yarn_lock(p, text)
             out += [("npm", n, v, d) for n, v, d in e]
             bad += [f"{p.name}: {x}" for x in b]
         elif p.name == "package.json" or p.name.endswith(".json") and "package" in p.name:

@@ -97,7 +97,7 @@ class ScreenHappyAndSkip(_ScreenCase):
     def test_full_target_scan_discovers_manifests_skips_node_modules_and_prioritizes_blocking_over_unparsed(self):
         self.write("examples/vulnapp/requirements.txt", "requests==2.0.0\n")
         self.write("deploy/python-requirements.txt", "fastapi==0.1.0 \\\n    --hash=sha256:00\n")
-        self.write("frontend/yarn.lock", "# yarn lockfile v1\n")
+        self.write("frontend/bun.lock", "{}\n")
         self.write("README.md", "沒有安裝指令。\n")
         self.write("node_modules/x/package.json", '{"dependencies": {"evil": "1.0.0"}}\n')
         reg = gr.FakeRegistry({
@@ -106,17 +106,17 @@ class ScreenHappyAndSkip(_ScreenCase):
         })
         git = FakeGit(tracked=[
             "examples/vulnapp/requirements.txt", "deploy/python-requirements.txt",
-            "frontend/yarn.lock", "README.md",
+            "frontend/bun.lock", "README.md",
         ])
         out = gs.screen(gs.Request(target=self.D), self.env(registry=reg, git=git, this_repo=False))
         pkgs = {f["package"]: f for f in out.findings}
         self.assertEqual(set(pkgs), {"requests", "fastapi"})
         self.assertEqual(pkgs["fastapi"]["manifest"], "deploy/python-requirements.txt")
         self.assertEqual((out.status, out.exit_code), ("fail", 1))
-        self.assertTrue(any("frontend/yarn.lock" in p for p in out.problems))
+        self.assertTrue(any("frontend/bun.lock" in p for p in out.problems))
         stdout_doc = out.to_stdout()
-        self.assertIn("frontend/yarn.lock", stdout_doc.get("status_reason") or "")
-        self.assertTrue(any("frontend/yarn.lock" in x for x in (stdout_doc.get("incomplete_checks") or ())))
+        self.assertIn("frontend/bun.lock", stdout_doc.get("status_reason") or "")
+        self.assertTrue(any("frontend/bun.lock" in x for x in (stdout_doc.get("incomplete_checks") or ())))
 
 
 class ScreenUnsupportedEcosystems(_ScreenCase):
@@ -401,10 +401,10 @@ class ScreenFailClosedAndWaivers(_ScreenCase):
         self.assertIn("requirements.txt: vendor/evil-1.0.tar.gz", out.problems[0])
 
     def test_unparsed_lockfile_is_recorded_as_problem_and_never_passes(self):
-        self.write("frontend/yarn.lock", "# yarn lockfile v1\n")
-        out = gs.screen(gs.Request(target=self.D, manifests=("frontend/yarn.lock",)), self.env())
+        self.write("frontend/bun.lock", "{}\n")
+        out = gs.screen(gs.Request(target=self.D, manifests=("frontend/bun.lock",)), self.env())
         self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
-        self.assertTrue(any("frontend/yarn.lock" in p for p in out.problems))
+        self.assertTrue(any("frontend/bun.lock" in p for p in out.problems))
         self.assertEqual(out.result_line(), "\n⚠️ G1 無法完成檢查（網路/registry 失敗或鎖定檔未解析）→ incomplete，絕不視為通過。")
 
     def test_changed_bun_pdm_or_pylock_lockfiles_make_screen_incomplete_and_list_filename(self):
