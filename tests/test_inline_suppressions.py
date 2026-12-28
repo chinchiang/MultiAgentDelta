@@ -151,5 +151,29 @@ class InlineSuppressionStepTests(unittest.TestCase):
             self.assertEqual((repo.dir / "_trusted/config/x.tf").read_text(encoding="utf-8"), "# checkov:skip=CKV_AWS_1\n")
 
 
+class G3SastInlineSuppressionTests(unittest.TestCase):
+    """scripts/g3_sast.py 副本中和 checkov:skip／bridgecrew:skip／trivy:ignore／tfsec:ignore（含二進位／非 UTF-8 檔案）。"""
+
+    def test_neutralize_inline_suppressions_rewrites_all_markers_and_binary(self):
+        import tempfile
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import g3_sast
+
+        with tempfile.TemporaryDirectory() as d:
+            copy = pathlib.Path(d)
+            (copy / "a.tf").write_bytes(b"# checkov:skip=CKV_1\n# bridgecrew:skip=BC_1\n")
+            (copy / "b.bin").write_bytes(b"\x00\x01# trivy:ignore:AVD-1\n# tfsec:ignore:TF-1\xff")
+            (copy / "clean.tf").write_bytes(b'resource "x" "y" {}\n')
+
+            neutralized, problem = g3_sast.neutralize_inline_suppressions(copy)
+            self.assertIsNone(problem)
+            self.assertEqual(sorted(neutralized), ["a.tf", "b.bin"])
+            self.assertEqual((copy / "a.tf").read_bytes(),
+                             b"# checkov-skip-disabled-by-vibesec=CKV_1\n# bridgecrew-skip-disabled-by-vibesec=BC_1\n")
+            self.assertEqual((copy / "b.bin").read_bytes(),
+                             b"\x00\x01# trivy-ignore-disabled-by-vibesec:AVD-1\n# tfsec-ignore-disabled-by-vibesec:TF-1\xff")
+            self.assertEqual((copy / "clean.tf").read_bytes(), b'resource "x" "y" {}\n')
+
+
 if __name__ == "__main__":
     unittest.main()
