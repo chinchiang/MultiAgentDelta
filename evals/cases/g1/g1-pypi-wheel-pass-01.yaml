@@ -1,0 +1,20 @@
+id: g1-pypi-wheel-pass-01
+gate: G1
+domain: dependency
+title: 只有 wheel（或純 Python 通用 wheel）的 PyPI 套件不執行安裝腳本，G1 通過
+input:
+  kind: manifest
+  ecosystem: pypi
+  added: ["requests==2.32.0"]
+  integration: g1-pypi-install-hook
+  pypi_wheel_safe: true
+expected:
+  should_flag: false
+  control_id: VS-G1-INSTALL-HOOK
+  rule_id: vibesec.g1.postinstall-egress
+  policy_tier: blocking
+  gate_status: pass
+  coverage:
+    VS-G1-INSTALL-HOOK: pass
+held_out: false
+notes: '#541：PyPI 該版本僅含 wheel 或含純 Python 3 通用 wheel，安裝時不執行 setup.py／建置後端，VS-G1-INSTALL-HOOK 記 pass 且附理由。'

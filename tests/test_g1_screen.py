@@ -887,7 +887,7 @@ class OutputViewsContract(_ScreenCase):
                            self.env(registry=gr.FakeRegistry({("pypi", "requests", "2.32.0"): pypi_clean()})))
         self.assertEqual(
             py_out.result_line(),
-            "\n⚠️ G1 有控制未實測 → incomplete，絕不視為通過：VS-G1-INSTALL-HOOK 未實測（1 個 PyPI 套件的安裝腳本尚無檢查（只檢查 npm scripts））",
+            "\n⚠️ G1 有控制未實測 → incomplete，絕不視為通過：VS-G1-INSTALL-HOOK 未實測（1 個 PyPI 套件含 sdist 或無法確認僅以 wheel 安裝，安裝腳本尚無檢查）",
         )
 
     def test_sarif_and_gate_result_views_including_unreadable_policy_validate_against_schema(self):
@@ -1104,3 +1104,62 @@ class TextDecodingAndReadFailures(_ScreenCase):
         self.assertEqual(sorted(reg.calls), [("pypi", "httpx2", "2.13.1"), ("pypi", "openai", "2.0.0")])
         self.assertEqual(out.findings, (), "httpx2 是 openai 的相依，不做名稱相似度")
         self.assertEqual(out.problems, ())
+
+
+class PypiInstallHookCoverage(_ScreenCase):
+    """#541：PyPI 套件依發布檔（wheel／sdist）判定 VS-G1-INSTALL-HOOK。"""
+
+    def _run_with_routes(self, manifest_text, routes):
+        from fakes import RoutedTransport
+        self.write("requirements.txt", manifest_text)
+        reg = gr.HttpRegistry(transport=RoutedTransport(routes), retries=0, backoff=0)
+        return gs.screen(gs.Request(target=self.D, manifests=("requirements.txt",)), self.env(registry=reg))
+
+    def _cov(self, out):
+        return next(c for c in out.coverage if c["control_id"] == "VS-G1-INSTALL-HOOK")
+
+    def test_wheel_only_pypi_passes_install_hook_with_reason(self):
+        meta = {"info": {"version": "2.32.0"}, "releases": {"2.32.0": [
+            {"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-2.32.0-cp312-cp312-manylinux.whl"},
+        ]}}
+        out = self._run_with_routes("requests==2.32.0\n", {"https://pypi.org/pypi/requests/json": meta})
+        self.assertEqual((out.status, out.exit_code), ("pass", 0))
+        c = self._cov(out)
+        self.assertEqual(c["state"], "pass")
+        self.assertIn("wheel", (c["reason"] or "").lower())
+
+    def test_universal_wheel_with_sdist_passes_install_hook(self):
+        meta = {"info": {"version": "2.32.0"}, "releases": {"2.32.0": [
+            {"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-2.32.0-py3-none-any.whl"},
+            {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-2.32.0.tar.gz"},
+        ]}}
+        out = self._run_with_routes("requests==2.32.0\n", {"https://pypi.org/pypi/requests/json": meta})
+        self.assertEqual((out.status, out.exit_code), ("pass", 0))
+        self.assertEqual(self._cov(out)["state"], "pass")
+
+    def test_sdist_only_pypi_remains_untested_and_incomplete(self):
+        meta = {"info": {"version": "2.32.0"}, "releases": {"2.32.0": [
+            {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-2.32.0.tar.gz"},
+        ]}}
+        out = self._run_with_routes("requests==2.32.0\n", {"https://pypi.org/pypi/requests/json": meta})
+        self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
+        self.assertEqual(self._cov(out)["state"], "untested")
+
+    def test_mixed_wheel_and_sdist_packages_remains_untested(self):
+        wheel_meta = {"info": {"version": "2.32.0"}, "releases": {"2.32.0": [
+            {"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-2.32.0-py3-none-any.whl"},
+        ]}}
+        sdist_meta = {"info": {"version": "1.0.0"}, "releases": {"1.0.0": [
+            {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "legacy-1.0.0.tar.gz"},
+        ]}}
+        out = self._run_with_routes("requests==2.32.0\nlegacy==1.0.0\n", {
+            "https://pypi.org/pypi/requests/json": wheel_meta,
+            "https://pypi.org/pypi/legacy/json": sdist_meta,
+        })
+        self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
+        self.assertEqual(self._cov(out)["state"], "untested")
+
+    def test_query_failure_is_untested_and_incomplete(self):
+        out = self._run_with_routes("requests==2.32.0\n", {"https://pypi.org/pypi/requests/json": TimeoutError("timed out")})
+        self.assertEqual((out.status, out.exit_code), ("incomplete", 2))
+        self.assertEqual(self._cov(out)["state"], "untested")

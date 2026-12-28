@@ -148,7 +148,7 @@ class PypiFacts(unittest.TestCase):
     def test_found_is_translated_and_npm_only_fields_are_not_applicable(self):
         reg, t = registry({PYPI: PYPI_META})
         r = reg.facts("pypi", "requests", "2.32.0")
-        self.assertEqual(r, gr.Found(gr.Facts("pypi", "requests", "2.32.0", OLD, None, None, OLD, 1)))
+        self.assertEqual(r, gr.Found(gr.Facts("pypi", "requests", "2.32.0", OLD, None, None, OLD, 1, gr.Unknown("發布檔缺少 packagetype"))))
         self.assertEqual(t.calls, [PYPI], "PyPI 只查一次，沒有週下載量與安裝腳本")
 
     def test_version_defaults_to_the_current_one_and_pep440_equal_versions_match(self):
@@ -179,6 +179,32 @@ class PypiFacts(unittest.TestCase):
         reg, t = registry({"https://pypi.org/pypi/Foo_Bar/json": PYPI_META})
         self.assertIsInstance(reg.facts("pypi", "Foo_Bar", "2.32.0"), gr.Found)
         self.assertEqual(t.calls, ["https://pypi.org/pypi/Foo_Bar/json"])
+
+    def test_pypi_wheel_safe_classification(self):
+        # #541：以 PyPI JSON 發布檔判斷安裝時是否保證不執行套件程式碼
+        def check(files):
+            meta = {"info": {"version": "1.0.0"}, "releases": {"1.0.0": files}}
+            return getattr(registry({PYPI: meta})[0].facts("pypi", "requests", "1.0.0").facts, "pypi_wheel_safe", None)
+
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-1.0.0-cp312-cp312-manylinux.whl"}]),
+                      True, "只有 wheel 的版本 → 不執行安裝腳本")
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-1.0.0-py3-none-any.whl"},
+                             {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-1.0.0.tar.gz"}]),
+                      True, "含純 Python 3 通用 wheel → 不會回落 sdist")
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-1.0.0-py2.py3-none-any.whl"},
+                             {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-1.0.0.tar.gz"}]),
+                      True, "含 py2.py3-none-any 通用 wheel → 不會回落 sdist")
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-1.0.0.tar.gz"}]),
+                      False, "只有 sdist → 可能執行安裝腳本")
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-1.0.0-cp312-cp312-manylinux.whl"},
+                             {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-1.0.0.tar.gz"}]),
+                      False, "僅有平台專屬 wheel 與 sdist → 他平台會回落 sdist")
+        self.assertIs(check([{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "filename": "requests-1.0.0-py3-none-any.whl", "yanked": True},
+                             {"upload_time_iso_8601": OLD, "packagetype": "sdist", "filename": "requests-1.0.0.tar.gz"}]),
+                      False, "通用 wheel 已被 yanked → 只剩 sdist")
+        for bad in ([], [{"upload_time_iso_8601": OLD}], [{"upload_time_iso_8601": OLD, "packagetype": "bdist_wheel", "yanked": True}]):
+            with self.subTest(bad=bad):
+                self.assertIsInstance(check(bad), gr.Unknown)
 
 
 class NeverRaises(unittest.TestCase):
