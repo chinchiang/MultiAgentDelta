@@ -33,6 +33,8 @@ executed:
   - g1-nomanifest-na-01
   - g1-postinstall-neg-01
   - g1-postinstall-pos-01
+  - g1-pypi-sdist-incomplete-01
+  - g1-pypi-wheel-pass-01
   - g1-rulesfile-neg-01
   - g1-rulesfile-pos-01
   - g1-similarity-mature-neg-01

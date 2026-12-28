@@ -1225,8 +1225,8 @@ class IntegrationRunner(Runner):
     shown(text) 把本次情境自己啟動的本機服務位址換成 LOCAL_PLACEHOLDERS（寫進案例列的文字一律先經過它再截斷，#476）。
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
-    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g5-endpoint-405", "g5-off-origin", "g5-ssrf-denylist",
-                 "g5-login-5xx", "g4-tree", "g6-gate")
+    SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g1-pypi-install-hook", "g5-endpoint-405", "g5-off-origin",
+                 "g5-ssrf-denylist", "g5-login-5xx", "g4-tree", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1250,8 +1250,9 @@ class IntegrationRunner(Runner):
             return "案例未標記 input.integration（整合層情境）"
         if sc not in self.SCENARIOS:
             return f"未知的整合層情境 {sc!r}"
-        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g5-endpoint-405": "G5",
-                            "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5", "g4-tree": "G4", "g6-gate": "G6"}[sc]:
+        if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g1-pypi-install-hook": "G1",
+                            "g5-endpoint-405": "G5", "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5",
+                            "g4-tree": "G4", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
 
@@ -1268,6 +1269,7 @@ class IntegrationRunner(Runner):
 
     def _scenario(self, case):
         return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
+                "g1-pypi-install-hook": self._g1_pypi_install_hook,
                 "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
                 "g5-login-5xx": self._g5_login_5xx, "g4-tree": self._g4_tree,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
@@ -1351,6 +1353,29 @@ class IntegrationRunner(Runner):
             reg = FakeRegistry({(e.eco, e.name, e.version): Found(Facts(
                 e.eco, e.name, e.version or "1.0.0", first, {} if npm else None,
                 int(h["weekly_downloads"]) if npm else None, first, int(h["releases"]))) for e in parsed.entries})
+            env = build_env(policy, git=SubprocessGit(dp), registry=reg, config_root=self.policy_root)
+            out = screen(G1Request(target=dp, manifests=(mf.name,)), env)
+            gate = out.to_gate_run("2026-01-01T00:00:00+00:00", "0" * 40)
+            return {f.get("rule_id") for f in (out.to_stdout() or {}).get("findings", [])}, None, gate
+
+    # -- G1：PyPI 發布檔（wheel／sdist）判定 VS-G1-INSTALL-HOOK（#541）---------------
+    def _g1_pypi_install_hook(self, case):
+        """不連網：registry 替身依 input.pypi_wheel_safe 回傳 PyPI 套件的 wheel 安全標記，走 g1_screen.screen 驗證閘門與 coverage。"""
+        inp = case["input"]
+        old = (datetime.now(timezone.utc) - timedelta(days=365)).isoformat()
+        policy, problem = load_policy(self.policy_root)
+        if problem:
+            return None, problem, None
+        with tempfile.TemporaryDirectory() as d:
+            dp = pathlib.Path(d) / "tree"
+            dp.mkdir()
+            mf = _write_g1_manifest(dp, inp["ecosystem"], inp.get("added") or [])
+            parsed = parse_manifest([mf], root=dp)
+            if not parsed.entries:
+                return None, "案例清單未解析出任何套件條目", None
+            wheel_safe = bool(inp["pypi_wheel_safe"])
+            reg = FakeRegistry({(e.eco, e.name, e.version): Found(Facts(
+                e.eco, e.name, e.version or "1.0.0", old, None, None, old, 20, wheel_safe)) for e in parsed.entries})
             env = build_env(policy, git=SubprocessGit(dp), registry=reg, config_root=self.policy_root)
             out = screen(G1Request(target=dp, manifests=(mf.name,)), env)
             gate = out.to_gate_run("2026-01-01T00:00:00+00:00", "0" * 40)

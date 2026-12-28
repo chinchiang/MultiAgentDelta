@@ -81,6 +81,9 @@ class Facts:
     # 套件的發布歷史（#553：名稱相似度命中時判斷是否為已成熟的合法套件）；沒查到 → Unknown（不算成熟）
     first_published_at: str | Unknown = Unknown("未查詢")   # 第一次發布的時間（npm 的 time.created；PyPI 最早上傳檔案的時間）
     release_count: int | Unknown = Unknown("未查詢")        # 發布過的版本數（PyPI 只算有上傳檔案的版本）
+    # PyPI 發布檔是否保證不執行安裝腳本（#541）：True = 僅含 wheel 或含純 Python 3 通用 wheel；
+    # False = 含 sdist 且無通用 wheel；Unknown = 無有效發布檔或缺 packagetype；None = 非 PyPI 或未提供
+    pypi_wheel_safe: bool | Unknown | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +99,32 @@ class NotFound:
 @dataclass(frozen=True)
 class Unavailable:
     reason: str          # 例如 "HTTP 500"、逾時訊息；呼叫端把它組進「registry 查詢失敗」的未完成原因
+
+
+_UNIVERSAL_PY3_WHEEL = re.compile(r"-(?:py3|py2\.py3)-none-any\.whl$", re.I)
+
+
+def _pypi_wheel_safe(rel) -> bool | Unknown:
+    """判斷 PyPI 該版本的發布檔是否保證不執行安裝腳本（#541）：
+    - 所有非 yanked 檔皆為 bdist_wheel，或含純 Python 3 通用 wheel（py3-none-any / py2.py3-none-any）→ True
+    - 含 sdist（且無通用 wheel）或其他非 wheel 類型 → False（安裝時可能執行 setup.py／建置後端，維持 untested）
+    - 無發布檔、全部 yanked 或缺少 packagetype → Unknown（fail-closed，維持 untested）"""
+    if not isinstance(rel, list) or not rel:
+        return Unknown("版本不在發布紀錄或無發布檔")
+    if not all(isinstance(f, dict) for f in rel):
+        return Unknown("發布檔格式不符")
+    active = [f for f in rel if not f.get("yanked")]
+    if not active:
+        return Unknown("該版本沒有未撤回的發布檔")
+    types = [f.get("packagetype") for f in active]
+    if any(not isinstance(t, str) or not t for t in types):
+        return Unknown("發布檔缺少 packagetype")
+    if all(t == "bdist_wheel" for t in types):
+        return True
+    if any(t == "bdist_wheel" and isinstance(f.get("filename"), str) and _UNIVERSAL_PY3_WHEEL.search(f["filename"])
+           for f, t in zip(active, types)):
+        return True
+    return False
 
 
 def _pypi_history(releases) -> tuple[str | Unknown, int | Unknown]:
@@ -189,7 +218,7 @@ class HttpRegistry:
             return Unavailable(f"回應格式不符（{type(e).__name__}）")
         first, count = _pypi_history(releases)
         return Found(Facts("pypi", name, target, upload if isinstance(upload, str) and upload else Unknown("版本不在發布紀錄或發布時間不明"), None, None,
-                           first, count))
+                           first, count, _pypi_wheel_safe(rel)))
 
     def requires(self, name, ver):
         """該版本在 PyPI 宣告的相依名稱（PEP 503 正規化；含 extra 與環境標記限定的相依）。查不到回空集合。"""

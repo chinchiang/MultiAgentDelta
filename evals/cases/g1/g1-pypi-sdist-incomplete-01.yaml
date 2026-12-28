@@ -1,0 +1,20 @@
+id: g1-pypi-sdist-incomplete-01
+gate: G1
+domain: dependency
+title: 含 sdist（無通用 wheel）的 PyPI 套件無法確認安裝腳本安全，G1 維持 incomplete
+input:
+  kind: manifest
+  ecosystem: pypi
+  added: ["legacy-sdist==1.0.0"]
+  integration: g1-pypi-install-hook
+  pypi_wheel_safe: false
+expected:
+  should_flag: false
+  control_id: VS-G1-INSTALL-HOOK
+  rule_id: vibesec.g1.postinstall-egress
+  policy_tier: blocking
+  gate_status: incomplete
+  coverage:
+    VS-G1-INSTALL-HOOK: untested
+held_out: true
+notes: '#541：PyPI 該版本含 sdist 且無通用 wheel，安裝時可能執行 setup.py／建置後端；VS-G1-INSTALL-HOOK 維持 untested、G1 incomplete（incomplete ≠ pass）。'

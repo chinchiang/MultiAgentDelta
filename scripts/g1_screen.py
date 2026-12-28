@@ -986,9 +986,11 @@ NO_MANIFEST_REASON = "受驗樹沒有任何已知的相依清單"
 UNSUPPORTED_PREFIX = "生態系尚未支援，其中的套件未檢查："
 
 
-def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None):
+def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None, pypi_wheel_safe=0):
     """G1 快篩三個控制的 coverage（VS-G1-SBOM 與 ASVS5-V15.2 由後續步驟併入）。
-    not_applicable：理由字串時三個控制都記 not_applicable（full 掃描時受驗樹沒有任何已知清單，#316）。"""
+    not_applicable：理由字串時三個控制都記 not_applicable（full 掃描時受驗樹沒有任何已知清單，#316）。
+    pypi_checked：無法確認僅以 wheel 安裝的 PyPI 套件數（含 sdist 或發布檔不明，#541）；
+    pypi_wheel_safe：已確認僅以 wheel 安裝（不執行套件程式碼）的 PyPI 套件數。"""
     coverage = []
     for ctl in CONTROLS:
         hit = [f for f in findings if _CONTROL_OF.get(f["rule_id"]) == ctl and f["policy_tier"] == "blocking"]
@@ -999,7 +1001,9 @@ def gate_coverage(findings, incomplete, pypi_checked=0, not_applicable=None):
         elif hit:
             state, why = "fail", None
         elif ctl == "VS-G1-INSTALL-HOOK" and pypi_checked:
-            state, why = "untested", f"{pypi_checked} 個 PyPI 套件的安裝腳本尚無檢查（只檢查 npm scripts）"
+            state, why = "untested", f"{pypi_checked} 個 PyPI 套件含 sdist 或無法確認僅以 wheel 安裝，安裝腳本尚無檢查"
+        elif ctl == "VS-G1-INSTALL-HOOK" and pypi_wheel_safe:
+            state, why = "pass", f"{pypi_wheel_safe} 個 PyPI 套件僅以 wheel 安裝（不執行套件安裝程式碼）"
         else:
             state, why = "pass", None
         coverage.append({"control_id": ctl, "state": state, "reason": why})
@@ -1315,13 +1319,23 @@ def screen(request: Request, env: Env) -> Outcome:
         if f:
             f["manifest"] = rel_path(root, m)
             findings.append(apply_exceptions(f, project))
-    pypi_checked = sum(1 for e, _, _ in jobs if e == "pypi")
+    pypi_hook_untested = 0
+    pypi_wheel_safe = 0
+    for e, n, v in jobs:
+        if e != "pypi":
+            continue
+        r = env.registry.facts(e, n, v)   # 已由 _MemoRegistry 快取，不重複查詢
+        if isinstance(r, Found):
+            if r.facts.pypi_wheel_safe is True:
+                pypi_wheel_safe += 1
+            else:
+                pypi_hook_untested += 1
     notes += project.report(findings, "G1")
 
     problems = tuple(dict.fromkeys(incomplete))
     # full 掃描、三種清單都沒有命中、規則檔也沒提到任何套件（實際檢查 0 個套件）→ not_applicable（#316；規則檔樣式含 **/*.md）
     na = NO_MANIFEST_REASON if scope == "full" and not manifests and not unsupported and not jobs else None
-    cov = tuple(gate_coverage(findings, problems, pypi_checked, not_applicable=na))
+    cov = tuple(gate_coverage(findings, problems, pypi_hook_untested, not_applicable=na, pypi_wheel_safe=pypi_wheel_safe))
     status, stdout_reason = gate_status(findings, problems, cov)
     _, gate_reason = gate_status(findings, problems, cov, notes)
     return Outcome(
