@@ -683,8 +683,10 @@ class G4StaticRunner(Runner):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(body, encoding="utf-8")
             try:
-                subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
-                               check=True, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                p = subprocess.run([sys.executable, "-X", "utf8", "-I", str(self.SCRIPT), "--target", str(repo), "--out", str(out)],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
+                if p.returncode not in (0, 1):   # enforce 模式有 blocking 發現時 exit 1，不是執行失敗
+                    return None, f"G4 靜態檢查執行失敗（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}"
                 sarif = json.loads((out / "g4-static.sarif").read_text(encoding="utf-8"))
                 gate = json.loads((out / "g4-gate.json").read_text(encoding="utf-8"))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
