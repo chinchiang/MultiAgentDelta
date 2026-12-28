@@ -1,0 +1,8 @@
+{
+  "name": "vibesec-g6-promptfoo",
+  "private": true,
+  "description": "Locked promptfoo CLI for VibeSec G6 staging-blackbox workflow (installed via npm ci)",
+  "dependencies": {
+    "promptfoo": "0.128.0"
+  }
+}

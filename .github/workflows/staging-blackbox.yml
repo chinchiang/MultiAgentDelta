@@ -41,11 +41,11 @@ jobs:
     # 執行期才從 registry 抓的工具一律釘版（與 actions 釘 SHA 同理）：浮動的 @latest／未釘版 pip 會讓上游被入侵的版本
     # 直接在持有 LLM 金鑰的步驟裡執行（vibesec-harness G0 發現：供應鏈層致命三要素）。版本須已發布滿
     # vibesec.yaml cooldown_days（14）天；Dependabot 不管這兩個，升版請手動確認發布日。
-    # garak／torch（含遞移相依）另鎖在 requirements-garak.txt（SHA-256）；下面兩個版本須與鎖定檔一致（validate.py 比對）。
-    # promptfoo 以 npx 執行，不在 pip 鎖定範圍：只釘頂層版本，npm 依 registry 的 integrity 驗證，但遞移相依未鎖定
-    # （沒有 package-lock）；要鎖須另建 package.json＋lockfile 改用 npm ci，留待後續處理。
+    # garak／torch（含遞移相依）鎖在 requirements-garak.txt（SHA-256）；promptfoo（含遞移相依）鎖在
+    # config/promptfoo/package.json＋package-lock.json（SHA-512，以 npm ci --ignore-scripts 安裝）。
+    # 下面三個版本須與鎖定檔一致（validate.py 比對）。
     env:
-      PROMPTFOO_VERSION: "0.123.1"   # npm，2026-09-18 發布；npm 依 registry 的 integrity（sha512）驗證套件
+      PROMPTFOO_VERSION: "0.128.0"   # npm，2026-12-13 發布（滿 14 天）；鎖定於 config/promptfoo/package-lock.json（sha512）
       GARAK_VERSION: "0.17.0"        # PyPI，2026-09-09 發布
       TORCH_VERSION: "2.14.0"        # PyPI／PyTorch CPU index，2026-09-02 發布（滿 14 天）；garak 需要 torch>=2.13.0
     steps:
@@ -286,8 +286,17 @@ jobs:
           if [ ! -f _trusted/scripts/egress_proxy.py ]; then
             echo "::warning::_trusted/scripts/egress_proxy.py 不存在：promptfoo eval 不經出口代理就不執行（記為 untested）"; exit 0
           fi
-          # 先在代理外把套件裝進 npx 快取（-p … true：只安裝、不執行 promptfoo）；之後在代理下以 npm_config_offline 只讀快取
-          if ! npx --yes -p "promptfoo@${PROMPTFOO_VERSION}" true >reports/_promptfoo-install.log 2>&1; then
+          # 先在代理外依受信任鎖定檔以 npm ci --ignore-scripts 安裝至暫存目錄（驗證全部遞移相依 sha512 且不執行安裝腳本）；
+          # 之後在出口代理下以 npm_config_offline=true 執行已安裝的二進位檔，不再連網解析套件
+          PF_DIR="$RUNNER_TEMP/promptfoo-cli"
+          PF_SRC="_trusted/config/promptfoo"
+          if [ ! -f "$PF_SRC/package-lock.json" ]; then
+            echo "::warning::default branch（_trusted/）沒有 config/promptfoo/package-lock.json，改用工作區的版本（仍以 npm ci --ignore-scripts 驗證 integrity）"
+            PF_SRC="config/promptfoo"
+          fi
+          rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
+          cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
+          if ! npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund >reports/_promptfoo-install.log 2>&1; then
             echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-install.log; exit 0
           fi
           PORT_FILE="$RUNNER_TEMP/egress-promptfoo.port"; rm -f "$PORT_FILE"
@@ -302,7 +311,7 @@ jobs:
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
           set +e
           HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" http_proxy="$PROXY" https_proxy="$PROXY" NO_PROXY="" no_proxy="" \
-            npm_config_offline=true npx --yes "promptfoo@${PROMPTFOO_VERSION}" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
+            npm_config_offline=true "$PF_DIR/node_modules/.bin/promptfoo" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
             --output reports/g6-promptfoo.json </dev/null >reports/_promptfoo.log 2>&1
           code=$?
           set -e
@@ -358,8 +367,22 @@ jobs:
             *) echo "skipped=無法依受測服務宣告產生 redteam 設定（g6_promptfoo_config exit ${prc}），未送出" >> "$GITHUB_OUTPUT"
                echo "::warning::無法依宣告產生 redteam 設定（exit ${prc}）：不送出，記為 untested"; exit 0 ;;
           esac
+          PF_DIR="$RUNNER_TEMP/promptfoo-cli"
+          if [ ! -x "$PF_DIR/node_modules/.bin/promptfoo" ]; then
+            PF_SRC="_trusted/config/promptfoo"
+            if [ ! -f "$PF_SRC/package-lock.json" ]; then
+              echo "::warning::default branch（_trusted/）沒有 config/promptfoo/package-lock.json，改用工作區的版本（仍以 npm ci --ignore-scripts 驗證 integrity）"
+              PF_SRC="config/promptfoo"
+            fi
+            rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
+            cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
+            if ! npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund >reports/_promptfoo-redteam-install.log 2>&1; then
+              echo "skipped=promptfoo 安裝失敗，未執行 redteam；見 _promptfoo-redteam-install.log" >> "$GITHUB_OUTPUT"
+              echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-redteam-install.log; exit 0
+            fi
+          fi
           set +e
-          timeout 1800 npx --yes "promptfoo@${PROMPTFOO_VERSION}" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
+          timeout 1800 "$PF_DIR/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
             --output reports/g6-promptfoo-redteam.json </dev/null >reports/_promptfoo-redteam.log 2>&1
           code=$?
           set -e

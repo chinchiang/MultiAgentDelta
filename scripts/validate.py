@@ -891,6 +891,25 @@ def _check_pip_locks():
             _have = _locks["requirements-garak.txt"].get(_pkg)
             if not _m or _have != _m.group(1) + _suffix:
                 err(f"staging-blackbox.yml 的 {_env}（{_m.group(1) if _m else '缺席'}）與 requirements-garak.txt 的 {_pkg}=={_have} 不一致")
+        _pf_pkg = ROOT / "config/promptfoo/package.json"
+        _pf_lock = ROOT / "config/promptfoo/package-lock.json"
+        _pm = re.search(r'^\s*PROMPTFOO_VERSION:\s*"([^"]+)"', _sbt, re.M)
+        if _pf_pkg.is_file() and _pf_lock.is_file():
+            try:
+                _pf_pj = json.loads(_pf_pkg.read_text(encoding="utf-8"))
+                _pf_lk = json.loads(_pf_lock.read_text(encoding="utf-8"))
+                _pj_ver = (_pf_pj.get("dependencies") or {}).get("promptfoo")
+                _lk_pkgs = _pf_lk.get("packages") or {}
+                _lk_ver = (_lk_pkgs.get("node_modules/promptfoo") or {}).get("version")
+                if not _pm or _pj_ver != _pm.group(1) or _lk_ver != _pm.group(1):
+                    err(f"staging-blackbox.yml 的 PROMPTFOO_VERSION（{_pm.group(1) if _pm else '缺席'}）與 config/promptfoo/package.json（{_pj_ver}）／package-lock.json（{_lk_ver}）不一致")
+                _no_int = [k for k, v in _lk_pkgs.items() if k and isinstance(v, dict) and not v.get("link") and not v.get("integrity")]
+                if _no_int:
+                    err(f"config/promptfoo/package-lock.json 有 {len(_no_int)} 個套件缺 integrity（例：{_no_int[0]}）")
+            except Exception as _e:
+                err(f"config/promptfoo/package(-lock).json 解析失敗：{_e}")
+        else:
+            err("缺少 config/promptfoo/package.json 或 config/promptfoo/package-lock.json（promptfoo 遞移相依須鎖定）")
     if "requirements-evals.txt" in _locks:
         for _f in _ci_files:
             _text = pathlib.Path(_f).read_text(encoding="utf-8")
