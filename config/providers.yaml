@@ -58,9 +58,9 @@ providers:
     kind: openai_compatible           # Chat Completions 相容端點
     base_url: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
-    model: gpt-5                      # 確認可用版本
+    model: gpt-5.4                    # 2026-12-28 實測可用（原 gpt-5 已被 OpenAI 棄用，HTTP 404）
     timeout_seconds: 120
-    max_tokens: 4096
+    max_tokens: 16384                 # 推理 token 也計入上限；4096 易觸發截斷
     temperature: 0
     json_mode: true                   # response_format: json_schema / json_object
     allowed_data_classes: [public, internal]
@@ -143,7 +143,7 @@ providers:
     api_key_env: GLM_LOCAL_KEY
     model: GLM-5.3-Flash-FP8          # 佔位；以實際部署的模型為準
     timeout_seconds: 300
-    max_tokens: 8192
+    max_tokens: 16384                 # 思考 token 也計入上限；8192 實測易觸發 finish_reason=length
     temperature: 0
     json_mode: true                   # 端點不支援 response_format 時改 false，靠事後契約驗證
     allowed_data_classes: [public, internal, confidential, pii]
