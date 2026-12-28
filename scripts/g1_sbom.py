@@ -322,11 +322,11 @@ def selftest() -> list[str]:
         if run(repo, "HEAD", out, fake([full, full]))["status"] != "pass":
             fails.append("與匯出無關的 .gitattributes（binary）不應影響結果")
         git("rm", "-q", ".gitattributes"); git("commit", "-qm", "rm-attr")
-        (repo / "yarn.lock").write_text("# yarn\n"); git("add", "-A"); git("commit", "-qm", "yarn")
+        (repo / "bun.lock").write_text("{}\n"); git("add", "-A"); git("commit", "-qm", "bun")
         s = run(repo, "HEAD", out, fake([full, full]))
-        if s["status"] != "incomplete" or "yarn.lock" not in s["status_reason"]:
+        if s["status"] != "incomplete" or "bun.lock" not in s["status_reason"]:
             fails.append(f"含無解析器的鎖定檔應為 incomplete：{s}")
-        git("rm", "-q", "yarn.lock"); git("commit", "-qm", "rm-yarn")
+        git("rm", "-q", "bun.lock"); git("commit", "-qm", "rm-bun")
         # #398：不支援的生態系的清單檔 → incomplete、原因含檔名與生態系；npm 那部分照常核對
         (repo / "go.sum").write_text("example.com/m v1.0.0 h1:x\n"); git("add", "-A"); git("commit", "-qm", "go")
         s = run(repo, "HEAD", out, fake([full, full]))
