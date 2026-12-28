@@ -18,7 +18,7 @@ same_origin：check 只授權 base；目標回應裡的 URL（OIDC discovery 的
 帶帳密、非 http/https、空白／控制字元、非 ASCII 主機（IDN 同形字）、反斜線、主機含 % 一律拒絕。
 """
 from __future__ import annotations
-import collections.abc, dataclasses, http.client, ipaddress, json, pathlib, re, ssl, sys, time, types, typing, urllib.error, urllib.parse, urllib.request
+import collections.abc, dataclasses, http.client, ipaddress, json, pathlib, re, socket, ssl, sys, time, types, typing, urllib.error, urllib.parse, urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import https_only  # noqa: E402
@@ -176,13 +176,71 @@ def _transport_failure(url: str, exc: BaseException, started: float) -> Transpor
     return TransportError(url=url, reason=f"請求失敗（{type(exc).__name__}）", elapsed_ms=elapsed)
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = _norm(host)
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_loopback
+
+
+def _check_resolved_ip(host: str, ip_str: str) -> str | None:
+    """檢查 DNS 解析出的 IP 是否落入不允許的位址範圍（回傳拒絕原因；None 表示允許）。"""
+    raw = ip_str.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return f"無法辨識解析位址 {ip_str!r}"
+    mapped = getattr(ip, "ipv4_mapped", None) or ip
+    if any(mapped in n for n in METADATA_NETS) or any(ip in n for n in METADATA_NETS):
+        return f"{host} 解析至雲端 metadata 位址（{ip}）"
+    if mapped.is_link_local or ip.is_link_local:
+        return f"{host} 解析至 link-local 位址（{ip}）"
+    if mapped.is_unspecified or ip.is_unspecified:
+        return f"{host} 解析至未指定位址（{ip}）"
+    if mapped.is_multicast or ip.is_multicast:
+        return f"{host} 解析至 multicast 位址（{ip}）"
+    if (mapped.is_loopback or ip.is_loopback) and not _is_loopback_host(host):
+        return f"非本機主機 {host} 解析至 loopback 位址（{ip}；疑似 DNS rebinding）"
+    return None
+
+
 class UrllibTransport:
-    """生產受測服務單跳 HTTP 轉接器：不走環境代理、不跟隨 3xx 重新導向、4xx／5xx 原樣轉為 HttpResponse、限長讀取。"""
+    """生產受測服務單跳 HTTP 轉接器：不走環境代理、不跟隨 3xx 重新導向、DNS 解析防護、4xx／5xx 原樣轉為 HttpResponse、限長讀取。"""
+
+    def __init__(self, *, resolver=socket.getaddrinfo) -> None:
+        self._resolver = resolver
+
+    def _guard_dns(self, url: str) -> str | None:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme.lower() not in ("http", "https"):
+            return None
+        host = u.hostname
+        if not host or _is_loopback_host(host):
+            return None
+        port = u.port or (443 if u.scheme.lower() == "https" else 80)
+        infos = self._resolver(host, port, type=socket.SOCK_STREAM)
+        if not infos:
+            return f"{host} DNS 解析沒有回傳任何位址"
+        for info in infos:
+            addr = info[4][0]
+            bad = _check_resolved_ip(host, addr)
+            if bad:
+                return bad
+        return None
 
     def send(self, req: TransportRequest) -> HttpResponse | TransportError:
         t0 = time.monotonic()
         try:
             _validate_wire_request(req)
+            dns_bad = self._guard_dns(req.url)
+            if dns_bad:
+                elapsed = int((time.monotonic() - t0) * 1000)
+                return TransportError(url=req.url, reason=f"DNS 解析位址被拒：{dns_bad}", elapsed_ms=elapsed)
             u_req = urllib.request.Request(req.url, data=req.body, headers=dict(req.headers), method=req.method)
             with _target_opener().open(u_req, timeout=req.timeout) as resp:
                 raw = resp.read(req.max_bytes + 1)

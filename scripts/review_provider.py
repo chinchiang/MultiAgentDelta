@@ -78,14 +78,19 @@ _OPENER = _opener(urllib.request.ProxyHandler())   # 環境變數指定的 proxy
 # 哪些 provider 直連由 vibesec_providers.connects_directly 決定
 _DIRECT_OPENER = _opener()
 DIRECT = "_connects_directly"   # _call 寫進 provider 設定的內部鍵；providers.yaml 裡的同名鍵不採用
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024   # 2 MiB：單次審查回應 JSON 上限，防止異常或惡意端點耗盡記憶體
 
 
-def _post(url: str, headers: dict, body: dict, timeout: float, direct: bool = False) -> dict:
+def _post(url: str, headers: dict, body: dict, timeout: float, direct: bool = False,
+          max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"base_url 必須是 http(s)：{url!r}")
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **headers})
     with (_DIRECT_OPENER if direct else _OPENER).open(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+        raw = r.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise RuntimeError(f"回應超過大小上限（{max_bytes} bytes）")
+        return json.loads(raw.decode())
 
 
 def _openai(p: dict, key: str, system: str, user: str) -> tuple[dict, str | None, list[str]]:
@@ -101,7 +106,7 @@ def _openai(p: dict, key: str, system: str, user: str) -> tuple[dict, str | None
             d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
             break
         except urllib.error.HTTPError as e:
-            msg = e.read().decode(errors="replace")[:500]
+            msg = e.read(4096).decode(errors="replace")[:500]
             if e.code == 400 and "max_tokens" in msg and "max_tokens" in body:
                 body["max_completion_tokens"] = body.pop("max_tokens"); notes.append("改用 max_completion_tokens"); continue
             if e.code == 400 and "temperature" in msg and "temperature" in body:

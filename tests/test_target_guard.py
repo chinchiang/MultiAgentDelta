@@ -543,5 +543,55 @@ class UrllibLoopbackContractTests(unittest.TestCase):
         self.assertIsInstance(bad_ca_res, tg.TransportError)
 
 
+class DnsGuardTests(unittest.TestCase):
+    """DNS 解析防護：非本機主機解析至雲端 metadata、link-local、loopback（DNS rebinding）或未指定位址一律拒絕。"""
+
+    def _make_resolver(self, addrs: list[str]):
+        def _resolve(host, port, type=0):
+            return [
+                (socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 0, "", (a, port))
+                for a in addrs
+            ]
+        return _resolve
+
+    def test_rejects_metadata_loopback_link_local_and_ipv4_mapped_dns_results(self) -> None:
+        cases = (
+            ("169.254.169.254", "metadata"),
+            ("fd00:ec2::254", "metadata"),
+            ("::ffff:169.254.169.254", "metadata"),
+            ("fe80::1", "link-local"),
+            ("127.0.0.1", "loopback"),
+            ("::1", "loopback"),
+            ("::ffff:127.0.0.1", "loopback"),
+            ("0.0.0.0", "未指定"),
+            ("224.0.0.1", "multicast"),
+        )
+        for addr, keyword in cases:
+            with self.subTest(addr=addr):
+                transport = tg.UrllibTransport(resolver=self._make_resolver([addr]))
+                req = tg.TransportRequest("GET", "https://staging.example.com/health", {}, None, 2.0, 1024)
+                with mock.patch.object(tg, "_target_opener") as mock_opener:
+                    res = transport.send(req)
+                self.assertIsInstance(res, tg.TransportError)
+                self.assertIn("DNS 解析位址被拒", res.reason)
+                self.assertIn(keyword, res.reason)
+                mock_opener.assert_not_called()
+
+    def test_rejects_when_any_resolved_address_is_disallowed(self) -> None:
+        transport = tg.UrllibTransport(resolver=self._make_resolver(["93.184.216.34", "169.254.169.254"]))
+        req = tg.TransportRequest("GET", "https://staging.example.com/health", {}, None, 2.0, 1024)
+        with mock.patch.object(tg, "_target_opener") as mock_opener:
+            res = transport.send(req)
+        self.assertIsInstance(res, tg.TransportError)
+        self.assertIn("metadata", res.reason)
+        mock_opener.assert_not_called()
+
+    def test_allows_public_and_internal_staging_ips_and_skips_dns_for_explicit_loopback(self) -> None:
+        self.assertIsNone(tg._check_resolved_ip("staging.example.com", "93.184.216.34"))
+        self.assertIsNone(tg._check_resolved_ip("staging.corp.internal", "10.0.1.50"))
+        self.assertIsNone(tg.UrllibTransport(resolver=self._make_resolver([]))._guard_dns("http://127.0.0.1:8000/ok"))
+        self.assertIsNone(tg.UrllibTransport(resolver=self._make_resolver([]))._guard_dns("http://localhost:8000/ok"))
+
+
 if __name__ == "__main__":
     unittest.main()

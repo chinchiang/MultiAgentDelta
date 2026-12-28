@@ -42,6 +42,39 @@ CHECKOV_CONFIGS = (".checkov.yaml", ".checkov.yml")
 # 與 ci_invariants.INLINE_SUPPRESSION_MARKERS 同一份標記（validate 核對）：bridgecrew:skip 是 checkov 的舊名、tfsec:ignore 是 trivy
 # 為相容 tfsec 保留的寫法，工具都採信（#548）
 INLINE_SUPPRESSIONS = r"checkov:skip=|bridgecrew:skip=|trivy:ignore|tfsec:ignore"
+INLINE_SUPPRESSION_REPLACEMENTS = (
+    (b"checkov:skip", b"checkov-skip-disabled-by-vibesec"),
+    (b"bridgecrew:skip", b"bridgecrew-skip-disabled-by-vibesec"),
+    (b"trivy:ignore", b"trivy-ignore-disabled-by-vibesec"),
+    (b"tfsec:ignore", b"tfsec-ignore-disabled-by-vibesec"),
+)
+
+
+def neutralize_inline_suppressions(copy: pathlib.Path) -> tuple[list[str], str | None]:
+    """以位元組替換停用副本中的 checkov:skip／bridgecrew:skip／trivy:ignore／tfsec:ignore（與 CI pr-gates／nightly 一致，
+    含非 UTF-8 或含 NUL 位元組的檔案）；任一檔案讀寫失敗即 fail-closed 回傳錯誤。受驗樹本身不動。"""
+    neutralized: list[str] = []
+    copy_b = os.fsencode(copy)
+    for root_b, dirs_b, files_b in os.walk(copy_b):
+        dirs_b.sort()
+        files_b.sort()
+        for fn_b in files_b:
+            full_b = os.path.join(root_b, fn_b)
+            rel = os.fsdecode(os.path.relpath(full_b, copy_b)).replace(os.sep, "/")
+            try:
+                if os.path.islink(full_b) or not os.path.isfile(full_b):
+                    continue
+                data = pathlib.Path(os.fsdecode(full_b)).read_bytes()
+                updated = data
+                for old, new in INLINE_SUPPRESSION_REPLACEMENTS:
+                    if old in updated:
+                        updated = updated.replace(old, new)
+                if updated != data:
+                    pathlib.Path(os.fsdecode(full_b)).write_bytes(updated)
+                    neutralized.append(printable(rel))
+            except OSError as e:
+                return neutralized, f"無法停用副本中的行內抑制註解（{printable(rel)}：{type(e).__name__}）"
+    return neutralized, None
 # semgrep 1.179.0 的預設平行數是全部核心；32 核心的機器上掃多檔約一半會無訊息 exit 2，-j ≤ 8 實測不會（#344）。
 # 上限取 4：與 CI runner（4 vCPU）一致
 SEMGREP_MAX_JOBS = 4
@@ -337,11 +370,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
         notes.append(problem)
     else:
         if external:
-            notes.append(f"{project.note}；# nosemgrep 不採信；checkov 掃描已去除目標的 .checkov.yaml")
-            inline = [printable(f) for f in (_git_z(target, "grep", "-l", "-z", "-E", INLINE_SUPPRESSIONS) or [])]
-            if inline:
-                notes.append(f"目標專案有 {len(inline)} 個檔案含 checkov:skip／trivy:ignore 等行內註解，工具會採信（需人工確認）："
-                             + "、".join(inline[:5]) + (" …" if len(inline) > 5 else ""))
+            notes.append(f"{project.note}；# nosemgrep 不採信；checkov／trivy 掃描已去除目標的 .checkov.yaml 並停用行內抑制註解")
         deadline = time.monotonic() + timeout
         cmd = ["scan"]   # --config 在暫存目錄建好、registry 規則集下載後才加（#374）
         # --max-target-bytes=0：semgrep 預設靜默跳過 >1 MB 的檔案；改成照掃，逾時由 sarif_gate 記 incomplete
@@ -402,10 +431,19 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
             copy.mkdir(); cwd.mkdir()
             skipped, copy_problem = copy_tracked(target, copy, include_untracked=True)
             if skipped:
-                notes.append(f"checkov 略過 {skipped} 個 symlink（不跟隨到目標以外的檔案）")
-            if copy_problem:
+                notes.append(f"checkov／trivy 略過 {skipped} 個 symlink（不跟隨到目標以外的檔案）")
+            neut_problem = None
+            if not copy_problem:
+                neutralized, neut_problem = neutralize_inline_suppressions(copy)
+                if neutralized:
+                    notes.append(f"已停用副本中 {len(neutralized)} 個檔案的 checkov:skip／trivy:ignore 等行內抑制註解（不採信；受驗樹本身不動）："
+                                 + "、".join(neutralized[:5]) + (" …" if len(neutralized) > 5 else ""))
+            iac_problem = copy_problem or neut_problem
+            if iac_problem:
                 rows["checkov"] = {"name": "checkov", "version": None, "state": "error", "exit_code": None,
-                                   "output_ref": str(sarifs["checkov"]), "duration_seconds": None, "reason": copy_problem}
+                                   "output_ref": str(sarifs["checkov"]), "duration_seconds": None, "reason": iac_problem}
+                rows["trivy"] = {"name": "trivy", "version": None, "state": "error", "exit_code": None,
+                                 "output_ref": str(sarifs["trivy"]), "duration_seconds": None, "reason": iac_problem}
             else:
                 rows["checkov"] = _run("checkov", bins.get("checkov"),
                                        ["-d", str(copy), "--config-file", str(ROOT / "config/checkov/.checkov.yaml"),
@@ -418,9 +456,13 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
                     if bad:   # checkov exit 0 但 SARIF 是空的或截斷 → checkov error、G3 incomplete（#496）
                         rows["checkov"] = {**rows["checkov"], "state": "error", "reason": f"checkov：{bad}"}
                 rows["checkov"]["output_ref"] = str(sarifs["checkov"])
-            rows["trivy"] = _run("trivy", bins.get("trivy"),
-                                 ["config", "--format", "sarif", "--output", str(sarifs["trivy"]), "--quiet", str(target)],
-                                 cwd, sarifs["trivy"], deadline)
+                rows["trivy"] = _run("trivy", bins.get("trivy"),
+                                     ["config", "--format", "sarif", "--output", str(sarifs["trivy"]), "--quiet", str(copy)],
+                                     cwd, sarifs["trivy"], deadline)
+                if rows["trivy"]["state"] == "ran":
+                    bad = _relativize_sarif(sarifs["trivy"], copy)
+                    if bad:
+                        rows["trivy"] = {**rows["trivy"], "state": "error", "reason": f"trivy：{bad}"}
         for t in TOOLS:
             if rows[t]["state"] != "ran":
                 sarifs[t].unlink(missing_ok=True)
@@ -683,8 +725,10 @@ def _selftest() -> list[str]:
         g, calls = run(repo)
         why, sg = g["status_reason"] or "", calls.get("semgrep", {})
         if "已移除目標專案的 2 個 .semgrepignore（.semgrepignore、app/.semgrepignore）；semgrep 的預設忽略已停用" not in why \
-                or "需人工確認" in why.split("checkov:skip")[0] or "infra/skip.tf" not in why:
-            fails.append(f"目標的 .semgrepignore（含子目錄）寫明已移除、checkov:skip 行內註解照舊列出（得到 {why}）")
+                or "已停用副本中" not in why or "infra/skip.tf" not in why:
+            fails.append(f"目標的 .semgrepignore（含子目錄）應寫明已移除、checkov:skip 行內註解應寫明已停用（得到 {why}）")
+        if (repo / "infra/skip.tf").read_text() != "# checkov:skip=CKV_AWS_79: target says ok\n":
+            fails.append("停用行內抑制註解只動副本，不得改動受驗樹本身的檔案")
         if sg.get("semgrepignores") != [".semgrepignore"] or sg.get("root_ignore") != "" \
                 or not (repo / "app/.semgrepignore").is_file() or (repo / ".semgrepignore").read_text() != "app/\n":
             fails.append(f"副本裡任何深度的 .semgrepignore 都移除、根目錄換成空的；受驗樹本身不動（得到 {sg}）")
