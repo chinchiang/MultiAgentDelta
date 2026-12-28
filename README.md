@@ -39,7 +39,7 @@ AI 生成程式碼有四大典型病徵：**幻覺套件（Slopsquatting）**、
 flowchart TB
   subgraph SOT["設定與規格（單一真實來源）"]
     direction LR
-    CFG["vibesec.yaml<br/>mode: shadow · risk_tier: L3<br/>G0–G6 皆 enabled"]
+    CFG["vibesec.yaml<br/>mode: enforce · risk_tier: L3<br/>G0–G6 皆 enabled"]
     POL["config/policy/blocking-policy.yaml<br/>→ scripts/vibesec_policy.py（tier 唯一來源）"]
     CAT["config/catalogs/<br/>ASVS · CWE · LLM Top 10 · MAESTRO · CVE"]
     PRV["config/providers.yaml<br/>family · allowed_data_classes"]

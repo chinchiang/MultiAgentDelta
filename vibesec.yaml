@@ -6,7 +6,7 @@ version: 1
 
 # shadow：所有閘門只報告、不阻擋合併（試點預設）
 # enforce：命中 blocking 政策的發現會讓 PR 檢查失敗
-mode: shadow
+mode: enforce
 
 # 由 G0 威脅建模決定；影響啟用的閘門與深度（docs/01-g0-threat-modeling.md）
 #   L1：純內部、不含 LLM、不處理個資       → 閘門不跳過；G1、G2 以外的規則降為 advisory（docs/08 ApplyPolicy）
