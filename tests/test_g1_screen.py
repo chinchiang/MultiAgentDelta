@@ -854,8 +854,17 @@ class OutputViewsContract(_ScreenCase):
                            self.env(registry=gr.FakeRegistry({("npm", "express", "4.21.2"): npm_clean()})))
         self.assertEqual(ok_out.result_line(), "\n✅ G1 快篩通過。")
         self.assertEqual(list(ok_out.to_stdout().keys()), ["gate", "findings", "target", "notes"])
-        exp_out = gs.screen(gs.Request(target=self.D, manifests=("package.json",)),
-                            self.env(registry=gr.FakeRegistry({("npm", "express", "4.21.2"): npm_clean()}), today=date(2099, 1, 1)))
+        with tempfile.TemporaryDirectory() as exp_dir:
+            exp_root = pathlib.Path(exp_dir)
+            shutil.copytree(ROOT / "config/slopsquat", exp_root / "config/slopsquat")
+            shutil.copy(ROOT / "vibesec.yaml", exp_root / "vibesec.yaml")
+            (exp_root / "config/slopsquat/allowlist.yaml").write_text(yaml.safe_dump({"version": 1, "entries": [
+                {"package": "requests", "ecosystem": "pypi", "version": "2.32.5", "bypass": ["cooldown"],
+                 "approved_by": "a@x", "expires": "2026-10-16", "ticket": "SEC-1", "reason": "selftest"},
+            ]}), encoding="utf-8")
+            exp_out = gs.screen(gs.Request(target=self.D, manifests=("package.json",)),
+                                self.env(registry=gr.FakeRegistry({("npm", "express", "4.21.2"): npm_clean()}),
+                                         config_root=exp_root, today=date(2099, 1, 1)))
         self.assertIn("ignored_allowlist", exp_out.to_stdout())
 
         # 5) 有掃描：blocking 阻擋
