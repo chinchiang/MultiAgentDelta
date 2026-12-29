@@ -20,6 +20,7 @@ MAX_AGE_DAYS = {
     "cwe-map.yaml": 180,
     "llm-top10-2025.yaml": 365,
     "maestro-layers.yaml": 365,
+    "review-domains.yaml": 365,
 }
 
 

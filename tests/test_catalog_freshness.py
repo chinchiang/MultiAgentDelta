@@ -19,7 +19,8 @@ class Freshness(unittest.TestCase):
 
     def test_thresholds(self):
         self.assertEqual(cf.MAX_AGE_DAYS, {"cve-references.yaml": 90, "cwe-map.yaml": 180, "asvs-5.0-controls.yaml": 365,
-                                           "llm-top10-2025.yaml": 365, "maestro-layers.yaml": 365})
+                                           "llm-top10-2025.yaml": 365, "maestro-layers.yaml": 365,
+                                           "review-domains.yaml": 365})
 
     def test_repo_catalogs(self):
         dates = [cf.parse_date(yaml.safe_load(p.read_text(encoding="utf-8"))["upstream"]["reviewed"])
