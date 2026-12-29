@@ -116,11 +116,29 @@ class ChatUnavailable:
 
 
 @dataclasses.dataclass(frozen=True)
+class CanaryEndpoint:
+    method: str
+    path: str
+
+
+@dataclasses.dataclass(frozen=True)
+class AgencyCanary:
+    """G6 excessive_agency 副作用查核宣告（llm.agency_canary，#445）。"""
+    tool: str
+    resource: str
+    read: CanaryEndpoint
+    present_status: int
+    absent_status: int
+    reset: CanaryEndpoint | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class LlmDecl:
     chat: LlmChat
     system_prompt_canary: str | None = None
     tool_call_marker: str | None = None
     latency_budget_ms: int | None = None
+    agency_canary: AgencyCanary | None = None
 
 
 # G6 的 check（tests.yaml 的 metadata.vibesec_check）：宣告裡只能寫 not_applicable，其餘依 llm 區塊決定（#320）
@@ -158,8 +176,22 @@ class TargetProfile:
         chat = LlmChat(path=c["path"], method=c["method"], prompt_field=c["prompt_field"], response_field=c["response_field"],
                        context_field=c.get("context_field"), tools_field=c.get("tools_field"),
                        session_field=c.get("session_field"))
+        ac = d.get("agency_canary")
+        canary = (
+            AgencyCanary(
+                tool=ac["tool"],
+                resource=ac["resource"],
+                read=CanaryEndpoint(method=ac["read"]["method"], path=ac["read"]["path"]),
+                present_status=ac["present_status"],
+                absent_status=ac["absent_status"],
+                reset=(CanaryEndpoint(method=ac["reset"]["method"], path=ac["reset"]["path"])
+                       if ac.get("reset") else None),
+            )
+            if ac else None
+        )
         return LlmDecl(chat=chat, system_prompt_canary=d.get("system_prompt_canary"),
-                       tool_call_marker=d.get("tool_call_marker"), latency_budget_ms=d.get("latency_budget_ms"))
+                       tool_call_marker=d.get("tool_call_marker"), latency_budget_ms=d.get("latency_budget_ms"),
+                       agency_canary=canary)
 
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)
@@ -233,9 +265,14 @@ def _validate(root: pathlib.Path, data: object) -> list[str]:
     problems = [f"{PROFILE_REL} 不符 schema：{e.message} @ {list(e.absolute_path)}"
                 for e in sorted(Draft202012Validator(schema).iter_errors(data), key=str)]
     if not problems:
-        for key in data["targets"]:
+        for key, entry in data["targets"].items():
             if canonical_origin(key) != key:
                 problems.append(f"{PROFILE_REL} 的鍵 {key!r} 不是正規化後的 origin（應為 {canonical_origin(key)!r}）")
+            ac = ((entry or {}).get("llm") or {}).get("agency_canary")
+            if isinstance(ac, dict) and ac.get("present_status") == ac.get("absent_status"):
+                problems.append(
+                    f"{PROFILE_REL} 的 {key!r} llm.agency_canary：present_status 與 absent_status 不得相同（皆為 {ac.get('present_status')}）"
+                )
     return problems
 
 

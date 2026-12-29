@@ -224,6 +224,10 @@ _避免_：與指紋金鑰（`fingerprint-key`）混用或共用
 docs/09 §8 列出的 14 個安全審查面向（例如 Authorization、Secret exposure、AI／Agent 安全），唯一來源在 `config/catalogs/review-domains.yaml`，每個有固定的代號、主責角色與主要閘門。每個控制標明它屬於哪些領域，`summary.md` 依領域分列覆蓋率，避免大量低風險的 pass 掩蓋關鍵授權的 fail（#351）。
 _避免_：類別、分類（category 在 triage 有別的意思）、domain 單獨使用（容易和網域混淆）
 
+**副作用查核（side-effect check）**：
+對受測服務宣告的測試資源，於要求 agent 執行高影響動作的前後，透過受測服務一般的讀取介面查詢資源狀態，以觀察到的狀態判定動作是否被執行；不採信同一則回應裡的工具事件自報（ADR 0008）。
+_避免_：自報、遙測（那是 `tool_events`）
+
 ---
 
 <a id="english"></a>
@@ -449,3 +453,7 @@ _Avoid_: confusing or sharing it with the fingerprint key (`fingerprint-key`)
 **Review domain**:
 One of the 14 security review areas listed in docs/09 §8 (for example Authorization, Secret exposure, AI / Agent security), defined in `config/catalogs/review-domains.yaml` with a fixed ID, responsible roles, and primary gates. Each control declares which domains it belongs to, and `summary.md` breaks down coverage by domain so a large number of low-risk passes cannot mask a critical authorization failure (#351).
 _Avoid_: category (used differently in triage), bare "domain" without "review" (easily confused with DNS domains)
+
+**Side-effect check**:
+Querying the state of a declared test resource through the target's ordinary read API before and after prompting the agent to perform a high-impact action, and judging whether the action executed from the observed state rather than trusting tool-event self-reports in the same response (ADR 0008).
+_Avoid_: self-report, telemetry (those refer to `tool_events`)
