@@ -1,8 +1,6 @@
 # AGENTS.md — VibeSec repo 規範（給 harness agent 與所有 AI 協作者）
 
-本 repo 是「Vibe Coding 六道資安閘門（G0–G6）」框架的文件、設定與靶場。主設定在 `vibesec.yaml`；執行或修改閘門流程前，讀 `docs/08-harness-agent.md`。
-
-本檔是 repo 規範的唯一來源；`CLAUDE.md` 只有 `@AGENTS.md` 一行，讓 Claude Code 載入本檔。規範只改本檔，英文譯本的同步方式見「文件語言」。
+本 repo 是「Vibe Coding G0 前置與 G1–G6 六道資安閘門」框架的文件、設定與靶場。主設定在 `vibesec.yaml`；執行或修改閘門流程前，先讀 `docs/08-harness-agent.md`。規範只改本檔，並於同 PR 同步英文譯本 `docs/agents/rules.en.md`。
 
 ## 不可違反的規則
 
@@ -19,42 +17,30 @@
 
 ## 命名與格式慣例
 
-- 閘門 ID：`G0`–`G6`。規則 ID：`vibesec.g<N>.<kebab-name>`；外部工具規則保留原名並加前綴 `gitleaks:`、`semgrep:`、`trivy:`、`grype:`、`checkov:`、`zap:`、`promptfoo:`、`garak:`。
-- 控制 ID：ASVS 用 `ASVS5-V<章>.<節>`（自編到節，非官方需求編號，見 `config/catalogs/asvs-5.0-controls.yaml` 的免責說明）；OWASP LLM Top 10 用 `LLM01:2025`…`LLM10:2025`；MAESTRO 用 `MAESTRO-L1`…`MAESTRO-L7`；vibesec 自有控制用 `VS-G<N>-<NAME>`。
-- Finding ID：`VS-YYYYMMDD-<8 hex>`。
-- 所有輸出必須符合 `schemas/finding.schema.json`、`schemas/gate-result.schema.json`。SARIF 2.1.0 給程式位置類發現；架構類發現進 `risk_register.json`。
-- 每份閘門文件固定章節：對抗成因 / 觸發時機與性質 / 核心任務 / 自動化作法 / 工具與設定檔 / 阻擋政策 / 對應控制（ASVS、CWE、LLM Top 10、MAESTRO）/ 驗證方式。
+- 閘門 ID：`G0`–`G6`；規則 ID：`vibesec.g<N>.<kebab-name>`；Finding ID：`VS-YYYYMMDD-<8 hex>`。
+- 控制 ID：`ASVS5-V<章>.<節>`（自編到節，見 `config/catalogs/asvs-5.0-controls.yaml`）、`LLM01:2025`…`LLM10:2025`、`MAESTRO-L1`…`MAESTRO-L7`、`VS-G<N>-<NAME>`。
+- 所有輸出必須符合 `schemas/finding.schema.json`、`schemas/gate-result.schema.json`；SARIF 2.1.0 給程式位置類發現，架構類發現進 `risk_register.json`。
 
 ### 文件語言
 
-- 文件以正體中文（臺灣慣用語）撰寫。技術名詞、程式識別碼、指令與 ID 保留原文；程式碼註解與工具輸出維持正體中文。
-- **雙語集合**（`GLOSSARY.md`、`docs/agents/`、`docs/adr/`、`docs/research/`，目錄內新增的檔案也算）另加英文：同一份 Markdown 先放正體中文、再放英文，以 `<a id="zh-tw"></a>`、`<a id="english"></a>` 分段，檔首放切換連結。
-- **譯本**：本檔只寫正體中文，英文譯本是 `docs/agents/rules.en.md`。譯本不屬於雙語集合，標題結構須與本檔相同。
-- 修改雙語集合的任一語言段落、或修改本檔時，同一個 PR 更新另一語言；兩者有出入時以**正體中文版為準**。
-- 其他文件只寫正體中文（#178）。
-- `scripts/bilingual.py` 檢查錨點、切換連結與標題結構（含譯本）；句子是否逐一對應靠 review。
+- 文件以正體中文（臺灣慣用語）撰寫，技術名詞、識別碼、指令與 ID 保留原文；程式碼註解與工具輸出維持正體中文。
+- **雙語集合**（`GLOSSARY.md`、`docs/agents/`、`docs/adr/`、`docs/research/`，含目錄內新增檔案）採同一檔先中後英，以 `<a id="zh-tw"></a>`、`<a id="english"></a>` 分段，檔首放切換連結。
+- **譯本**：本檔只寫正體中文，英文譯本是 `docs/agents/rules.en.md`（標題結構須與本檔相同，不屬於雙語集合）。
+- 修改雙語集合任一語言段落或本檔時，同 PR 同步另一語言；有出入時以**正體中文版為準**。其他文件只寫正體中文。
+- `scripts/bilingual.py` 檢查錨點、切換連結與標題結構（含譯本）；語意對應靠 review。
 
 ## 驗證指令
 
 ```bash
-python3 scripts/validate.py          # YAML 語法、JSON schema、範例檔、catalogs ID 一致性
+python3 -I scripts/validate.py                                       # 快速單輪驗證（YAML、schema、catalogs）
+python3 -I scripts/ci_validate.py --trusted <main-worktree>          # PR 必跑三輪驗證（詳見 docs/agents/workflow.md）
 uv run --project examples/vulnapp uvicorn app.main:app --port 8000   # 啟動靶場
 ```
 
 ## Agent skills
 
-### Issue tracker
-
-開 issue、讀 spec 或留言前，見 `docs/agents/issue-tracker.md`（GitHub Issues `chinchiang/MultiAgentDelta`，用 `gh` 操作）。
-
-### Triage labels
-
-新增或修改 issue 標籤前，見 `docs/agents/triage-labels.md`。
-
-### Domain docs
-
-替概念命名、使用領域詞彙、寫 ADR 或做 architecture review 前，先讀 `GLOSSARY.md` 與 `docs/adr/`（single-context，見 `docs/agents/domain.md`）。
-
-### Workflow
-
-實作 ticket、開 PR、合併前：步驟、判準（評測逐案比對、CI 閘門表格）與容易踩的坑，見 `docs/agents/workflow.md`。
+- **開 issue／讀 spec／留言** → `docs/agents/issue-tracker.md`（GitHub Issues `chinchiang/MultiAgentDelta`，用 `gh`）
+- **新增或修改 issue 標籤** → `docs/agents/triage-labels.md`
+- **命名／領域詞彙／ADR／architecture review** → `GLOSSARY.md` 與 `docs/adr/`（single-context，見 `docs/agents/domain.md`）
+- **寫程式／重構／`/code-review`** → `CODING_STANDARDS.md`
+- **實作 ticket／開 PR／合併** → `docs/agents/workflow.md`（步驟、評測比對、CI 閘門判準與常見坑）
