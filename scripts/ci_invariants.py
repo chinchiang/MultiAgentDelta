@@ -1927,15 +1927,16 @@ def base_change_wiring(pr_gates: dict, base_changed: dict | None) -> list[str]:
         out.append("pr-base-changed.yml 沒有在 step 以 github.event.changes.base 判斷目標分支是否改變（fail 的條件）")
     if any(str(st.get("uses") or "").startswith("actions/checkout") for st in steps):
         out.append("pr-base-changed.yml 含 actions/checkout（它不需要讀程式碼）")
-    # 權限不得超過 contents: read（更小的 {}、contents: none 可以）；workflow 層必須明確宣告，否則是 repo 的預設權限
-    within = lambda perms: isinstance(perms, dict) and all(v == "none" or (k == "contents" and v == "read")
+    # 權限不得超過 contents: read 與 checks: read（更小的 {}、none 可以；checks: read 供 edited 內文變更查詢先前 check-run，
+    # 避免蓋掉目標分支變更紅燈也不改 job 名稱導致卡住 Ruleset）；workflow 層必須明確宣告，否則是 repo 的預設權限
+    within = lambda perms: isinstance(perms, dict) and all(v == "none" or (k in ("contents", "checks") and v == "read")
                                                            for k, v in perms.items())
     if not within(base_changed.get("permissions")):
-        out.append(f"pr-base-changed.yml 的 workflow 權限必須明確宣告且不超過 contents: read（得到 {base_changed.get('permissions')!r}）")
+        out.append(f"pr-base-changed.yml 的 workflow 權限必須明確宣告且不超過 contents/checks: read（得到 {base_changed.get('permissions')!r}）")
     for jid, job in jobs.items():
         perms = (job or {}).get("permissions")
         if perms is not None and not within(perms):
-            out.append(f"pr-base-changed.yml 的 job {jid} 權限超過 contents: read（得到 {perms!r}）")
+            out.append(f"pr-base-changed.yml 的 job {jid} 權限超過 contents/checks: read（得到 {perms!r}）")
     return out
 
 
@@ -2649,6 +2650,9 @@ def selftest() -> list[str]:
         ("含 actions/checkout", pr_ok, mut(bc_ok, lambda d: d["jobs"]["base"]["steps"].insert(0, {"uses": "actions/checkout@abc"})), "checkout"),
         ("workflow 權限過大", pr_ok, mut(bc_ok, lambda d: d["permissions"].update({"pull-requests": "write"})), "權限"),
         ("多給 pull-requests: read 也算超過", pr_ok, mut(bc_ok, lambda d: d["permissions"].update({"pull-requests": "read"})), "權限"),
+        ("允許 checks: read（供 edited 查詢先前狀態）", pr_ok, mut(bc_ok, lambda d: (d["permissions"].update({"checks": "read"}),
+                                                                          d["jobs"]["base"]["permissions"].update({"checks": "read"}))), False),
+        ("checks: write 算超過", pr_ok, mut(bc_ok, lambda d: d["permissions"].update({"checks": "write"})), "權限"),
         ("job 權限過大", pr_ok, mut(bc_ok, lambda d: d["jobs"]["base"]["permissions"].update({"contents": "write"})), "權限"),
         ("沒有宣告 workflow 權限（預設權限）", pr_ok, mut(bc_ok, lambda d: d.pop("permissions")), "權限"),
         ("權限更小（{} 與 contents: none）", pr_ok, mut(bc_ok, lambda d: (d.update(permissions={}),
