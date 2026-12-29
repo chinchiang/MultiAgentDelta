@@ -36,6 +36,7 @@
   blackbox_artifact_scope(staging)        外部目標的 artifact 只上傳閘門 JSON、自產 SARIF 與狀態摘要，不含原始輸出（規則 7，#510）
   job_timeouts(workflows, vibesec)        閘門 job 的 timeout-minutes 取自 vibesec.yaml timeout_seconds；nightly 每個 job 都要有（#389）
   ruling_trust_wiring(review_trust)       人工裁決的身分驗證經 review-record-trust.yml 以受信任樹的 ruling.py trust 執行（#362）
+  g4_review_rerun_wiring(rerun_wf)        PR approve／dismiss 後經 g4-review-rerun.yml 以受信任樹重跑 G4 審查紀錄判定（#363）
   inline_ruling_checks(wf)                workflow 不得 inline 判定 decided_by，也不得執行受驗樹或不帶 -I 的 ruling.py trust（#362）
   unpinned_containers(doc)                job 的 container／services 映像釘 sha256 digest（tag 可以被移動，#330）
 
@@ -1838,6 +1839,46 @@ RULING_TRUST_CALL = re.compile(r"\bpython3\s+-I\s+_trusted/scripts/ruling\.py\s+
 RULING_TRUST_FLAGS = ("--base", "--head", "--pr-author", "--reviews", "--commits")
 
 
+G4_RERUN_STATIC_CALL = re.compile(r"\bpython3\s+-I\s+_trusted/scripts/g4_static\.py\b")
+G4_RERUN_GATE_CALL = re.compile(r"\bpython3\s+-I\s+_trusted/scripts/g4_review\.py\s+gate\b")
+G4_RERUN_GATE_FLAGS = ("--static", "--head", "--base", "--pr-author", "--approvers", "--commits")
+
+
+def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
+    """PR review 後重判 G4（#363）：g4-review-rerun.yml 監聽 pull_request_review（submitted 與 dismissed），
+    不得使用 pull_request_target；以受信任樹（./.github/actions/vibesec-trusted）執行 python3 -I _trusted/scripts/g4_static.py
+    與 python3 -I _trusted/scripts/g4_review.py gate（帶齊 --static／--head／--base／--pr-author／--approvers／--commits）。"""
+    if rerun_wf is None:
+        return ["g4-review-rerun.yml 不存在：approve／dismiss 後 G4 不會重新判定（#363）"]
+    out = []
+    on = _on(rerun_wf)
+    if "pull_request_target" in on:
+        out.append("g4-review-rerun.yml 不得使用 pull_request_target")
+    prr = on.get("pull_request_review")
+    types = (prr or {}).get("types") if isinstance(prr, dict) else None
+    if not isinstance(types, list):
+        out.append("g4-review-rerun.yml 的 pull_request_review 必須明確列出 types（submitted、dismissed）")
+    else:
+        missing = [t for t in ("submitted", "dismissed") if t not in types]
+        if missing:
+            out.append(f"g4-review-rerun.yml 的 pull_request_review.types 少了 {'、'.join(missing)}")
+    jobs = (rerun_wf or {}).get("jobs") or {}
+    steps = [st for job in jobs.values() for st in ((job or {}).get("steps") or []) if isinstance(st, dict)]
+    if not any(str(st.get("uses") or "").strip() == "./.github/actions/vibesec-trusted" for st in steps):
+        out.append("g4-review-rerun.yml 缺少 ./.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
+    if not any(G4_RERUN_STATIC_CALL.search(_code_lines(st)) for st in steps):
+        out.append("g4-review-rerun.yml 缺少以 python3 -I _trusted/scripts/g4_static.py 執行 G4 靜態檢查的步驟")
+    gate_steps = [st for st in steps if G4_RERUN_GATE_CALL.search(_code_lines(st))]
+    if not gate_steps:
+        out.append("g4-review-rerun.yml 缺少以 python3 -I _trusted/scripts/g4_review.py gate 重判 G4 的步驟")
+    for st in gate_steps:
+        code = re.sub(r"\\\n\s*", " ", _code_lines(st))
+        missing = [f for f in G4_RERUN_GATE_FLAGS if not re.search(rf"(?<!\S){re.escape(f)}\s+\S", code)]
+        if missing:
+            out.append(f"g4-review-rerun.yml 呼叫 g4_review.py gate 缺 {'、'.join(missing)}")
+    return out
+
+
 def ruling_trust_wiring(review_trust: dict) -> list[str]:
     """人工裁決的身分驗證（#362）：review-record-trust.yml 監聽 pull_request 與 pull_request_review（approve、dismiss 後
     重新判定），有一個步驟以 python3 -I _trusted/scripts/ruling.py trust 檢查本 PR 新增或修改的裁決，帶齊
@@ -2956,6 +2997,30 @@ def _issue362_330_selftest() -> list[str]:
         ("缺 --reviews", rt(run=call.replace("--reviews r.json", "")), "--reviews"),
         ("呼叫在註解裡", rt(run="# " + call.replace("\\\n", " ")), "沒有以 python3 -I"),
         ("continue-on-error", rt(**{"continue-on-error": True}), "continue-on-error"),
+    ])
+
+    def grr(types=("submitted", "dismissed"), trusted=True, static_cmd="python3 -I _trusted/scripts/g4_static.py --target . --out reports",
+            gate_cmd="python3 -I _trusted/scripts/g4_review.py gate --static a --head b --base c --pr-author d --approvers e --commits f",
+            extra_on=None):
+        steps = []
+        if trusted:
+            steps.append({"uses": "./.github/actions/vibesec-trusted"})
+        if static_cmd:
+            steps.append({"run": static_cmd})
+        if gate_cmd:
+            steps.append({"run": gate_cmd})
+        on = {"pull_request_review": {"types": list(types)}}
+        if extra_on:
+            on.update(extra_on)
+        return {"on": on, "jobs": {"rerun": {"steps": steps}}}
+    fails += _wiring_cases("g4_review_rerun_wiring", g4_review_rerun_wiring, [
+        ("正確", grr(), False),
+        ("缺檔", None, "不存在"),
+        ("少 dismissed", grr(types=("submitted",)), "dismissed"),
+        ("含 pull_request_target", grr(extra_on={"pull_request_target": {}}), "pull_request_target"),
+        ("缺 vibesec-trusted", grr(trusted=False), "vibesec-trusted"),
+        ("缺 g4_static", grr(static_cmd=""), "g4_static"),
+        ("缺 --commits", grr(gate_cmd="python3 -I _trusted/scripts/g4_review.py gate --static a --head b --base c --pr-author d --approvers e"), "--commits"),
     ])
 
     def wf(run=None, script=None):

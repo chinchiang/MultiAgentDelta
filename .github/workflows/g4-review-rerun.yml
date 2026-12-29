@@ -1,0 +1,137 @@
+# VibeSec：PR review（approve／dismiss）後重新判定 G4 審查紀錄（#363）
+# pr-gates.yml 只由 pull_request 觸發（#547），有人在 PR head 上 approve 或 dismiss review 時不會重跑整套 G1–G4。
+# 本工作流只監聽 pull_request_review（submitted、dismissed），以 default branch 的受信任程式（_trusted/，ADR 0002）
+# 重新執行 G4 靜態檢查、核對目前 head 上的非作者 approve（含寫入權與 commit 作者排除），再由 g4_review.py gate 重新判定
+# VS-G4-LLM-REVIEW 並更新 PR 上的 G4 留言：
+#   - approve 後 → 若 reviews/g4/<commit>.yaml 齊備且有效，G4 由 incomplete 推進為 pass（或依發現為 fail）
+#   - dismiss／request changes 後 → 撤銷 approve，G4 立即回到 incomplete（pending）
+# 安全邊界：pull_request_review 不執行 PR head 程式碼；對 fork PR，GITHUB_TOKEN 自動為唯讀，PR 留言步驟設 continue-on-error。
+name: VibeSec G4 Review Rerun
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vibesec-g4-review-rerun-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  g4-review-rerun:
+    name: G4 審查紀錄重判（review 事件）
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write   # 讀取 review 清單與更新 PR 留言（fork PR 自動降為唯讀）
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head（只當資料）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），不執行 PR head 程式（ADR 0002）
+      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+        id: trusted
+        uses: ./.github/actions/vibesec-trusted
+
+      - name: 設定 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+
+      - name: G4 靜態檢查（受信任樹）
+        id: g4static
+        continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I _trusted/scripts/g4_static.py --target . --out reports --commit "$HEAD_SHA"
+
+      # 職責分離（AGENTS.md 規則 6）：每人只看最後一次非 COMMENTED／PENDING 的 review，
+      # 因此 DISMISSED 或 CHANGES_REQUESTED 會撤銷先前的 APPROVED；並以權限 API 核對 write 以上與 User 帳號（#547、#604）。
+      - name: 取得目前 head 上的非作者 approve
+        id: approvals
+        if: always()
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const reviews = await github.paginate(github.rest.pulls.listReviews,
+              {owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100});
+            const last = new Map();
+            for (const r of reviews) {
+              if (!r.user || r.state === 'COMMENTED' || r.state === 'PENDING') continue;
+              last.set(r.user.login.toLowerCase(), r);
+            }
+            const author = pr.user.login.toLowerCase();
+            const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const WRITE = new Set(['admin', 'write']);
+            const ok = [];
+            for (const [login, r] of last.entries()) {
+              if (login === author || r.state !== 'APPROVED' || r.commit_id !== pr.head.sha) continue;
+              if (!TRUSTED.has(r.author_association) || r.user.type !== 'User') continue;
+              try {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel(
+                  {owner: context.repo.owner, repo: context.repo.repo, username: r.user.login});
+                if (WRITE.has(data.permission)) ok.push(login);
+                else core.info(`@${login} 的權限是 ${data.permission}（需要 write 以上），approve 不採計`);
+              } catch (e) {
+                core.warning(`無法查詢 @${login} 的權限（HTTP ${e.status || '?'}），approve 不採計`);
+              }
+            }
+            core.info(`head ${pr.head.sha} 上的非作者 approve：${ok.join(', ') || '（無）'}`);
+            core.setOutput('approvers', ok.join(','));
+            const commits = await github.paginate(github.rest.pulls.listCommits,
+              {owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100});
+            require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/pr-commits.json`, JSON.stringify(commits.map(c => ({
+              author: c.author ? {login: c.author.login} : null, committer: c.committer ? {login: c.committer.login} : null}))));
+
+      - name: G4 LLM 審查紀錄（reviews/g4/）→ 重新判定閘門狀態
+        if: always()
+        continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          APPROVERS: ${{ steps.approvals.outputs.approvers }}
+        run: |
+          VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I _trusted/scripts/g4_review.py gate \
+            --static reports/g4-gate.json --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --pr-author "$PR_AUTHOR" --approvers "$APPROVERS" --commits "$RUNNER_TEMP/pr-commits.json" \
+            --out reports/g4-gate.json --comment reports/g4-comment.md \
+            --findings-out reports/g4-llm-findings.json
+
+      - name: 更新 PR 留言：G4 LLM 審查狀態
+        if: always()
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- vibesec-g4-llm-review -->';
+            let body;
+            try { body = fs.readFileSync('reports/g4-comment.md', 'utf8'); } catch (e) {
+              body = `${marker}\n### VibeSec G4 — 存取控制\n\nG4 靜態檢查已完成，LLM 審查紀錄重新判定未產出摘要，維持 \`incomplete\`。`;
+            }
+            if (!body.includes(marker)) body = `${marker}\n${body}`;
+            const {owner, repo} = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {owner, repo, issue_number, per_page: 100});
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({owner, repo, comment_id: existing.id, body});
+            } else {
+              await github.rest.issues.createComment({owner, repo, issue_number, body});
+            }

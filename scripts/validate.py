@@ -1139,9 +1139,12 @@ def _check_ci_invariants():
         # pr-gates 只由 pull_request 觸發；讀 review 的步驟以權限 API 核對核准者（#547、#604）
         for _m in _ci.pr_gates_triggers(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#547）"); _n_ci += 1
-        for _wn in ("pr-gates.yml", "review-record-trust.yml"):
+        for _wn in ("pr-gates.yml", "review-record-trust.yml", "g4-review-rerun.yml"):
             for _m in _ci.approval_permission_wiring(yaml.safe_load(_wf.get(_wn) or "") or {}):
                 err(f".github/workflows/{_wn}：{_m}（#604）"); _n_ci += 1
+        # PR approve／dismiss 後由 g4-review-rerun.yml 以受信任樹重跑 G4 審查紀錄判定（#363）
+        for _m in _ci.g4_review_rerun_wiring(yaml.safe_load(_wf["g4-review-rerun.yml"]) if "g4-review-rerun.yml" in _wf else None):
+            err(f".github/workflows/g4-review-rerun.yml：{_m}（#363）"); _n_ci += 1
         # 本 PR 新增或修改的人工裁決：review-record-trust.yml 以受信任樹的 ruling.py trust 核對裁決者身分（#362）
         if "review-record-trust.yml" in _wf:
             for _m in _ci.ruling_trust_wiring(yaml.safe_load(_wf["review-record-trust.yml"]) or {}):
