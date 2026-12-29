@@ -160,6 +160,115 @@ def _location(r: dict) -> str:
     return ""
 
 
+def _start_line(r: dict) -> int | None:
+    for loc in r.get("locations") or []:
+        line = ((loc.get("physicalLocation") or {}).get("region") or {}).get("startLine")
+        if type(line) is int and line >= 1:
+            return line
+    return None
+
+
+_SEMGREP_TABLE_WITHOUT_RLS = "vibesec.g4.supabase-table-without-rls"
+
+
+def filter_crossfile_rls(results: list[dict], target_root: pathlib.Path | None) -> list[dict]:
+    """過濾 semgrep 單檔規則 supabase-table-without-rls 的跨檔啟用誤報（#635，方案 2）：
+    重用 g4_static 的 SQL 解析與同一個 migrations 目錄依檔名排序邏輯。
+    任何讀檔失敗、路徑超出 target_root 或無法確認該表於後續檔啟用 → 保留該筆發現（fail-closed，AGENTS.md 規則 2）。"""
+    if target_root is None or not target_root.is_dir():
+        return results
+    if not any(_SEMGREP_TABLE_WITHOUT_RLS in str(r.get("ruleId") or "") for r in results):
+        return results
+    from g4_static import SQL_AMBIGUOUS, SQL_CREATE, SQL_DROP, SQL_ENABLE, SQL_QNAME, sql_code, sql_table_key
+    root_resolved = target_root.resolve()
+    cache: dict[pathlib.Path, tuple[dict[str, set[tuple[str, str]]], dict[str, set[tuple[str, str]]], dict[tuple[str, int], set[tuple[str, str]]]] | None] = {}
+
+    def scan_mig_dir(mig_dir: pathlib.Path):
+        if mig_dir in cache:
+            return cache[mig_dir]
+        try:
+            sql_files = sorted(
+                (p for p in mig_dir.rglob("*.sql") if p.is_file() and p.resolve().is_relative_to(root_resolved)),
+                key=lambda p: p.resolve().relative_to(root_resolved).as_posix(),
+            )
+            live: dict[tuple[str, str], list] = {}
+            created_in_file: dict[str, set[tuple[str, str]]] = {}
+            created_on_line: dict[tuple[str, int], set[tuple[str, str]]] = {}
+            for f in sql_files:
+                rel = f.resolve().relative_to(root_resolved).as_posix()
+                raw = f.read_text(encoding="utf-8")
+                body = sql_code(raw)
+                stmts = raw if SQL_AMBIGUOUS.search(raw) else body
+                creates = []
+                for m in SQL_CREATE.finditer(stmts):
+                    key = sql_table_key(m.group(1))
+                    creates.append((m.start(), "create", key))
+                    created_in_file.setdefault(rel, set()).add(key)
+                    line_no = stmts.count("\n", 0, m.start()) + 1
+                    created_on_line.setdefault((rel, line_no), set()).add(key)
+                events = creates + [(m.start(), "enable", sql_table_key(m.group(1))) for m in SQL_ENABLE.finditer(body)] \
+                    + [(m.start(), "drop", sql_table_key(t.group(0))) for m in SQL_DROP.finditer(body)
+                       for t in re.finditer(SQL_QNAME, m.group(1))]
+                for _, act, key in sorted(events):
+                    if act == "create":
+                        live[key] = [rel, False]
+                    elif act == "enable" and key in live:
+                        live[key][1] = True
+                    elif act == "drop":
+                        live.pop(key, None)
+            unprotected: dict[str, set[tuple[str, str]]] = {}
+            for key, (rel, enabled) in live.items():
+                if not enabled:
+                    unprotected.setdefault(rel, set()).add(key)
+            cache[mig_dir] = (unprotected, created_in_file, created_on_line)
+        except (OSError, UnicodeDecodeError):
+            cache[mig_dir] = None
+        return cache[mig_dir]
+
+    out: list[dict] = []
+    for r in results:
+        rid = str(r.get("ruleId") or "")
+        if _SEMGREP_TABLE_WITHOUT_RLS not in rid:
+            out.append(r)
+            continue
+        loc = _location(r)
+        if not loc:
+            out.append(r)
+            continue
+        try:
+            fp = (root_resolved / loc).resolve()
+            if not fp.is_file() or not fp.is_relative_to(root_resolved):
+                out.append(r)
+                continue
+            rel = fp.relative_to(root_resolved).as_posix()
+        except OSError:
+            out.append(r)
+            continue
+        segs = rel.split("/")
+        mig_indices = [i for i, s in enumerate(segs[:-1]) if s == "migrations"]
+        if not mig_indices:
+            out.append(r)
+            continue
+        mig_dir = root_resolved.joinpath(*segs[:mig_indices[-1] + 1])
+        state = scan_mig_dir(mig_dir)
+        if state is None:
+            out.append(r)
+            continue
+        unprotected, created_in_file, created_on_line = state
+        if rel not in created_in_file:
+            out.append(r)
+            continue
+        unprot_in_file = unprotected.get(rel, set())
+        if not unprot_in_file:
+            continue   # 此檔建立的所有表在同一個 migrations 目錄後續檔皆已啟用 RLS（或已 drop）
+        line = _start_line(r)
+        line_tables = created_on_line.get((rel, line)) if line is not None else None
+        if line_tables and line_tables.isdisjoint(unprot_in_file):
+            continue   # 此行建立的表已於後續檔啟用 RLS，同檔其他未啟用的表仍保留發現
+        out.append(r)
+    return out
+
+
 def load_semgrep_aliases() -> dict[str, str]:
     """本 repo semgrep 規則檔（vibesec.yaml g3_sast_iac.semgrep_rules 中的本地路徑）的 id → metadata.vibesec_rule_id。
     semgrep 的 SARIF 不帶自訂 metadata（rules[].properties 只有 precision、tags），只能從規則檔反查。"""
@@ -340,7 +449,7 @@ def main_with_policy(gate_module, policy_root: pathlib.Path, d: pathlib.Path, *t
 
 
 def derive(gate: str, tools: dict[str, pathlib.Path], envcheck: pathlib.Path | None, pol: dict,
-           project: ProjectPolicy, started: str | None = None) -> dict:
+           project: ProjectPolicy, started: str | None = None, target_root: pathlib.Path | None = None) -> dict:
     """project：受驗樹的政策例外（Policy.for_project），必填；外部專案的 project 沒有任何例外。
     閘門結果的 scope 取自 project.scope（建立 project 時決定的掃描範圍）：只有一份，例外的套用與記錄的範圍不會不一致。"""
     run = GateRun(gate, controls=list(GATE_CONTROLS[gate]), mode=pol["mode"], scope=project.scope,
@@ -364,6 +473,8 @@ def derive(gate: str, tools: dict[str, pathlib.Path], envcheck: pathlib.Path | N
             continue
         if err is None:   # 工具自報失敗：發現照算，但不算跑完（負責的控制記 untested）
             ran.add(name)
+        if gate == "G3" and name == "semgrep":
+            results = filter_crossfile_rls(results, target_root)
         findings += to_findings(name, results, pol, project)
     if envcheck is not None:
         try:
@@ -749,6 +860,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     # 工具掃描的範圍：PR 只掃本次變更（diff）；nightly 全歷史傳 full。沒給 → diff：預設較窄的範圍，
     # 不會把只該給全樹掃描的路徑型例外套到 PR 的變更上（#163：diff 範圍的 G2 不套用）
     ap.add_argument("--scope", choices=SCOPES, default="diff")
+    ap.add_argument("--target", default=".", help="受驗樹根目錄（供 G3 跨檔 RLS 後處理過濾使用，預設目前工作目錄）")
     a = ap.parse_args(argv)
     tools = {}
     for spec in a.tool:
@@ -760,7 +872,7 @@ def main(argv=None, policy_root: pathlib.Path = ROOT) -> int:
     else:
         # 命令列只用於本 repo 的 CI：SARIF 來自本 repo 的受驗樹 → 綁定政策所在的 repo（G2／G3 掃其他專案走 g2_secrets／g3_sast）
         g = derive(a.gate, tools, pathlib.Path(a.envcheck) if a.envcheck else None, load_context(policy),
-                   policy.for_project(policy.root, scope=a.scope))
+                   policy.for_project(policy.root, scope=a.scope), target_root=pathlib.Path(a.target))
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.out).write_text(json.dumps(g, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{a.gate} {g['status']}：blocking={g['findings_count']['blocking']} advisory={g['findings_count']['advisory']}"

@@ -467,7 +467,7 @@ def scan(target: pathlib.Path, out_dir: pathlib.Path, bins: dict, base: str | No
             if rows[t]["state"] != "ran":
                 sarifs[t].unlink(missing_ok=True)
             reasons[t] = rows[t].pop("reason")
-    gate = sarif_gate.derive("G3", sarifs, None, pol, project, started)
+    gate = sarif_gate.derive("G3", sarifs, None, pol, project, started, target_root=target)
     gate["tools"] = [dict(t, **rows[t["name"]]) if t["name"] in rows else t for t in gate["tools"]]
     notes = [r for r in reasons.values() if r] + notes
     if notes:
