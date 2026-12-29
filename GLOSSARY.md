@@ -29,11 +29,11 @@ _避免_：子閘門、sub-gate；不併入的檢查執行不叫子結果
 _避免_：告警、issue、漏洞（漏洞是發現的一種，不是同義詞）
 
 **發現 ID（finding ID）**：
-由規則、位置與 commit 決定的發現識別碼 `VS-YYYYMMDD-<8 hex>`：日期取發現建立時間的 UTC 日期，hex 取 `sha256(rule_id ␀ path ␀ start_line ␀ commit)` 前 8 碼（`␀` 是 NUL、`null` 編成空字串）。同一個 commit、同一天重跑得到同一個 ID；由 `gate_result.py finding` 產生。
+由規則、位置與 commit 決定的發現識別碼 `VS-YYYYMMDD-<8 hex>`（同一個 commit、同一天重跑得到同一個 ID）；雜湊規則與實作見 `scripts/gate_result.py`（`gate_result.py finding`）。
 _避免_：由模型產生或手拼的 ID
 
 **候選優先序（candidate priority）**：
-尚未確認（`validation_status: pending`）的發現，依查表得到的優先序。它決定分流的先後，不代表已經確認要在該期限內修復；確認或駁回後改成正式的優先序或 `null`。查表與 `notes` 的固定字樣見 docs/10 §5，由 `scripts/priority.py` 產生（#347）。
+尚未確認（`validation_status: pending`）的發現，依查表得到的優先序。它決定分流的先後，不代表已經確認要在該期限內修復；確認或駁回後改成正式的優先序或 `null`。查表與 `notes` 的固定字樣見 `docs/10-evidence-scoring-and-findings.md` §5，由 `scripts/priority.py` 產生。
 _避免_：暫定優先序、預估優先序
 
 **控制覆蓋（coverage）**：
@@ -79,7 +79,7 @@ _避免_：評分、score、合併分數
 - **not_applicable**：閘門由設計判定不適用，必須附理由。
 
 incomplete 不等於 pass。
-_避免_：用 untested 當閘門狀態；用「通過」描述 incomplete
+_避免_：用 untested 當閘門狀態
 
 **子結果（sub-result）**：
 同一道閘門分段產出的部分結果，也就是併入閘門結果的檢查執行（例如 G1 的 SBOM 與 KEV 檢查），併入閘門結果後才是完整的判定。
@@ -98,7 +98,7 @@ _避免_：綠燈、green
 _避免_：gating、blocking decision（blocking 專指政策 tier）
 
 **假設判定（hypothetical decision）**：
-shadow 下以同一套阻擋判定規則算出「如果是 enforce 會怎麼判」：假設的退出碼與原因，只報告，不影響實際退出碼；shadow 觀察期以此計數（#333、#334）。靶場只報告時不算。
+shadow 下以同一套阻擋判定規則算出「如果是 enforce 會怎麼判」：假設的退出碼與原因，只報告，不影響實際退出碼；靶場只報告時不算。
 _避免_：預演、dry run
 
 **報告彙整（report aggregation）**：
@@ -124,11 +124,11 @@ _避免_：把 `g1_slopcheck.py` 說成閘門（它只是命令列的檔名）
 _避免_：與 SBOM 混用（SBOM 是工具從專案產生的軟體物料清單，不是專案自己宣告的檔案）
 
 **鎖定檔（lockfile）**：
-清單中釘選到確切版本者，例如 `package-lock.json`、`npm-shrinkwrap.json`、`uv.lock`、`poetry.lock`。`requirements*.txt` 依檔名一律當鎖定檔，不檢查是否固定版本。
+清單中釘選到確切版本者，例如 `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`uv.lock`、`poetry.lock`（完整清單見 `scripts/g1_manifests.py`）。`requirements*.txt` 依檔名一律當鎖定檔，不檢查是否固定版本。
 _避免_：鎖檔
 
 **無解析器清單（unparsed manifest）**：
-npm／PyPI 生態系中被選為清單、但 repo 尚無解析器的檔案，例如 `pnpm-lock.yaml`、`yarn.lock`。其中的套件沒有被檢查，記為未完成原因，不是「沒有相依」。
+npm／PyPI 生態系中被選為清單、但 repo 尚無解析器的檔案，例如 `bun.lock`、`Pipfile.lock`（以 `scripts/g1_manifests.py` 為準）。其中的套件沒有被檢查，記為未完成原因，不是「沒有相依」。
 _避免_：與控制覆蓋的「未實測」混用（未實測是控制的狀態，這裡是檢查的未完成原因）
 
 **不支援的生態系清單（unsupported-ecosystem manifest）**：
@@ -136,19 +136,18 @@ _避免_：與控制覆蓋的「未實測」混用（未實測是控制的狀態
 _避免_：與無解析器清單混用（無解析器清單屬於已支援的生態系，只是缺某種檔案的解析器）
 
 **安裝指令檔（install-command file）**：
-受驗樹中會直接執行套件安裝指令的檔案，例如 Dockerfile、shell 腳本（`Dockerfile`、`Containerfile`、`*.dockerfile`、`Dockerfile.*`、`*.sh`、`*.bash`）。與 agent 規則檔（文字中提及安裝指令）相對，兩者用同一種方式抽出套件名；安裝指令檔另把 `\` 續行接起來。只檢查存在性、相似度與黑名單（沒有版本，不查冷卻期）。
+受驗樹中會直接執行套件安裝指令的檔案（Dockerfile、shell 腳本，完整樣式見 `scripts/g1_screen.py` `INSTALL_COMMAND_FILE_GLOBS`）。與 agent 規則檔（文字中提及安裝指令）相對，兩者用同一種方式抽出套件名；安裝指令檔另把 `\` 續行接起來，只檢查存在性、相似度與黑名單（無版本、不查冷卻期）。
 _避免_：叫它規則檔；與清單混用（清單宣告相依，安裝指令檔是執行安裝的指令）
 
 **間接相依（indirect dependency）**：
-鎖定檔中只因其他套件宣告而出現的套件，不做名稱相似度檢查，其他檢查照做。目前只有 npm 鎖定檔與 `requirements*.txt` 會判斷；其他清單，以及無法確定時，一律視同直接相依（較嚴的一側）。
-_避免_：把「無法確定」當成間接相依
+鎖定檔中只因其他套件宣告而出現的套件，不做名稱相似度檢查，其他檢查照做；無法確定時一律視同直接相依（較嚴的一側）。
 
 **套件查詢結果（registry lookup）**：
 向套件登錄庫（registry，npm 與 PyPI）查詢一個套件的結果，有三態：存在；不存在（正常發現 `vibesec.g1.hallucinated-package`）；無法查詢（逾時、5xx、連線失敗，記為未完成原因）。
-_避免_：把「不存在」當成錯誤（error 專指程式本身的錯誤）；把「無法查詢」當成「不存在」
+_避免_：error（error 專指程式本身的錯誤）
 
 **允許清單（allowlist）**：
-`config/slopsquat/allowlist.yaml` 中經人類核准、附到期日的條目：指定套件與版本的發現，若屬條目列出的檢查，就由 blocking 降為 advisory，發現本身保留。只能放行套件登錄庫存在性、低下載量、冷卻期、黑名單與名稱相似度；安裝腳本與 KEV 檢查永不放行。不合規或已過期的條目一律忽略並列出（失敗即擋）。
+`config/slopsquat/allowlist.yaml` 中經人類核准、附到期日的條目：指定套件與版本的發現，若屬條目允許的檢查（規則見 `docs/02-g1-supply-chain.md`；安裝腳本與 KEV 永不放行），由 blocking 降為 advisory，發現本身保留。不合規或已過期的條目一律忽略並列出（fail-closed）。
 _避免_：與政策例外（exception）混用（政策例外依規則與路徑降級，允許清單依套件與檢查降級）
 
 ## 政策與信任
@@ -166,7 +165,7 @@ default branch 的判定程式、政策與設定（CI 中的 `_trusted/`）；�
 _避免_：base、main（main 是分支名，不是信任概念）
 
 **鎖定值（pinned setting）**：
-`vibesec.yaml` 中用來陳述 repo 規範的鍵，例如 `scoring.combine_scores: false`（AGENTS.md 規則 4）。它的值由規範決定，改動或刪除都是錯誤，不是開關；登記在 `schemas/vibesec.schema.json`（`x-vibesec-pinned`），由 `validate.py` 檢查（#385、ADR 0006）。
+`vibesec.yaml` 中用來陳述 repo 規範的鍵，例如 `scoring.combine_scores: false`（AGENTS.md 規則 4）。它的值由規範決定，改動或刪除都是錯誤，不是開關；登記在 `schemas/vibesec.schema.json`（`x-vibesec-pinned`），由 `validate.py` 檢查（ADR 0006）。
 _避免_：當成可以調整的設定
 
 **受驗樹（project tree）**：
@@ -198,7 +197,7 @@ _避免_：允許清單、allowlist（那是 `config/targets.yaml`）；受測�
 _避免_：機密等級、sensitivity（與祕密掃描的命中混淆）
 
 **審查包（review packet）**：
-送給非 Claude Code provider 做多模型審查的內容：待審的發現或評測案例，加上必要的程式碼摘錄、威脅模型與輸出契約，並宣告資料分級。送出前祕密一律遮罩，只附審查需要的範圍，不送整個 repo。
+送給非 Claude Code provider 做多模型審查的內容：待審的發現或評測案例、必要的程式碼摘錄、威脅模型與輸出契約，並宣告輪次與資料分級；第 2／3 輪（交叉質疑）另夾帶匿名化（只標 family）的上一輪 `peer_opinions`。送出前全部內容（含 `peer_opinions`）的祕密一律遮罩，只附審查需要的範圍，不送整個 repo。
 _避免_：prompt、payload（審查包是送出的內容本身，不含角色說明）
 
 **來源標記（provenance mark）**：
@@ -236,11 +235,11 @@ A concrete problem record carrying a rule ID and a policy tier.
 _Avoid_: alert, issue, vulnerability (a vulnerability is one kind of finding, not a synonym)
 
 **Finding ID**:
-The finding identifier `VS-YYYYMMDD-<8 hex>`, determined by the rule, location, and commit: the date is the UTC date of the finding's creation time, and the hex is the first 8 characters of `sha256(rule_id ␀ path ␀ start_line ␀ commit)` (`␀` is NUL; `null` is encoded as an empty string). Rerunning on the same commit on the same day yields the same ID. Produced by `gate_result.py finding`.
+The finding identifier `VS-YYYYMMDD-<8 hex>`, determined by the rule, location, and commit (rerunning on the same commit on the same day yields the same ID); hash details and implementation live in `scripts/gate_result.py` (`gate_result.py finding`).
 _Avoid_: IDs generated or assembled by a model
 
 **Candidate priority**:
-The priority that the lookup table gives a finding that is not yet confirmed (`validation_status: pending`). It sets the triage order; it does not mean the fix is confirmed to be due by that date. Once the finding is confirmed or refuted, it becomes a regular priority or `null`. The table and the fixed `notes` wording are in docs/10 §5, produced by `scripts/priority.py` (#347).
+The priority that the lookup table gives a finding that is not yet confirmed (`validation_status: pending`). It sets the triage order; it does not mean the fix is confirmed to be due by that date. Once the finding is confirmed or refuted, it becomes a regular priority or `null`. The table and the fixed `notes` wording are in `docs/10-evidence-scoring-and-findings.md` §5, produced by `scripts/priority.py`.
 _Avoid_: provisional priority, estimated priority
 
 **Coverage**:
@@ -260,7 +259,7 @@ A tool or environment issue that prevents a complete verdict, such as a missing 
 _Avoid_: error (error means a bug in the program itself)
 
 **Tool parse failure**:
-The tool cannot parse a file or snippet in the subject tree, so the rules there did not actually run; it is a *problem* (see **Problem** above) of the check, and does not mean the file itself has a syntax error.
+The tool cannot parse a file or snippet in the project tree, so the rules there did not actually run; it is a *problem* (see **Problem** above) of the check, and does not mean the file itself has a syntax error.
 _Avoid_: syntax error (it reads as if the file were broken); confusing it with "untested" in coverage
 
 **Awaiting human**:
@@ -286,7 +285,7 @@ The conclusion of the gate verdict, one of five:
 - **not_applicable**: the gate does not apply by design; a reason is required.
 
 Incomplete does not equal pass.
-_Avoid_: using untested as a gate status; describing incomplete as "passed"
+_Avoid_: using untested as a gate status
 
 **Sub-result**:
 A partial result produced in stages by the same gate, that is, a check run merged into the gate result (for example G1's SBOM and KEV checks); the verdict is complete only after it is merged into the gate result.
@@ -305,7 +304,7 @@ The decision, from all gate results, the mode, and the blocking policy, whether 
 _Avoid_: gating, blocking decision (blocking refers only to the policy tier)
 
 **Hypothetical decision**:
-In shadow mode, the enforcement decision computed with the same rules as if the mode were enforce: the hypothetical exit code and reasons. It is reported only and never changes the actual exit code; the shadow observation period counts it (#333, #334). Not computed when the lab only reports.
+In shadow mode, the enforcement decision computed with the same rules as if the mode were enforce: the hypothetical exit code and reasons. It is reported only and never changes the actual exit code. Not computed when the lab only reports.
 _Avoid_: rehearsal, dry run
 
 **Report aggregation**:
@@ -331,11 +330,11 @@ A file that declares or pins dependency packages, such as `package.json`, `requi
 _Avoid_: confusing it with an SBOM (an SBOM is a software bill of materials a tool generates from the project, not a file the project declares itself)
 
 **Lockfile**:
-A manifest that pins exact versions, such as `package-lock.json`, `npm-shrinkwrap.json`, `uv.lock`, `poetry.lock`. A `requirements*.txt` is always treated as a lockfile by file name, without checking whether its versions are pinned.
+A manifest that pins exact versions, such as `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock` (authoritative list in `scripts/g1_manifests.py`). A `requirements*.txt` is always treated as a lockfile by file name, without checking whether its versions are pinned.
 _Avoid_: lock file (two words)
 
 **Unparsed manifest**:
-A file in the npm or PyPI ecosystem that is selected as a manifest but that this repo has no parser for yet, such as `pnpm-lock.yaml` or `yarn.lock`. The packages in it were not checked; this is recorded as a problem, not as "no dependencies".
+A file in the npm or PyPI ecosystem that is selected as a manifest but that this repo has no parser for yet, such as `bun.lock` or `Pipfile.lock` (authoritative list in `scripts/g1_manifests.py`). The packages in it were not checked; this is recorded as a problem, not as "no dependencies".
 _Avoid_: confusing it with the coverage state "untested" (untested is the state of a control; this is a problem in the check)
 
 **Unsupported-ecosystem manifest**:
@@ -343,19 +342,18 @@ A conventional manifest file of an ecosystem this repo does not support yet, suc
 _Avoid_: confusing it with an unparsed manifest (an unparsed manifest belongs to a supported ecosystem and only lacks a parser for that file type)
 
 **Install-command file**:
-A file in the project tree that runs package install commands directly, such as a Dockerfile or a shell script (`Dockerfile`, `Containerfile`, `*.dockerfile`, `Dockerfile.*`, `*.sh`, `*.bash`). It is the counterpart of an agent rule file (whose text mentions install commands); both have package names extracted the same way, and an install-command file also has its `\` line continuations joined first. Only existence, similarity, and the blacklist are checked (there is no version, so no cooldown).
+A file in the project tree that runs package install commands directly (Dockerfiles and shell scripts; authoritative globs in `scripts/g1_screen.py` `INSTALL_COMMAND_FILE_GLOBS`). It is the counterpart of an agent rule file (whose text mentions install commands); both have package names extracted the same way, and an install-command file also has its `\` line continuations joined first. Only existence, similarity, and the blacklist are checked (no version, no cooldown).
 _Avoid_: calling it a rule file; confusing it with a manifest (a manifest declares dependencies; an install-command file runs the install)
 
 **Indirect dependency**:
-A package in a lockfile that appears only because another package declares it. It skips the name-similarity check; every other check still runs. Today only npm lockfiles and `requirements*.txt` are examined for this; any other manifest, and any case that cannot be determined, is treated as direct (the stricter side).
-_Avoid_: treating "cannot be determined" as indirect
+A package in a lockfile that appears only because another package declares it. It skips the name-similarity check; every other check still runs. Whenever it cannot be determined, the package is treated as direct (the stricter side).
 
 **Registry lookup**:
 The result of asking a package registry (npm or PyPI) about one package, in one of three states: found; not found (a normal finding, `vibesec.g1.hallucinated-package`); or unavailable (timeout, 5xx, connection failure, recorded as a problem).
-_Avoid_: treating "not found" as an error (error means a bug in the program itself); treating "unavailable" as "not found"
+_Avoid_: error (error means a bug in the program itself)
 
 **Allowlist**:
-The human-approved, expiring entries in `config/slopsquat/allowlist.yaml`: a finding for the named package and version, when it comes from a check the entry lists, is lowered from blocking to advisory and the finding itself is kept. Only registry existence, low downloads, cooldown, blacklist, and name similarity can be waived; install-script and KEV checks never are. An entry that is invalid or expired is ignored and listed (fail closed).
+The human-approved, expiring entries in `config/slopsquat/allowlist.yaml`: a finding for the named package and version, when it comes from an eligible check (rules in `docs/02-g1-supply-chain.md`; install-script and KEV checks are never waived), is lowered from blocking to advisory and the finding itself is kept. An entry that is invalid or expired is ignored and listed (fail closed).
 _Avoid_: confusing it with an exception (an exception lowers by rule and path, an allowlist entry lowers by package and check)
 
 ## Policy and trust
@@ -365,7 +363,7 @@ A rule's blocking level, blocking or advisory, whose only sources are the blocki
 _Avoid_: severity (severity belongs to CVSS)
 
 **Mode**:
-shadow (report only, never block) or enforce (block according to the blocking policy). Its only source is the top-level `mode` in the trusted tree's `vibesec.yaml`, with no default: a missing or invalid value counts as an unreadable policy and the gate records incomplete. Only the blocking decision can raise shadow to enforce, never lower it; the `mode` in a gate result is only a record (ADR 0002).
+shadow (report only, never block) or enforce (block according to the blocking policy). Its only source is the top-level `mode` in the trusted tree's `vibesec.yaml`, with no default: a missing or invalid value counts as an unreadable policy and the gate records incomplete. Only the enforcement decision can raise shadow to enforce, never lower it; the `mode` in a gate result is only a record (ADR 0002).
 _Avoid_: dry-run
 
 **Trusted tree**:
@@ -373,7 +371,7 @@ The default branch's verdict code, policy, and configuration (`_trusted/` in CI)
 _Avoid_: base, main (main is a branch name, not a trust concept)
 
 **Pinned setting**:
-A key in `vibesec.yaml` that states a repo rule, for example `scoring.combine_scores: false` (AGENTS.md rule 4). Its value is fixed by the rule, so changing or deleting it is an error, not a switch. It is registered in `schemas/vibesec.schema.json` (`x-vibesec-pinned`) and checked by `validate.py` (#385, ADR 0006).
+A key in `vibesec.yaml` that states a repo rule, for example `scoring.combine_scores: false` (AGENTS.md rule 4). Its value is fixed by the rule, so changing or deleting it is an error, not a switch. It is registered in `schemas/vibesec.schema.json` (`x-vibesec-pinned`) and checked by `validate.py` (ADR 0006).
 _Avoid_: treating it as a setting you can tune
 
 **Project tree**:
@@ -405,7 +403,7 @@ The level that decides which providers may receive a piece of content, from broa
 _Avoid_: sensitivity (confused with secret-scan hits)
 
 **Review packet**:
-The content sent to a non-Claude Code provider for multi-model review: the finding or eval case under review, plus the needed code excerpts, threat model, and output contract, with its data class declared. Secrets are always masked before sending, and only the scope the review needs is attached, never the whole repo.
+The content sent to a non-Claude Code provider for multi-model review: the finding or eval case under review, needed code excerpts, threat model, and output contract, with its round and data class declared; rounds 2 and 3 (cross-examination) also carry anonymized (family-only) `peer_opinions` from the previous round. Secrets in the entire packet (including `peer_opinions`) are masked before sending, and only the scope the review needs is attached, never the whole repo.
 _Avoid_: prompt, payload (the review packet is the content sent, not the role instructions)
 
 **Provenance mark**:
