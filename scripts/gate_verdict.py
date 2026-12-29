@@ -286,7 +286,8 @@ def with_policy_gates(gates, incomplete_blocking_gates, *, partial=None, report_
     return gates, []
 
 
-def enforce(gates, *, mode, incomplete_blocking_gates, report_only=None, title="VibeSec 閘門狀態", errors=(), notes=()):
+def enforce(gates, *, mode, incomplete_blocking_gates, report_only=None, title="VibeSec 閘門狀態", errors=(), notes=(),
+            hypothetical_in_report_only: bool = False):
     """阻擋判定。gates：{閘門 ID: gate dict | Invalid | None（缺席）}；mode 為 None 表示讀不到（視同 enforce）；
     incomplete_blocking_gates 為 None 表示政策讀不到（未完成的閘門一律擋）。notes：附註（例如忽略的 --mode 降級），不影響判定。
     只判定傳入的閘門；CLI 先以 with_policy_gates 補上政策列出卻沒傳入的閘門（#551）。"""
@@ -309,6 +310,8 @@ def enforce(gates, *, mode, incomplete_blocking_gates, report_only=None, title="
             notes += judged["notes"]
         else:   # 假設判定（#334、GLOSSARY.md）：shadow 下同一套規則再算一次，只報告，不影響退出碼
             hypo = judged
+    elif hypothetical_in_report_only:   # nightly 報告 job（#350）：不阻擋，但仍以 enforce 規則算出假設判定
+        hypo = _judge(rows, incomplete_blocking_gates, errors)
     md = [f"# {title}", "", f"模式：`{mode}`" + (f"（{report_only}）" if report_only else ""), "",
           "| 閘門 | 狀態 | blocking | advisory | 說明 |", "|---|---|---|---|---|"]
     for r in rows:
@@ -545,6 +548,7 @@ def main(argv=None) -> int:
         p.add_argument("--github-output")
     e = sub.choices["enforce"]
     e.add_argument("--mode"); e.add_argument("--report-only"); e.add_argument("--title", default="VibeSec 閘門狀態")
+    e.add_argument("--hypothetical", action="store_true", help="搭配 --report-only：另算假設為 enforce 的判定（#350）")
     e.add_argument("--markdown-out"); e.add_argument("--json-out")
     e.add_argument("--partial", help="只判定傳入的閘門（理由）；沒給時，政策列出卻沒傳入的閘門視為缺席（#551）")
     b = sub.choices["blackbox"]
@@ -572,7 +576,7 @@ def _run(a) -> int:
             raise ValueError("--partial 要寫明理由")
         gates, scope_notes = with_policy_gates(gates, inc, partial=a.partial, report_only=a.report_only)
         d = enforce(gates, mode=mode, incomplete_blocking_gates=inc, report_only=a.report_only, title=a.title, errors=errs,
-                    notes=list(notes) + scope_notes)
+                    notes=list(notes) + scope_notes, hypothetical_in_report_only=a.hypothetical)
         print(d["markdown"])
         if a.markdown_out:
             pathlib.Path(a.markdown_out).write_text(d["markdown"] + "\n", encoding="utf-8")

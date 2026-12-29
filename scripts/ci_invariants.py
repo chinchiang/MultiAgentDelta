@@ -725,6 +725,60 @@ ENRICH_TRUSTED_CALL = "python3 -I _trusted/scripts/enrich_cve.py"
 ENRICH_LOCAL_CALL = "python3 -I scripts/enrich_cve.py"
 
 
+NIGHTLY_BUILD_REPORTS_CALL = "python3 -I scripts/build_reports.py"
+
+
+def nightly_reports_wiring(nightly: dict) -> list[str]:
+    """nightly 報告彙整 job（#350）：
+      - 必須有一個報告 job 呼叫 `python3 -I scripts/build_reports.py`（nightly 跑在 main 上，無 _trusted/）；
+      - 該 job 與報告步驟皆不得設 continue-on-error，且不得有 inline Python；
+      - 該 job 必須有 if: always()，並上傳名為 vibesec-nightly-reports 的 artifact。"""
+    out: list[str] = []
+    jobs = (nightly or {}).get("jobs") or {}
+    found_jobs: list[tuple[str, dict, list[tuple[dict, str]]]] = []
+    for jname, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        steps = job.get("steps") or []
+        report_steps = []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            code = _code_lines(st)
+            if "build_reports.py" in code or "vibesec-nightly-reports" in str(st.get("with") or {}):
+                if "build_reports.py" in code:
+                    report_steps.append((st, code))
+        if report_steps or jname == "nightly-reports":
+            found_jobs.append((jname, job, report_steps))
+    if not found_jobs:
+        return ["nightly-full.yml 沒有呼叫 `python3 -I scripts/build_reports.py` 的報告彙整 job"]
+    for jname, job, report_steps in found_jobs:
+        if job.get("continue-on-error") is True or str(job.get("continue-on-error") or "").lower() == "true":
+            out.append(f"nightly-full.yml {jname} job 不得設定 continue-on-error")
+        if "always()" not in str(job.get("if") or ""):
+            out.append(f"nightly-full.yml {jname} job 的 if 沒有 always()")
+        if not report_steps:
+            out.append(f"nightly-full.yml {jname} 沒有呼叫 `{NIGHTLY_BUILD_REPORTS_CALL}` 的步驟")
+        for st in (job.get("steps") or []):
+            if not isinstance(st, dict):
+                continue
+            code = _code_lines(st)
+            if _has_inline_python(code):
+                out.append(f"nightly-full.yml {jname}「{st.get('name', '?')}」含 inline Python，報告彙整必須透過 scripts/build_reports.py")
+        for st, code in report_steps:
+            label = f"nightly-full.yml {jname}「{st.get('name', '?')}」"
+            if st.get("continue-on-error") is True or str(st.get("continue-on-error") or "").lower() == "true":
+                out.append(f"{label}不得設定 continue-on-error（build_reports 失敗應讓報告 job 失敗）")
+            calls = [seg for seg in _CMD_SEP.split(code) if "build_reports.py" in seg]
+            if not calls or any(NIGHTLY_BUILD_REPORTS_CALL not in seg for seg in calls):
+                out.append(f"{label}必須以 `{NIGHTLY_BUILD_REPORTS_CALL}` 執行報告彙整")
+        uploads = [st for st in (job.get("steps") or []) if isinstance(st, dict)
+                   and isinstance(st.get("with"), dict) and st["with"].get("name") == "vibesec-nightly-reports"]
+        if not uploads:
+            out.append(f"nightly-full.yml {jname} 沒有上傳 artifact `vibesec-nightly-reports`")
+    return out
+
+
 def enrichment_wiring(pr_gates: dict, nightly: dict) -> list[str]:
     """EPSS／KEV 富化（#348）：
       - pr-gates.yml 的 g1-supply-chain 必須呼叫 `_trusted/scripts/enrich_cve.py`（不得呼叫工作區的 scripts/）；
@@ -3016,6 +3070,33 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
     fails += _issue554_selftest()
     fails += _issue362_330_selftest()
     fails += _enrichment_wiring_selftest()
+    fails += _nightly_reports_wiring_selftest()
+    return fails
+
+
+def _nightly_reports_wiring_selftest() -> list[str]:
+    ok = {"jobs": {"nightly-reports": {"if": "always()", "steps": [
+        {"name": "reports", "run": f"{NIGHTLY_BUILD_REPORTS_CALL} --out-dir reports/nightly\n"},
+        {"name": "upload", "uses": "actions/upload-artifact@0" * 1, "with": {"name": "vibesec-nightly-reports"}},
+    ]}}}
+    bad_inline = {"jobs": {"nightly-reports": {"if": "always()", "steps": [
+        {"name": "reports", "run": "python3 -I - <<'EOF'\n# build_reports.py\nEOF\n"},
+        {"name": "upload", "with": {"name": "vibesec-nightly-reports"}},
+    ]}}}
+    bad_coe = {"jobs": {"nightly-reports": {"if": "always()", "steps": [
+        {"name": "reports", "continue-on-error": True, "run": f"{NIGHTLY_BUILD_REPORTS_CALL} --out-dir reports/nightly\n"},
+        {"name": "upload", "with": {"name": "vibesec-nightly-reports"}},
+    ]}}}
+    bad_missing = {"jobs": {"g1-full": {"steps": []}}}
+    fails = []
+    if nightly_reports_wiring(ok):
+        fails.append(f"nightly_reports_wiring 合法接線應通過：{nightly_reports_wiring(ok)}")
+    if not any("inline" in m for m in nightly_reports_wiring(bad_inline)):
+        fails.append("nightly_reports_wiring 應擋下 inline Python")
+    if not any("continue-on-error" in m for m in nightly_reports_wiring(bad_coe)):
+        fails.append("nightly_reports_wiring 應擋下 continue-on-error")
+    if not any("build_reports.py" in m for m in nightly_reports_wiring(bad_missing)):
+        fails.append("nightly_reports_wiring 應擋下缺少 build_reports.py")
     return fails
 
 

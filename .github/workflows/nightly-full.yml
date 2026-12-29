@@ -846,11 +846,156 @@ jobs:
           path: reports/
           if-no-files-found: ignore
 
+  # 報告彙整（#350）：下載各掃描 job 的 artifact，組裝 G1 gate JSON，以 gate_verdict 算假設判定，
+  # 再以 scripts/build_reports.py 產出四份報告並上傳為 vibesec-nightly-reports。
+  # 不改變各掃描 job 的行為；只在無法產出報告時失敗（build_reports 非零退出碼），閘門 fail／incomplete 不讓本 job 失敗。
+  nightly-reports:
+    name: 夜間報告彙整（build_reports.py）
+    needs: [semgrep-full, g1-full, g1-attest, g2-history, g3-iac-full, g3-full, g4-static-full]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.11"
+      - name: 安裝驗證用 Python 相依（雜湊鎖定）
+        run: python3 -I -m pip install --require-hashes -r requirements-ci.txt
+      - name: 清空 _artifacts/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf _artifacts reports
+      - name: 檢查各掃描 artifact 同名份數（scripts/artifact_guard.py）
+        id: artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -I scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" \
+            --name vibesec-nightly-g1 \
+            --name vibesec-nightly-g1-provenance \
+            --name vibesec-nightly-g2-history \
+            --name vibesec-nightly-semgrep \
+            --name vibesec-nightly-g3-iac \
+            --name vibesec-nightly-g3-full \
+            --name vibesec-nightly-g4-static \
+            --out "$RUNNER_TEMP/nightly-artifacts.json" --github-output "$GITHUB_OUTPUT"
+      - name: 下載 vibesec-nightly-g1
+        if: steps.artifacts.outputs.id_vibesec_nightly_g1 != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g1 }}
+          path: _artifacts/vibesec-nightly-g1
+      - name: 下載 vibesec-nightly-g1-provenance
+        if: steps.artifacts.outputs.id_vibesec_nightly_g1_provenance != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g1_provenance }}
+          path: _artifacts/vibesec-nightly-g1-provenance
+      - name: 下載 vibesec-nightly-g2-history
+        if: steps.artifacts.outputs.id_vibesec_nightly_g2_history != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g2_history }}
+          path: _artifacts/vibesec-nightly-g2-history
+      - name: 下載 vibesec-nightly-semgrep
+        if: steps.artifacts.outputs.id_vibesec_nightly_semgrep != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_semgrep }}
+          path: _artifacts/vibesec-nightly-semgrep
+      - name: 下載 vibesec-nightly-g3-iac
+        if: steps.artifacts.outputs.id_vibesec_nightly_g3_iac != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g3_iac }}
+          path: _artifacts/vibesec-nightly-g3-iac
+      - name: 下載 vibesec-nightly-g3-full
+        if: steps.artifacts.outputs.id_vibesec_nightly_g3_full != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g3_full }}
+          path: _artifacts/vibesec-nightly-g3-full
+      - name: 下載 vibesec-nightly-g4-static
+        if: steps.artifacts.outputs.id_vibesec_nightly_g4_static != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_nightly_g4_static }}
+          path: _artifacts/vibesec-nightly-g4-static
+      - name: 產生夜間報告（scripts/build_reports.py）
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p reports/nightly
+          A=_artifacts
+          python3 -I scripts/nightly_g1_gate.py \
+            --kev "$A/vibesec-nightly-g1/g1-kev.json" \
+            --maintenance "$A/vibesec-nightly-g1/g1-maintenance.json" \
+            --provenance "$A/vibesec-nightly-g1-provenance/g1-provenance.json" \
+            --grype-sarif "$A/vibesec-nightly-g1/grype-full.sarif" \
+            --trivy-sarif "$A/vibesec-nightly-g1/trivy-full.sarif" \
+            --commit "$GITHUB_SHA" --out reports/g1-nightly-gate.json
+          python3 -I scripts/gate_verdict.py enforce --trusted-root . \
+            --report-only "nightly 不做阻擋判定" --hypothetical \
+            --partial "nightly 只執行 G1–G4" \
+            --gate G1=reports/g1-nightly-gate.json \
+            --gate "G2=$A/vibesec-nightly-g2-history/g2-history-gate.json" \
+            --gate "G3=$A/vibesec-nightly-g3-full/g3-full-gate.json" \
+            --gate "G4=$A/vibesec-nightly-g4-static/g4-gate.json" \
+            --json-out reports/nightly-verdict.json
+          rc=0
+          python3 -I scripts/build_reports.py \
+            --gate G1=reports/g1-nightly-gate.json \
+            --gate "G2=$A/vibesec-nightly-g2-history/g2-history-gate.json" \
+            --gate "G3=$A/vibesec-nightly-g3-full/g3-full-gate.json" \
+            --gate "G4=$A/vibesec-nightly-g4-static/g4-gate.json" \
+            --sarif "G1:vibesec-g1-kev=$A/vibesec-nightly-g1/g1-kev.sarif" \
+            --sarif "G1:vibesec-g1-maintenance=$A/vibesec-nightly-g1/g1-maintenance.sarif" \
+            --sarif "G1:vibesec-g1-provenance=$A/vibesec-nightly-g1-provenance/g1-provenance.sarif" \
+            --sarif "G2:gitleaks=$A/vibesec-nightly-g2-history/g2-history.sarif" \
+            --sarif "G3:semgrep=$A/vibesec-nightly-semgrep/semgrep-full.sarif" \
+            --sarif "G3:checkov=$A/vibesec-nightly-g3-iac/results_sarif.sarif" \
+            --sarif "G3:trivy=$A/vibesec-nightly-g3-iac/trivy-config.sarif" \
+            --sarif "G4:vibesec-g4-static=$A/vibesec-nightly-g4-static/g4-static.sarif" \
+            --enrichment "$A/vibesec-nightly-g1/enrichment.json" \
+            --verdict reports/nightly-verdict.json \
+            --not-included-reason "nightly 不執行此閘門" \
+            --header-note "nightly 涵蓋閘門：G1（全量供應鏈）、G2（全歷史機密）、G3（全量 SAST／IaC）、G4（靜態存取控制）；G0、G5、G6 不在 nightly 執行。" \
+            --scope full --out-dir reports/nightly || rc=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            if [ "$rc" -eq 0 ]; then
+              echo "- 夜間報告彙整（vibesec-nightly-reports）：成功產出（findings.json、risk_register.json、vibesec.sarif、summary.md）" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- 夜間報告彙整（vibesec-nightly-reports）：產出失敗（exit $rc）" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit "$rc"
+      - name: Upload nightly reports（artifact）
+        if: always() && hashFiles('reports/nightly/findings.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-nightly-reports
+          path: reports/nightly/
+          if-no-files-found: ignore
+
   # 失敗通知：任一 job 失敗或取消 → 開（或在既有的追蹤 issue 留言）；恢復全綠 → 留言並關閉。
   # 只在 main 執行，避免分支上手動觸發的試跑開 issue。邏輯與單元測試在 .github/scripts/nightly-issue{,.test}.js。
   notify:
     name: 失敗通知（追蹤 issue）
-    needs: [semgrep-full, g1-full, g1-attest, g2-history, g3-iac-full, g3-full, g4-static-full, evals]
+    needs: [semgrep-full, g1-full, g1-attest, g2-history, g3-iac-full, g3-full, g4-static-full, evals, nightly-reports]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -805,7 +805,8 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
     g0_included = "G0" in gates or "G0" in (inputs.get("gate_problems") or {}) or inputs.get("g0_findings") is not None
     exit_head, exit_body = _exit_code(verdict, inputs.get("verdict_problem"))
     sections = [
-        [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}"],
+        [f"# VibeSec Summary — {_cell(ctx.project_name or NONE)} @ {commit}  [{(ctx.mode or NONE).upper()}]  tier {ctx.risk_tier or NONE}",
+         *([inputs["header_note"]] if inputs.get("header_note") else [])],
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
         ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict, gates)],
         ["## 3. 致命三要素（G0）", *_trifecta(g0_included, inputs.get("threat_model"))],
@@ -1027,6 +1028,7 @@ def _parse_args(argv):
     ap.add_argument("--threat-model")
     ap.add_argument("--enrichment", help="scripts/enrich_cve.py 寫出的 EPSS／KEV 富化 JSON（#348）")
     ap.add_argument("--not-included-reason")
+    ap.add_argument("--header-note", help="summary.md 開頭的補充說明（例如 nightly 涵蓋哪些閘門，#350）")
     ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff",
                     help="後備範圍：只用於沒有提供 gate JSON 的 G1／G2；政策例外依各閘門 JSON 的 scope 判定（#532）")
     ap.add_argument("--out-dir", required=True)
@@ -1105,7 +1107,8 @@ def read_inputs(gate_specs: dict, sarifs: list, review: str | None, a) -> dict:
         doc = _read_json(path)[0] if results is not None else None
         entries.append({"gate": g, "tool": tool, "path": path, "version": _sarif_version(doc),
                         "results": results, "error": error, "doc": doc})
-    inputs = {"gates": gates, "sarif": entries, "not_included_reason": a.not_included_reason}
+    inputs = {"gates": gates, "sarif": entries, "not_included_reason": a.not_included_reason,
+              "header_note": a.header_note}
     for key, gate, path, reader in (("g0_findings", "G0", a.g0_findings, _read_json),
                                     ("review_findings", "G4", review, _read_json),
                                     ("threat_model", "G0", a.threat_model, _read_yaml)):

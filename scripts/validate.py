@@ -1187,6 +1187,8 @@ def _check_ci_invariants():
             for _m in _ci.enrichment_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {},
                                             yaml.safe_load(_wf["nightly-full.yml"]) or {}):
                 err(f".github/workflows：{_m}（#348）"); _n_ci += 1
+            for _m in _ci.nightly_reports_wiring(yaml.safe_load(_wf["nightly-full.yml"]) or {}):
+                err(f".github/workflows/nightly-full.yml：{_m}（#350）"); _n_ci += 1
         # 改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 提醒（#368）
         _bc = _wf.get("pr-base-changed.yml")
         for _m in _ci.base_change_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}, (yaml.safe_load(_bc) or {}) if _bc else None):
