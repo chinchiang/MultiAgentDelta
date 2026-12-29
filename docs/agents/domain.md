@@ -8,7 +8,7 @@
 
 ## 探索前先讀
 
-- **`GLOSSARY.md`**（repo 根目錄）：本 repo 的領域用語。技能文件裡提到的 `CONTEXT.md` 在本 repo 一律指 `GLOSSARY.md`（#154 改名）。
+- **`GLOSSARY.md`**（repo 根目錄）：本 repo 的領域用語（雙語同檔；中文工作只需讀 `<a id="zh-tw"></a>` 段，不必載入英文段）。技能文件裡提到的 `CONTEXT.md` 在本 repo 一律指 `GLOSSARY.md`（#154 改名）。
 - **`docs/adr/`**：與即將動到的範圍相關的 ADR。
 
 任一檔案不存在時**直接繼續**，不要提醒缺少、也不要主動建議建立；`/domain-modeling` 會在用語或決策真正定案時才建立。
@@ -47,7 +47,7 @@ How the skills read this repo's domain documentation while exploring the code. T
 
 ## Before exploring, read these
 
-- **`GLOSSARY.md`** at the repo root: the domain vocabulary. Wherever the skills mention `CONTEXT.md`, in this repo it means `GLOSSARY.md` (renamed in #154).
+- **`GLOSSARY.md`** at the repo root: the domain vocabulary (bilingual file; read only the `<a id="english"></a>` section when working in English, or `<a id="zh-tw"></a>` in Traditional Chinese, to avoid loading duplicate context). Wherever the skills mention `CONTEXT.md`, in this repo it means `GLOSSARY.md` (renamed in #154).
 - **`docs/adr/`**: ADRs that touch the area you are about to work in.
 
 If either is missing, **proceed silently**: don't flag its absence or suggest creating it upfront. `/domain-modeling` creates them when a term or decision is actually resolved.
