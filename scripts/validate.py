@@ -551,6 +551,13 @@ def _check_rulings_and_selftests():
                     ok(f"人工裁決 ok: {_f.relative_to(ROOT)}")
             # G4 LLM 審查紀錄：schema、範例、reviews/g4/*.yaml 與外部專案的 reviews/g4/external/*.yaml
             # （規則與 provider／family 一致性、檔名 = commit；對 PR head 是否過期由 CI 的 G4 job 判斷，外部紀錄由 g4_access.py 對目標 HEAD 判斷）
+            # 審查領域目錄（config/catalogs/review-domains.yaml，#351）：評測 domain、docs/09 §8 表格、控制目錄 domains 一致性
+            import review_domains as _rd
+            _rd_errs = _rd.validate_domains(ROOT)
+            for _re in _rd_errs:
+                err(f"審查領域目錄：{_re}")
+            if not _rd_errs:
+                ok("審查領域目錄 ok: 14 領域與評測／docs/09 §8／控制目錄一致")
             _gs = ROOT / "schemas/g4-review.schema.json"
             _s4 = json.load(open(_gs)); _V.check_schema(_s4); ok("schema 合法: g4-review")
             _cs = ROOT / "schemas/call-record.schema.json"

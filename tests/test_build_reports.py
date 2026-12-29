@@ -1211,7 +1211,8 @@ class SummaryMdSectionsTest(ReportsTestCase):
 
     # 第 5 節
     def test_coverage_table(self):
-        self.assertEqual(md_section(self.md(), 5), [
+        sec5 = md_section(self.md(), 5)
+        self.assertEqual(sec5[:10], [
             "| Gate | 覆蓋率 | pass | fail | pending | untested | not_applicable |",
             "|---|---|---|---|---|---|---|",
             "| G0 | 0/0 | 0 | 0 | 0 | 0 | 0 |",
@@ -1222,12 +1223,13 @@ class SummaryMdSectionsTest(ReportsTestCase):
             "| G5 | — | — | — | — | — | — |",
             "| G6 | — | — | — | — | — | — |",
             "| 總計 | 2/3 | 1 | 1 | 0 | 1 | 1 |",
-            "14 領域分列：未實作，見 #351",
         ])
+        self.assertIn("### 14 審查領域覆蓋率", sec5)
 
     def test_text_after_coverage_table_is_not_a_table_row(self):
         """表格後面緊接的文字行會被 GFM 當成表格的一列：中間要有空行。"""
-        self.assertIn(" |\n\n14 領域分列：", self.md())
+        self.assertIn(" |\n\n### 14 審查領域覆蓋率", self.md())
+        self.assertIn(" |\n\n註：同一控制可能屬於多個領域，各領域加總不等於總體覆蓋率。", self.md())
 
     # 第 6 節
     def human(self, *findings):

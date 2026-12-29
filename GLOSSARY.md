@@ -220,6 +220,10 @@ _避免_：與審查紀錄的 `scope`（`diff`／`full`）混用
 只用來簽呼叫紀錄的非對稱金鑰（OpenSSH ed25519）：私鑰在本機（`~/.config/vibesec/review-signing-key`），公鑰在受信任樹裡（`config/review-signers`），CI 不需要任何 secret 就能驗證。和指紋金鑰是兩把不同的金鑰（ADR 0007）。
 _避免_：與指紋金鑰（`fingerprint-key`）混用或共用
 
+**審查領域（review domain）**：
+docs/09 §8 列出的 14 個安全審查面向（例如 Authorization、Secret exposure、AI／Agent 安全），唯一來源在 `config/catalogs/review-domains.yaml`，每個有固定的代號、主責角色與主要閘門。每個控制標明它屬於哪些領域，`summary.md` 依領域分列覆蓋率，避免大量低風險的 pass 掩蓋關鍵授權的 fail（#351）。
+_避免_：類別、分類（category 在 triage 有別的意思）、domain 單獨使用（容易和網域混淆）
+
 ---
 
 <a id="english"></a>
@@ -441,3 +445,7 @@ _Avoid_: confusing it with the review record's `scope` field (`diff` / `full`)
 **Signing key**:
 An asymmetric key (OpenSSH ed25519) used solely to sign call records: the private key stays on the local machine (`~/.config/vibesec/review-signing-key`), and the public key lives in the trusted tree (`config/review-signers`) so CI can verify without any secret. It is a separate key from the fingerprint key (ADR 0007).
 _Avoid_: confusing or sharing it with the fingerprint key (`fingerprint-key`)
+
+**Review domain**:
+One of the 14 security review areas listed in docs/09 §8 (for example Authorization, Secret exposure, AI / Agent security), defined in `config/catalogs/review-domains.yaml` with a fixed ID, responsible roles, and primary gates. Each control declares which domains it belongs to, and `summary.md` breaks down coverage by domain so a large number of low-risk passes cannot mask a critical authorization failure (#351).
+_Avoid_: category (used differently in triage), bare "domain" without "review" (easily confused with DNS domains)
