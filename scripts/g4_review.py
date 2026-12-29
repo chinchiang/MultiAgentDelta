@@ -26,8 +26,9 @@ reviews/ 由 CODEOWNERS 審核。此工具不呼叫任何模型、不裁決、�
       沒有 model 或 model 屬於別家的 provider（含 claude-code-subagent）不計入；地端／內網 provider 以 model 的 family 為準。
       高風險發現的意見來自不足 min 個可核對的 family → 該發現交人工裁決（requires_human）
   否則                                                                         → pass
-「有效」= 紀錄的 commit 是 head 的祖先，且兩者之間只動過 reviews/g4/ 與 rulings/；scope: diff 的紀錄另須涵蓋本次變更
-（diff_base 與 commit 的內容有差異；有 --base 時 merge-base(base, head) ≤ diff_base ≤ base，#571）。
+「有效」= 依計入呼叫紀錄的受審範圍聯集（#361，拿掉祖先條件）：(1) 範圍內每個路徑在 head 的 git blob ID 皆與呼叫紀錄相同
+（刪除也算變更）；(2) PR 變更的檔案（base...head，reviews/g4/ 與 rulings/ 除外）都在受審範圍聯集內（gate 沒有 --base
+不得把涵蓋當成通過；check 沒有 --base 只查第 1 條並註明未檢查涵蓋）。
 退出碼：check 0 通過、1 違規；gate 1（受信任政策的 mode 是 enforce，且閘門 fail 或有 blocking 計數——含待裁決的 blocking 發現，
 與阻擋判定相同）、其餘 0；兩者 2 = 工具缺席（不放行）。
 """
@@ -200,24 +201,25 @@ def _verify_call_envelope(raw_ref: str | None, call_records: dict[str, dict | No
 
 
 def _verify_provider_call(provider_row: dict, record: dict, call_records: dict[str, dict | None],
-                          verify_fn) -> tuple[bool, str | None, str | None]:
-    """驗證 providers[] 層級的呼叫紀錄（例如無發現時的執行證明）→ (是否有效, 失敗原因, 角色)。"""
+                          verify_fn) -> tuple[bool, str | None, str | None, dict[str, str]]:
+    """驗證 providers[] 層級的呼叫紀錄（例如無發現時的執行證明）→ (是否有效, 失敗原因, 角色, 受審範圍檔案表)。"""
     payload, err = _verify_call_envelope(provider_row.get("raw_ref"), call_records, verify_fn)
     if err is not None:
-        return False, err, None
+        return False, err, None, {}
     if payload.get("state") != "ran":
-        return False, f"呼叫紀錄狀態是 {payload.get('state')!r}，不是 ran", None
+        return False, f"呼叫紀錄狀態是 {payload.get('state')!r}，不是 ran", None, {}
     scope = payload.get("review_scope")
     call_commit = scope.get("commit") if isinstance(scope, dict) else None
     if call_commit != record.get("commit"):
-        return False, f"呼叫紀錄的受審 commit（{str(call_commit)[:12]}）與審查紀錄（{str(record.get('commit'))[:12]}）不符", None
+        return False, f"呼叫紀錄的受審 commit（{str(call_commit)[:12]}）與審查紀錄（{str(record.get('commit'))[:12]}）不符", None, {}
     if payload.get("provider") != provider_row.get("provider"):
-        return False, f"provider 不符（紀錄 {provider_row.get('provider')!r}，呼叫紀錄 {payload.get('provider')!r}）", None
+        return False, f"provider 不符（紀錄 {provider_row.get('provider')!r}，呼叫紀錄 {payload.get('provider')!r}）", None, {}
     if payload.get("family") != provider_row.get("family"):
-        return False, f"family 不符（紀錄 {provider_row.get('family')!r}，呼叫紀錄 {payload.get('family')!r}）", None
+        return False, f"family 不符（紀錄 {provider_row.get('family')!r}，呼叫紀錄 {payload.get('family')!r}）", None, {}
     if payload.get("model") != provider_row.get("model"):
-        return False, f"model 不符（紀錄 {provider_row.get('model')!r}，呼叫紀錄 {payload.get('model')!r}）", None
-    return True, None, payload.get("role")
+        return False, f"model 不符（紀錄 {provider_row.get('model')!r}，呼叫紀錄 {payload.get('model')!r}）", None, {}
+    files = scope.get("files") if isinstance(scope, dict) and isinstance(scope.get("files"), dict) else {}
+    return True, None, payload.get("role"), {str(k): str(v) for k, v in files.items() if isinstance(k, str) and isinstance(v, str)}
 
 
 def count_opinions(record: dict, call_records: dict[str, dict | None], verify_fn,
@@ -304,7 +306,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errors = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(record), key=str)]
     if errors:
-        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": [], "opinion_counts": []}
+        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": [], "opinion_counts": [], "scope_union": {}}
     incomplete: list[str] = []
     # reviews/g4/<commit>.yaml（本 repo）與 reviews/g4/external/<commit>.yaml（外部專案）都以審查的 commit 命名
     if path is not None and path.parent.name in ("g4", "external") and path.stem != record["commit"]:
@@ -342,8 +344,27 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     counted_op_set = {(c["finding_id"], c["index"]) for c in op_counts if c["counted"]}
     counted_providers_from_ops = {c["provider"] for c in op_counts if c["counted"]}
     uncounted_ops_by_provider: dict[str, list[dict]] = {}
+    scope_union: dict[str, str] = {}   # 所有計入呼叫紀錄的受審範圍聯集 {path: git blob ID}（#361）
+
+    def _merge_scope(files: dict) -> None:
+        if not isinstance(files, dict):
+            return
+        for spath, sblob in files.items():
+            if not isinstance(spath, str) or not isinstance(sblob, str):
+                continue
+            prev = scope_union.get(spath)
+            if prev is not None and prev != sblob:
+                errors.append(f"受審範圍衝突：路徑 {spath} 在不同呼叫紀錄的 blob ID 不一致（{prev[:12]} vs {sblob[:12]}）")
+            else:
+                scope_union[spath] = sblob
+
     for c in op_counts:
-        if not c["counted"]:
+        if c["counted"] and c["provider"] in external_providers and c.get("raw_ref"):
+            cr = loaded_calls.get(c["raw_ref"])
+            sc = ((cr or {}).get("payload") or {}).get("review_scope") if isinstance(cr, dict) else None
+            if isinstance(sc, dict):
+                _merge_scope(sc.get("files") or {})
+        elif not c["counted"]:
             uncounted_ops_by_provider.setdefault(c["provider"], []).append(c)
     verified_provider_roles: set[str] = set()
 
@@ -375,15 +396,16 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                         family_notes += [f"provider {p['provider']}：{why}"] if why else []
                     elif p.get("raw_ref"):
                         try:
-                            ok_p, why_p, role_p = _verify_provider_call(p, record, loaded_calls, vf)
+                            ok_p, why_p, role_p, files_p = _verify_provider_call(p, record, loaded_calls, vf)
                         except vibesec_signing.SshKeygenMissing as e:
                             ssh_missing = str(e)
                             incomplete.append(f"工具缺席：{ssh_missing}")
-                            ok_p, why_p, role_p = False, f"工具缺席：{ssh_missing}", None
+                            ok_p, why_p, role_p, files_p = False, f"工具缺席：{ssh_missing}", None, {}
                         if ok_p:
                             counted[p["provider"]] = family
                             if role_p:
                                 verified_provider_roles.add(role_p)
+                            _merge_scope(files_p)
                             family_notes += [f"provider {p['provider']}：{why}"] if why else []
                         else:
                             uncounted.append(f"{p['provider']}（{why_p}）")
@@ -555,7 +577,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
                               "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
-            "families": len(families), "family_notes": family_notes, "opinion_counts": op_counts}
+            "families": len(families), "family_notes": family_notes, "opinion_counts": op_counts,
+            "scope_union": scope_union}
 
 
 # ------------------------------------------------------------------ git
@@ -563,8 +586,86 @@ def _git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(PROJECT), *args], capture_output=True, text=True, encoding="utf-8")
 
 
+def _fmt_paths(paths: list[str], limit: int = 5) -> str:
+    return "、".join(paths[:limit]) + ("…" if len(paths) > limit else "")
+
+
+def scope_valid(scope_union: dict[str, str], head_blobs: dict[str, str | None],
+                changed_files: list[str] | set[str] | None, *, check_coverage: bool = True) -> tuple[bool, str]:
+    """純函式（不碰 git，#361）：依計入呼叫紀錄的受審範圍聯集判斷審查紀錄對 head 是否有效 → (是否有效, 理由)。
+    拿掉「commit 必須是 head 的祖先」條件，改檢查兩條（全部成立才有效）：
+      1. 範圍沒變：scope_union 非空，且每個路徑在 head 的 git blob ID 都與呼叫紀錄相同（路徑在 head 被刪除也算變更）。
+      2. 涵蓋（check_coverage=True）：PR 變更的每個檔案（base...head，排除 FRESH_PREFIXES），都在 scope_union 裡；
+         changed_files 為 None（沒有傳 base）時 fail-closed，不得把涵蓋當成通過。
+    check_coverage=False（僅供本機 g4_review check 未提供 --base 時使用）：只檢查第 1 條並註明沒有檢查涵蓋。"""
+    if not scope_union:
+        return False, "沒有計入的呼叫紀錄受審範圍，無法確認紀錄對目前 head 是否有效"
+    modified: list[str] = []
+    deleted: list[str] = []
+    for spath, want_blob in sorted(scope_union.items()):
+        got_blob = head_blobs.get(spath)
+        if got_blob is None:
+            deleted.append(spath)
+        elif got_blob != want_blob:
+            modified.append(spath)
+    if modified or deleted:
+        parts = []
+        if modified:
+            parts.append(f"內容已變更（{len(modified)} 檔：{_fmt_paths(modified)}）")
+        if deleted:
+            parts.append(f"已在 head 刪除（{len(deleted)} 檔：{_fmt_paths(deleted)}）")
+        return False, "受審範圍內的檔案與目前 head 不符：" + "；".join(parts)
+    if not check_coverage:
+        return True, f"受審範圍 {len(scope_union)} 檔在 head 內容未變（沒有檢查涵蓋：未提供 --base）"
+    if changed_files is None:
+        return False, "沒有 PR base，無法檢查 PR 變更檔案是否都在受審範圍內（沒有檢查涵蓋）"
+    uncovered = sorted(f for f in set(changed_files) if f and not f.startswith(FRESH_PREFIXES) and f not in scope_union)
+    if uncovered:
+        return False, f"PR 變更的檔案不在受審範圍內（{len(uncovered)} 檔：{_fmt_paths(uncovered)}）"
+    return True, f"受審範圍 {len(scope_union)} 檔在 head 內容未變，且涵蓋所有 PR 變更"
+
+
+def head_blobs_for(head: str, paths, repo: pathlib.Path | None = None) -> dict[str, str | None]:
+    """查詢每個路徑在 head 的 git blob ID（路徑不存在或非 blob → None）。"""
+    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")) if repo else _git
+    if git("cat-file", "-e", f"{head}^{{commit}}").returncode != 0:
+        return {p: None for p in paths}
+    out: dict[str, str | None] = {}
+    for p in sorted(set(paths)):
+        r = git("rev-parse", "--verify", "--quiet", f"{head}:{p}")
+        out[p] = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    return out
+
+
+def pr_changed_files(base: str | None, head: str, repo: pathlib.Path | None = None) -> tuple[list[str] | None, str | None]:
+    """計算 PR 的變更檔案清單（git diff --name-only --no-renames base...head）。沒有 base → (None, None)；失敗 → (None, 理由)。"""
+    if not base:
+        return None, None
+    git = (lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, encoding="utf-8")) if repo else _git
+    r = git("diff", "--name-only", "--no-renames", f"{base}...{head}")
+    if r.returncode != 0:
+        return None, f"無法計算 {base[:12]}...{head[:12]} 的變更檔案清單（fetch-depth 不足或 base 不在歷史）"
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()], None
+
+
+def scope_freshness(ev: dict, head: str, base: str | None = None, *, check_coverage: bool = True,
+                    repo: pathlib.Path | None = None) -> tuple[bool, str]:
+    """外層 git 查詢＋純函式 scope_valid（#361）。"""
+    scope_union = ev.get("scope_union") or {}
+    if not scope_union:
+        return scope_valid(scope_union, {}, None, check_coverage=check_coverage)
+    blobs = head_blobs_for(head, scope_union.keys(), repo=repo)
+    if check_coverage:
+        changed, err = pr_changed_files(base, head, repo=repo)
+        if err is not None:
+            return False, err
+    else:
+        changed = None
+    return scope_valid(scope_union, blobs, changed, check_coverage=check_coverage)
+
+
 def freshness(commit: str, head: str) -> tuple[bool, str, int]:
-    """(是否有效, 理由, 與 head 的距離)。有效 = commit 是 head 的祖先，且其後只動過 FRESH_PREFIXES。"""
+    """舊版祖先＋全樹比對（保留供相容呼叫；find_record 與 check 已改用 scope_freshness，#361）。"""
     if _git("cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
         return False, f"commit {commit[:12]} 不在本地歷史（fetch-depth 不足或紀錄指向不存在的 commit）", 10**9
     if _git("merge-base", "--is-ancestor", commit, head).returncode != 0:
@@ -950,16 +1051,17 @@ def comment_markdown(gate: dict, record_ref: str | None, llm_findings=()) -> str
             lines += ["", "LLM 審查未產生 G4 發現。"]
     else:
         lines += ["", "LLM 審查（VS-G4-LLM-REVIEW）尚未執行或已過期：執行 `/vibesec-harness`，把 `reports/g4-review.yaml` 複製為 "
-                      "`reviews/g4/<commit>.yaml` 提交（格式：`schemas/g4-review.schema.json`；之後除 reviews/g4/、rulings/ 外不得再改程式碼）。"]
+                      "`reviews/g4/<commit>.yaml` 提交（格式：`schemas/g4-review.schema.json`；受審範圍內的檔案在 head 的內容未變且涵蓋所有 PR 變更即持續有效）。"]
     lines += ["", "目前政策下 G4 `incomplete` / `pending` 不擋 merge；`fail` 只在 enforce 模式擋。"]
     return "\n".join(lines) + "\n"
 
 
 def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | None = None,
-                base: str | None = None) -> tuple[dict | None, dict | None, str | None, str | None]:
-    """對 head 有效、審查範圍涵蓋本次變更（review_scope_problem，#571）、距離最近的紀錄。
-    回傳 (record, evaluation, record_ref, 無紀錄時的理由)。base：PR 的目標分支（沒有 → 只檢查審查範圍不是空的）。
-    policy_load：vibesec_policy.load_policy 的結果（沒給 → 這裡載入一次，所有紀錄共用）。"""
+                base: str | None = None, *, require_base: bool = True) -> tuple[dict | None, dict | None, str | None, str | None]:
+    """對 head 有效（依受審範圍 scope_freshness，#361；非 rebase 的 scope: diff 另查 review_scope_problem，#571）的紀錄。
+    回傳 (record, evaluation, record_ref, 無紀錄時的理由)。
+    base：PR 的目標分支；require_base=True（CI gate 預設）時沒有 base 不得把涵蓋當成通過（fail-closed）；
+    require_base=False 僅供本機全樹掃描（g4_access.py）使用。"""
     from vibesec_policy import load_policy
     policy_load = policy_load if policy_load is not None else load_policy(ROOT)
     best = None; notes: list[str] = []
@@ -975,14 +1077,18 @@ def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | N
         ev = evaluate(rec, cfg, controls, p, policy_load=policy_load)
         if ev["errors"]:
             notes.append(f"{rel} 違規：{ev['errors'][0]}"); continue
-        ok, why, dist = freshness(rec["commit"], head)
+        # 非 rebase 的 scope: diff 仍保留 #571 的 diff_base 檢查（空範圍／只審最後一個 commit）；
+        # rebase 後 commit 不再是 head 的祖先，改由下方的 scope_freshness 兩條規則（blob ID 未變＋PR 變更全涵蓋）把關
+        if rec.get("scope") == "diff" and _git("merge-base", "--is-ancestor", rec["commit"], head).returncode == 0:
+            scope_problem = review_scope_problem(rec, base, rec["commit"])
+            if scope_problem:
+                notes.append(f"{rel}：{scope_problem}"); continue
+        ok, why = scope_freshness(ev, head, base, check_coverage=require_base)
         if not ok:
             notes.append(f"{rel}：{why}"); continue
-        scope_problem = review_scope_problem(rec, base, head)
-        if scope_problem:
-            notes.append(f"{rel}：{scope_problem}"); continue
-        if best is None or dist < best[3]:
-            best = (rec, ev, rel, dist)
+        rank = (0 if rec["commit"] == head else 1, rec.get("reviewed_at") or "", rel)
+        if best is None or (rank[0] < best[3][0]) or (rank[0] == best[3][0] and rank[1] > best[3][1]):
+            best = (rec, ev, rel, rank)
     if best:
         return best[0], best[1], best[2], None
     reason = "G4 LLM 審查（VS-G4-LLM-REVIEW）未在 CI 執行，需由 /vibesec-harness 完成並提交 reviews/g4/<commit>.yaml"
@@ -1033,10 +1139,11 @@ def selftest() -> list[str]:
         ruling_tool._utcnow = real_now
 
 
-def _make_stub_calls(rec: dict) -> tuple[dict, dict[str, dict]]:
+def _make_stub_calls(rec: dict, scope_files: dict[str, str] | None = None) -> tuple[dict, dict[str, dict]]:
     """selftest 輔助：替 rec 的外部 provider／意見補上符合欄位的呼叫紀錄（不寫檔；回傳 (新紀錄, call_records)）。"""
     r = copy.deepcopy(rec)
     calls: dict[str, dict] = {}
+    sfiles = dict(scope_files) if scope_files is not None else {}
     pmodels = {p["provider"]: p.get("model") for p in r["providers"]}
     for i, f in enumerate(r["findings"]):
         for j, o in enumerate(f["opinions"]):
@@ -1053,7 +1160,7 @@ def _make_stub_calls(rec: dict) -> tuple[dict, dict[str, dict]]:
                 "data_class": r["data_class"], "state": "ran",
                 "packet_sha256": "0" * 64, "round": o["round"],
                 "peer_opinions_included": o["round"] >= 2,
-                "review_scope": {"commit": r["commit"], "files": {}},
+                "review_scope": {"commit": r["commit"], "files": dict(sfiles)},
                 "opinion": {"verdict": o["verdict"], "rationale": o.get("rationale")},
             }
             calls[ref] = {"payload": payload, "signature": "stub", "namespace": vibesec_signing.NAMESPACE,
@@ -1070,7 +1177,7 @@ def _make_stub_calls(rec: dict) -> tuple[dict, dict[str, dict]]:
             "role": r["roles"][0], "prompt_version": (r.get("prompt_versions") or {}).get(r["roles"][0]),
             "data_class": r["data_class"], "state": "ran",
             "packet_sha256": "0" * 64, "round": 1, "peer_opinions_included": False,
-            "review_scope": {"commit": r["commit"], "files": {}},
+            "review_scope": {"commit": r["commit"], "files": dict(sfiles)},
             "opinion": {"opinions": [], "general": {"summary": "ok", "concerns": []}},
         }
         calls[ref] = {"payload": payload, "signature": "stub", "namespace": vibesec_signing.NAMESPACE,
@@ -1622,7 +1729,9 @@ def _findings_out_selftest() -> list[str]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check"); c.add_argument("record"); c.add_argument("--head", default="HEAD"); c.add_argument("--no-git", action="store_true")
+    c = sub.add_parser("check"); c.add_argument("record"); c.add_argument("--head", default="HEAD")
+    c.add_argument("--base", help="PR base SHA；未提供時只檢查受審範圍檔案在 head 是否未變（不檢查涵蓋）")
+    c.add_argument("--no-git", action="store_true")
     g = sub.add_parser("gate"); g.add_argument("--static", required=True); g.add_argument("--head", required=True)
     g.add_argument("--out"); g.add_argument("--comment")   # 退出碼依受信任政策的 mode，沒有 --mode（ADR 0002、#203）
     g.add_argument("--findings-out", help="有效狀態的審查發現（JSON），給報告彙整讀（#318）")
@@ -1658,8 +1767,8 @@ def main(argv=None) -> int:
             if f["high_risk"]:
                 print(f"高風險：{f['id']}（{f['high_risk']}；需 ≥ {cfg['min_families']} 個 family）")
         if not a.no_git and not ev["errors"]:
-            head = _git("rev-parse", a.head).stdout.strip()
-            ok, why, _ = freshness(_yaml(p)["commit"], head)
+            head = _git("rev-parse", a.head).stdout.strip() or a.head
+            ok, why = scope_freshness(ev, head, a.base or None, check_coverage=bool(a.base))
             print(("有效：" if ok else "過期：") + why)
         print("check " + ("通過" if not ev["errors"] else "失敗"))
         return 1 if ev["errors"] else 0

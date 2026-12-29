@@ -343,21 +343,35 @@ class G0AndG4AccessCopyTrackedTests(unittest.TestCase):
             self.assertEqual(list(SCHEMA.iter_errors(g_inc)), [])
 
             # 本 repo 模式：有審查紀錄但工作目錄修改了非 UTF-8 追蹤檔 → _dirty_tracked 不拋 UnicodeDecodeError，判紀錄過期
+            import vibesec_signing
+            skey = pathlib.Path(tmp) / "tracked-signing-key"
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+            skey.chmod(0o600)
+            pub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+            signers = pathlib.Path(tmp) / "tracked-allowed-signers"
+            signers.write_text(f't namespaces="{vibesec_signing.NAMESPACE}" {" ".join(pub)}\n', encoding="utf-8")
+            app_blob = repo.git("rev-parse", f"{head}:app.py").stdout.strip()
             rec = g4_review._example()
             rec.update(commit=head, scope="full", diff_base=None)   # 範例的 diff_base 不在這個暫存庫的歷史裡（#571）
-            (repo.dir / "reviews/g4").mkdir(parents=True)
+            rec, stubs = g4_review._make_stub_calls(rec, scope_files={"app.py": app_blob})
+            for cref, cr in stubs.items():
+                sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
+                cp = repo.dir / cref
+                cp.parent.mkdir(parents=True, exist_ok=True)
+                cp.write_text(json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2), encoding="utf-8")
+            (repo.dir / "reviews/g4").mkdir(parents=True, exist_ok=True)
             (repo.dir / f"reviews/g4/{head}.yaml").write_text(yaml.safe_dump(rec, allow_unicode=True), encoding="utf-8")
             repo.commit("add review")
             repo.write_raw(b"docs/legacy-\xff.txt", b"modified\n")
-            saved = (g4_review.PROJECT, g4_review.REVIEWS_DIR)
-            g4_review.PROJECT, g4_review.REVIEWS_DIR = repo.dir.resolve(), repo.dir.resolve() / "reviews/g4"
+            saved = (g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS)
+            g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS = repo.dir.resolve(), repo.dir.resolve() / "reviews/g4", signers
             try:
                 try:
                     g_dirty = g4_access.scan(repo.dir, pathlib.Path(tmp) / "g4-dirty", script)
                 except Exception as e:
                     self.fail(f"g4_access.scan 遇非 UTF-8 工作目錄修改不得拋例外：{type(e).__name__}: {e}")
             finally:
-                g4_review.PROJECT, g4_review.REVIEWS_DIR = saved
+                g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS = saved
             self.assertEqual(g_dirty["status"], "incomplete", g_dirty)
             self.assertIn("未提交的程式變更", g_dirty["status_reason"] or "")
             self.assertIn(r"docs/legacy-\xff.txt", g_dirty["status_reason"] or "")
