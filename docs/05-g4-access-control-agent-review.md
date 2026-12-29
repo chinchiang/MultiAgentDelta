@@ -260,7 +260,7 @@ MCP client 向授權伺服器要 Token 時必須帶 `resource=<MCP server canoni
 | `vibesec.g4.mcp-missing-resource-indicator` | advisory | CWE-863 |
 | reviewer 缺席 / provider 失敗 / 分歧未裁決 | `incomplete` 或 `pending`；不得 pass | — |
 
-CI（`pr-gates.yml` 的 G4 job）只跑靜態部分；LLM 審查由 `/vibesec-harness` 執行，結果寫成 `reports/g4-review.yaml`（`schemas/g4-review.schema.json`，範例 `docs/templates/g4-review.example.yaml`），由人複製為 `reviews/g4/<commit>.yaml` 提交（`reviews/` 受 CODEOWNERS 審核；harness 不得自行寫入）。G4 job 以 `scripts/g4_review.py gate` 讀取對 PR head **有效**的紀錄——紀錄的 `commit` 是 head 的祖先，且其後只動過 `reviews/g4/`、`rulings/`——並推導狀態：
+CI（`pr-gates.yml` 的 G4 job）只跑靜態部分；LLM 審查由 `/vibesec-harness` 執行，結果寫成 `reports/g4-review.yaml`（`schemas/g4-review.schema.json`，範例 `docs/templates/g4-review.example.yaml`），由人複製為 `reviews/g4/<commit>.yaml` 提交（`reviews/` 受 CODEOWNERS 審核；harness 不得自行寫入）。G4 job 以 `scripts/g4_review.py gate` 讀取對 PR head **有效**的紀錄——依計入呼叫紀錄的受審範圍聯集判斷（#361，不再要求 `commit` 是 head 的祖先）：(1) 受審範圍內每個路徑在 head 的 git blob ID 皆與呼叫紀錄相同（刪除也算變更）；(2) PR 變更的檔案（`base...head`，`reviews/g4/` 與 `rulings/` 除外）都在受審範圍聯集內（`gate` 沒有 `--base` 不得把涵蓋當成通過；本機 `check` 沒有 `--base` 只查第 1 條並註明未檢查涵蓋）——並推導狀態：
 
 | 情況 | G4 狀態 |
 |---|---|

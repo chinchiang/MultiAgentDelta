@@ -155,7 +155,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 **與本機覆寫檔的關係**：`enabled` 取自執行 `g4_review.py` 的那棵樹。本機有覆寫檔啟用內網 provider 時，`check` 會計入它們；CI 從受信任樹讀設定，那裡沒有覆寫檔，內網 provider 是 `enabled: false`，所以**只靠內網 provider 達成兩個 family 的紀錄，在 CI 的 G4 是 `incomplete`**（不會是 `pass`）。CI 無從確認覆寫檔的內容；要讓這類紀錄在 CI 也計入，須由維護者另外決定可稽核的作法（例如把啟用狀態納入版控），不在本檔處理。
 
-這裡核對的是紀錄內容是否自相一致；外部 provider（`config/providers.yaml` 內，不含 `claude-code-subagent`）的意見另須以 `raw_ref` 指向由簽章金鑰簽章的呼叫紀錄（`reviews/g4/calls/<SHA-256>.json`，`schemas/call-record.schema.json`），經受信任樹的 `config/review-signers` 驗簽通過、受審 commit 相符、第 1 輪 `peer_opinions_included: false` 且欄位（含逐字 `rationale`）一致才計入 family 數與角色覆蓋；不符者不計入並在 `status_reason` 點名（非整份紀錄違規，#321、ADR 0007）。防刻意偽造仍靠「不得自證」的非作者 approve（`reviews/README.md`）。
+這裡核對的是紀錄內容是否自相一致；外部 provider（`config/providers.yaml` 內，不含 `claude-code-subagent`）的意見另須以 `raw_ref` 指向由簽章金鑰簽章的呼叫紀錄（`reviews/g4/calls/<SHA-256>.json`，`schemas/call-record.schema.json`），經受信任樹的 `config/review-signers` 驗簽通過、受審 commit 相符、第 1 輪 `peer_opinions_included: false` 且欄位（含逐字 `rationale`）一致才計入 family 數與角色覆蓋；不符者不計入並在 `status_reason` 點名（非整份紀錄違規，#321、ADR 0007）。紀錄對 head 的**有效性**同樣改由計入呼叫紀錄的受審範圍聯集決定（#361，拿掉祖先條件）：範圍內每個路徑在 head 的 git blob ID 須與呼叫紀錄相同（刪除也算變更），且 PR 變更的檔案（`base...head`，`reviews/g4/` 與 `rulings/` 除外）皆須出現在受審範圍聯集內；沒有計入呼叫紀錄（例如只有 sub-agent）或 CI `gate` 未傳 `--base` 時皆不算有效（`incomplete`）。防刻意偽造仍靠「不得自證」的非作者 approve（`reviews/README.md`）。
 
 ## 6. 輪替與成本政策
 

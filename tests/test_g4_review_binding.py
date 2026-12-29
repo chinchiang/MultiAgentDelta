@@ -9,7 +9,9 @@ import copy
 import io
 import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -19,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import g4_review  # noqa: E402
 import ruling as ruling_tool  # noqa: E402
+import vibesec_signing  # noqa: E402
 
 from gitrepo import TempRepo, git  # noqa: E402
 
@@ -134,12 +137,31 @@ class ReviewScope(History):
 class FindRecord(History):
     """經過 find_record（CI 的 gate 子命令與本機 G4 共用）：審查範圍不對的紀錄不採用，理由寫進無紀錄的原因。"""
 
+    def _attach_signed_calls(self, rec):
+        kd = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vibesec-binding-key-")))
+        skey = kd / "binding-test-key"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+        skey.chmod(0o600)
+        pub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+        signers = kd / "binding-allowed-signers"
+        signers.write_text(f'test namespaces="{vibesec_signing.NAMESPACE}" {" ".join(pub)}\n', encoding="utf-8")
+        app_blob = git(self.repo, "rev-parse", f"{self.c3}:app.py").stdout.strip()
+        rec2, stubs = g4_review._make_stub_calls(rec, scope_files={"app.py": app_blob})
+        for cref, cr in stubs.items():
+            sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
+            cp = self.repo / cref
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2), encoding="utf-8")
+            git(self.repo, "add", "--", cref)
+        return rec2, signers
+
     def find(self, base, **fields):
-        rec = self.record(**fields)
+        rec, signers = self._attach_signed_calls(self.record(**fields))
         commit_file(self.repo, f"reviews/g4/{self.c3}.yaml", yaml.safe_dump(rec, allow_unicode=True), "record")
         head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         with mock.patch.object(g4_review, "PROJECT", self.repo), \
-                mock.patch.object(g4_review, "REVIEWS_DIR", self.repo / "reviews/g4"):
+                mock.patch.object(g4_review, "REVIEWS_DIR", self.repo / "reviews/g4"), \
+                mock.patch.object(g4_review, "ALLOWED_SIGNERS", signers):
             return g4_review.find_record(head, g4_review.load_cfg(), g4_review.known_controls(), base=base)
 
     def test_a_record_covering_the_change_is_used(self):
@@ -162,13 +184,28 @@ class GateCommand(History):
     """CI 呼叫的是 gate 子命令：--base 要一路傳到審查範圍的檢查（少了這一段，上面的規則在 CI 完全不生效）。"""
 
     def gate(self, *extra, **fields):
-        rec = self.record(**fields)
+        kd = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vibesec-gate-key-")))
+        skey = kd / "gate-test-key"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+        skey.chmod(0o600)
+        pub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+        signers = kd / "gate-allowed-signers"
+        signers.write_text(f'test namespaces="{vibesec_signing.NAMESPACE}" {" ".join(pub)}\n', encoding="utf-8")
+        app_blob = git(self.repo, "rev-parse", f"{self.c3}:app.py").stdout.strip()
+        rec, stubs = g4_review._make_stub_calls(self.record(**fields), scope_files={"app.py": app_blob})
+        for cref, cr in stubs.items():
+            sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
+            cp = self.repo / cref
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2), encoding="utf-8")
+            git(self.repo, "add", "--", cref)
         commit_file(self.repo, f"reviews/g4/{self.c3}.yaml", yaml.safe_dump(rec, allow_unicode=True), "record")
         head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         out, static = self.repo / "g4.json", self.repo / "static.json"
         static.write_text(json.dumps(g4_review._static()), encoding="utf-8")
         with mock.patch.object(g4_review, "PROJECT", self.repo), \
                 mock.patch.object(g4_review, "REVIEWS_DIR", self.repo / "reviews/g4"), \
+                mock.patch.object(g4_review, "ALLOWED_SIGNERS", signers), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             g4_review.main(["gate", "--static", str(static), "--head", head, "--out", str(out), *extra])
         gate = json.loads(out.read_text(encoding="utf-8"))

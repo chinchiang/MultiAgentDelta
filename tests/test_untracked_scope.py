@@ -88,10 +88,26 @@ class ReviewRecordAndUntrackedFiles(unittest.TestCase):
         return yaml.safe_dump(rec, allow_unicode=True)
 
     def test_this_repos_record_is_stale_once_an_untracked_file_appears(self):
-        with TempRepo() as r:
+        import json, subprocess, tempfile
+        import vibesec_signing
+        with TempRepo() as r, tempfile.TemporaryDirectory(prefix="vibesec-untracked-key-") as kd:
             r.write("app.py", "x = 1\n"); head = r.commit()
-            r.write(f"reviews/g4/{head}.yaml", self.record(head)); now = r.commit("record")
-            with mock.patch.object(g4_review, "PROJECT", r.dir), mock.patch.object(g4_review, "REVIEWS_DIR", r.dir / "reviews/g4"):
+            skey = pathlib.Path(kd) / "signing-key"
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+            skey.chmod(0o600)
+            pub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+            signers = pathlib.Path(kd) / "allowed-signers"
+            signers.write_text(f't namespaces="{vibesec_signing.NAMESPACE}" {" ".join(pub)}\n', encoding="utf-8")
+            blob = r.git("rev-parse", f"{head}:app.py").stdout.strip()
+            rec = g4_review._example(); rec.update(commit=head, scope="full", diff_base=None)
+            rec, stubs = g4_review._make_stub_calls(rec, scope_files={"app.py": blob})
+            for cref, cr in stubs.items():
+                sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
+                r.write(cref, json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2))
+            r.write(f"reviews/g4/{head}.yaml", yaml.safe_dump(rec, allow_unicode=True)); now = r.commit("record")
+            with mock.patch.object(g4_review, "PROJECT", r.dir), \
+                    mock.patch.object(g4_review, "REVIEWS_DIR", r.dir / "reviews/g4"), \
+                    mock.patch.object(g4_review, "ALLOWED_SIGNERS", signers):
                 record, _, _, reason, _ = g4_access.find_self_record(r.dir, now, self.cfg, self.controls)
                 self.assertIsNotNone(record, reason)
                 r.write("new_endpoint.py", "y = 2\n")

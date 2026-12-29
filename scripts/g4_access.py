@@ -212,7 +212,7 @@ def find_self_record(target: pathlib.Path, commit: str, cfg: dict, controls: set
       · 採用的紀錄或它引用的裁決不可信（未提交、有未提交的修改、不在受信任分支或版本不同；trust_problem，#503）
         → 沒有經過 PR 與 CODEOWNERS，最高 pending。未被引用的 rulings/ 修改不影響紀錄。
     回傳 (record, evaluation, record_ref, 沒有可用紀錄的理由, 信任上限的理由)。"""
-    record, ev, ref, reason = g4_review.find_record(commit, cfg, controls)
+    record, ev, ref, reason = g4_review.find_record(commit, cfg, controls, require_base=False)
     if record is None:
         return record, ev, ref, reason, None
     dirty, untracked = _dirty_tracked(target), untracked_files(target)
@@ -584,7 +584,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
         for c in rec["coverage"]:
             c.update(state="pass", reason=None)
-        rec, stubs2 = g4_review._make_stub_calls(rec)
+        c1_app_blob = git(repo, "rev-parse", f"{c1}:app.py").stdout.strip()
+        rec, stubs2 = g4_review._make_stub_calls(rec, scope_files={"app.py": c1_app_blob})
         for cref, cr in stubs2.items():
             sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey2)
             cp = repo / cref
@@ -631,6 +632,12 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             fid, rid = rec_r["findings"][0]["id"], rec_r["findings"][0]["rule_id"]
             rref = f"rulings/{fid}.yaml"
             rec_r["findings"][0]["ruling_ref"] = rref
+            rec_r, stubs_r = g4_review._make_stub_calls(rec_r, scope_files={"app.py": c1_app_blob})
+            for cref, cr in stubs_r.items():
+                sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey2)
+                cp = repo / cref
+                cp.parent.mkdir(parents=True, exist_ok=True)
+                cp.write_text(json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2), encoding="utf-8")
             rul = g4_review._example_ruling(fid, rid, c1)
             (repo / rref).write_text(yaml.safe_dump(rul, allow_unicode=True), encoding="utf-8")
             (repo / rel).write_text(yaml.safe_dump(rec_r, allow_unicode=True), encoding="utf-8")
