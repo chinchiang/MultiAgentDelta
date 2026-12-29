@@ -267,23 +267,41 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
         why = f"無法驗證來源標記：{e}"
     if why:
         return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None, "round": None,
+                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                "round": None, "peer_opinions_included": None,
                 "note": f"審查包沒有有效的來源標記：{why}（未送出任何內容，AGENTS.md 規則 7）"}
     kind = packet[provenance.FIELD]["kind"]
     packet = provenance.strip(packet)   # 標記只給本機驗證用，不送給模型（verify 已確認是 JSON 物件）
-    # 輪次只取自審查包（#501）：review_packet 寫入、來源標記涵蓋；評測審查包沒有輪次
+    # 輪次與交叉輪意見只取自審查包（#501、#468）：review_packet 寫入、來源標記涵蓋；評測審查包沒有輪次
     round_no = packet.get("round")
     if kind == "review-packet" and (type(round_no) is not int or round_no not in (1, 2, 3)):
         return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None, "round": None,
+                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                "round": None, "peer_opinions_included": False,
                 "note": "審查包沒有有效的輪次：請以 review_packet.py build --round N 重新產生（未送出任何內容）"}
+    peers = packet.get("peer_opinions")
+    if kind == "review-packet":
+        if round_no == 1 and "peer_opinions" in packet:
+            return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+                    "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                    "round": round_no, "peer_opinions_included": False,
+                    "note": "第 1 輪審查包不得包含 peer_opinions：第一輪不交換結論（未送出任何內容，AGENTS.md 規則 6）"}
+        if round_no in (2, 3) and (not isinstance(peers, list) or not peers):
+            return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+                    "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                    "round": round_no, "peer_opinions_included": False,
+                    "note": f"第 {round_no} 輪（交叉質疑）審查包缺少非空的 peer_opinions：請以 review_packet.py build --round {round_no} --peer-opinion 重新產生（未送出任何內容）"}
+        peer_opinions_included = round_no >= 2
+    else:
+        peer_opinions_included = False
     declared = packet.get("data_class")
     if declared is not None and declared not in DATA_CLASSES:
         raise ValueError(f"審查包的 data_class {declared!r} 不是 {'／'.join(DATA_CLASSES)} 之一")
     if declared is not None and DATA_CLASSES.index(declared) > DATA_CLASSES.index(data_class):
         data_class = declared   # 取較嚴格者：--data-class 不能把審查包自己宣告的分級往下降（規則 7）
     out = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-           "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None, "round": round_no}
+           "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None,
+           "round": round_no, "peer_opinions_included": peer_opinions_included}
     # enabled、allowed_data_classes、confidential／pii 只走 sensitive_data_providers：判斷在 vibesec_providers.may_send（#356）
     config = vibesec_providers.load_config(root)
     allowed, why = vibesec_providers.may_send(config, provider, data_class)
@@ -455,23 +473,33 @@ def selftest() -> list[str]:
                 fails.append(f"來源標記「{label}」→ refused、note 含「{want}」與「未送出任何內容」、不得連線（得到 {r['state']}、"
                              f"{r['note']!r}、送出 {len(seen) - n} 次）")
             n = len(seen)
-        # 輪次（#501）：只取自審查包、由來源標記涵蓋；review-packet 沒有有效輪次 → refused
-        later = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 2}, "review-packet", PK.encode())
+        # 輪次與交叉輪意見（#501、#468）：只取自審查包、由來源標記涵蓋；review-packet 沒有有效輪次或交叉輪缺 peer_opinions → refused
+        sample_peer = [{"family": "google", "round": 1, "role": "architecture", "verdict": "confirm",
+                        "rationale": "缺權限檢查", "cited_evidence": ["app.py:10"]}]
+        later = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 2, "peer_opinions": sample_peer}, "review-packet", PK.encode())
         r = call("ok", "architecture", "internal", later, root, env)
-        if r["state"] != "ran" or r.get("round") != 2: fails.append(f"輸出的 round 要取自審查包：{r.get('state')} {r.get('round')!r}")
+        if r["state"] != "ran" or r.get("round") != 2 or r.get("peer_opinions_included") is not True:
+            fails.append(f"第 2 輪含 peer_opinions 要通過且 peer_opinions_included=True：{r.get('state')} round={r.get('round')!r} peer={r.get('peer_opinions_included')!r}")
+        r1 = call("ok", "architecture", "internal", pk, root, env)
+        if r1["state"] != "ran" or r1.get("round") != 1 or r1.get("peer_opinions_included") is not False:
+            fails.append(f"第 1 輪 peer_opinions_included 應為 False：{r1.get('peer_opinions_included')!r}")
         n = len(seen)
         for label, packet, want in [
             ("竄改輪次", {**later, "round": 1}, "內容在標記後被改過"),
             ("沒有輪次", seal({"finding": {}}, "review-packet", PK.encode()), "有效的輪次"),
             ("輪次超出範圍", seal({"finding": {}, "round": 4}, "review-packet", PK.encode()), "有效的輪次"),
             ("輪次是布林", seal({"finding": {}, "round": True}, "review-packet", PK.encode()), "有效的輪次"),
+            ("第 1 輪夾帶 peer_opinions", seal({"finding": {}, "round": 1, "peer_opinions": sample_peer}, "review-packet", PK.encode()), "不得包含 peer_opinions"),
+            ("第 2 輪缺少 peer_opinions", seal({"finding": {}, "round": 2}, "review-packet", PK.encode()), "缺少非空的 peer_opinions"),
+            ("第 3 輪空 peer_opinions", seal({"finding": {}, "round": 3, "peer_opinions": []}, "review-packet", PK.encode()), "缺少非空的 peer_opinions"),
         ]:
             r = call("ok", "architecture", "internal", packet, root, env)
             if r["state"] != "refused" or want not in (r["note"] or "") or len(seen) != n:
                 fails.append(f"輪次「{label}」→ refused 且不得送出（得到 {r['state']}、{r['note']!r}）")
             n = len(seen)
         r = call("ok", "architecture", "internal", seal({"finding": {}}, "eval-fixture", PK.encode()), root, env)
-        if r["state"] != "ran" or r.get("round") is not None: fails.append("評測審查包沒有輪次：照常送出、round 為 null")
+        if r["state"] != "ran" or r.get("round") is not None or r.get("peer_opinions_included") is not False:
+            fails.append("評測審查包沒有輪次：照常送出、round 為 null、peer_opinions_included 為 False")
         n = len(seen)
         r = call("pub", "architecture", "internal", pk, root, env)
         if r["state"] != "refused" or len(seen) != n: fails.append("分級不允許 → refused 且不得送出")
