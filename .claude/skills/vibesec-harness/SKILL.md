@@ -65,7 +65,7 @@ git -C "$TARGET" diff --name-only <base>...HEAD -- package.json package-lock.jso
 - 對熱門套件名單（`config/slopsquat/popular-npm.txt`、`popular-pypi.txt`）做字串距離（PyPI 名稱先依 PEP 503 正規化；編輯距離 ≤ 2 且不相等，相鄰易位算 1、≤ 5 字元的名稱只認 1；鎖定檔的間接相依只查黑名單）→ `vibesec.g1.hallucinated-package`；命中黑名單（`config/slopsquat/blacklist.yaml`）→ `hallucinated-package`。允許清單（`config/slopsquat/allowlist.yaml`）不跳過檢查：只把條目 `bypass` 列出的檢查（registry_health / low_download / cooldown / blacklist / similarity）在版本相符且未過期時降為 advisory，安裝 hook 不可放行（docs/02「套件例外」）。
 - 掃 `scan_agent_rule_files` 中出現的套件名（`.cursorrules`、`AGENTS.md`、`SKILL.md`、`*.md`）同上處理；`-r`、`-e`、`--index-url` 這類帶值旗標的值不是套件名。
 - 讀 `package.json scripts.postinstall|preinstall|install` 與 `setup.py`：含 `curl|wget|fetch|http`、`process.env`、`~/.aws|~/.npmrc|~/.ssh|keychain`、`claude|gemini|codex` CLI 呼叫 → `vibesec.g1.postinstall-egress`。
-- 每個 CVE 查 EPSS（`https://api.first.org/data/v1/epss?cve=`）與 KEV（`https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`）；查不到填 `null` + `notes`；KEV 命中且版本在範圍 → `vibesec.g1.kev-hit`。
+- 每個 CVE 查 EPSS 與 KEV：以 `python3 scripts/enrich_cve.py --input reports/raw/G1/grype.sarif --optional-input reports/raw/G1/trivy.sarif --kev-feed <kev.json> --kev-source <kev-source.json> --out reports/raw/G1/enrichment.json [--online]` 執行（預設離線不外送 CVE 清單，全部記 `skipped`；**對外部專案使用 `--online` 前須先取得維護者同意**，AGENTS.md 規則 7，#348）；查不到填 `null` + `notes`；KEV 命中且版本在範圍 → `vibesec.g1.kev-hit`。
 
 ### G2 機密（永遠全歷史）
 

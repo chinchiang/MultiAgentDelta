@@ -208,74 +208,14 @@ jobs:
           mkdir -p reports .cache
           python3 scripts/fetch_kev.py --out .cache/kev.json --meta reports/kev-source.json
 
-      - name: EPSS / KEV 富化（inline python, stdlib；分欄記錄、不混算）
-        continue-on-error: true
+      - name: EPSS / KEV 富化（scripts/enrich_cve.py）
         run: |
-          python3 -I - <<'EOF'
-          # 由 Grype/Trivy 輸出收集 CVE，查 FIRST EPSS 與 CISA KEV。
-          # 不可違反：EPSS 與查詢日、KEV 與日期分欄記錄；不做 CVSS × EPSS × 信心 乘法。
-          import json, re, pathlib, datetime, urllib.request, urllib.error, os
-          NOW = datetime.datetime.now(datetime.timezone.utc)
-          def iso(dt): return dt.replace(microsecond=0).isoformat()
-          REPORTS = pathlib.Path("reports"); REPORTS.mkdir(exist_ok=True)
-          CACHE = pathlib.Path(".cache"); CACHE.mkdir(exist_ok=True)
-
-          # 收集 CVE
-          cves = set()
-          for p in ["reports/grype-full.json", "reports/grype-full.sarif", "reports/trivy-full.sarif"]:
-              fp = pathlib.Path(p)
-              if not fp.exists(): continue
-              cves |= set(re.findall(r'CVE-\d{4}-\d{4,7}', fp.read_text(encoding="utf-8", errors="replace")))
-          cves = sorted(cves)
-          print(f"收集到 {len(cves)} 個 CVE")
-
-          enrichment = {}
-
-          # KEV 清單：由前一步 scripts/fetch_kev.py 取得（官網 → 鏡像 → 快取），格式檢查與 g1_kev.py 共用。
-          # feed 不可用 → kev_set = None：每筆 kev 記 null（未知），不是 false（incomplete ≠ pass，AGENTS.md #2）
-          import sys; sys.path.insert(0, "scripts")
-          from g1_kev import load_kev
-          kev_set, kev_released, kev_reason = None, None, None
-          try:
-              kev_src = json.loads(pathlib.Path("reports/kev-source.json").read_text(encoding="utf-8"))
-          except Exception as e:
-              kev_src = {"status": "unknown", "status_reason": f"來源紀錄無法讀取：{type(e).__name__}"}
-          try:
-              if kev_src.get("status") not in ("fetched", "cached"):
-                  raise ValueError(kev_src.get("status_reason") or "KEV feed 未取得")
-              kev_set, kev_released = load_kev(CACHE / "kev.json", kev_src)   # 新鮮度與 g1_kev.py 同一套判斷（#546）
-          except Exception as e:
-              kev_set, kev_reason = None, f"KEV 未知：{type(e).__name__}: {e}"
-              print(kev_reason)
-          kev_checked_at = iso(NOW) if kev_set is not None else None
-
-          # EPSS 逐一（或批次）查詢，附查詢日
-          query_date = NOW.date().isoformat()
-          for cve in cves:
-              epss = None; epss_date = None
-              try:
-                  req = urllib.request.Request(f"https://api.first.org/data/v1/epss?cve={cve}",
-                                               headers={"User-Agent": "vibesec-nightly"})
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      d = json.loads(r.read().decode("utf-8"))
-                  rows = d.get("data", [])
-                  if rows:
-                      epss = rows[0].get("epss")
-                      epss_date = rows[0].get("date")
-              except Exception as e:
-                  print(f"EPSS {cve} 失敗：{e}")
-              enrichment[cve] = {
-                  "epss": epss, "epss_date": epss_date, "epss_query_date": query_date,
-                  # KEV 與日期分欄；feed 不可用時 kev/kev_date/kev_checked_at 皆 null 並附原因
-                  "kev": (cve in kev_set) if kev_set is not None else None,
-                  "kev_date": kev_set.get(cve) if kev_set is not None else None,
-                  "kev_checked_at": kev_checked_at, "kev_catalog_released": kev_released,
-                  "kev_source": kev_src.get("source") if kev_set is not None else None,
-                  "kev_status_reason": kev_reason,
-              }
-          (REPORTS / "enrichment.json").write_text(json.dumps(enrichment, ensure_ascii=False, indent=2), encoding="utf-8")
-          print(f"寫出 reports/enrichment.json（{len(enrichment)} 筆）")
-          EOF
+          python3 -I scripts/enrich_cve.py \
+            --input reports/grype-full.json \
+            --optional-input reports/grype-full.sarif \
+            --optional-input reports/trivy-full.sarif \
+            --kev-feed .cache/kev.json --kev-source reports/kev-source.json \
+            --out reports/enrichment.json --summary-out "${GITHUB_STEP_SUMMARY:-/dev/null}" --online
 
       # KEV 命中 → vibesec.g1.kev-hit（blocking）。不設 continue-on-error：有命中時 scripts/g1_kev.py 退出碼 1、
       # 缺 grype 結果或 KEV feed（下載失敗且無快取）時退出碼 2（incomplete ≠ pass，AGENTS.md #2），兩者都讓 job 變紅並由 notify 開 issue。

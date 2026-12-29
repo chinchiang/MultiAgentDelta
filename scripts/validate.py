@@ -558,6 +558,11 @@ def _check_rulings_and_selftests():
                 _sc = json.load(open(_cs)); _V.check_schema(_sc); ok("schema 合法: call-record")
             else:
                 err("缺 schemas/call-record.schema.json")
+            _es = ROOT / "schemas/enrichment.schema.json"
+            if _es.exists():
+                _se = json.load(open(_es)); _V.check_schema(_se); ok("schema 合法: enrichment")
+            else:
+                err("缺 schemas/enrichment.schema.json")
             import g4_review as _g4
             _cfg4 = _g4.load_cfg()
             from vibesec_policy import load_policy as _load_policy
@@ -1177,6 +1182,11 @@ def _check_ci_invariants():
         # 報告彙整只能在判定之後、以 python3 -I 執行受信任樹的 build_reports.py（#318）
         for _m in _ci.build_reports_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}):
             err(f".github/workflows/pr-gates.yml：{_m}（#318）"); _n_ci += 1
+        # EPSS／KEV 富化不得 inline、不得 continue-on-error，PR 須呼叫 _trusted/（#348）
+        if "nightly-full.yml" in _wf:
+            for _m in _ci.enrichment_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {},
+                                            yaml.safe_load(_wf["nightly-full.yml"]) or {}):
+                err(f".github/workflows：{_m}（#348）"); _n_ci += 1
         # 改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 提醒（#368）
         _bc = _wf.get("pr-base-changed.yml")
         for _m in _ci.base_change_wiring(yaml.safe_load(_wf["pr-gates.yml"]) or {}, (yaml.safe_load(_bc) or {}) if _bc else None):

@@ -809,7 +809,9 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
         ["## 1. 閘門狀態矩陣", *_matrix(gate_ids, gates, verdict)],
         ["## 2. INCOMPLETE（未完成，不等於通過）", *_incomplete_lines(incomplete, verdict, gates)],
         ["## 3. 致命三要素（G0）", *_trifecta(g0_included, inputs.get("threat_model"))],
-        ["## 4. 發現（依 priority）", *([f"priority／due_date 無法計算：{ctx.sla_problem}（不套用預設值，#347）"] if ctx.sla_problem else []),
+        ["## 4. 發現（依 priority）",
+         *([f"priority／due_date 無法計算：{ctx.sla_problem}（不套用預設值，#347）"] if ctx.sla_problem else []),
+         *([inputs["enrichment_note"]] if inputs.get("enrichment_note") else []),
          *_findings_table(findings_doc["findings"])],
         ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates)],
         ["## 6. 需人工裁決", *_human_review(findings_doc["findings"], list(violations))],
@@ -826,6 +828,98 @@ def _mark_harness_todo(f: dict) -> None:
     harness 只補有這個標記的欄位，不改其他欄位（#318 brief）。"""
     if (f.get("location") or {}).get("kind") == "architecture" and "description" not in f:
         f["notes"] = _append_notes(f.get("notes"), HARNESS_TODO)
+
+
+def _iso_date_only(val) -> str | None:
+    """ISO 日期或時間戳 → YYYY-MM-DD；不合法 → None。"""
+    import datetime
+    if not isinstance(val, str) or len(val) < 10:
+        return None
+    try:
+        return datetime.date.fromisoformat(val[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def apply_enrichment(findings: list[dict], enrichment: dict | None,
+                     enrichment_problem: str | None = None) -> str | None:
+    """把 scripts/enrich_cve.py 的富化檔併入 findings 的 epss／epss_date／kev／kev_date（#348、#349）。
+    規則（AGENTS.md 規則 4，分欄記錄不混算）：
+      - finding 沒有 cve：不動、不寫原因。
+      - 富化檔缺席或讀不到（enrichment is None）：epss/epss_date 維持 null；有 enrichment_problem 時 notes 寫明原因，
+        並回傳給 summary.md 的提示文字（既有 g1_kev 確認的 kev/kev_date 不被覆蓋）。
+      - 富化檔裡沒有這個 CVE：epss/epss_date 填 null（若原本無 kev 亦維持 null），notes 寫「富化檔未涵蓋此 CVE」。
+      - epss_status == "ok"：填入 number epss 與查詢日 epss_date；not_found/error/skipped → null，notes 寫明狀態與原因。
+      - KEV（#349 補充）：kev=True → kev_date 取富化檔 kev_date（收錄日）；kev=False → kev_date 取 kev_checked_at 的日期（查詢日）；
+        kev=None → kev 與 kev_date 皆 null（若原本無 g1_kev 命中），notes 寫明原因。
+    回傳給 summary.md 的富化狀態提示（complete 且無問題時回傳 None）。"""
+    cves_map = enrichment.get("cves") if isinstance(enrichment, dict) and isinstance(enrichment.get("cves"), dict) else None
+    note_for_summary: str | None = None
+    if cves_map is None:
+        if enrichment is not None:
+            enrichment_problem = enrichment_problem or "富化檔格式不符（缺少 cves 對映）"
+        if enrichment_problem:
+            note_for_summary = f"EPSS／KEV 富化檔不可用：{enrichment_problem}（#348）"
+            for f in findings:
+                if f.get("cve"):
+                    f["epss"], f["epss_date"] = None, None
+                    f["notes"] = _append_notes(f.get("notes"), f"EPSS／KEV 富化檔不可用（{enrichment_problem}）")
+        return note_for_summary
+
+    if enrichment.get("status") != "complete":
+        why = enrichment.get("status_reason") or "狀態非 complete"
+        note_for_summary = f"EPSS／KEV 富化未完整（{enrichment.get('status')}）：{why}（#348）"
+
+    for f in findings:
+        cve = f.get("cve")
+        if not cve:
+            continue
+        rec = cves_map.get(cve)
+        if not isinstance(rec, dict):
+            f["epss"], f["epss_date"] = None, None
+            if f.get("kev") is None:
+                f["kev"], f["kev_date"] = None, None
+            f["notes"] = _append_notes(f.get("notes"), "富化檔未涵蓋此 CVE")
+            continue
+
+        added_notes: list[str] = []
+        # EPSS
+        est = rec.get("epss_status")
+        edate = _iso_date_only(rec.get("epss_date"))
+        eval_num = rec.get("epss")
+        if est == "ok" and isinstance(eval_num, (int, float)) and not isinstance(eval_num, bool) \
+                and 0.0 <= float(eval_num) <= 1.0 and edate is not None:
+            f["epss"], f["epss_date"] = float(eval_num), edate
+        else:
+            f["epss"], f["epss_date"] = None, None
+            why = rec.get("epss_status_reason")
+            added_notes.append(f"EPSS {est or 'unavailable'}" + (f"（{why}）" if why else ""))
+
+        # KEV（#349：kev 非 null 時 kev_date 必有值；true=收錄日，false=查詢日 kev_checked_at[:10]）
+        kval = rec.get("kev")
+        if kval is True:
+            kd = _iso_date_only(rec.get("kev_date"))
+            if kd is not None:
+                f["kev"], f["kev_date"] = True, kd
+            elif f.get("kev") is None:
+                f["kev"], f["kev_date"] = None, None
+                added_notes.append("KEV 為 true 但缺少有效的 kev_date，填 null（#349）")
+        elif kval is False:
+            kd = _iso_date_only(rec.get("kev_checked_at"))
+            if kd is not None:
+                f["kev"], f["kev_date"] = False, kd
+            elif f.get("kev") is None:
+                f["kev"], f["kev_date"] = None, None
+                added_notes.append("KEV 為 false 但缺少有效的 kev_checked_at，填 null（#349）")
+        else:
+            if f.get("kev") is None:
+                f["kev"], f["kev_date"] = None, None
+            why = rec.get("kev_status_reason")
+            added_notes.append(why or "KEV feed 不可用")
+
+        if added_notes:
+            f["notes"] = _append_notes(f.get("notes"), *added_notes)
+    return note_for_summary
 
 
 def assign_priority(findings: list[dict], threat_model, ctx: Context) -> None:
@@ -899,6 +993,9 @@ def build(inputs: dict, ctx: Context) -> dict:
         commits = []
     merged: dict[str, int] = {}
     unique = _ordered_unique(findings, merged)
+    enrichment_note = apply_enrichment(unique, inputs.get("enrichment"), inputs.get("enrichment_problem"))
+    if enrichment_note:
+        inputs = {**inputs, "enrichment_note": enrichment_note}
     assign_priority(unique, inputs.get("threat_model"), ctx)
     for g, why in count_mismatches(unique, gates, merged).items():
         add(g, why)
@@ -928,6 +1025,7 @@ def _parse_args(argv):
     ap.add_argument("--review-findings", help="G4=<g4_review gate --findings-out 的輸出>")
     ap.add_argument("--verdict", help="gate_verdict enforce --json-out 的輸出")
     ap.add_argument("--threat-model")
+    ap.add_argument("--enrichment", help="scripts/enrich_cve.py 寫出的 EPSS／KEV 富化 JSON（#348）")
     ap.add_argument("--not-included-reason")
     ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff",
                     help="後備範圍：只用於沒有提供 gate JSON 的 G1／G2；政策例外依各閘門 JSON 的 scope 判定（#532）")
@@ -1020,6 +1118,8 @@ def read_inputs(gate_specs: dict, sarifs: list, review: str | None, a) -> dict:
             inputs[key] = data
     if a.verdict is not None:
         inputs["verdict"], inputs["verdict_problem"] = _read_json(a.verdict)
+    if a.enrichment is not None:
+        inputs["enrichment"], inputs["enrichment_problem"] = _read_json(a.enrichment)
     inputs["gate_problems"] = problems
     return inputs
 

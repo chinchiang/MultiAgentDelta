@@ -721,6 +721,46 @@ BUILD_REPORTS_CALL = "python3 -I _trusted/scripts/build_reports.py"
 _CMD_SEP = re.compile(r"\n|;|&&|\|\|?")
 
 
+ENRICH_TRUSTED_CALL = "python3 -I _trusted/scripts/enrich_cve.py"
+ENRICH_LOCAL_CALL = "python3 -I scripts/enrich_cve.py"
+
+
+def enrichment_wiring(pr_gates: dict, nightly: dict) -> list[str]:
+    """EPSS／KEV 富化（#348）：
+      - pr-gates.yml 的 g1-supply-chain 必須呼叫 `_trusted/scripts/enrich_cve.py`（不得呼叫工作區的 scripts/）；
+      - nightly-full.yml 的 g1-full 必須呼叫 `scripts/enrich_cve.py`；
+      - 兩者皆不得有 inline Python（heredoc／-c），也不得設 continue-on-error；
+      - 不得另有 inline 步驟寫出 enrichment.json。"""
+    out: list[str] = []
+    for wf_name, wf, job_name, want_call in (
+        ("pr-gates.yml", pr_gates, "g1-supply-chain", ENRICH_TRUSTED_CALL),
+        ("nightly-full.yml", nightly, "g1-full", ENRICH_LOCAL_CALL),
+    ):
+        steps = (((wf or {}).get("jobs") or {}).get(job_name) or {}).get("steps") or []
+        matched = []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            code = _code_lines(st)
+            if "enrich_cve.py" in code or "enrichment.json" in code:
+                if "build_reports.py" in code:
+                    continue
+                matched.append((st, code))
+        if not matched:
+            out.append(f"{wf_name} {job_name} 沒有呼叫 `{want_call}` 的 EPSS／KEV 富化步驟")
+            continue
+        for st, code in matched:
+            label = f"{wf_name} {job_name}「{st.get('name', '?')}」"
+            if _has_inline_python(code):
+                out.append(f"{label}含 inline Python（heredoc／-c），EPSS／KEV 富化必須透過 scripts/enrich_cve.py")
+            if st.get("continue-on-error") is True or str(st.get("continue-on-error") or "").lower() == "true":
+                out.append(f"{label}不得設定 continue-on-error（API 失敗由 enrich_cve.py 回 exit 0 並記 unavailable）")
+            calls = [seg for seg in _CMD_SEP.split(code) if "enrich_cve.py" in seg and "[ -f " not in seg]
+            if not calls or any(want_call not in seg for seg in calls):
+                out.append(f"{label}必須以 `{want_call}` 執行 EPSS／KEV 富化")
+    return out
+
+
 def build_reports_wiring(pr_gates: dict) -> list[str]:
     """報告彙整必須以隔離模式執行受信任樹的 scripts/build_reports.py（#318 PR B）：目錄、政策、schema 都取自 _trusted/，
     PR head 只提供資料。所以 pr-gates.yml 裡：
@@ -2975,6 +3015,25 @@ def _merge_diff_and_suppression_selftest() -> list[str]:
     fails += _issue549_selftest()
     fails += _issue554_selftest()
     fails += _issue362_330_selftest()
+    fails += _enrichment_wiring_selftest()
+    return fails
+
+
+def _enrichment_wiring_selftest() -> list[str]:
+    ok_pr = {"jobs": {"g1-supply-chain": {"steps": [{"name": "EPSS", "run": f"{ENRICH_TRUSTED_CALL} --out reports/enrichment.json --online\n"}]}}}
+    ok_ng = {"jobs": {"g1-full": {"steps": [{"name": "EPSS", "run": f"{ENRICH_LOCAL_CALL} --out reports/enrichment.json --online\n"}]}}}
+    bad_inline = {"jobs": {"g1-full": {"steps": [{"name": "EPSS", "run": "python3 -I - <<'EOF'\nopen('reports/enrichment.json','w')\nEOF\n"}]}}}
+    bad_coe = {"jobs": {"g1-full": {"steps": [{"name": "EPSS", "continue-on-error": True, "run": f"{ENRICH_LOCAL_CALL} --out reports/enrichment.json\n"}]}}}
+    bad_untrusted = {"jobs": {"g1-supply-chain": {"steps": [{"name": "EPSS", "run": f"{ENRICH_LOCAL_CALL} --out reports/enrichment.json\n"}]}}}
+    fails = []
+    if enrichment_wiring(ok_pr, ok_ng):
+        fails.append(f"enrichment_wiring 合法接線應通過：{enrichment_wiring(ok_pr, ok_ng)}")
+    if not any("inline" in m for m in enrichment_wiring(ok_pr, bad_inline)):
+        fails.append("enrichment_wiring 應擋下 inline Python")
+    if not any("continue-on-error" in m for m in enrichment_wiring(ok_pr, bad_coe)):
+        fails.append("enrichment_wiring 應擋下 continue-on-error")
+    if not any(ENRICH_TRUSTED_CALL in m for m in enrichment_wiring(bad_untrusted, ok_ng)):
+        fails.append("enrichment_wiring 應擋下 PR 呼叫非 _trusted/ 腳本")
     return fails
 
 

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/enrichment.schema.json",
+  "title": "VibeSec CVE Enrichment Output",
+  "description": "scripts/enrich_cve.py 產出的 EPSS／KEV 富化檔（#348）。EPSS 機率與查詢日、KEV 與日期分欄記錄，不做混算（AGENTS.md 規則 4）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "query_date",
+    "online",
+    "status",
+    "status_reason",
+    "cve_count",
+    "kev_available",
+    "kev_status_reason",
+    "cves"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "query_date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "online": { "type": "boolean" },
+    "status": { "type": "string", "enum": ["complete", "partial", "unavailable"] },
+    "status_reason": { "type": ["string", "null"] },
+    "cve_count": { "type": "integer", "minimum": 0 },
+    "kev_available": { "type": "boolean" },
+    "kev_status_reason": { "type": ["string", "null"] },
+    "cves": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "epss",
+          "epss_date",
+          "epss_score_date",
+          "epss_status",
+          "epss_status_reason",
+          "kev",
+          "kev_date",
+          "kev_checked_at",
+          "kev_catalog_released",
+          "kev_source",
+          "kev_status_reason"
+        ],
+        "properties": {
+          "epss": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+          "epss_date": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+          "epss_score_date": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+          "epss_status": { "type": "string", "enum": ["ok", "not_found", "error", "skipped"] },
+          "epss_status_reason": { "type": ["string", "null"] },
+          "kev": { "type": ["boolean", "null"] },
+          "kev_date": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+          "kev_checked_at": { "type": ["string", "null"], "format": "date-time" },
+          "kev_catalog_released": { "type": ["string", "null"] },
+          "kev_source": { "type": ["string", "null"] },
+          "kev_status_reason": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

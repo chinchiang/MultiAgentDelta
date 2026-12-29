@@ -65,7 +65,7 @@
 |---|---|---|
 | 技術嚴重度 | CVSS v4.0，保存完整向量與每項判定依據，由確定性計算器計分（計算器尚未實作，目前僅 `g1_kev.py` 沿用 grype 提供的向量與分數；`scoring.cvss_version: "4.0"`）；工具只給 v3.1 時照記 `cvss_version: "3.1"`，不換算 | `severity`、`cvss_version`、`cvss_vector`、`cvss_score` |
 | 企業情境 | 已知時補 Threat（E）/ Environmental（CR/IR/AR、Modified Base）指標，寫入同一向量；未知前提在 `notes` 明列 | `cvss_vector`（含 `/E:`、`/CR:` 等段）、`notes` |
-| 外部利用訊號 | 有 CVE 時記 EPSS 機率與查詢日、KEV 狀態與日期（`record_epss`、`record_kev`）；無 CVE 全填 `null` | `epss`、`epss_date`、`kev`、`kev_date` |
+| 外部利用訊號 | 有 CVE 時由 `scripts/enrich_cve.py` 產出富化檔（每筆記 `epss_status`: `ok`/`not_found`/`error`/`skipped`、總狀態 `complete`/`partial`/`unavailable`），再由 `scripts/build_reports.py --enrichment` 併入 finding（`epss`、`epss_date`、`kev`、`kev_date`；`kev: false` 時 `kev_date` 為 `kev_checked_at` 的日期，#348、#349）；無 CVE 全填 `null` | `epss`、`epss_date`、`kev`、`kev_date` |
 | 證據可信度 | E0–E3；低可信度不把高衝擊問題自動降為低風險 | `evidence_grade` |
 | 架構／控制缺口 | 無法合理套用 CVSS 時，記錄攻擊情境、影響與缺失控制，`severity` 可填工具 / reviewer 給的定性值或 `null`，`cvss_*` 全 `null`，**不硬編分數** | `location.kind: architecture`、`description`、進 `risk_register.json` |
 

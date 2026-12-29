@@ -105,6 +105,10 @@ _避免_：預演、dry run
 把閘門結果、工具輸出與判定結果，確定性地轉成四份報告的步驟（`findings.json`、`risk_register.json`、`vibesec.sarif`、`summary.md`；`scripts/build_reports.py`）。同一組輸入的輸出逐位元組相同。不做判定：狀態、計數與退出碼照抄阻擋判定的輸出；缺少的輸入讓該閘門記 incomplete，不略過。
 _避免_：產報告、報告生成（容易誤解成由 LLM 撰寫）
 
+**富化（enrichment）**：
+替發現補上外部的利用訊號（EPSS 機率與查詢日、KEV 狀態與日期；`scripts/enrich_cve.py`、`schemas/enrichment.schema.json`），每個 CVE 一筆、分欄記錄，不和 CVSS 或其他分數混算。富化不決定閘門的結果；取不到或未允許對外查詢（未傳 `--online`）時照實記成未知與原因。
+_避免_：風險評分、加權（AGENTS.md 規則 4）
+
 **黑箱健康（blackbox health）**：
 staging 黑箱閘門（G5、G6）是否需要通知：靶場看靶場驗收，外部目標看是否乾淨。
 _避免_：staging 狀態
@@ -322,6 +326,10 @@ _Avoid_: rehearsal, dry run
 **Report aggregation**:
 The step that deterministically turns gate results, tool output, and the enforcement decision into four reports (`findings.json`, `risk_register.json`, `vibesec.sarif`, `summary.md`; `scripts/build_reports.py`). The same inputs give byte-identical output. It makes no decision: statuses, counts, and the exit code are copied from the enforcement decision's output; a missing input makes that gate incomplete instead of being skipped.
 _Avoid_: report generation (easily read as written by an LLM)
+
+**Enrichment**:
+Attaching external exploitation signals (EPSS probability and query date, KEV status and date; `scripts/enrich_cve.py`, `schemas/enrichment.schema.json`) to findings, one record per CVE in separate fields, never combined with CVSS or other scores. Enrichment does not decide gate outcomes; when unavailable or outbound lookup is not permitted (`--online` omitted), it records unknown with the reason.
+_Avoid_: risk scoring, weighting (AGENTS.md rule 4)
 
 **Blackbox health**:
 Whether the staging blackbox gates (G5, G6) need a notification: the lab is judged by lab acceptance, an external target by whether it is clean.

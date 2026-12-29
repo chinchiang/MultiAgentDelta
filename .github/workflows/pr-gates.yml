@@ -218,6 +218,20 @@ jobs:
           sarif_file: reports/trivy-fs.sarif
           category: vibesec-g1-trivy
 
+      - name: EPSS / KEV 富化（scripts/enrich_cve.py）
+        if: always()
+        run: |
+          if [ -f _trusted/scripts/enrich_cve.py ]; then
+            python3 -I _trusted/scripts/enrich_cve.py \
+              --optional-input reports/grype.json \
+              --optional-input reports/grype.sarif \
+              --optional-input reports/trivy-fs.sarif \
+              --kev-feed "$RUNNER_TEMP/vibesec-kev/kev.json" --kev-source reports/kev-source.json \
+              --out reports/enrichment.json --summary-out "${GITHUB_STEP_SUMMARY:-/dev/null}" --online
+          else
+            echo "::warning::default branch 尚未有受信任的富化腳本（合併後生效）"
+          fi
+
       - name: Upload G1 reports（artifact）
         id: upload-reports
         if: always()
@@ -1220,6 +1234,12 @@ jobs:
           mkdir -p reports
           A=_artifacts
           rc=0
+          ENRICH_ARG=()
+          HELP=$(python3 -I _trusted/scripts/build_reports.py --help 2>/dev/null || true)
+          case "$HELP" in
+            *--enrichment*) ENRICH_ARG=(--enrichment "$A/vibesec-g1-reports/enrichment.json") ;;
+            *) echo "::warning::default branch 的報告彙整腳本尚不支援 --enrichment（合併後生效）" ;;
+          esac
           python3 -I _trusted/scripts/build_reports.py \
             --gate G1=reports/g1-gate.json --gate G2=reports/g2-gate.json \
             --gate G3=reports/g3-gate.json --gate G4=reports/g4-gate.json \
@@ -1232,6 +1252,7 @@ jobs:
             --sarif G3:trivy=$A/vibesec-g3-iac-reports/trivy-config.sarif \
             --sarif G4:vibesec-g4-static=$A/vibesec-g4-reports/g4-static.sarif \
             --review-findings G4=$A/vibesec-g4-reports/g4-llm-findings.json \
+            "${ENRICH_ARG[@]}" \
             --verdict reports/verdict.json --scope diff --out-dir reports || rc=$?
           [ "$rc" -eq 0 ] || echo "::error::build_reports 失敗（exit $rc），報告未產生"
           exit "$rc"
