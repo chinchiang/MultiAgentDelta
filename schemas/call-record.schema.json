@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/call-record.schema.json",
+  "title": "VibeSec Review Provider Call Record",
+  "description": "單次 review_provider.py 呼叫的簽章呼叫紀錄（#321、ADR 0007）。payload 以固定格式序列化（sort_keys、緊湊分隔）後由 OpenSSH ssh-keygen -Y sign 簽章（namespace: vibesec-review-call），提交到 reviews/g4/calls/<sha256>.json。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["payload", "signature", "namespace", "sha256"],
+  "properties": {
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "called_at",
+        "provider",
+        "family",
+        "requested_model",
+        "model",
+        "role",
+        "prompt_version",
+        "data_class",
+        "state",
+        "packet_sha256",
+        "round",
+        "peer_opinions_included",
+        "review_scope",
+        "opinion"
+      ],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "called_at": { "type": "string", "format": "date-time" },
+        "provider": { "type": "string", "minLength": 1 },
+        "family": { "type": ["string", "null"] },
+        "requested_model": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "role": { "type": "string", "minLength": 1 },
+        "prompt_version": { "type": ["string", "null"] },
+        "data_class": { "type": "string", "enum": ["public", "internal", "confidential", "pii"] },
+        "state": { "type": "string", "enum": ["ran", "refused", "timeout", "error"] },
+        "packet_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "round": { "type": ["integer", "null"], "minimum": 1, "maximum": 3 },
+        "peer_opinions_included": { "type": ["boolean", "null"] },
+        "review_scope": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["commit", "files"],
+          "properties": {
+            "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+            "files": {
+              "type": "object",
+              "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+            }
+          }
+        },
+        "opinion": { "type": ["object", "null"] }
+      }
+    },
+    "signature": { "type": "string", "minLength": 1 },
+    "namespace": { "const": "vibesec-review-call" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

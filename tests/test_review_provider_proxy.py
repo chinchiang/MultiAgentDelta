@@ -74,7 +74,11 @@ class ProviderProxy(unittest.TestCase):
         (self.root / "config/providers.yaml").write_text(yaml.safe_dump({
             "providers": {"onprem": mk(), "onprem-anthropic": mk(kind="anthropic"), "plain": mk(allowed_data_classes=["public", "internal"])},
             "rotation": {"sensitive_data_providers": ["onprem", "onprem-anthropic"]}}), encoding="utf-8")
-        self.env = {"K": TOKEN, PEPPER_ENV: PEPPER, "HOME": str(self.root)}
+        import subprocess, vibesec_signing
+        skey = self.root / "test-signing-key"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+        skey.chmod(0o600)
+        self.env = {"K": TOKEN, PEPPER_ENV: PEPPER, "HOME": str(self.root), vibesec_signing.SIGNING_KEY_ENV: str(skey)}
         self.packet = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 1}, "review-packet", PEPPER.encode())
 
     def test_the_fake_proxy_receives_requests_that_do_use_the_environment_proxy(self):

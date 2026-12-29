@@ -167,7 +167,22 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
         rec = g4_review._yaml(path)
     except Exception as e:   # YAML 錯誤：紀錄不可用，不是通過
         return None, None, None, f"{rel} 無法解析（{type(e).__name__}）", None
-    ev = g4_review.evaluate(rec, cfg, controls, path)
+    def _load_ext_call(call_ref: str) -> dict | None:
+        if not isinstance(call_ref, str) or not call_ref.strip():
+            return None
+        crel = call_ref.lstrip("./")
+        parts = pathlib.PurePosixPath(crel).parts
+        if not parts or pathlib.PurePosixPath(crel).is_absolute() or ".." in parts or g4_review.symlink_in(root, crel):
+            return None
+        cp = root / crel
+        if not cp.is_file():
+            return None
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+    ev = g4_review.evaluate(rec, cfg, controls, path, call_record_loader=_load_ext_call)
     if ev["errors"]:
         return None, None, None, f"{rel} 違規：{ev['errors'][0]}", None
     scope_problem = g4_review.review_scope_problem(rec, None, commit, repo=target)   # 審查範圍不得是空的（#571）
@@ -458,73 +473,98 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         git(home, "init", "-q"); git(home, "add", "-A"); git(home, "commit", "-qm", "base")
         rel = f"{EXTERNAL_REVIEWS}/{c1}.yaml"
         # 沒有待裁決發現、coverage 全部 pass 的紀錄：條件都滿足時 G4 會是 pass，才看得出信任上限有沒有生效
-        rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
-        for c in rec["coverage"]:
-            c.update(state="pass", reason=None)
+        # 外部 provider 須附簽章呼叫紀錄（#321）：用暫存 ed25519 金鑰簽署並以暫存 allowed_signers 驗證
+        import vibesec_signing
+        skey = D / "selftest-signing-key"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+        skey.chmod(0o600)
+        spub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+        signers = D / "allowed_signers"
+        signers.write_text(f'selftest namespaces="{vibesec_signing.NAMESPACE}" {" ".join(spub)}\n', encoding="utf-8")
 
-        def put(record, name=c1):
-            p = home / EXTERNAL_REVIEWS / f"{name}.yaml"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(yaml.safe_dump(record, allow_unicode=True), encoding="utf-8")
+        def attach_signed_calls(record: dict, base_dir: pathlib.Path) -> dict:
+            r2, stubs = g4_review._make_stub_calls(record)
+            for cref, cr in stubs.items():
+                sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
+                signed = {**cr, "signature": sig}
+                cp = base_dir / cref
+                cp.parent.mkdir(parents=True, exist_ok=True)
+                cp.write_text(json.dumps(signed, ensure_ascii=False, indent=2), encoding="utf-8")
+            return r2
 
-        def ext(why):
-            g = check(scan(repo, out, script, review_root=home), why)
-            return g, g["status_reason"] or "", next((c for c in g["coverage"] if c["control_id"] == g4_review.LLM_CONTROL), {})
+        saved_signers = g4_review.ALLOWED_SIGNERS
+        g4_review.ALLOWED_SIGNERS = signers
+        try:
+            rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
+            for c in rec["coverage"]:
+                c.update(state="pass", reason=None)
+            rec = attach_signed_calls(rec, home)
 
-        g, why, llm = ext("外部紀錄缺席")
-        none_gate = g   # 沒有紀錄時就是靜態結果加上 LLM pending，用來推導有紀錄時的預期狀態
-        if f"沒有 {rel}" not in why or llm.get("state") != "pending" or g["status"] != "incomplete":
-            fails.append(f"沒有 reviews/g4/external/<HEAD>.yaml → LLM 審查 pending、G4 incomplete（得到 {g['status']}：{why}）")
-        put(rec)   # 只放在工作目錄、尚未提交
-        g, why, _ = ext("外部紀錄未提交")
-        if f"審查紀錄 {rel}" not in why or "尚未提交到本 repo" not in why or g["status"] != "pending":
-            fails.append(f"未提交到本 repo 的外部紀錄會被讀取但最高 pending（得到 {g['status']}：{why}）")
-        git(home, "add", "-A"); git(home, "commit", "-qm", "record")
-        g, why, _ = ext("外部紀錄只在本機 HEAD")   # #503：沒有受信任分支（沒有 fetch／origin）→ fail-closed
-        if g["status"] != "pending" or "取不到受信任分支" not in why:
-            fails.append(f"外部紀錄已提交、但取不到受信任分支 → 最高 pending（得到 {g['status']}：{why}）")
-        git(home, "update-ref", "refs/remotes/origin/main", "HEAD~1")   # 受信任分支還沒有這份紀錄
-        g, why, _ = ext("外部紀錄不在受信任分支")
-        if g["status"] != "pending" or "不在受信任分支" not in why or rel not in why:
-            fails.append(f"外部紀錄只在本機 HEAD、不在受信任分支 → 最高 pending（#503；得到 {g['status']}：{why}）")
-        git(home, "update-ref", "refs/remotes/origin/main", "HEAD")   # 視同已經 PR 合併
-        committed, why, llm = ext("外部紀錄已提交")
-        if f"審查紀錄 {rel}" not in why or "尚未提交" in why or committed["status"] != "pass" or llm.get("state") != "pass":
-            fails.append(f"已提交、條件都滿足的外部紀錄 → G4 pass（得到 {committed['status']}：{why}）")
-        put(dict(rec, recorded_by={**rec["recorded_by"], "note": "本機改過、未提交"}))   # 已追蹤，但工作目錄的內容不是提交的版本
-        g, why, _ = ext("外部紀錄有未提交的修改")
-        if g["status"] != "pending" or "尚未提交到本 repo" not in why:
-            fails.append(f"外部紀錄在本 repo 有未提交的修改 → 最高 pending（得到 {g['status']}：{why}）")
-        git(home, "checkout", "--", rel)
-        rec_unsigned = dict(rec, recorded_by={"handle": ""})
-        put(rec_unsigned); git(home, "commit", "-qam", "unsigned"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
-        g, why, _ = ext("外部紀錄未經人確認")
-        if g["status"] == "pass" or "recorded_by.handle" not in why:
-            fails.append(f"recorded_by.handle 空白的外部紀錄不能讓 G4 pass（得到 {g['status']}：{why}）")
-        put(rec); git(home, "commit", "-qam", "signed"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
-        rec_human = g4_review._example(); rec_human.update(commit=c1, scope="full", diff_base=None)   # 有待人工裁決的發現：照 g4_review 的規則推導
-        put(rec_human); git(home, "commit", "-qam", "needs ruling"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
-        g, why, _ = ext("外部紀錄待裁決")
-        ev = g4_review.evaluate(rec_human, g4_review.load_cfg(), g4_review.known_controls())
-        expected = g4_review.derive_gate(none_gate, rec_human, ev, None, rel)[0]["status"]
-        if g["status"] != expected or "待人工裁決" not in why:
-            fails.append(f"外部紀錄的狀態照 g4_review 的規則推導（預期 {expected}，得到 {g['status']}：{why}）")
-        put(rec); git(home, "commit", "-qam", "signed again"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
-        (repo / "app.py").write_text("print('changed')\n")   # 目標有未提交的修改：掃描內容不是紀錄審查的 commit
-        g, why, _ = ext("目標有未提交修改")
-        if "未提交的修改" not in why or f"審查紀錄 {rel}" in why:
-            fails.append(f"目標追蹤中檔案有未提交修改 → 不採用紀錄（得到 {g['status']}：{why}）")
-        git(repo, "commit", "-qam", "c2")
-        c2 = git(repo, "rev-parse", "HEAD").stdout.strip()
-        g, why, _ = ext("目標前進")
-        if f"沒有 {EXTERNAL_REVIEWS}/{c2}.yaml" not in why or f"審查紀錄 {rel}" in why:
-            fails.append(f"目標 HEAD 前進後，舊 commit 的紀錄不再適用（得到 {g['status']}：{why}）")
-        put(rec, c2)   # 檔名是 c2，內容審的是 c1
-        g, why, _ = ext("檔名與 commit 不符")
-        if "違規" not in why or "不一致" not in why or g["status"] == "pass":
-            fails.append(f"檔名與紀錄 commit 不一致 → 紀錄違規、不採用（得到 {g['status']}：{why}）")
-        if git(repo, "status", "--porcelain").stdout.strip():
-            fails.append("掃描不得改動被測專案的工作目錄")
+            def put(record, name=c1):
+                p = home / EXTERNAL_REVIEWS / f"{name}.yaml"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(yaml.safe_dump(record, allow_unicode=True), encoding="utf-8")
+
+            def ext(why):
+                g = check(scan(repo, out, script, review_root=home), why)
+                return g, g["status_reason"] or "", next((c for c in g["coverage"] if c["control_id"] == g4_review.LLM_CONTROL), {})
+
+            g, why, llm = ext("外部紀錄缺席")
+            none_gate = g   # 沒有紀錄時就是靜態結果加上 LLM pending，用來推導有紀錄時的預期狀態
+            if f"沒有 {rel}" not in why or llm.get("state") != "pending" or g["status"] != "incomplete":
+                fails.append(f"沒有 reviews/g4/external/<HEAD>.yaml → LLM 審查 pending、G4 incomplete（得到 {g['status']}：{why}）")
+            put(rec)   # 只放在工作目錄、尚未提交
+            g, why, _ = ext("外部紀錄未提交")
+            if f"審查紀錄 {rel}" not in why or "尚未提交到本 repo" not in why or g["status"] != "pending":
+                fails.append(f"未提交到本 repo 的外部紀錄會被讀取但最高 pending（得到 {g['status']}：{why}）")
+            git(home, "add", "-A"); git(home, "commit", "-qm", "record")
+            g, why, _ = ext("外部紀錄只在本機 HEAD")   # #503：沒有受信任分支（沒有 fetch／origin）→ fail-closed
+            if g["status"] != "pending" or "取不到受信任分支" not in why:
+                fails.append(f"外部紀錄已提交、但取不到受信任分支 → 最高 pending（得到 {g['status']}：{why}）")
+            git(home, "update-ref", "refs/remotes/origin/main", "HEAD~1")   # 受信任分支還沒有這份紀錄
+            g, why, _ = ext("外部紀錄不在受信任分支")
+            if g["status"] != "pending" or "不在受信任分支" not in why or rel not in why:
+                fails.append(f"外部紀錄只在本機 HEAD、不在受信任分支 → 最高 pending（#503；得到 {g['status']}：{why}）")
+            git(home, "update-ref", "refs/remotes/origin/main", "HEAD")   # 視同已經 PR 合併
+            committed, why, llm = ext("外部紀錄已提交")
+            if f"審查紀錄 {rel}" not in why or "尚未提交" in why or committed["status"] != "pass" or llm.get("state") != "pass":
+                fails.append(f"已提交、條件都滿足的外部紀錄 → G4 pass（得到 {committed['status']}：{why}）")
+            put(dict(rec, recorded_by={**rec["recorded_by"], "note": "本機改過、未提交"}))   # 已追蹤，但工作目錄的內容不是提交的版本
+            g, why, _ = ext("外部紀錄有未提交的修改")
+            if g["status"] != "pending" or "尚未提交到本 repo" not in why:
+                fails.append(f"外部紀錄在本 repo 有未提交的修改 → 最高 pending（得到 {g['status']}：{why}）")
+            git(home, "checkout", "--", rel)
+            rec_unsigned = dict(rec, recorded_by={"handle": ""})
+            put(rec_unsigned); git(home, "commit", "-qam", "unsigned"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
+            g, why, _ = ext("外部紀錄未經人確認")
+            if g["status"] == "pass" or "recorded_by.handle" not in why:
+                fails.append(f"recorded_by.handle 空白的外部紀錄不能讓 G4 pass（得到 {g['status']}：{why}）")
+            put(rec); git(home, "commit", "-qam", "signed"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
+            rec_human = g4_review._example(); rec_human.update(commit=c1, scope="full", diff_base=None)   # 有待人工裁決的發現：照 g4_review 的規則推導
+            put(rec_human); git(home, "commit", "-qam", "needs ruling"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
+            g, why, _ = ext("外部紀錄待裁決")
+            ev = g4_review.evaluate(rec_human, g4_review.load_cfg(), g4_review.known_controls())
+            expected = g4_review.derive_gate(none_gate, rec_human, ev, None, rel)[0]["status"]
+            if g["status"] != expected or "待人工裁決" not in why:
+                fails.append(f"外部紀錄的狀態照 g4_review 的規則推導（預期 {expected}，得到 {g['status']}：{why}）")
+            put(rec); git(home, "commit", "-qam", "signed again"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
+            (repo / "app.py").write_text("print('changed')\n")   # 目標有未提交的修改：掃描內容不是紀錄審查的 commit
+            g, why, _ = ext("目標有未提交修改")
+            if "未提交的修改" not in why or f"審查紀錄 {rel}" in why:
+                fails.append(f"目標追蹤中檔案有未提交修改 → 不採用紀錄（得到 {g['status']}：{why}）")
+            git(repo, "commit", "-qam", "c2")
+            c2 = git(repo, "rev-parse", "HEAD").stdout.strip()
+            g, why, _ = ext("目標前進")
+            if f"沒有 {EXTERNAL_REVIEWS}/{c2}.yaml" not in why or f"審查紀錄 {rel}" in why:
+                fails.append(f"目標 HEAD 前進後，舊 commit 的紀錄不再適用（得到 {g['status']}：{why}）")
+            put(rec, c2)   # 檔名是 c2，內容審的是 c1
+            g, why, _ = ext("檔名與 commit 不符")
+            if "違規" not in why or "不一致" not in why or g["status"] == "pass":
+                fails.append(f"檔名與紀錄 commit 不一致 → 紀錄違規、不採用（得到 {g['status']}：{why}）")
+            if git(repo, "status", "--porcelain").stdout.strip():
+                fails.append("掃描不得改動被測專案的工作目錄")
+        finally:
+            g4_review.ALLOWED_SIGNERS = saved_signers
     # 目標是本 repo 的本機執行：工作目錄的紀錄與程式變更也要檢查（以暫存 repo 代替本 repo：改 g4_review 的 PROJECT）
     with tempfile.TemporaryDirectory() as d:
         D = pathlib.Path(d)
@@ -534,12 +574,25 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "c1")
         c1 = git(repo, "rev-parse", "HEAD").stdout.strip()
         rel = f"reviews/g4/{c1}.yaml"
+        import vibesec_signing
+        skey2 = D / "selftest-signing-key-2"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey2), "-q"], check=True, timeout=30)
+        skey2.chmod(0o600)
+        spub2 = pathlib.Path(str(skey2) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+        signers2 = D / "allowed_signers_2"
+        signers2.write_text(f'selftest namespaces="{vibesec_signing.NAMESPACE}" {" ".join(spub2)}\n', encoding="utf-8")
         rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
         for c in rec["coverage"]:
             c.update(state="pass", reason=None)
-        (repo / "reviews/g4").mkdir(parents=True)
-        saved = g4_review.PROJECT, g4_review.REVIEWS_DIR
-        g4_review.PROJECT, g4_review.REVIEWS_DIR = repo.resolve(), repo.resolve() / "reviews/g4"
+        rec, stubs2 = g4_review._make_stub_calls(rec)
+        for cref, cr in stubs2.items():
+            sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey2)
+            cp = repo / cref
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(json.dumps({**cr, "signature": sig}, ensure_ascii=False, indent=2), encoding="utf-8")
+        (repo / "reviews/g4").mkdir(parents=True, exist_ok=True)
+        saved = g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS
+        g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS = repo.resolve(), repo.resolve() / "reviews/g4", signers2
         try:
             def own(why):
                 g = check(scan(repo, out, script), why)
@@ -614,7 +667,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
                 if g["status"] != "incomplete" or "無法解析" not in (g["status_reason"] or ""):
                     fails.append(f"g4-gate.json {label} → incomplete 並寫明理由（得到 {g['status']}：{g['status_reason']}）")
         finally:
-            g4_review.PROJECT, g4_review.REVIEWS_DIR = saved
+            g4_review.PROJECT, g4_review.REVIEWS_DIR, g4_review.ALLOWED_SIGNERS = saved
     # mcp_resource_indicator：判定案例在 scripts/g4_mcp.py selftest；這裡驗證經 CI 同一段靜態步驟併進 gate JSON 與 SARIF
     imp, srv = "from " + "mcp.server.fastmcp import FastMCP\n", "mcp = Fast" + "MCP('notes')\n"
     with tempfile.TemporaryDirectory() as d:   # 經 scan：發現進 SARIF 與 findings_count，coverage 有 VS-G4-MCP-RESOURCE-INDICATOR

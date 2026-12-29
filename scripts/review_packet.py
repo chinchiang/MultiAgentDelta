@@ -325,6 +325,9 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
     files = {mask(name, hits, pepper): numbered(mask(text, hits, pepper), ranges.get(name)) for name, text in raw.items()}
     if len(files) != len(raw):   # 兩個檔名遮罩後相同：dict 會默默少一個檔案
         raise PacketError("遮罩後有檔名相同：無法分辨檔案，不產生審查包")
+    # 受審範圍（#321、#361）：受審 commit 加上每個涵蓋檔案（含威脅模型）在該 commit 的整個檔案 git blob ID
+    scope_paths = sorted({threat_model, *raw.keys()})
+    scope_blobs = {mask(name, hits, pepper): _git(target, "rev-parse", f"{sha}:{name}").strip() for name in scope_paths}
     skipped = [mask(name, hits, pepper) for name in skipped]
     pkt = mask_obj(dict(base), hits, pepper)
     raised = ""
@@ -337,6 +340,7 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
                      "note": "唯讀審查被測專案；只能依本審查包判斷。source_files 是 commit 的原文，每行前綴為行號，引用時用 path:line。" + UNTRUSTED_NOTE}
     if diff_base:
         pkt["target"]["diff_base"] = base_sha
+    pkt["review_scope"] = {"commit": sha, "files": scope_blobs}   # 由來源標記涵蓋；review_provider 簽進呼叫紀錄（#321）
     pkt["round"] = round_no   # 由來源標記涵蓋；review_provider 只認這裡的值
     if anon_peers:
         pkt["peer_opinions"] = mask_obj(anon_peers, hits, pepper)

@@ -162,13 +162,20 @@ class CrossRoundPeerOpinions(unittest.TestCase):
                         "allowed_data_classes": ["public", "internal", "confidential"], "enabled": True}},
                     "rotation": {"sensitive_data_providers": ["onprem"]},
                 }))
+                skey = pathlib.Path(d) / "test-signing-key"
+                subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+                skey.chmod(0o600)
+                import vibesec_signing
                 res = review_provider.call("onprem", "architecture", "internal", pkt, root,
-                                           {"K": "k", rp.PEPPER_ENV: K.decode(), "HOME": d})
+                                           {"K": "k", rp.PEPPER_ENV: K.decode(), "HOME": d,
+                                            vibesec_signing.SIGNING_KEY_ENV: str(skey)})
             finally:
                 srv.shutdown()
             self.assertEqual(res["state"], "ran", res)
             self.assertEqual(res["round"], 2)
             self.assertIs(res["peer_opinions_included"], True)
+            self.assertIn("call_record", res)
+            self.assertEqual(res["call_record"]["payload"]["review_scope"]["commit"], pkt["review_scope"]["commit"])
 
 
 if __name__ == "__main__":

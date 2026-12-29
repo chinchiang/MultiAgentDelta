@@ -65,6 +65,9 @@ from g4_static import LLM_CONTROL  # noqa: E402  LLM 審查控制 ID 的唯一�
 # 高風險分類（blocking、Authorization 類、供應鏈發布信任類；docs/09 §5）：G4 與 #318 的彙整程式共用一份（#423）
 from review_risk import high_risk_reason, rule_controls  # noqa: E402
 import vibesec_providers  # noqa: E402  providers.yaml 與本機覆寫檔的讀取只有一份（#537）
+import vibesec_signing  # noqa: E402  外部 provider 呼叫紀錄 OpenSSH 簽章驗證（#321、ADR 0007）
+
+ALLOWED_SIGNERS = ROOT / vibesec_signing.ALLOWED_SIGNERS_REL
 
 
 def _yaml(p: pathlib.Path) -> dict:
@@ -137,28 +140,217 @@ def _load_ruling(ref: str) -> dict | None:
     return _yaml(p) if p.is_file() and not symlink_in(PROJECT, ref) else None
 
 
+def _load_call_record(ref: str) -> dict | None:
+    """讀取呼叫紀錄 JSON（不跟隨 symlink、拒絕路徑穿越；#321）。"""
+    if not isinstance(ref, str) or not ref.strip():
+        return None
+    rel = ref.lstrip("./")
+    parts = pathlib.PurePosixPath(rel).parts
+    if not parts or pathlib.PurePosixPath(rel).is_absolute() or ".." in parts:
+        return None
+    if symlink_in(PROJECT, rel):
+        return None
+    p = PROJECT / rel
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _default_verify_call(data: bytes, signature: str) -> tuple[bool, str]:
+    """以受信任樹（ROOT）的 config/review-signers 驗證呼叫紀錄簽章（#321）。"""
+    return vibesec_signing.verify(data, signature, ALLOWED_SIGNERS)
+
+
+def _extract_call_opinion(payload: dict, finding_id: str) -> tuple[dict | None, str | None]:
+    """從呼叫紀錄的 payload.opinion 找出對應的意見物件（支援單一意見與 review-summary 的 opinions[]）。"""
+    op = payload.get("opinion")
+    if not isinstance(op, dict):
+        return None, "呼叫紀錄沒有 opinion 物件"
+    if "verdict" in op:
+        return op, None
+    ops = op.get("opinions")
+    if isinstance(ops, list):
+        matches = [x for x in ops if isinstance(x, dict) and x.get("finding_id") == finding_id]
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, f"呼叫紀錄的 opinion.opinions 有多筆 {finding_id}"
+        return None, f"呼叫紀錄的 opinion.opinions 找不到 {finding_id}"
+    return None, "呼叫紀錄的 opinion 格式不符（缺少 verdict 或 opinions）"
+
+
+def _verify_call_envelope(raw_ref: str | None, call_records: dict[str, dict | None], verify_fn) -> tuple[dict | None, str | None]:
+    """檢查 raw_ref 與呼叫紀錄簽章 → (payload, 失敗原因)。ssh-keygen 缺席時由 verify_fn 拋出 SshKeygenMissing。"""
+    if not isinstance(raw_ref, str) or not raw_ref.strip():
+        return None, "缺少 raw_ref（外部 provider 意見須附簽章呼叫紀錄）"
+    cr = call_records.get(raw_ref)
+    if not isinstance(cr, dict):
+        return None, f"找不到或無法解析呼叫紀錄 {raw_ref}"
+    payload, sig = cr.get("payload"), cr.get("signature")
+    if not isinstance(payload, dict) or not isinstance(sig, str):
+        return None, f"呼叫紀錄 {raw_ref} 格式不符（缺少 payload 或 signature）"
+    ok, why = verify_fn(vibesec_signing.canonical_bytes(payload), sig)
+    if not ok:
+        return None, why
+    return payload, None
+
+
+def _verify_provider_call(provider_row: dict, record: dict, call_records: dict[str, dict | None],
+                          verify_fn) -> tuple[bool, str | None, str | None]:
+    """驗證 providers[] 層級的呼叫紀錄（例如無發現時的執行證明）→ (是否有效, 失敗原因, 角色)。"""
+    payload, err = _verify_call_envelope(provider_row.get("raw_ref"), call_records, verify_fn)
+    if err is not None:
+        return False, err, None
+    if payload.get("state") != "ran":
+        return False, f"呼叫紀錄狀態是 {payload.get('state')!r}，不是 ran", None
+    scope = payload.get("review_scope")
+    call_commit = scope.get("commit") if isinstance(scope, dict) else None
+    if call_commit != record.get("commit"):
+        return False, f"呼叫紀錄的受審 commit（{str(call_commit)[:12]}）與審查紀錄（{str(record.get('commit'))[:12]}）不符", None
+    if payload.get("provider") != provider_row.get("provider"):
+        return False, f"provider 不符（紀錄 {provider_row.get('provider')!r}，呼叫紀錄 {payload.get('provider')!r}）", None
+    if payload.get("family") != provider_row.get("family"):
+        return False, f"family 不符（紀錄 {provider_row.get('family')!r}，呼叫紀錄 {payload.get('family')!r}）", None
+    if payload.get("model") != provider_row.get("model"):
+        return False, f"model 不符（紀錄 {provider_row.get('model')!r}，呼叫紀錄 {payload.get('model')!r}）", None
+    return True, None, payload.get("role")
+
+
+def count_opinions(record: dict, call_records: dict[str, dict | None], verify_fn,
+                   *, external_providers: set[str] | frozenset[str] | None = None) -> list[dict]:
+    """純函式（不碰 git 與檔案系統，#321）：逐筆判斷審查紀錄的每則意見是否計入 family 數與角色覆蓋。
+    claude-code-subagent（不在 external_providers）免附呼叫紀錄；providers.yaml 內的 provider 須全部符合：
+      1. raw_ref 指向可解析且簽章通過 verify_fn 的呼叫紀錄；
+      2. 呼叫紀錄 state 為 ran，且 review_scope.commit == record["commit"]；
+      3. 第 1 輪意見的 peer_opinions_included 必須為 False；
+      4. provider、family、實際回應 model、prompt_version、role、round、verdict、rationale（逐字）全部一致。
+    任一條不成立 → counted=False、reason 寫明原因（不視為整份紀錄違規）。"""
+    provider_models = {p["provider"]: p.get("model") for p in (record.get("providers") or []) if isinstance(p, dict)}
+    is_external = (lambda prov: prov in external_providers) if external_providers is not None \
+        else (lambda prov: prov not in PROVIDER_ALIASES)
+    out: list[dict] = []
+    for f in record.get("findings") or []:
+        fid = f.get("id")
+        for idx, op in enumerate(f.get("opinions") or []):
+            prov = op.get("provider")
+            entry = {"finding_id": fid, "index": idx, "role": op.get("role"), "provider": prov,
+                     "family": op.get("family"), "round": op.get("round"), "raw_ref": op.get("raw_ref"),
+                     "counted": False, "reason": None}
+            if not is_external(prov):
+                entry["counted"] = True
+                out.append(entry)
+                continue
+            payload, err = _verify_call_envelope(op.get("raw_ref"), call_records, verify_fn)
+            if err is not None:
+                entry["reason"] = err; out.append(entry); continue
+            if payload.get("state") != "ran":
+                entry["reason"] = f"呼叫紀錄狀態是 {payload.get('state')!r}，不是 ran"
+                out.append(entry); continue
+            scope = payload.get("review_scope")
+            call_commit = scope.get("commit") if isinstance(scope, dict) else None
+            if call_commit != record.get("commit"):
+                entry["reason"] = (f"呼叫紀錄的受審 commit（{str(call_commit)[:12]}）與審查紀錄"
+                                   f"（{str(record.get('commit'))[:12]}）不符")
+                out.append(entry); continue
+            if op.get("round") == 1 and payload.get("peer_opinions_included") is not False:
+                entry["reason"] = "第 1 輪意見的呼叫紀錄 peer_opinions_included 不是 false（第一輪不得夾帶其他模型意見）"
+                out.append(entry); continue
+            eff_model = op.get("model") if op.get("model") is not None else provider_models.get(prov)
+            mismatch = None
+            for field, rec_val, call_val in (
+                ("provider", prov, payload.get("provider")),
+                ("family", op.get("family"), payload.get("family")),
+                ("model", eff_model, payload.get("model")),
+                ("prompt_version", op.get("prompt_version"), payload.get("prompt_version")),
+                ("role", op.get("role"), payload.get("role")),
+                ("round", op.get("round"), payload.get("round")),
+            ):
+                if rec_val != call_val:
+                    mismatch = f"{field} 不符（意見 {rec_val!r}，呼叫紀錄 {call_val!r}）"
+                    break
+            if mismatch is not None:
+                entry["reason"] = mismatch; out.append(entry); continue
+            call_op, op_err = _extract_call_opinion(payload, fid)
+            if op_err is not None:
+                entry["reason"] = op_err; out.append(entry); continue
+            if op.get("verdict") != call_op.get("verdict"):
+                entry["reason"] = f"verdict 不符（意見 {op.get('verdict')!r}，呼叫紀錄 {call_op.get('verdict')!r}）"
+                out.append(entry); continue
+            if op.get("rationale") != call_op.get("rationale"):
+                entry["reason"] = "rationale 與呼叫紀錄不完全一致（須逐字相同）"
+                out.append(entry); continue
+            entry["counted"] = True
+            out.append(entry)
+    return out
+
+
 # ------------------------------------------------------------------ 規則
 def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pathlib.Path | None = None,
-             ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None) -> dict:
-    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...]}。
+             ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None,
+             call_records: dict[str, dict | None] | None = None, call_record_loader=_load_call_record,
+             verify_call=None) -> dict:
+    """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...], "opinion_counts": [...]}。
     errors = 紀錄本身自相矛盾或違規（不得採用）；incomplete = 誠實的缺口（紀錄可採用，但閘門不能 pass）。
-    families = 實際執行、而且可核對的 family 數（counted_family，#573）；family_notes = 哪些 provider／意見沒有計入與原因。
+    families = 實際執行、而且可核對的 family 數（counted_family，#573；外部 provider 另須通過簽章呼叫紀錄驗證，#321）；
+    family_notes = 哪些 provider／意見沒有計入與原因。
     policy_load：vibesec_policy.load_policy 的結果；逐一評估多份紀錄的進入點建立一次傳入，沒給 → 這裡載入。
-    now：現在（預設 ruling._utcnow()）：裁決的 decided_at 不得在未來、defer 過了 next_review_by 就失效（#586）；測試注入固定值。"""
+    now：現在（預設 ruling._utcnow()）：裁決的 decided_at 不得在未來、defer 過了 next_review_by 就失效（#586）；測試注入固定值。
+    call_records / call_record_loader / verify_call：外部 provider 呼叫紀錄的載入與驗簽介面（#321）；
+    預設從 PROJECT 讀取呼叫紀錄並以受信任樹（ROOT）的 config/review-signers 驗證。"""
     v = Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")), format_checker=Draft202012Validator.FORMAT_CHECKER)
     errors = [f"schema：{e.message} @ {'/'.join(map(str, e.path)) or '(root)'}" for e in sorted(v.iter_errors(record), key=str)]
     if errors:
-        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": []}
+        return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": [], "opinion_counts": []}
     incomplete: list[str] = []
     # reviews/g4/<commit>.yaml（本 repo）與 reviews/g4/external/<commit>.yaml（外部專案）都以審查的 commit 命名
     if path is not None and path.parent.name in ("g4", "external") and path.stem != record["commit"]:
         errors.append(f"檔名 {path.name} 與 commit {record['commit']} 不一致（必須是 {path.parent.name}/<commit>.yaml）")
 
-    # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
+    # 外部 provider 呼叫紀錄驗證（#321）：只針對 config/providers.yaml 內的 provider（claude-code-subagent 免附）
     pf = cfg["provider_family"]
+    external_providers = {name for name in pf if name not in PROVIDER_ALIASES}
+    vf = verify_call if verify_call is not None else _default_verify_call
+    if call_records is None:
+        refs = {p.get("raw_ref") for p in record["providers"] if isinstance(p.get("raw_ref"), str) and p.get("raw_ref").strip()}
+        for f in record["findings"]:
+            for o in f["opinions"]:
+                if isinstance(o.get("raw_ref"), str) and o.get("raw_ref").strip():
+                    refs.add(o["raw_ref"])
+        loaded_calls: dict[str, dict | None] = {ref: call_record_loader(ref) for ref in sorted(refs)}
+    else:
+        loaded_calls = call_records
+
+    ssh_missing: str | None = None
+    op_counts: list[dict] = []
+    try:
+        op_counts = count_opinions(record, loaded_calls, vf, external_providers=external_providers)
+    except vibesec_signing.SshKeygenMissing as e:
+        ssh_missing = str(e)
+        incomplete.append(f"工具缺席：{ssh_missing}")
+        op_counts = [
+            {"finding_id": f["id"], "index": idx, "role": o["role"], "provider": o["provider"],
+             "family": o["family"], "round": o["round"], "raw_ref": o.get("raw_ref"),
+             "counted": o["provider"] not in external_providers,
+             "reason": (f"工具缺席：{ssh_missing}" if o["provider"] in external_providers else None)}
+            for f in record["findings"] for idx, o in enumerate(f["opinions"])
+        ]
+
+    counted_op_set = {(c["finding_id"], c["index"]) for c in op_counts if c["counted"]}
+    counted_providers_from_ops = {c["provider"] for c in op_counts if c["counted"]}
+    uncounted_ops_by_provider: dict[str, list[dict]] = {}
+    for c in op_counts:
+        if not c["counted"]:
+            uncounted_ops_by_provider.setdefault(c["provider"], []).append(c)
+    verified_provider_roles: set[str] = set()
+
+    # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
     ran: set[str] = set()
     family_notes: list[str] = []
-    counted: dict[str, str] = {}   # state: ran 而且可核對的 provider → 計入的 family（#573）
+    counted: dict[str, str] = {}   # state: ran 而且可核對的 provider → 計入的 family（#573、#321）
     uncounted: list[str] = []
     for p in record["providers"]:
         fam = pf.get(p["provider"])
@@ -175,9 +367,39 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 family, why = counted_family(cfg, p["provider"], p.get("model"))
                 if family is None:
                     uncounted.append(f"{p['provider']}（{why}）")
+                elif p["provider"] in external_providers:
+                    if ssh_missing is not None:
+                        uncounted.append(f"{p['provider']}（工具缺席：{ssh_missing}）")
+                    elif p["provider"] in counted_providers_from_ops:
+                        counted[p["provider"]] = family
+                        family_notes += [f"provider {p['provider']}：{why}"] if why else []
+                    elif p.get("raw_ref"):
+                        try:
+                            ok_p, why_p, role_p = _verify_provider_call(p, record, loaded_calls, vf)
+                        except vibesec_signing.SshKeygenMissing as e:
+                            ssh_missing = str(e)
+                            incomplete.append(f"工具缺席：{ssh_missing}")
+                            ok_p, why_p, role_p = False, f"工具缺席：{ssh_missing}", None
+                        if ok_p:
+                            counted[p["provider"]] = family
+                            if role_p:
+                                verified_provider_roles.add(role_p)
+                            family_notes += [f"provider {p['provider']}：{why}"] if why else []
+                        else:
+                            uncounted.append(f"{p['provider']}（{why_p}）")
+                    elif p["provider"] in uncounted_ops_by_provider:
+                        for u in uncounted_ops_by_provider[p["provider"]]:
+                            uncounted.append(f"{u['finding_id']} 第 {u['round']} 輪 {u['role']}／{u['provider']}（{u['reason']}）")
+                    else:
+                        uncounted.append(f"{p['provider']}（缺少 raw_ref：外部 provider 須附簽章呼叫紀錄）")
                 else:
                     counted[p["provider"]] = family
                     family_notes += [f"provider {p['provider']}：{why}"] if why else []
+    # 已計入 family 的 provider 若仍有個別不計入的意見，也寫進 family_notes 讓讀者看得到
+    for prov, ulist in uncounted_ops_by_provider.items():
+        if prov in counted:
+            for u in ulist:
+                family_notes.append(f"不計入的意見：{u['finding_id']} 第 {u['round']} 輪 {u['role']}／{u['provider']}（{u['reason']}）")
     families = set(counted.values())
     if len(families) < cfg["min_families"]:
         incomplete.append(f"只有 {len(families)} 個 family 實際執行（需 ≥ {cfg['min_families']}）："
@@ -190,6 +412,13 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     missing_roles = [r for r in cfg["roles"] if r not in record["roles"]]
     if missing_roles:
         incomplete.append("必要角色缺席：" + "、".join(missing_roles))
+    # 角色覆蓋（#321）：有不計入的意見時，若某個必要角色在 findings 中出現卻沒有任何計入的意見（也沒有有效的 provider 呼叫紀錄），記為未完成
+    if any(not c["counted"] for c in op_counts):
+        roles_in_findings = {c["role"] for c in op_counts}
+        counted_roles = {c["role"] for c in op_counts if c["counted"]} | verified_provider_roles
+        for r in cfg["roles"]:
+            if r in roles_in_findings and r not in counted_roles:
+                incomplete.append(f"角色 {r} 沒有計入的意見（外部意見呼叫紀錄未通過驗證）")
 
     cov = {c["control_id"]: c for c in record["coverage"]}
     if LLM_CONTROL not in cov:
@@ -255,9 +484,11 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 errors.append(f"{fid}: 有第 {r} 輪意見但沒有第 {r - 1} 輪（交叉輪須依序進行，不能跳輪）")
         verdicts = {o["verdict"] for o in latest.values()}
         op_families = {o["family"] for o in f["opinions"]}
-        # 可核對的 family（#573）：意見的 provider 要計入，意見自己記了 model 時也要屬於同一個 family
+        # 可核對的 family（#573、#321）：意見本身須通過呼叫紀錄計入驗證、provider 要計入，意見自己記了 model 時也要屬於同一個 family
         op_verified = set()
-        for o in f["opinions"]:
+        for idx, o in enumerate(f["opinions"]):
+            if (fid, idx) not in counted_op_set:
+                continue
             family = counted.get(o["provider"])
             if family is not None and o.get("model") and counted_family(cfg, o["provider"], o["model"])[0] != family:
                 family = None
@@ -324,7 +555,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
                               "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
-            "families": len(families), "family_notes": family_notes}
+            "families": len(families), "family_notes": family_notes, "opinion_counts": op_counts}
 
 
 # ------------------------------------------------------------------ git
@@ -802,11 +1033,61 @@ def selftest() -> list[str]:
         ruling_tool._utcnow = real_now
 
 
+def _make_stub_calls(rec: dict) -> tuple[dict, dict[str, dict]]:
+    """selftest 輔助：替 rec 的外部 provider／意見補上符合欄位的呼叫紀錄（不寫檔；回傳 (新紀錄, call_records)）。"""
+    r = copy.deepcopy(rec)
+    calls: dict[str, dict] = {}
+    pmodels = {p["provider"]: p.get("model") for p in r["providers"]}
+    for i, f in enumerate(r["findings"]):
+        for j, o in enumerate(f["opinions"]):
+            if o["provider"] in PROVIDER_ALIASES:
+                continue
+            ref = f"reviews/g4/calls/stub-{i}-{j}.json"
+            o["raw_ref"] = ref
+            payload = {
+                "schema_version": "1.0", "called_at": "2026-10-05T08:00:00Z",
+                "provider": o["provider"], "family": o["family"],
+                "requested_model": o.get("model") or pmodels.get(o["provider"]),
+                "model": o.get("model") if o.get("model") is not None else pmodels.get(o["provider"]),
+                "role": o["role"], "prompt_version": o.get("prompt_version"),
+                "data_class": r["data_class"], "state": "ran",
+                "packet_sha256": "0" * 64, "round": o["round"],
+                "peer_opinions_included": o["round"] >= 2,
+                "review_scope": {"commit": r["commit"], "files": {}},
+                "opinion": {"verdict": o["verdict"], "rationale": o.get("rationale")},
+            }
+            calls[ref] = {"payload": payload, "signature": "stub", "namespace": vibesec_signing.NAMESPACE,
+                          "sha256": vibesec_signing.payload_sha256(payload)}
+    for k, p in enumerate(r["providers"]):
+        if p["provider"] in PROVIDER_ALIASES or p["state"] != "ran":
+            continue
+        ref = f"reviews/g4/calls/stub-p-{k}.json"
+        p["raw_ref"] = ref
+        payload = {
+            "schema_version": "1.0", "called_at": "2026-10-05T08:00:00Z",
+            "provider": p["provider"], "family": p["family"],
+            "requested_model": p.get("model"), "model": p.get("model"),
+            "role": r["roles"][0], "prompt_version": (r.get("prompt_versions") or {}).get(r["roles"][0]),
+            "data_class": r["data_class"], "state": "ran",
+            "packet_sha256": "0" * 64, "round": 1, "peer_opinions_included": False,
+            "review_scope": {"commit": r["commit"], "files": {}},
+            "opinion": {"opinions": [], "general": {"summary": "ok", "concerns": []}},
+        }
+        calls[ref] = {"payload": payload, "signature": "stub", "namespace": vibesec_signing.NAMESPACE,
+                      "sha256": vibesec_signing.payload_sha256(payload)}
+    return r, calls
+
+
 def _selftest() -> list[str]:
     fails: list[str] = []
     cfg = load_cfg(); controls = known_controls()
     gate_schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")),
                                        format_checker=Draft202012Validator.FORMAT_CHECKER)
+    _ok_verify = lambda data, sig: (True, "selftest")
+
+    def eval_stub(r, cfg_=cfg, controls_=controls, path_=None, **kw):
+        r2, calls = _make_stub_calls(r)
+        return evaluate(r2, cfg_, controls_, path_, call_records=calls, verify_call=_ok_verify, **kw)
 
     def gate_of(rec, ev, fresh=True, trust_problems=()):
         g, _ = derive_gate(_static(), rec, ev, None if fresh else "過期", "reviews/g4/x.yaml" if fresh else None,
@@ -818,7 +1099,7 @@ def _selftest() -> list[str]:
         return g
 
     rec = _example()
-    ev = evaluate(rec, cfg, controls, None)
+    ev = eval_stub(rec)
     if ev["errors"]:
         fails.append(f"範例紀錄應通過：{ev['errors']}")
     if gate_of(rec, ev)["status"] != "pending":
@@ -828,7 +1109,7 @@ def _selftest() -> list[str]:
     # 有效裁決 confirm → advisory 發現 confirmed，無 blocking → pass（規則須在政策上也是 advisory）
     r2 = copy.deepcopy(rec); r2["findings"][0].update(ruling_ref=f"rulings/{fid}.yaml", policy_tier="advisory",
                                                       rule_id="vibesec.g4.single-middleware-authz")
-    ev2 = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2))
+    ev2 = eval_stub(r2, ruling_loader=_ruling_for(r2))
     if ev2["errors"]:
         fails.append(f"附有效裁決應通過：{ev2['errors']}")
     elif (ev2["findings"][0]["validation_status"], ev2["findings"][0]["requires_human"]) != ("confirmed", False):
@@ -837,7 +1118,7 @@ def _selftest() -> list[str]:
         fails.append("advisory 發現經裁決 confirm、無其他缺口 → 閘門應為 pass")
     # blocking + 裁決 confirm → fail
     r3 = copy.deepcopy(r2); r3["findings"][0]["policy_tier"] = "blocking"
-    ev3 = evaluate(r3, cfg, controls, None, ruling_loader=_ruling_for(r3))
+    ev3 = eval_stub(r3, ruling_loader=_ruling_for(r3))
     if ev3["errors"] or gate_of(r3, ev3)["status"] != "fail":
         fails.append("blocking 發現經裁決 confirm → 閘門應為 fail")
     # 紀錄不能把政策 blocking 的規則降為 advisory（schema 只收 vibesec.g4.*；本 repo L3 下 missing-owner-filter 等由
@@ -854,7 +1135,7 @@ def _selftest() -> list[str]:
     try:
         for rid in g4_blocking:
             rd = copy.deepcopy(r2); rd["findings"][0].update(rule_id=rid, policy_tier="advisory")
-            evd = evaluate(rd, cfg, controls, None, ruling_loader=_ruling_for(rd))
+            evd = eval_stub(rd, ruling_loader=_ruling_for(rd))
             gd = gate_of(rd, evd)
             if evd["errors"] or evd["findings"][0]["policy_tier"] != "blocking" or gd["status"] != "fail" \
                     or gd["findings_count"]["blocking"] < 1:
@@ -865,14 +1146,14 @@ def _selftest() -> list[str]:
             rh = copy.deepcopy(rec); fh = rh["findings"][0]
             fh.update(rule_id=rid, policy_tier="advisory", requires_human=False, ruling_ref=None)
             fh["opinions"] = [dict(o, verdict="confirm", minority=False) for o in fh["opinions"] if o["family"] == fh["opinions"][0]["family"]]
-            if not any("requires_human 必須為 true" in e for e in evaluate(rh, cfg, controls, None)["errors"]):
+            if not any("requires_human 必須為 true" in e for e in eval_stub(rh)["errors"]):
                 fails.append(f"{rid}：政策 blocking、只有一個 family 的意見 → requires_human 必須為 true（紀錄寫 advisory 不能跳過）")
     finally:
         vibesec_policy.Policy = saved_policy
 
     # 紀錄比政策嚴（advisory 規則宣告 blocking）→ 採較嚴者、不記 incomplete
     rs = copy.deepcopy(r2); rs["findings"][0]["policy_tier"] = "blocking"
-    evs = evaluate(rs, cfg, controls, None, ruling_loader=_ruling_for(rs))
+    evs = eval_stub(rs, ruling_loader=_ruling_for(rs))
     if evs["findings"][0]["policy_tier"] != "blocking" or any("不得降級" in e for e in evs["incomplete"]):
         fails.append("紀錄宣告比政策嚴的 tier → 應採 blocking、不記降級")
     # 政策載入失敗 → 不分類任何發現、記未完成原因、閘門 incomplete（以前 LLM 發現一律以 blocking 照樣判定：
@@ -880,17 +1161,17 @@ def _selftest() -> list[str]:
     # 跳過檢查會讓違規的紀錄被判為可信
     with vibesec_policy.broken_policy_root() as bpr:
         broken = vibesec_policy.load_policy(bpr)
-    evb = evaluate(r2, cfg, controls, None, ruling_loader=_ruling_for(r2), policy_load=broken)
+    evb = eval_stub(r2, ruling_loader=_ruling_for(r2), policy_load=broken)
     if evb["findings"] or evb["errors"] or not any(e.startswith(vibesec_policy.POLICY_UNREADABLE + "（") for e in evb["incomplete"]) \
             or gate_of(r2, evb)["status"] != "incomplete":
         fails.append(f"阻擋政策無法載入 → 不分類 LLM 發現、記 incomplete、閘門 incomplete（得到 {evb}）")
     rbad = copy.deepcopy(r2); rbad["findings"][0]["opinions"][0]["provider"] = "ghost-provider"
-    evbad = evaluate(rbad, cfg, controls, None, ruling_loader=_ruling_for(rbad), policy_load=broken)
+    evbad = eval_stub(rbad, ruling_loader=_ruling_for(rbad), policy_load=broken)
     if not any("未執行的 provider" in e for e in evbad["errors"]) or evbad["findings"]:
         fails.append(f"阻擋政策無法載入 → 紀錄的違規檢查照樣執行（意見來自未執行的 provider 應記入 errors；得到 {evbad['errors']}）")
     # 無發現、兩 family、coverage pass → pass
     r4 = copy.deepcopy(rec); r4["findings"] = []; r4["coverage"] = [{"control_id": LLM_CONTROL, "state": "pass", "reason": None}]
-    ev4 = evaluate(r4, cfg, controls, None)
+    ev4 = eval_stub(r4)
     if ev4["errors"] or ev4["incomplete"] or gate_of(r4, ev4)["status"] != "pass":
         fails.append(f"無發現且 coverage pass → 閘門應為 pass（{ev4}）")
     # blocking 發現、模型一致 confirm、requires_human false、無裁決 → pending（不是 pass）
@@ -898,7 +1179,7 @@ def _selftest() -> list[str]:
     f6.update(policy_tier="blocking", requires_human=False, validation_status="pending", ruling_ref=None)
     for o in f6["opinions"]:
         o.update(verdict="confirm", minority=False)
-    ev6 = evaluate(r6, cfg, controls, None)
+    ev6 = eval_stub(r6)
     if ev6["errors"]:
         fails.append(f"一致 confirm 的 blocking 發現應能通過驗證：{ev6['errors']}")
     elif gate_of(r6, ev6)["status"] != "pending":
@@ -915,7 +1196,7 @@ def _selftest() -> list[str]:
             fails.append(f"一致 confirm 的 blocking 發現（#502）：ruling.check 應受理 confirm 裁決（得到 {e6}）")
     # advisory、一致 confirm、無裁決：不交人工（#502 只針對 blocking）
     r6a = copy.deepcopy(r6); r6a["findings"][0].update(policy_tier="advisory", rule_id="vibesec.g4.rules-file-invisible-unicode")
-    ev6a = evaluate(r6a, cfg, controls, None)
+    ev6a = eval_stub(r6a)
     got6a = [(x["policy_tier"], x["high_risk"], x["requires_human"]) for x in ev6a["findings"]]
     if ev6a["errors"] or got6a != [("advisory", None, False)]:
         fails.append(f"advisory、非高風險、一致 confirm → 有效狀態不需 requires_human（#502 只針對 blocking；得到 {ev6a['errors']}、{got6a}）")
@@ -1065,17 +1346,17 @@ def _selftest() -> list[str]:
     f6b.update(policy_tier="blocking", requires_human=False, validation_status="pending", ruling_ref=None)
     for o in f6b["opinions"]:
         o.update(verdict="confirm", minority=False)
-    g6p = gate_of(r6b, evaluate(r6b, cfg, controls, None))
+    g6p = gate_of(r6b, eval_stub(r6b))
     if g6p["status"] != "pending" or g6p["findings_count"]["blocking"] != 1 or gate_result.AWAITING_BLOCKING_PREFIX not in (g6p["status_reason"] or ""):
         fails.append(f"待裁決的 blocking → pending、計入 findings_count（得到 {g6p['status']}、{g6p['findings_count']}：{g6p['status_reason']}）")
     # 一份 coverage（#213）：判定看輸出的完整 coverage；紀錄的 untested 經 coverage、pending 仍是未完成原因（status 都是 incomplete）
     ru = copy.deepcopy(r4); ru["coverage"] = [{"control_id": LLM_CONTROL, "state": "untested", "reason": "逾時"}]
-    evu = evaluate(ru, cfg, controls, None); gu = gate_of(ru, evu)
+    evu = eval_stub(ru); gu = gate_of(ru, evu)
     if gu["status"] != "incomplete" or f"{LLM_CONTROL} 未實測（逾時）" not in (gu["status_reason"] or "") \
             or [g["control_id"] for g in evu.get("coverage_gaps") or []] != [LLM_CONTROL]:
         fails.append(f"紀錄 coverage untested → incomplete、經 coverage 寫明、evaluate 回傳結構化缺口（得到 {gu['status']}：{gu['status_reason']}、{evu.get('coverage_gaps')}）")
     rp = copy.deepcopy(r4); rp["coverage"] = [{"control_id": LLM_CONTROL, "state": "pending", "reason": "待補"}]
-    evp = evaluate(rp, cfg, controls, None); gp = gate_of(rp, evp)
+    evp = eval_stub(rp); gp = gate_of(rp, evp)
     if gp["status"] != "incomplete" or f"coverage {LLM_CONTROL}: pending（待補）" not in (gp["status_reason"] or ""):
         fails.append(f"紀錄 coverage pending → 仍是未完成原因、incomplete（不得因判定看 coverage 而變 pass；得到 {gp['status']}：{gp['status_reason']}）")
     if not any(i.startswith(f"coverage {LLM_CONTROL}: untested") for i in evu["incomplete"]):
@@ -1084,7 +1365,7 @@ def _selftest() -> list[str]:
     rdup = copy.deepcopy(r4); rdup["coverage"] = [{"control_id": LLM_CONTROL, "state": "pass", "reason": None},
                                                 {"control_id": "ASVS5-V8.2", "state": "untested", "reason": "LLM 未審"},
                                                 {"control_id": LLM_CONTROL, "state": "pending", "reason": "補件"}]
-    evdup = evaluate(rdup, cfg, controls, None)
+    evdup = eval_stub(rdup)
     try:
         gdup, _ = derive_gate({**_static(), "coverage": [{"control_id": "ASVS5-V8.2", "state": "pass", "reason": None},
                                                          {"control_id": LLM_CONTROL, "state": "pending", "reason": "x"}]},

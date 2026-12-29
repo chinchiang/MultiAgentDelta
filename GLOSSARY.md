@@ -204,6 +204,18 @@ _避免_：prompt、payload（審查包是送出的內容本身，不含角色�
 審查包上的標記，證明它出自本 repo 的產生工具（G4 審查包經過遮罩，評測審查包是合成案例），而且產生之後沒有被改過；只有標記有效的審查包才會送出。它防的是意外與被誘導（手組審查包、填錯分級、跳過遮罩），不防讀得到本機金鑰的人刻意偽造（ADR 0004）。
 _避免_：簽章、signature（不提供不可否認性，也不防偽造）
 
+**呼叫紀錄（call record）**：
+一次 provider 呼叫的結果，連同送出的審查包雜湊、受審範圍與回應的意見，由簽章金鑰簽章（`schemas/call-record.schema.json`，提交到 `reviews/g4/calls/<SHA-256>.json`）。它證明某個意見確實來自那次呼叫；沒有有效呼叫紀錄的外部意見，不計入 family 數與角色覆蓋。它防的是意外與被誘導，不防讀得到簽章私鑰的人刻意偽造（ADR 0007）。
+_避免_：與審查紀錄（`reviews/g4/<commit>.yaml`）混用（審查紀錄彙整整次 G4 審查，呼叫紀錄是單次外部 provider 呼叫的簽章佐證）
+
+**受審範圍（review scope）**：
+一次審查實際看過的內容：受審 commit，加上每個路徑在該 commit 的內容雜湊（git blob ID，整個檔案，不是 hunk）。
+_避免_：與審查紀錄的 `scope`（`diff`／`full`）混用
+
+**簽章金鑰（signing key）**：
+只用來簽呼叫紀錄的非對稱金鑰（OpenSSH ed25519）：私鑰在本機（`~/.config/vibesec/review-signing-key`），公鑰在受信任樹裡（`config/review-signers`），CI 不需要任何 secret 就能驗證。和指紋金鑰是兩把不同的金鑰（ADR 0007）。
+_避免_：與指紋金鑰（`fingerprint-key`）混用或共用
+
 ---
 
 <a id="english"></a>
@@ -409,3 +421,15 @@ _Avoid_: prompt, payload (the review packet is the content sent, not the role in
 **Provenance mark**:
 A mark on a review packet proving that it came from this repo's producing tools (a G4 review packet has been masked; an eval review packet holds synthetic cases) and has not been changed since; only review packets with a valid mark are sent. It guards against accidents and manipulation (hand-built packets, a wrong data class, skipped masking), not against deliberate forgery by anyone who can read the local key (ADR 0004).
 _Avoid_: signature (it provides no non-repudiation and does not stop forgery)
+
+**Call record**:
+The result of a single provider call—together with the sent review packet's hash, the review scope, and the returned opinion—signed by the signing key (`schemas/call-record.schema.json`, committed to `reviews/g4/calls/<SHA-256>.json`). It proves that an opinion actually came from that call; external opinions without a valid call record do not count toward family count or role coverage. It guards against accidents and manipulation, not against deliberate forgery by anyone who can read the signing private key (ADR 0007).
+_Avoid_: confusing it with a review record (`reviews/g4/<commit>.yaml`, which summarizes the whole G4 review, whereas a call record is the signed proof of one external provider call)
+
+**Review scope**:
+The content actually seen by a review: the reviewed commit, plus the content hash (git blob ID of the whole file, not a hunk) of each covered path at that commit.
+_Avoid_: confusing it with the review record's `scope` field (`diff` / `full`)
+
+**Signing key**:
+An asymmetric key (OpenSSH ed25519) used solely to sign call records: the private key stays on the local machine (`~/.config/vibesec/review-signing-key`), and the public key lives in the trusted tree (`config/review-signers`) so CI can verify without any secret. It is a separate key from the fingerprint key (ADR 0007).
+_Avoid_: confusing or sharing it with the fingerprint key (`fingerprint-key`)
