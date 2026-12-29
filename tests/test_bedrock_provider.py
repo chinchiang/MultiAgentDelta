@@ -23,12 +23,18 @@ class Bedrock(unittest.TestCase):
         (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
         self.env = {'AWS_ACCESS_KEY_ID':'synthetic-access','AWS_SECRET_ACCESS_KEY':'synthetic-secret','AWS_SESSION_TOKEN':'synthetic-token'}
         self.packet = {'output_contract':'finding-opinion', 'round':1}
-        # 來源標記（#329）：本檔驗的是 Bedrock 憑證邊界；每次呼叫都封上有效標記，指紋金鑰以 env 注入、HOME 指向暫存目錄
+        # 來源標記（#329）與簽章私鑰（#321）：本檔驗的是 Bedrock 憑證邊界；每次呼叫都封上有效標記並注入測試簽章私鑰
         self.prov_key = 'p' * 40
+        import subprocess, vibesec_signing
+        self.sign_key = self.root / 'test-signing-key'
+        subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(self.sign_key), '-q'], check=True, timeout=30)
+        self.sign_key.chmod(0o600)
+        self.sign_env_key = vibesec_signing.SIGNING_KEY_ENV
 
     def call(self, classification='internal', env=None):
         packet = vibesec_provenance.seal(self.packet, 'review-packet', self.prov_key.encode())
-        env = {**(self.env if env is None else env), vibesec_provenance.PEPPER_ENV: self.prov_key, 'HOME': str(self.root)}
+        env = {**(self.env if env is None else env), vibesec_provenance.PEPPER_ENV: self.prov_key,
+               self.sign_env_key: str(self.sign_key), 'HOME': str(self.root)}
         return provider.call('bedrock','architecture',classification,packet,self.root,env)
 
     def test_no_network_for_disallowed_data_or_missing_secret(self):

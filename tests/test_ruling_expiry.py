@@ -176,7 +176,9 @@ class G4ReviewReadsTheRuling(unittest.TestCase):
         r = g4_review._example_ruling(self.fid, self.record["findings"][0]["rule_id"], self.record["commit"])
         r.update(fields)
         acknowledge_dissent({"review": {"opinions": self.record["findings"][0]["opinions"]}}, r)
-        return g4_review.evaluate(copy.deepcopy(self.record), self.cfg, self.controls, None, ruling_loader=lambda ref: r, now=now)
+        rec2, calls = g4_review._make_stub_calls(self.record)
+        return g4_review.evaluate(rec2, self.cfg, self.controls, None, ruling_loader=lambda ref: r, now=now,
+                                  call_records=calls, verify_call=lambda d, s: (True, "test"))
 
     def gate(self, ev):
         return g4_review.derive_gate(g4_review._static(), self.record, ev, None, "reviews/g4/x.yaml")[0]

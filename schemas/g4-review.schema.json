@@ -39,6 +39,7 @@
           "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"], "description": "config/providers.yaml 宣告的 family 標籤（claude-code-subagent 填 anthropic）。計算「至少兩個 family」時不只看它，見 model" },
           "model": { "type": ["string", "null"], "description": "provider 實際回報的模型名稱（review_provider.py 輸出的 model；sub-agent 為 inherit 時填實際模型名）。state: ran 的 provider 要計入 family，model 必須符合 config/providers.yaml model_families 的樣式：null、不符任何樣式、或屬於另一個 family（地端／內網 provider 例外：以 model 的 family 計）→ 不計入；enabled: false 的 provider 也不計入（#573）" },
           "state": { "type": "string", "enum": ["ran", "missing", "timeout", "error", "refused"], "description": "refused：資料分級不在該 provider 的 allowed_data_classes，未送出任何內容（review_provider.py exit 3）" },
+          "raw_ref": { "type": ["string", "null"], "description": "此 provider 的簽章呼叫紀錄路徑（reviews/g4/calls/<SHA-256>.json）；無發現時供確認該 provider 確實執行並計入 family（#321）" },
           "note": { "type": ["string", "null"] }
         }
       }
@@ -92,7 +93,8 @@
                 "round": { "type": "integer", "minimum": 1, "maximum": 3 },
                 "verdict": { "type": "string", "enum": ["confirm", "refute", "uncertain"] },
                 "rationale": { "type": ["string", "null"] },
-                "minority": { "type": "boolean", "default": false }
+                "minority": { "type": "boolean", "default": false },
+                "raw_ref": { "type": ["string", "null"], "description": "這則意見對應的簽章呼叫紀錄路徑（reviews/g4/calls/<SHA-256>.json）；providers.yaml 的 provider 須有有效呼叫紀錄才計入 family 數與角色覆蓋（#321）。缺 raw_ref 仍是合法紀錄，只是該意見不計入" }
               }
             }
           },
@@ -109,6 +111,6 @@
         "note": { "type": ["string", "null"] }
       }
     },
-    "raw_ref": { "type": ["string", "null"], "description": "原始審查輸出的位置（reports/raw/… 或 artifact），供稽核" }
+    "raw_ref": { "type": ["string", "null"], "description": "原始審查輸出或呼叫紀錄目錄的位置（reviews/g4/calls/ 或 reports/raw/…），供稽核；各意見的個別呼叫紀錄記在 opinions[].raw_ref（#321）" }
   }
 }

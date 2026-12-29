@@ -49,7 +49,9 @@ class Base(unittest.TestCase):
         self.cfg, self.controls = g4_review.load_cfg(), g4_review.known_controls()
 
     def evaluate(self, rec, cfg=None):
-        ev = g4_review.evaluate(copy.deepcopy(rec), cfg or self.cfg, self.controls, None)
+        rec2, calls = g4_review._make_stub_calls(rec)
+        ev = g4_review.evaluate(rec2, cfg or self.cfg, self.controls, None,
+                                call_records=calls, verify_call=lambda d, s: (True, "test"))
         self.assertEqual(ev["errors"], [], "紀錄本身應通過驗證（這裡測的是 family 的計數，不是違規）")
         return ev
 

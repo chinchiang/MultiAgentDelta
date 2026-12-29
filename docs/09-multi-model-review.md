@@ -118,7 +118,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 硬規則（來自 AGENTS.md 第 6 條與 `vibesec.yaml review.*`）：
 
-1. **第一輪不交換**（`round1_independent: true`）：審查包不含任何模型意見、也不含工具以外的「初步結論」。確保共同盲點可被量測。
+1. **第一輪不交換**（`round1_independent: true`）：審查包不含任何模型意見、也不含工具以外的「初步結論」。確保共同盲點可被量測。外部 provider 的第 1 輪意見在計入時，由 `g4_review.py` 核對簽章呼叫紀錄（`reviews/g4/calls/<SHA-256>.json`）的 `peer_opinions_included` 必須為 `false`（#321、ADR 0007）。
 2. **最多兩輪交叉**（`max_cross_rounds: 2`），`round` 欄位 1–3。`scripts/g4_review.py` 檢查輪次結構，不符即紀錄不採用：每個出現在意見中的（角色, provider）都必須有第 1 輪獨立意見；第 N 輪（N ≥ 2）之前必須有第 N−1 輪（不能跳輪）；同一（角色, provider）同一輪只能有一筆。第 1 輪之後缺席（逾時、錯誤）是允許的，該 provider 以第 1 輪意見計（見第 3 點）。送給外部 provider 的審查包由程式把關（#501、#468）：`review_packet.py build --round N` 把輪次寫進審查包（來源標記沿用 `kind: review-packet` 涵蓋），第 1 輪拒絕 `--peer-opinion` 且 `--base` 任一層出現 `opinions`、`review`、`verdict`、`rationale`、`minority`、`peer_opinions` 鍵就不產生；第 2／3 輪須以 `--peer-opinion <file>` 傳入上一輪意見（接受 `review_provider.py` 輸出或 sub-agent 同格式 JSON），自動匿名化（只保留 `family`、`round`、`role` 與意見內容，剝除 `provider`／`model`），並一併通過 gitleaks 遮罩與殘留檢查（規則 7）；`review_provider.py` 輸出的 `round` 與 `peer_opinions_included` 只取自審查包（第 1 輪若含 `peer_opinions` 或第 2／3 輪缺非空 `peer_opinions` 一律 `refused`）。Claude Code sub-agent 的提示仍靠呼叫順序（SKILL 步驟 2：兩個 family 的第 1 輪在 harness 看到任何結論之前同時發出）。
 3. **保留少數意見**（`keep_minority_opinions: true`）：最終輪與多數不同者 `minority: true`，不刪除、不覆寫；`minority` 只是紀錄，不是判斷依據：最終判斷分歧卻沒有任何意見標 `minority`，`g4_review.py` 視為紀錄與意見不一致、整份不採用；人工裁決要回應哪些意見由程式推導（§12，#500）；`summary.md` 的 requires_human 區塊列出。`scripts/g4_review.py` 判斷分歧時取**每個（角色, provider）自己最後一輪**的意見，不是全域最後一輪：第 1 輪 refute、之後缺席（逾時、錯誤）者的 refute 仍算數，仍須 `requires_human: true`。輪次超過 `1 + review.max_cross_rounds` 的紀錄不採用。
 4. **不多數決**（`majority_vote: false`）：三個 confirm 一個 refute，finding 仍是 `pending` + `requires_human: true`。多數決會讓同質模型的共同錯誤變成「共識」。
@@ -155,7 +155,7 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 
 **與本機覆寫檔的關係**：`enabled` 取自執行 `g4_review.py` 的那棵樹。本機有覆寫檔啟用內網 provider 時，`check` 會計入它們；CI 從受信任樹讀設定，那裡沒有覆寫檔，內網 provider 是 `enabled: false`，所以**只靠內網 provider 達成兩個 family 的紀錄，在 CI 的 G4 是 `incomplete`**（不會是 `pass`）。CI 無從確認覆寫檔的內容；要讓這類紀錄在 CI 也計入，須由維護者另外決定可稽核的作法（例如把啟用狀態納入版控），不在本檔處理。
 
-這裡核對的是紀錄內容是否自相一致；紀錄本身是人提交的，內容是否屬實仍靠「不得自證」的審核（`reviews/README.md`）。
+這裡核對的是紀錄內容是否自相一致；外部 provider（`config/providers.yaml` 內，不含 `claude-code-subagent`）的意見另須以 `raw_ref` 指向由簽章金鑰簽章的呼叫紀錄（`reviews/g4/calls/<SHA-256>.json`，`schemas/call-record.schema.json`），經受信任樹的 `config/review-signers` 驗簽通過、受審 commit 相符、第 1 輪 `peer_opinions_included: false` 且欄位（含逐字 `rationale`）一致才計入 family 數與角色覆蓋；不符者不計入並在 `status_reason` 點名（非整份紀錄違規，#321、ADR 0007）。防刻意偽造仍靠「不得自證」的非作者 approve（`reviews/README.md`）。
 
 ## 6. 輪替與成本政策
 

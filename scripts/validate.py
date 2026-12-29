@@ -553,6 +553,11 @@ def _check_rulings_and_selftests():
             # （規則與 provider／family 一致性、檔名 = commit；對 PR head 是否過期由 CI 的 G4 job 判斷，外部紀錄由 g4_access.py 對目標 HEAD 判斷）
             _gs = ROOT / "schemas/g4-review.schema.json"
             _s4 = json.load(open(_gs)); _V.check_schema(_s4); ok("schema 合法: g4-review")
+            _cs = ROOT / "schemas/call-record.schema.json"
+            if _cs.exists():
+                _sc = json.load(open(_cs)); _V.check_schema(_sc); ok("schema 合法: call-record")
+            else:
+                err("缺 schemas/call-record.schema.json")
             import g4_review as _g4
             _cfg4 = _g4.load_cfg()
             from vibesec_policy import load_policy as _load_policy

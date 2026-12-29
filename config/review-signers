@@ -1,0 +1,12 @@
+# VibeSec 審查呼叫紀錄受信任公鑰清單（OpenSSH allowed_signers 格式，#321、ADR 0007）
+# 本檔位於受信任樹（default branch），CI 驗證 reviews/g4/calls/*.json 簽章時只認本檔內的公鑰，無需任何 secret。
+#
+# 維護者在本機建立簽章金鑰（與 ~/.config/vibesec/fingerprint-key 分開；工具不自動建立）：
+#   mkdir -p ~/.config/vibesec
+#   ssh-keygen -t ed25519 -f ~/.config/vibesec/review-signing-key -N ""
+#   chmod 600 ~/.config/vibesec/review-signing-key
+#
+# 將對應公鑰以下列格式加入本檔並透過 PR 提交（納入 CODEOWNERS 審查）：
+#   <github-handle> namespaces="vibesec-review-call" ssh-ed25519 AAAA...
+#
+# 本檔無任何公鑰條目時，所有外部 provider 意見不計入 family 數（G4 incomplete，fail-closed）。

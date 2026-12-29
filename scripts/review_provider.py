@@ -22,10 +22,12 @@
 離開碼：0 = ran；2 = missing／timeout／error；3 = refused；4 = 參數或設定錯誤。
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, pathlib, re, socket, sys, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, os, pathlib, re, socket, subprocess, sys, urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import vibesec_provenance as provenance   # noqa: E402  金鑰讀取與來源標記只有一份（#329）
+import vibesec_signing                    # noqa: E402  呼叫紀錄 OpenSSH 簽章（#321、ADR 0007）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONFIDENCE_KEYS = re.compile(r"confidence|certainty|probability|信心", re.I)
@@ -245,6 +247,34 @@ def redact_key(value, key):
 NO_ENV_VAR_SETTING = "providers.yaml 沒有設定 api_key_env"   # 以前 note 會寫成「None 未設定」
 
 
+def _sign_call_record(result: dict, requested_model, stripped_packet: dict | None, signing_key: pathlib.Path | None) -> dict:
+    """為 missing 以外的呼叫結果產生並簽章呼叫紀錄（#321、ADR 0007）。"""
+    if result.get("state") == "missing" or signing_key is None:
+        return result
+    packet_sha = vibesec_signing.payload_sha256(stripped_packet) if isinstance(stripped_packet, dict) else None
+    payload = {
+        "schema_version": "1.0",
+        "called_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "provider": result.get("provider"),
+        "family": result.get("family"),
+        "requested_model": requested_model,
+        "model": result.get("model"),
+        "role": result.get("role"),
+        "prompt_version": result.get("prompt_version"),
+        "data_class": result.get("data_class"),
+        "state": result.get("state"),
+        "packet_sha256": packet_sha,
+        "round": result.get("round"),
+        "peer_opinions_included": result.get("peer_opinions_included"),
+        "review_scope": stripped_packet.get("review_scope") if isinstance(stripped_packet, dict) else None,
+        "opinion": result.get("opinion"),
+    }
+    raw_bytes = vibesec_signing.canonical_bytes(payload)
+    sig = vibesec_signing.sign(raw_bytes, signing_key)
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    return {**result, "call_record": {"payload": payload, "signature": sig, "namespace": vibesec_signing.NAMESPACE, "sha256": sha}}
+
+
 def call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ) -> dict:
     p = load_provider(provider, root)
     names = [vibesec_providers.setting(p, "api_key_env")]
@@ -259,6 +289,12 @@ def call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.
 def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ) -> dict:
     p = load_provider(provider, root)
     system, prompt_version = load_role(role, root)
+    requested_model = p.get("model")
+    try:
+        signing_key: pathlib.Path | None = vibesec_signing.find_signing_key(env)
+        signing_err: str | None = None
+    except vibesec_signing.SigningKeyUnavailable as e:
+        signing_key, signing_err = None, str(e)
     # 來源標記（#329、ADR 0004）：只送出 review_packet（遮罩過）或 prepare_comparison（合成評測案例）產生、之後沒被改過的審查包。
     # 先於分級判斷：呼叫端自報的分級與未遮罩的手組內容都不能讓審查包送出去（規則 7）。防意外與被誘導，不防讀得到金鑰的偽造者
     try:
@@ -266,34 +302,38 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     except provenance.PepperUnavailable as e:
         why = f"無法驗證來源標記：{e}"
     if why:
-        return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
-                "round": None, "peer_opinions_included": None,
-                "note": f"審查包沒有有效的來源標記：{why}（未送出任何內容，AGENTS.md 規則 7）"}
+        res = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+               "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+               "round": None, "peer_opinions_included": None,
+               "note": f"審查包沒有有效的來源標記：{why}（未送出任何內容，AGENTS.md 規則 7）"}
+        return _sign_call_record(res, requested_model, None, signing_key)
     kind = packet[provenance.FIELD]["kind"]
     packet = provenance.strip(packet)   # 標記只給本機驗證用，不送給模型（verify 已確認是 JSON 物件）
     # 輪次與交叉輪意見只取自審查包（#501、#468）：review_packet 寫入、來源標記涵蓋；評測審查包沒有輪次
     round_no = packet.get("round")
     if kind == "review-packet" and (type(round_no) is not int or round_no not in (1, 2, 3)):
-        return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
-                "round": None, "peer_opinions_included": False,
-                "note": "審查包沒有有效的輪次：請以 review_packet.py build --round N 重新產生（未送出任何內容）"}
+        res = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+               "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+               "round": None, "peer_opinions_included": False,
+               "note": "審查包沒有有效的輪次：請以 review_packet.py build --round N 重新產生（未送出任何內容）"}
+        return _sign_call_record(res, requested_model, packet, signing_key)
     peers = packet.get("peer_opinions")
     if kind == "review-packet":
         if round_no == 1 and "peer_opinions" in packet:
-            return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                    "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
-                    "round": round_no, "peer_opinions_included": False,
-                    "note": "第 1 輪審查包不得包含 peer_opinions：第一輪不交換結論（未送出任何內容，AGENTS.md 規則 6）"}
+            res = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+                   "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                   "round": round_no, "peer_opinions_included": True,
+                   "note": "第 1 輪審查包不得包含 peer_opinions：第一輪不交換結論（未送出任何內容，AGENTS.md 規則 6）"}
+            return _sign_call_record(res, requested_model, packet, signing_key)
         if round_no in (2, 3) and (not isinstance(peers, list) or not peers):
-            return {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
-                    "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
-                    "round": round_no, "peer_opinions_included": False,
-                    "note": f"第 {round_no} 輪（交叉質疑）審查包缺少非空的 peer_opinions：請以 review_packet.py build --round {round_no} --peer-opinion 重新產生（未送出任何內容）"}
+            res = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
+                   "prompt_version": prompt_version, "data_class": data_class, "state": "refused", "opinion": None,
+                   "round": round_no, "peer_opinions_included": False,
+                   "note": f"第 {round_no} 輪（交叉質疑）審查包缺少非空的 peer_opinions：請以 review_packet.py build --round {round_no} --peer-opinion 重新產生（未送出任何內容）"}
+            return _sign_call_record(res, requested_model, packet, signing_key)
         peer_opinions_included = round_no >= 2
     else:
-        peer_opinions_included = False
+        peer_opinions_included = bool(isinstance(peers, list) and peers)
     declared = packet.get("data_class")
     if declared is not None and declared not in DATA_CLASSES:
         raise ValueError(f"審查包的 data_class {declared!r} 不是 {'／'.join(DATA_CLASSES)} 之一")
@@ -306,7 +346,14 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     config = vibesec_providers.load_config(root)
     allowed, why = vibesec_providers.may_send(config, provider, data_class)
     if not allowed:
-        return {**out, "state": "refused", "note": why}
+        return _sign_call_record({**out, "state": "refused", "note": why}, requested_model, packet, signing_key)
+    # 簽章私鑰檢查（#321、ADR 0007）：沒有私鑰 → 在送出審查包前停下，回 state=missing，不呼叫模型
+    if signing_key is None:
+        return {**out, "state": "missing", "note": f"簽章私鑰不可用：{signing_err}（未送出任何內容）"}
+    try:
+        vibesec_signing._ssh_keygen()
+    except vibesec_signing.SshKeygenMissing as e:
+        return {**out, "state": "missing", "note": f"{e}（未送出任何內容）"}
     p = {**p, DIRECT: vibesec_providers.connects_directly(config, provider)}   # 一律由這裡決定，蓋掉設定檔裡的同名鍵（#570）
     env_var_name = vibesec_providers.setting(p, "api_key_env")   # 環境變數的名稱，不是金鑰值
     key = env.get(env_var_name, "")
@@ -329,7 +376,7 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     if p.get("kind") == "bedrock":
         fn = lambda provider, key, system, prompt: _bedrock(provider, key, system, prompt, env, profile)
     if fn is None:
-        return {**out, "state": "error", "note": f"不支援的 kind {p.get('kind')!r}"}
+        return _sign_call_record({**out, "state": "error", "note": f"不支援的 kind {p.get('kind')!r}"}, requested_model, packet, signing_key)
     contract = output_contract(packet)
     rejected: list[str] = []
     attempts: list[dict] = []   # 被拒絕的回應原樣保存（稽核用，不採用）
@@ -338,14 +385,17 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
         try:
             opinion, served, notes = fn(p, key, system, prompt)
         except (socket.timeout, TimeoutError):
-            return {**out, "state": "timeout", "note": f"超過 {p.get('timeout_seconds', 120)} 秒"}
+            return _sign_call_record({**out, "state": "timeout", "note": f"超過 {p.get('timeout_seconds', 120)} 秒"},
+                                     requested_model, packet, signing_key)
         except urllib.error.URLError as e:
             st = "timeout" if isinstance(getattr(e, "reason", None), (socket.timeout, TimeoutError)) else "error"
-            return {**out, "state": st, "note": redact_key(str(e.reason), key)[:300]}
+            return _sign_call_record({**out, "state": st, "note": redact_key(str(e.reason), key)[:300]},
+                                     requested_model, packet, signing_key)
         except BadResponse as e:
             opinion, problems = None, [str(e)]   # 無法解析的文字不保存（資料分級；與 #66 一致）
         except (RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
-            return {**out, "state": "error", "note": redact_key(str(e), key)[:500]}   # key 可為空（profile 模式）
+            return _sign_call_record({**out, "state": "error", "note": redact_key(str(e), key)[:500]},
+                                     requested_model, packet, signing_key)   # key 可為空（profile 模式）
         else:
             problems = contract_errors(opinion, contract)
         if not problems:
@@ -359,15 +409,16 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
                      else "形狀依照角色說明的單一 opinion（verdict 為 confirm／refute／uncertain，含 rationale 與 cited_evidence）")
                   + "。審查內容由你重新判斷。")
     else:
-        return {**out, "state": "error", "rejected_attempts": attempts,
-                "note": f"回應兩次都不符輸出契約 {contract}（docs/09 §1，不採用）：" + "／".join(rejected)}
+        return _sign_call_record({**out, "state": "error", "rejected_attempts": attempts,
+                                  "note": f"回應兩次都不符輸出契約 {contract}（docs/09 §1，不採用）：" + "／".join(rejected)},
+                                 requested_model, packet, signing_key)
     if rejected:
         notes = [f"第 1 次回應不符輸出契約 {contract}，已附格式說明重試一次：{rejected[0]}", *notes]
     result = {**out, "state": "ran", "model": served or p.get("model"), "opinion": strip_confidence(opinion),
               "note": "；".join(notes) or None}
     if attempts:
         result["rejected_attempts"] = attempts
-    return result
+    return _sign_call_record(result, requested_model, packet, signing_key)
 
 
 # ------------------------------------------------------------------ selftest
@@ -442,13 +493,27 @@ def selftest() -> list[str]:
             "bednoenv": mk("m", kind="bedrock", api_key_env=None, aws_profile_env="AWS_PROFILE_X"),
             "flip": mk("flip"), "needhint": mk("needhint"), "bad": mk("bad"), "nojson": mk("nojson"), "noopinions": mk("noopinions"), "badconcern": mk("badconcern"), "badverdict": mk("badverdict"), "norationale": mk("norationale"), "noev": mk("noev"), "http500": mk("http500")},
             "rotation": {"sensitive_data_providers": ["onprem"]}}))
-        # 來源標記（#329）：送出的審查包都要帶有效標記；指紋金鑰以 env 注入，HOME 指向暫存目錄，不碰真的家目錄
+        # 來源標記（#329）與簽章私鑰（#321）：皆以暫存測試金鑰注入，不碰真的家目錄
         from vibesec_provenance import PEPPER_ENV, seal
         PK, home = "p" * 40, str(root)
-        env = {"K": "sk-secret-123", PEPPER_ENV: PK, "HOME": home}
+        skey = root / "test-signing-key"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)
+        skey.chmod(0o600)
+        pub = pathlib.Path(str(skey) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
+        signers = root / "allowed_signers"
+        signers.write_text(f'selftest namespaces="{vibesec_signing.NAMESPACE}" {" ".join(pub)}\n', encoding="utf-8")
+        env = {"K": "sk-secret-123", PEPPER_ENV: PK, "HOME": home, vibesec_signing.SIGNING_KEY_ENV: str(skey)}
         pk = seal({"finding": {"id": "VS-20260101-00000000"}, "round": 1}, "review-packet", PK.encode())
+        # 沒有簽章私鑰 → 送出前回 missing，不連線（#321）
+        n0 = len(seen)
+        r_nokey = call("ok", "architecture", "internal", pk, root, {"K": "sk-secret-123", PEPPER_ENV: PK, "HOME": home})
+        if r_nokey["state"] != "missing" or len(seen) != n0 or "call_record" in r_nokey:
+            fails.append(f"沒有簽章私鑰 → missing 且不得連線：{r_nokey}")
         r = call("ok", "architecture", "internal", pk, root, env)
         if r["state"] != "ran" or r["opinion"].get("verdict") != "confirm": fails.append(f"正常呼叫應 ran：{r}")
+        cr = r.get("call_record") or {}
+        if not cr or not vibesec_signing.verify(vibesec_signing.canonical_bytes(cr["payload"]), cr["signature"], signers)[0]:
+            fails.append("正常呼叫必須產出可驗證的簽章呼叫紀錄（#321）")
         if "confidence" in (r["opinion"] or {}): fails.append("confidence 欄位應被丟棄")
         if r["prompt_version"] != "architecture@2026-01-01.1" or r["model"] != "m-served": fails.append(f"prompt_version／model 記錄錯誤：{r}")
         if seen and (seen[-1]["body"].get("temperature") != 0 or seen[-1]["body"]["messages"][0]["content"] != "---\nprompt_version: architecture@2026-01-01.1\n---\n角色\n"):
@@ -511,15 +576,15 @@ def selftest() -> list[str]:
             fails.append(f"pii + 不在 sensitive_data_providers → refused 且不得送出：{r}")
         r = call("leaky", "architecture", "confidential", pk, root, env)
         if r["state"] != "refused" or len(seen) != n: fails.append("confidential + 不在 sensitive 清單 → refused")
-        r = call("ok", "architecture", "internal", pk, root, {PEPPER_ENV: PK, "HOME": home})
+        r = call("ok", "architecture", "internal", pk, root, {PEPPER_ENV: PK, "HOME": home, vibesec_signing.SIGNING_KEY_ENV: str(skey)})
         if r["state"] != "missing" or len(seen) != n: fails.append("缺金鑰 → missing 且不得送出")
         # note 只含環境變數的名稱、不含金鑰值（#230 PR C；CodeQL 曾把這條 note 判成 password）
         if r["note"] != "K 未設定": fails.append("缺金鑰 → note 寫出環境變數名稱 K")
-        r = call("bed", "architecture", "internal", pk, root, {"AK": "AKIA-only-value-987", PEPPER_ENV: PK, "HOME": home})
+        r = call("bed", "architecture", "internal", pk, root, {"AK": "AKIA-only-value-987", PEPPER_ENV: PK, "HOME": home, vibesec_signing.SIGNING_KEY_ENV: str(skey)})
         if r["state"] != "missing" or len(seen) != n or "AKIA-only-value-987" in json.dumps(r) \
                 or r["note"] != "AK＋AWS_SECRET_ACCESS_KEY 或 AWS_PROFILE_X 未設定 / not configured":
             fails.append("bedrock 金鑰沒給齊 → missing，note 只列環境變數名稱、不含金鑰值，且不得送出")
-        r = call("bed2", "architecture", "internal", pk, root, {"AK": "AKIA-only-value-987", PEPPER_ENV: PK, "HOME": home})
+        r = call("bed2", "architecture", "internal", pk, root, {"AK": "AKIA-only-value-987", PEPPER_ENV: PK, "HOME": home, vibesec_signing.SIGNING_KEY_ENV: str(skey)})
         if r["note"] != "AK＋AWS_SECRET_ACCESS_KEY 未設定 / not configured":
             fails.append("bedrock 沒有 aws_profile_env → note 不列 profile")
         r = call("noenv", "architecture", "internal", pk, root, env)
@@ -630,13 +695,23 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--role", required=True, choices=["architecture", "appsec", "identity-authz", "supplychain-cicd"])
     ap.add_argument("--data-class", required=True, choices=["public", "internal", "confidential", "pii"])
     ap.add_argument("--packet", required=True, help="審查包 JSON 檔")
+    ap.add_argument("--round", dest="round_no", type=int, choices=(1, 2, 3), help="選填：核對審查包內的輪次（1–3）")
+    ap.add_argument("--call-record-dir", default="reports/raw/G4/calls", help="簽章呼叫紀錄輸出目錄（預設 reports/raw/G4/calls）")
     ap.add_argument("--out", help="輸出檔；省略則印到 stdout")
     a = ap.parse_args(argv[1:])
     try:
         packet = json.loads(pathlib.Path(a.packet).read_text(encoding="utf-8"))
+        if a.round_no is not None and packet.get("round") is not None and packet.get("round") != a.round_no:
+            raise ValueError(f"--round {a.round_no} 與審查包輪次 {packet.get('round')!r} 不符")
         res = call(a.provider, a.role, a.data_class, packet)
     except (OSError, ValueError, KeyError) as e:
         print(f"設定錯誤：{e}", file=sys.stderr); return 4
+    if res.get("call_record") and a.call_record_dir:
+        cr_dir = pathlib.Path(a.call_record_dir)
+        cr_dir.mkdir(parents=True, exist_ok=True)
+        cr_path = cr_dir / f"{res['call_record']['sha256']}.json"
+        cr_path.write_text(json.dumps(res["call_record"], ensure_ascii=False, indent=2), encoding="utf-8")
+        res["call_record_path"] = str(cr_path)
     text = json.dumps(res, ensure_ascii=False, indent=2)
     if a.out:
         pathlib.Path(a.out).write_text(text, encoding="utf-8")
