@@ -53,6 +53,7 @@ import sarif_gate  # noqa: E402  tier 與規則對應重用 to_findings，不另
 import vibesec_policy  # noqa: E402  rule_gate、DIFF_UNEXEMPT_GATES：政策例外依閘門範圍判定（#532）
 import review_risk  # noqa: E402  高風險分類（docs/09 §5）與 g4_review 共用一份（#423）
 import priority  # noqa: E402  P0–P3 查表與 due_date（docs/10 §5，#347）
+import review_domains  # noqa: E402  14 審查領域目錄與控制對照（#351）
 from gate_verdict import _cell, _load_gates, finalize  # noqa: E402  Markdown 跳脫、gate JSON 的 schema 驗證與最終判定只有一份
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -78,6 +79,9 @@ class Context:
     min_families: int         # vibesec.yaml review.min_families_for_high_risk（AGENTS.md 規則 6）
     sla_days: dict | None = None      # vibesec.yaml scoring.priority_sla_days（priority.sla_days）；None ＝ 讀不到，不套預設值
     sla_problem: str | None = None    # 讀不到的原因（summary.md 第 4 節與每筆發現的 notes，#347）
+    review_domains: tuple = ()        # config/catalogs/review-domains.yaml 的 14 個審查領域（#351）
+    control_domains: dict = dataclasses.field(default_factory=dict)   # {control_id: [domain_id, ...]}
+    domain_exempt_reasons: dict = dataclasses.field(default_factory=dict)   # {exempt_control_id: reason}
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
@@ -87,13 +91,16 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
     rules = (sarif_gate._yaml(ROOT / "config/catalogs/cwe-map.yaml").get("rules") or {})
     cfg = sarif_gate._yaml(pathlib.Path(policy.root) / "vibesec.yaml")
     sla, sla_problem = priority.sla_days(cfg)   # 受信任樹的 scoring.priority_sla_days（#347）
+    doms = tuple(review_domains.load_domains(ROOT))
+    cdoms, cexempt = review_domains.load_control_domains(ROOT)
     return Context(pol=sarif_gate.load_context(policy),
                    project_name=(((cfg or {}).get("project") or {}).get("name") or None),
                    projects={s: policy.for_project(project_root, scope=s) for s in sarif_gate.SCOPES}, scope=scope,
                    rules=rules, cwes=frozenset(gate_result.known_cwes()), cves=frozenset(gate_result.known_cves()), mode=policy.mode, risk_tier=policy.risk_tier,
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
                    min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2),
-                   sla_days=sla, sla_problem=sla_problem)
+                   sla_days=sla, sla_problem=sla_problem,
+                   review_domains=doms, control_domains=cdoms, domain_exempt_reasons=cexempt)
 
 
 def enabled_gates(cfg: dict) -> list[str]:
@@ -757,8 +764,75 @@ def _findings_table(findings: list[dict]) -> list[str]:
 STATES = ("pass", "fail", "pending", "untested", "not_applicable")
 
 
-def _coverage_table(gate_ids: list[str], gates: dict) -> list[str]:
-    """每個閘門一列（沒有 gate JSON → —），最後一列總計；14 領域分列未實作（#351）。"""
+_COV_STRICT = {"fail": 4, "untested": 3, "pending": 2, "pass": 1, "not_applicable": 0}
+
+
+def _domain_coverage_lines(gates: dict, ctx: Context) -> list[str]:
+    """依 docs/09 §8 的 14 個審查領域分列控制覆蓋率（#351）。
+    屬於多個領域的控制在每個領域都計一次；同一控制跨閘門重複出現時取較嚴狀態。
+    全部 not_applicable → 「不適用」；分母為 0 → 「—」；不屬於任何領域的控制（domains: []）另列於表下並附原因。"""
+    if not ctx.review_domains:
+        return []
+    ctrl_state: dict[str, str] = {}
+    for gate in gates.values():
+        if not isinstance(gate, dict):
+            continue
+        for c in gate.get("coverage") or []:
+            if not isinstance(c, dict):
+                continue
+            cid, st = c.get("control_id"), c.get("state")
+            if not isinstance(cid, str) or st not in _COV_STRICT:
+                continue
+            if cid not in ctrl_state or _COV_STRICT[st] > _COV_STRICT[ctrl_state[cid]]:
+                ctrl_state[cid] = st
+
+    by_domain: dict[str, list[tuple[str, str]]] = {str(d["id"]): [] for d in ctx.review_domains}
+    exempt_seen: list[tuple[str, str, str]] = []
+    for cid in sorted(ctrl_state):
+        st = ctrl_state[cid]
+        doms = ctx.control_domains.get(cid)
+        if doms is None:
+            continue
+        if not doms:
+            reason = ctx.domain_exempt_reasons.get(cid) or "未歸屬任何審查領域"
+            exempt_seen.append((cid, st, reason))
+            continue
+        for did in doms:
+            if did in by_domain:
+                by_domain[did].append((cid, st))
+
+    out = [
+        "### 14 審查領域覆蓋率",
+        "| 領域 | 覆蓋率 | " + " | ".join(STATES) + " | fail 控制 |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for d in ctx.review_domains:
+        did = str(d["id"])
+        items = by_domain.get(did) or []
+        states = [st for _, st in items]
+        n = {s: states.count(s) for s in STATES}
+        denom = sum(n[s] for s in COUNTED)
+        covered = sum(n[s] for s in COVERED)
+        if items and n["not_applicable"] == len(items):
+            rate = "不適用"
+        elif denom == 0:
+            rate = NONE
+        else:
+            rate = f"{covered}/{denom}"
+        fails = sorted(cid for cid, st in items if st == "fail")
+        fail_cell = "、".join(_code(cid) for cid in fails) if fails else NONE
+        label = f"{d['number']}. {_cell(d.get('doc_title') or did)}"
+        out.append(f"| {label} | {rate} | " + " | ".join(str(n[s]) for s in STATES) + f" | {fail_cell} |")
+    out += ["", "註：同一控制可能屬於多個領域，各領域加總不等於總體覆蓋率。"]
+    if exempt_seen:
+        out += ["", "不屬於任何領域的控制："]
+        for cid, st, reason in exempt_seen:
+            out.append(f"- {_code(cid, table=False)}（{st}）：{_cell(reason)}")
+    return out
+
+
+def _coverage_table(gate_ids: list[str], gates: dict, ctx: Context | None = None) -> list[str]:
+    """每個閘門一列（沒有 gate JSON → —），最後一列總計；下接 14 審查領域分列（#351）。"""
     def row(label, states):
         n = {s: states.count(s) for s in STATES}
         return (f"| {label} | {sum(n[s] for s in COVERED)}/{sum(n[s] for s in COUNTED)} | "
@@ -772,7 +846,8 @@ def _coverage_table(gate_ids: list[str], gates: dict) -> list[str]:
         states = [c.get("state") for c in gates[g].get("coverage") or []]
         every += states
         out.append(row(g, states))
-    return [*out, row("總計", every), "", "14 領域分列：未實作，見 #351"]   # 空行：否則 GFM 把下一行當成表格列
+    dom_lines = _domain_coverage_lines(gates, ctx) if ctx is not None else []
+    return [*out, row("總計", every), *([""] + dom_lines if dom_lines else [])]
 
 
 def _human_review(findings: list[dict], violations: list[tuple[str, str, str]]) -> list[str]:
@@ -814,7 +889,7 @@ def summary_md(findings_doc: dict, incomplete: dict, inputs: dict, ctx: Context,
          *([f"priority／due_date 無法計算：{ctx.sla_problem}（不套用預設值，#347）"] if ctx.sla_problem else []),
          *([inputs["enrichment_note"]] if inputs.get("enrichment_note") else []),
          *_findings_table(findings_doc["findings"])],
-        ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates)],
+        ["## 5. 控制覆蓋率", *_coverage_table(gate_ids, gates, ctx)],
         ["## 6. 需人工裁決", *_human_review(findings_doc["findings"], list(violations))],
         [exit_head, *exit_body],
     ]

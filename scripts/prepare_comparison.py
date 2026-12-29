@@ -47,12 +47,10 @@ ROLES = ("architecture", "appsec", "identity-authz", "supplychain-cicd")
 ARM_LABELS = {"A": "single_model", "B": "same_family_multi_agent", "C": "cross_family_multi_agent"}
 DEFAULT_ARMS = {"A": "anthropic-bedrock:auto", "B": "anthropic-bedrock:auto,anthropic-cloud:auto",
                 "C": "anthropic-bedrock:auto,gemini-cloud:auto"}
-# docs/09 §8 主責角色；兩個主責的領域取第一個
-DOMAIN_ROLE = {"application_architecture": "architecture", "data_integrity": "architecture", "ai_agent_security": "architecture",
-               "error_handling": "appsec", "general_vulnerabilities": "appsec", "xss": "appsec", "csp": "appsec",
-               "input_validation": "appsec", "authentication": "identity-authz", "authorization": "identity-authz",
-               "secret_exposure": "identity-authz", "dependency": "supplychain-cicd", "build_supply_chain": "supplychain-cicd",
-               "github_actions": "supplychain-cicd"}
+import review_domains  # noqa: E402  14 審查領域的唯一來源（config/catalogs/review-domains.yaml，#351）
+
+# docs/09 §8 主責角色（從 config/catalogs/review-domains.yaml 讀取；兩個主責的領域取第一個）
+DOMAIN_ROLE = review_domains.domain_role_map(ROOT)
 # input 內會透露答案或執行情境的欄位（遞迴移除）
 LABEL_KEYS = {"id", "title", "notes", "note", "expected", "should_flag", "rule_id", "control_id", "policy_tier", "gate_status",
               "held_out", "label", "target_app", "integration", "fixture"}
