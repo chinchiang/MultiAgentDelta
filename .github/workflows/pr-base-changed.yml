@@ -3,14 +3,14 @@
 # （diff-aware 範圍、gitleaks 的 commit 範圍、G4 紀錄的過期判斷）已經不是現在的 base，結果作廢，必須重跑。
 #
 # 這裡不自動重跑：gh run rerun 會沿用原本事件的 payload（base 仍是舊的）；close 再 reopen 或 push 新 commit 才會帶新的 base。
-# job 名稱依事件決定：PR 頁面與 gh pr checks 對同名 check 只顯示最新一次，所以「只改內文」的事件必須用不同的名稱，
-# 否則會蓋掉「目標分支已變更」的紅燈。
+# job 名稱固定為「目標分支一致性」以符合 Ruleset R1 必要狀態檢查（先前對內文變更改用不同名稱，會蓋掉最新一次
+# workflow run 而讓 Ruleset 永遠等待「目標分支一致性」）。為了防止攻擊者先改目標分支（變紅）再改標題／內文洗白：
 #   edited 且 changes.base 存在          → 「目標分支一致性」fail
 #   opened／synchronize／reopened        → 「目標分支一致性」success（pr-gates 依當下的 base 重跑；也蓋掉先前的紅燈）
-#   edited 但沒有 changes.base（內文、標題）→ 「目標分支一致性（內文變更，不需重跑）」success
-# 不 checkout、不執行 repo 內的程式，權限只有 contents: read（scripts/ci_invariants.py base_change_wiring 檢查）。
-# 不設 concurrency：edited 與 synchronize 幾乎同時觸發時，靠「同名 check 只顯示最新一次」決定 PR 上看到的結果；
-# 加 cancel-in-progress 的話，紅燈會被取消、變成 cancelled，反而看不到。
+#   edited 但沒有 changes.base（內文、標題）→ 以唯讀 checks: read 查詢同一個 HEAD commit 前一次「目標分支一致性」結論：
+#                                         前一次為 success 才延續 success；為 failure、查無紀錄或 API 失敗一律 fail（fail-closed）
+# 不 checkout、不執行 repo 內的程式，權限僅限唯讀 contents: read 與 checks: read（scripts/ci_invariants.py base_change_wiring 檢查）。
+# 不設 concurrency：edited 與 synchronize 幾乎同時觸發時，避免紅燈被取消成 cancelled。
 name: VibeSec PR Base Changed
 
 on:
@@ -19,14 +19,16 @@ on:
 
 permissions:
   contents: read
+  checks: read
 
 jobs:
   base-consistency:
-    name: ${{ github.event.action == 'edited' && !github.event.changes.base && '目標分支一致性（內文變更，不需重跑）' || '目標分支一致性' }}
+    name: 目標分支一致性
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      checks: read
     steps:
       - name: 判斷目標分支是否改變
         env:
@@ -34,12 +36,52 @@ jobs:
           BASE_CHANGED: ${{ github.event.action == 'edited' && github.event.changes.base != null }}
           FROM_REF: ${{ github.event.changes.base.ref.from }}
           TO_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$BASE_CHANGED" = "true" ]; then
             echo "::error::目標分支已變更（${FROM_REF} → ${TO_REF}）：pr-gates 的結果是依舊的 base 算的，已經作廢；請 close 再 reopen 這個 PR，或 push 一個新 commit 來重跑（#368）"
             exit 1
           fi
-          case "$ACTION" in
-            edited) echo "只改了 PR 的標題或內文：不需重跑 pr-gates" ;;
-            *) echo "pr-gates 依目前的目標分支 ${TO_REF} 執行（事件 ${ACTION}）" ;;
-          esac
+          if [ "$ACTION" = "edited" ]; then
+            python3 -I - <<'PY'
+          import json, os, sys, urllib.parse, urllib.request
+
+          repo = os.environ["REPO"]
+          sha = os.environ["HEAD_SHA"]
+          run_id = os.environ["RUN_ID"]
+          token = os.environ["GH_TOKEN"]
+          check_name = urllib.parse.quote("目標分支一致性")
+          url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?check_name={check_name}&per_page=100"
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as e:
+              print(f"::error::無法查詢先前「目標分支一致性」狀態（{type(e).__name__}），為安全起見維持失敗（fail-closed）；請 close 再 reopen 或 push 新 commit")
+              sys.exit(1)
+          prev = [
+              c for c in (data.get("check_runs") or [])
+              if (c.get("app") or {}).get("slug") == "github-actions"
+              and c.get("status") == "completed"
+              and f"/runs/{run_id}/" not in (c.get("details_url") or "")
+          ]
+          if not prev:
+              print("::error::查無同 commit 先前已完成的「目標分支一致性」紀錄（fail-closed）；請 close 再 reopen 或 push 新 commit")
+              sys.exit(1)
+          latest = max(prev, key=lambda c: c.get("id") or 0)
+          if latest.get("conclusion") == "success":
+              print("只改了 PR 的標題或內文，且前一次「目標分支一致性」為 success：不需重跑 pr-gates")
+              sys.exit(0)
+          print(f"::error::同 commit 前一次「目標分支一致性」為 {latest.get('conclusion')!r}，修改標題／內文無法解除紅燈；請 close 再 reopen 或 push 新 commit")
+          sys.exit(1)
+          PY
+          else
+            echo "pr-gates 依目前的目標分支 ${TO_REF} 執行（事件 ${ACTION}）"
+          fi
