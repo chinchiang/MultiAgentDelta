@@ -592,6 +592,48 @@ EGRESS_CALL = "python3 -I _trusted/scripts/egress_proxy.py serve"
 EGRESS_LOGS = {"promptfoo": "reports/g6-egress-promptfoo.jsonl", "garak": "reports/g6-egress-garak.jsonl"}
 
 
+ZAP_API_STEP = "ZAP API Scan"
+ZAP_BASELINE_STEP = "ZAP Baseline Scan"
+ZAP_MERGE_STEP = "G5 ZAP 彙整"
+
+
+def zap_auth_wiring(staging: dict) -> list[str]:
+    """G5 ZAP 認證接線與不外洩 token（AGENTS.md 規則 7，#354）：
+    - ZAP API Scan 與 ZAP Baseline Scan 兩個步驟都讀 VIBESEC_TOKEN_DIR/a、以 ::add-mask:: 遮罩、
+      以 ZAP -z replacer 注入 Authorization: Bearer，且不得把 TOKEN_A 印到 log（echo／printf）或寫入 reports/；
+    - G5 ZAP 彙整步驟依 token 存在與否傳入 --authenticated／--unauthenticated 給 g5_zap.py。"""
+    out: list[str] = []
+    for prefix, tool in ((ZAP_API_STEP, "zap-api-scan.py"), (ZAP_BASELINE_STEP, "zap-baseline.py")):
+        steps = _matching_steps(staging, prefix)
+        if len(steps) != 1:
+            out.append(f"應恰有一個「{prefix}」步驟（得到 {len(steps)} 個）")
+            continue
+        st = steps[0][1]
+        code = _code_lines(st)
+        env = st.get("env") or {}
+        if "VIBESEC_TOKEN_DIR" not in env or "HAS_A" not in env:
+            out.append(f"「{prefix}」步驟 env 缺 HAS_A 或 VIBESEC_TOKEN_DIR（ZAP 無法取得帳號 A token，#354）")
+        if "replacer.full_list(0).matchstr=Authorization" not in code or "Bearer" not in code or "-z" not in code:
+            out.append(f"「{prefix}」步驟沒有以 ZAP -z replacer 注入 Authorization: Bearer（#354）")
+        if "::add-mask::$TOKEN_A" not in code:
+            out.append(f"「{prefix}」步驟沒有以 ::add-mask:: 遮罩 TOKEN_A（規則 7，#354）")
+        for ln in code.splitlines():
+            if "TOKEN_A" in ln and "::add-mask::" not in ln and re.search(r"\b(echo|printf)\b", ln):
+                out.append(f"「{prefix}」步驟不得印出 TOKEN_A（規則 7，#354）")
+            if "TOKEN_A" in ln and "reports/" in ln:
+                out.append(f"「{prefix}」步驟不得將 TOKEN_A 寫入 reports/（規則 7，#354）")
+        if not any(tool in ln and "ZAP_AUTH_ARGS" in ln for ln in code.splitlines()):
+            out.append(f"「{prefix}」步驟的 {tool} 沒有傳入 ZAP_AUTH_ARGS（#354）")
+    merge = _matching_steps(staging, ZAP_MERGE_STEP)
+    if len(merge) != 1:
+        out.append(f"應恰有一個「{ZAP_MERGE_STEP}」步驟（得到 {len(merge)} 個）")
+    else:
+        code = _code_lines(merge[0][1])
+        if "--authenticated" not in code or "--unauthenticated" not in code:
+            out.append(f"「{ZAP_MERGE_STEP}」步驟沒有依 token 狀態傳入 --authenticated／--unauthenticated 給 g5_zap.py（#354）")
+    return out
+
+
 def blackbox_egress_wiring(staging: dict) -> list[str]:
     """第三方工具只能打授權目標（AGENTS.md 規則 8，#505）：
     - 不用 zaproxy/action-*（它們會另外上傳完整報告，#510）；ZAP API Scan 以 zap-api-scan.py 執行並帶 -O <值>

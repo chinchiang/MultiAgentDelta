@@ -23,9 +23,21 @@ import argparse, json, pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from target_guard import parse_origin, same_origin  # noqa: E402
+from target_profile import NotApplicable, TargetProfile, load_target_profile  # noqa: E402
 SARIF_URI = ".github/workflows/staging-blackbox.yml"
 SCANS = {"api": ("zap_api_scan", "zap-api-scan"), "baseline": ("zap_baseline", "zap-baseline")}
 SKIP_ACTIONS = {"IGNORE", "OUTOFSCOPE"}
+AUTH_CHECKS = ("session_check", "bola_idor", "jwt_alg_none")   # jwt_alg_none 對應 profile 的 jwt_paths（#354）
+UNAUTH_REASON = "受測服務宣告有需認證端點，但 ZAP 未帶認證 token"
+
+
+def target_requires_auth(policy_root: pathlib.Path, target: str | None) -> bool:
+    """依受測服務宣告（config/target-profiles.yaml）判斷目標是否宣告了需認證端點（#354）。
+    只要 session_check、bola_idor 或 jwt_paths 任一項已宣告且非 not_applicable → True；未宣告或無效宣告 → False。"""
+    prof = load_target_profile(policy_root, target)
+    if not isinstance(prof, TargetProfile):
+        return False
+    return any((d := prof.for_check(cid)) is not None and not isinstance(d, NotApplicable) for cid in AUTH_CHECKS)
 
 
 def load_conf(path: pathlib.Path) -> dict[str, str]:
@@ -49,7 +61,7 @@ def load_impl(root: pathlib.Path) -> dict[str, str]:
 
 
 def convert(reports: dict[str, pathlib.Path | None], conf: dict[str, str], impl: dict[str, str], policy,
-            target: str | None = None) -> dict:
+            target: str | None = None, *, authenticated: bool | None = None, requires_auth: bool = False) -> dict:
     coverage: dict[str, dict] = {}
     base_addr = target.strip() if isinstance(target, str) else ""
     valid_base = parse_origin(base_addr) is not None
@@ -126,7 +138,12 @@ def convert(reports: dict[str, pathlib.Path | None], conf: dict[str, str], impl:
                 cur["uris"] += [u for u in uris if u not in cur["uris"]][:3]
                 if tool_name not in cur["sources"]:
                     cur["sources"].append(tool_name)
-        coverage[cov_key] = {"state": "fail" if hits else "pass", "reason": None}
+        if hits:
+            coverage[cov_key] = {"state": "fail", "reason": None}
+        elif requires_auth and authenticated is not True:
+            coverage[cov_key] = {"state": "untested", "reason": UNAUTH_REASON}
+        else:
+            coverage[cov_key] = {"state": "pass", "reason": None}
     results: list[dict] = []
     for pid, f in sorted(by_plugin.items()):
         rule_id = impl.get(f"zap:{pid}", f"zap:{pid}")
@@ -304,6 +321,11 @@ def main(argv: list[str] | None = None, policy_root: pathlib.Path = ROOT) -> int
     ap.add_argument("--report", action="append", default=[], help="api=<path> 或 baseline=<path>")
     ap.add_argument("--conf", required=True)
     ap.add_argument("--target", help="授權目標 URL（已經 target_guard 檢查）；只採計 origin 相同的 site，沒給 → untested")
+    auth_grp = ap.add_mutually_exclusive_group()
+    auth_grp.add_argument("--authenticated", dest="authenticated", action="store_true", default=None,
+                          help="ZAP 執行時已透過 replacer 帶上認證 token（#354）")
+    auth_grp.add_argument("--unauthenticated", dest="authenticated", action="store_false",
+                          help="ZAP 執行時未帶認證 token；目標宣告有需認證端點且零警示時記 untested（#354）")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     reports: dict[str, pathlib.Path | None] = {k: None for k in SCANS}
@@ -327,7 +349,9 @@ def main(argv: list[str] | None = None, policy_root: pathlib.Path = ROOT) -> int
         if conf is None:
             r = convert({k: None for k in SCANS}, {}, {}, policy, target=a.target)
         else:
-            r = convert(reports, conf, load_impl(ROOT), policy, target=a.target)
+            req_auth = target_requires_auth(policy_root, a.target)
+            r = convert(reports, conf, load_impl(ROOT), policy, target=a.target,
+                        authenticated=a.authenticated, requires_auth=req_auth)
     try:
         out = pathlib.Path(a.out); out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -173,15 +173,25 @@ jobs:
         shell: bash
         env:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
+          HAS_A: ${{ steps.tokens.outputs.has_a }}
+          VIBESEC_TOKEN_DIR: ${{ steps.tokens.outputs.token_dir }}
           ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
         run: |
           mkdir -p reports
           W="$RUNNER_TEMP/zap-api"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"   # 映像以 zap（uid 1000）寫報告
           cp _trusted/config/zap/api-scan.conf "$W/rules.conf"
+          ZAP_AUTH_ARGS=()
+          if [ "${HAS_A:-false}" = "true" ] && [ -s "${VIBESEC_TOKEN_DIR}/a" ]; then
+            TOKEN_A=$(tr -d '\r\n' < "${VIBESEC_TOKEN_DIR}/a")
+            if [ -n "$TOKEN_A" ]; then
+              echo "::add-mask::$TOKEN_A"
+              ZAP_AUTH_ARGS=(-z "-config replacer.full_list(0).description=vibesec-auth -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Authorization -config replacer.full_list(0).regex=false -config \"replacer.full_list(0).replacement=Bearer ${TOKEN_A}\"")
+            fi
+          fi
           set +e
           docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \
             zap-api-scan.py -t "${VIBESEC_TARGET_URL%/}/openapi.json" -f openapi -J report_json.json -c rules.conf \
-            -I -O "${VIBESEC_TARGET_URL%/}"
+            -I -O "${VIBESEC_TARGET_URL%/}" "${ZAP_AUTH_ARGS[@]}"
           echo "ZAP API Scan exit=$?"
           set -e
           if [ -f "$W/report_json.json" ]; then mv -f "$W/report_json.json" reports/zap-api.json
@@ -193,14 +203,24 @@ jobs:
         shell: bash
         env:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
+          HAS_A: ${{ steps.tokens.outputs.has_a }}
+          VIBESEC_TOKEN_DIR: ${{ steps.tokens.outputs.token_dir }}
           ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
         run: |
           mkdir -p reports
           W="$RUNNER_TEMP/zap-baseline"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"
           cp _trusted/config/zap/api-scan.conf "$W/rules.conf"
+          ZAP_AUTH_ARGS=()
+          if [ "${HAS_A:-false}" = "true" ] && [ -s "${VIBESEC_TOKEN_DIR}/a" ]; then
+            TOKEN_A=$(tr -d '\r\n' < "${VIBESEC_TOKEN_DIR}/a")
+            if [ -n "$TOKEN_A" ]; then
+              echo "::add-mask::$TOKEN_A"
+              ZAP_AUTH_ARGS=(-z "-config replacer.full_list(0).description=vibesec-auth -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Authorization -config replacer.full_list(0).regex=false -config \"replacer.full_list(0).replacement=Bearer ${TOKEN_A}\"")
+            fi
+          fi
           set +e
           docker run --rm --network=host -v "$W:/zap/wrk/:rw" "$ZAP_IMAGE" \
-            zap-baseline.py -t "$VIBESEC_TARGET_URL" -J report_json.json -c rules.conf -I
+            zap-baseline.py -t "$VIBESEC_TARGET_URL" -J report_json.json -c rules.conf -I "${ZAP_AUTH_ARGS[@]}"
           echo "ZAP Baseline exit=$?"
           set -e
           if [ -f "$W/report_json.json" ]; then mv -f "$W/report_json.json" reports/zap-baseline.json
@@ -213,9 +233,15 @@ jobs:
         shell: bash
         env:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
+          HAS_A: ${{ steps.tokens.outputs.has_a }}
+          VIBESEC_TOKEN_DIR: ${{ steps.tokens.outputs.token_dir }}
         run: |
+          AUTH_FLAG="--unauthenticated"
+          if [ "${HAS_A:-false}" = "true" ] && [ -s "${VIBESEC_TOKEN_DIR}/a" ]; then
+            AUTH_FLAG="--authenticated"
+          fi
           python3 _trusted/scripts/g5_zap.py --report api=reports/zap-api.json --report baseline=reports/zap-baseline.json \
-            --conf _trusted/config/zap/api-scan.conf --target "$VIBESEC_TARGET_URL" --out reports/g5-zap.json
+            --conf _trusted/config/zap/api-scan.conf --target "$VIBESEC_TARGET_URL" "$AUTH_FLAG" --out reports/g5-zap.json
 
       # ---------- G5：api-probes（stdlib urllib）----------
       # 目標被拒時仍執行：腳本內再檢查一次授權（縱深），不送任何請求，寫出 incomplete 的 g5-gate.json

@@ -293,7 +293,7 @@ CI（`pr-gates.yml` 的 G4 job）只跑靜態部分；LLM 審查由 `/vibesec-ha
 
 1. **靜態 fixture**：`db.query(Todo).filter(Todo.id == id)` 在路由內 → advisory；加 `Todo.owner_id == user.id` → 無。`alter table … disable row level security` → advisory（L3 為 blocking）。`@tool def execute_sql` → advisory（L3 為 blocking）。`.cursorrules` 含 U+200B → advisory。
 2. **審查流程**：抽樣 PR 檢查 `finding.review.opinions[]`：≥ 2 家族、round 1 無互引、分歧有 `requires_human: true`，裁決後有 `human_decision` 與 `review.ruling_ref`（指向 `rulings/<id>.yaml`，每則少數意見都有回應；格式見 docs/09 §12）。
-3. **白箱 → 黑箱**：每個 G4 advisory 的 BOLA 候選都在 G5 `two-account-context.yaml` 有對應 resource；G5 結果回填 `validation_status`。
+3. **白箱 → 黑箱**：每個 G4 advisory 的 BOLA 候選都在 G5 `config/target-profiles.yaml` 的 `bola_idor` 有對應 resource；G5 結果回填 `validation_status`。
 4. **OPA 單元測試（尚未提供：repo 內沒有 `.rego`，屬規劃項目）**：`opa test config/policy/` 含「general_assistant 呼叫 execute_sql → deny」「ops_agent restart_service 無 approval → deny、有 approval → allow」。
 5. **MCP**：以缺 `resource` 參數的授權請求測試 MCP server → 必須拒絕（401 / invalid_target）。
 6. **人工簽核**：AI 生成模組上線前，identity-authz 與 architecture 各一位人員在 g4 報告簽名；少數意見保留於 `risk_register.json`。

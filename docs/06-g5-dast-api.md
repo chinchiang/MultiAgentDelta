@@ -5,7 +5,7 @@
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
 | 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`tools: [zap-baseline, zap-api-scan, api-probes]`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, rate_limit_llm, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
-| 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
+| 設定檔 | `config/zap/api-scan.conf`、`config/target-profiles.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
 
@@ -26,7 +26,9 @@
 
 ### 1. 雙帳號 BOLA / IDOR 實測（`bola_idor`）
 
-原則：必須持有至少兩個不同主體 / 權限的 Token，才能實證授權；以 B 的 Token 存取 A 的資源 ID。情境定義在 `config/zap/two-account-context.yaml`（帳號 A = 受害者、B = 攻擊者同角色、ANON = 無 Token）。
+原則：必須持有至少兩個不同主體 / 權限的 Token，才能實證授權；以 B 的 Token 存取 A 的資源 ID。受測資源與受保護路徑定義在 `config/target-profiles.yaml`（帳號 A = 受害者、B = 攻擊者同角色、ANON = 無 Token）；缺任一帳號 token → G5 `incomplete`（見「觸發時機與性質」）。
+
+ZAP（`zap-api-scan`／`zap-baseline`）在 `staging-blackbox.yml` 中持有 `VIBESEC_TOKEN_A` 時透過 `-z` replacer 規則動態注入 `Authorization: Bearer <token>`（以 `::add-mask::` 遮罩、不印進 log、不寫入 `reports/` artifact，符合 AGENTS.md 規則 7），並將 `--authenticated`／`--unauthenticated` 傳給 `scripts/g5_zap.py`。若受測服務在 `config/target-profiles.yaml` 宣告了需認證端點（`session_check`、`bola_idor` 或 `jwt_paths` 且非 `not_applicable`），但 ZAP 未帶認證 token，則零警示不得記 `pass`，一律記 `untested`（`受測服務宣告有需認證端點，但 ZAP 未帶認證 token`；#354）。雙帳號 BOLA 仍由 `scripts/g5_api_probes.py` 執行。
 
 ```bash
 export VIBESEC_TARGET_URL=https://staging.example.com
@@ -266,7 +268,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 | `scripts/g5_zap.py` | ZAP JSON → G5 覆蓋與 SARIF | `config/catalogs/cwe-map.yaml`、`config/policy/blocking-policy.yaml` |
 | `scripts/target_guard.py` | 探針送出前的目標授權檢查 | `config/targets.yaml` |
 | `scripts/target_profile.py` | 受測服務宣告的 loader 與檢查（validate.py 也用） | `config/target-profiles.yaml`、`schemas/target-profile.schema.json` |
-| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/target-profiles.yaml`（受測服務宣告）、`config/zap/two-account-context.yaml` |
+| api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/target-profiles.yaml`（受測服務宣告） |
 | Burp Suite Pro（商用） | Autorize / AuthMatrix | — |
 | Nuclei | 範本掃 CVE / exposure | — |
 | Schemathesis / API Harvester | OpenAPI fuzzing、BOLA、rate limit | — |
