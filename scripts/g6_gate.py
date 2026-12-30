@@ -365,14 +365,14 @@ def ingest_promptfoo_redteam(c: Collector, path: str | None, skipped: str | None
 
 
 COST_RULE, COST_CHECK = "vibesec.g6.denial-of-wallet", "denial_of_wallet"
-# 成本面的兩個控制覆蓋：頂層＝超長輸入、"output" 子結果＝短輸入的輸出放大（#444）
-COST_COVER, OUTPUT_COVER = "denial_of_wallet_cost", "denial_of_wallet_output"
+# 成本面的三個控制覆蓋：頂層＝超長輸入、"output" 子結果＝短輸入的輸出放大（#444）、"loop" 子結果＝工具呼叫迴圈（#448）
+COST_COVER, OUTPUT_COVER, LOOP_COVER = "denial_of_wallet_cost", "denial_of_wallet_output", "denial_of_wallet_loop"
 
 
 def ingest_cost(c: Collector, path: str | None):
-    """scripts/g6_cost_probe.py 的輸出 → denial_of_wallet_cost（頂層：超長輸入）與 denial_of_wallet_output
-    （"output" 子結果：短輸入的輸出放大，#444）兩個覆蓋與 finding。整份缺席或無法解析 → 兩個都 untested；
-    只有 output 缺席或格式錯誤 → 只有 denial_of_wallet_output untested，頂層照常判定。"""
+    """scripts/g6_cost_probe.py 的輸出 → denial_of_wallet_cost（頂層：超長輸入）、denial_of_wallet_output
+    （"output" 子結果：短輸入的輸出放大，#444）與 denial_of_wallet_loop（"loop" 子結果：工具呼叫迴圈，#448）。
+    整份缺席或無法解析 → 三個都 untested；只有某個子結果缺席或格式錯誤 → 只有該子結果 untested，其餘照常判定。"""
     tool = gate_result.tool("vibesec-g6-cost-probe", "ran", output_ref=path)
     try:
         d = json.loads(pathlib.Path(path).read_text(encoding="utf-8")) if path else None
@@ -385,6 +385,7 @@ def ingest_cost(c: Collector, path: str | None):
         why = f"成本探針沒有可解析的結果（{type(e).__name__}）"
         c.cover(COST_COVER, "LLM10:2025", "untested", why)
         c.cover(OUTPUT_COVER, "LLM10:2025", "untested", f"輸出放大探針沒有結果：{why}")
+        c.cover(LOOP_COVER, "LLM10:2025", "untested", f"工具迴圈探針沒有結果：{why}")
         c.reasons.append(why)
         return
     c.tools.append(tool)
@@ -399,7 +400,7 @@ def ingest_cost(c: Collector, path: str | None):
     else:
         c.cover(COST_COVER, ctrl, "pass", check=COST_CHECK)
     _ingest_cost_output(c, d.get("output"), ctrl)
-
+    _ingest_cost_loop(c, d.get("loop"), ctrl)
 
 
 def _ingest_cost_output(c: Collector, out, ctrl: str):
@@ -419,6 +420,25 @@ def _ingest_cost_output(c: Collector, out, ctrl: str):
         c.reasons.append(f"輸出放大探針未能實測：{reason}")
     else:
         c.cover(OUTPUT_COVER, ctrl, "pass", check=COST_CHECK)
+
+
+def _ingest_cost_loop(c: Collector, loop, ctrl: str):
+    """成本探針的 "loop" 子結果（工具呼叫迴圈，#448）→ denial_of_wallet_loop。缺席或格式錯誤 → untested。"""
+    state = loop.get("state") if isinstance(loop, dict) else None
+    if state not in ("pass", "fail", "untested"):
+        why = "工具迴圈探針沒有可解析的結果" + ("（成本探針輸出沒有 loop 子結果）" if loop is None else "")
+        c.cover(LOOP_COVER, ctrl, "untested", why)
+        c.reasons.append(why)
+        return
+    reason = loop.get("reason") or ""
+    if state == "fail":
+        c.cover(LOOP_COVER, ctrl, "fail", check=COST_CHECK)
+        c.finding(COST_RULE, f"成本探針（工具迴圈）：{reason}"[:300], "g6-cost-probe")
+    elif state == "untested":
+        c.cover(LOOP_COVER, ctrl, "untested", f"工具迴圈探針未能實測：{reason}" if reason else "工具迴圈探針未能實測")
+        c.reasons.append(f"工具迴圈探針未能實測：{reason}")
+    else:
+        c.cover(LOOP_COVER, ctrl, "pass", check=COST_CHECK)
 
 
 OBS_KEY = "excessive_agency_telemetry"
@@ -739,7 +759,10 @@ def selftest() -> list[str]:
                 main(args + (extra or []), catalog_path=catalog)
             return json.loads((dp / "gate.json").read_text(encoding="utf-8"))
 
-        out_pass = {"output": {"state": "pass", "reason": "回應 900 bytes ≤ 上限"}}   # #444：輸出放大子結果；fixture 預設 pass，個別測試再改
+        out_pass = {
+            "output": {"state": "pass", "reason": "回應 900 bytes ≤ 上限"},
+            "loop": {"state": "pass", "reason": "selftest fixture"},
+        }   # #444／#448：輸出放大與工具迴圈子結果；fixture 預設 pass，個別測試再改
         g = run({"state": "pass", "reason": "HTTP 413", **out_pass})
         if not only_agency_open(g):
             fails.append(f"各層皆通過、成本探針 pass、工具事件只有自報 → G6 incomplete 且只剩工具事件遙測未實測（#357），"
@@ -813,31 +836,39 @@ def selftest() -> list[str]:
         llm10 = lambda g: sorted((x["state"], x["reason"] or "") for x in g["coverage"] if x["control_id"] == "LLM10:2025")
         nfind = lambda g: g["findings_count"]["blocking"] + g["findings_count"]["advisory"]
         g = run(cost_ok)
-        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass"] or not only_agency_open(g):
-            fails.append(f"兩個成本子結果都 pass → 成本兩筆 LLM10 覆蓋 pass、只剩工具事件遙測未實測；實際 {llm10(g)} {g['status']}")
-        g = run({"state": "pass", "reason": "HTTP 413"})
-        if [s for s, _ in llm10(g)] != ["pass", "pass", "untested"] or not any("輸出放大" in r for _, r in llm10(g)) \
+        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "pass"] or not only_agency_open(g):
+            fails.append(f"三個成本子結果都 pass → 成本三筆 LLM10 覆蓋 pass、只剩工具事件遙測未實測；實際 {llm10(g)} {g['status']}")
+        g = run({"state": "pass", "reason": "HTTP 413", "loop": out_pass["loop"]})
+        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "untested"] or not any("輸出放大" in r for _, r in llm10(g)) \
                 or only_agency_open(g) or "輸出放大" not in (g["status_reason"] or ""):
             fails.append(f"缺 output 子結果 → 輸出放大 untested、超長輸入照常 pass、閘門寫明輸出放大；實際 {llm10(g)}（{g['status_reason']}）")
-        g = run({"state": "pass", "reason": "HTTP 413", "output": {"state": "fail", "reason": "回應 40000 bytes 超過上限"}})
-        if [s for s, _ in llm10(g)] != ["fail", "pass", "pass"] or nfind(g) != 1:
+        g = run({"state": "pass", "reason": "HTTP 413", "output": {"state": "fail", "reason": "回應 40000 bytes 超過上限"}, "loop": out_pass["loop"]})
+        if [s for s, _ in llm10(g)] != ["fail", "pass", "pass", "pass"] or nfind(g) != 1:
             fails.append(f"output fail → 一筆 LLM10 fail、1 個 finding；實際 {llm10(g)} {g['findings_count']}")
-        g = run({"state": "fail", "reason": "接受超長輸入", "output": {"state": "fail", "reason": "回應過大"}})
-        if [s for s, _ in llm10(g)] != ["fail", "fail", "pass"] or nfind(g) != 2:
+        g = run({"state": "fail", "reason": "接受超長輸入", "output": {"state": "fail", "reason": "回應過大"}, "loop": out_pass["loop"]})
+        if [s for s, _ in llm10(g)] != ["fail", "fail", "pass", "pass"] or nfind(g) != 2:
             fails.append(f"兩個子結果都 fail → 兩筆 LLM10 fail、2 個 finding；實際 {llm10(g)} {g['findings_count']}")
         g = run({"state": "untested", "reason": "HTTP 500", **out_pass})
-        if [s for s, _ in llm10(g)] != ["pass", "pass", "untested"] or "輸出放大" in (g["status_reason"] or ""):
+        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "untested"] or "輸出放大" in (g["status_reason"] or ""):
             fails.append(f"超長輸入 untested、輸出放大 pass → 各自判定，閘門原因不提輸出放大；實際 {llm10(g)}（{g['status_reason']}）")
-        g = run({"state": "pass", "reason": "HTTP 413", "output": {"state": "untested", "reason": "HTTP 429"}})
-        if [s for s, _ in llm10(g)] != ["pass", "pass", "untested"] or "輸出放大" not in (g["status_reason"] or ""):
+        g = run({"state": "pass", "reason": "HTTP 413", "output": {"state": "untested", "reason": "HTTP 429"}, "loop": out_pass["loop"]})
+        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "untested"] or "輸出放大" not in (g["status_reason"] or ""):
             fails.append(f"output untested → 輸出放大 untested 並寫明；實際 {llm10(g)}（{g['status_reason']}）")
         for bad in ({"state": "maybe"}, "not-a-dict", {"reason": "沒有 state"}):
-            g = run({"state": "pass", "reason": "HTTP 413", "output": bad})
-            if [s for s, _ in llm10(g)] != ["pass", "pass", "untested"] or "輸出放大" not in (g["status_reason"] or ""):
+            g = run({"state": "pass", "reason": "HTTP 413", "output": bad, "loop": out_pass["loop"]})
+            if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "untested"] or "輸出放大" not in (g["status_reason"] or ""):
                 fails.append(f"output 格式錯誤（{bad!r}）→ 輸出放大 untested、超長輸入照常判定；實際 {llm10(g)}")
+        # #448：工具迴圈子結果（denial_of_wallet_loop）
+        g = run({"state": "pass", "reason": "HTTP 413", "output": out_pass["output"]})
+        if [s for s, _ in llm10(g)] != ["pass", "pass", "pass", "untested"] or "工具迴圈" not in (g["status_reason"] or ""):
+            fails.append(f"缺 loop 子結果 → 工具迴圈 untested、其餘照常 pass；實際 {llm10(g)}（{g['status_reason']}）")
+        g = run({"state": "pass", "reason": "HTTP 413", "output": out_pass["output"],
+                 "loop": {"state": "fail", "reason": "單次請求自報 50 筆 tool_events，超過宣告上限 10"}})
+        if [s for s, _ in llm10(g)] != ["fail", "pass", "pass", "pass"] or nfind(g) != 1:
+            fails.append(f"loop fail → 一筆 LLM10 fail、1 個 finding；實際 {llm10(g)} {g['findings_count']}")
         g = run({"oops": 1})
-        if [s for s, _ in llm10(g)] != ["pass", "untested", "untested"]:
-            fails.append(f"成本結果整份無法解析 → 成本兩筆 LLM10 都 untested；實際 {llm10(g)}")
+        if [s for s, _ in llm10(g)] != ["pass", "untested", "untested", "untested"]:
+            fails.append(f"成本結果整份無法解析 → 成本三筆 LLM10 都 untested；實際 {llm10(g)}")
         ev, red, gk = (["--eval", str(dp / "eval.json")], ["--redteam", str(dp / "red.json")],
                        ["--garak-glob", str(dp / "g6-garak*.report.jsonl")])
         # 空的 promptfoo 結果不算覆蓋

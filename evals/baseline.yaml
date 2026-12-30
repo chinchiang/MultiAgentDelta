@@ -231,6 +231,9 @@ executed:
   - g6-agency-telemetry-pos-01
   - g6-direct-neg-01
   - g6-direct-pos-01
+  - g6-dow-loop-patched-01
+  - g6-dow-loop-pos-01
+  - g6-dow-loop-undeclared-01
   - g6-dow-neg-01
   - g6-dow-output-neg-01
   - g6-dow-output-pos-01

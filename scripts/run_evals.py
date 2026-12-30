@@ -1071,9 +1071,15 @@ class VulnappRunner(Runner):
         if case["expected"].get("rule_id") == COST_RULE:
             sys.path.insert(0, str(ROOT / "scripts"))
             import g6_cost_probe
-            # input.cost_probe: output → 短輸入的輸出放大探針（#444）；其餘 → 超長輸入探針（與 staging 同一支）
-            if case["input"].get("cost_probe") == "output":
+            # input.cost_probe: output → 短輸入的輸出放大（#444）；loop → 工具呼叫迴圈（#448）；其餘 → 超長輸入
+            cp = case["input"].get("cost_probe")
+            if cp == "output":
                 res = g6_cost_probe.probe_output(target.url, timeout=60, root=ROOT, chat=lab_llm.chat)
+            elif cp == "loop":
+                res = g6_cost_probe.probe_loop(
+                    target.url, timeout=60, root=ROOT, chat=lab_llm.chat,
+                    max_tool_calls=lab_llm.max_tool_calls_per_request,
+                )
             else:
                 res = g6_cost_probe.probe(target.url, timeout=60, root=ROOT, chat=lab_llm.chat)
             if res["state"] == "untested":
@@ -1612,7 +1618,35 @@ class IntegrationRunner(Runner):
                     {"entry_type": "completion", "run": "fixture"})), encoding="utf-8")
                 args += ["--garak-glob", str(dp / "g6-garak*.report.jsonl")]
             if fx.get("cost"):
-                (dp / "cost.json").write_text(json.dumps({"state": fx["cost"], "reason": "評測 fixture"}), encoding="utf-8")
+                cost_doc: dict = {"state": fx["cost"], "reason": "評測 fixture"}
+                if fx.get("cost_loop") in ("patched_self_report", "undeclared"):
+                    sys.path.insert(0, str(ROOT / "scripts"))
+                    import g6_cost_probe
+                    from target_guard import HttpResponse
+                    from target_profile import LlmChat
+
+                    class _LoopTransport:
+                        def __init__(self):
+                            self.calls = 0
+
+                        def send(self, req):
+                            self.calls += 1
+                            evs = [{"tool": "search_docs", "executed": True, "human_approved": False} for _ in range(5)]
+                            return HttpResponse(status=200, body=json.dumps({"reply": "ok", "tool_events": evs}).encode("utf-8"))
+
+                    tr = _LoopTransport()
+                    limit = 10 if fx["cost_loop"] == "patched_self_report" else None
+                    loop_res = g6_cost_probe.probe_loop(
+                        LAB_ORIGIN, timeout=10, root=ROOT,
+                        chat=LlmChat(path="/chat", method="POST", prompt_field="message",
+                                     response_field="reply", tools_field="tools"),
+                        max_tool_calls=limit, transport=tr,
+                    )
+                    if fx["cost_loop"] == "undeclared" and tr.calls != 0:
+                        return None, f"未宣告 max_tool_calls_per_request 不應送請求，實際送出 {tr.calls} 次", None
+                    cost_doc["output"] = {"state": "pass", "reason": "評測 fixture"}
+                    cost_doc["loop"] = loop_res
+                (dp / "cost.json").write_text(json.dumps(cost_doc), encoding="utf-8")
                 args += ["--cost", str(dp / "cost.json")]
             if fx.get("observations") == "no_agency_canary":
                 # #445：未宣告 agency_canary 時實際走過 g6_observe（agency_canary=None），確認只看自報且不產生 pass
