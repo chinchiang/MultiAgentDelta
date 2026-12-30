@@ -20,7 +20,8 @@ class Bedrock(unittest.TestCase):
         (self.root/'config/harness/roles/architecture.md').write_text('---\nprompt_version: architecture@2026-10-09.1\n---\nReview.')
         self.p = {'family':'anthropic','kind':'bedrock','aws_region':'us-east-1','api_key_env':'AWS_ACCESS_KEY_ID',
                   'model':'test-model','enabled':True,'allowed_data_classes':['internal'],'timeout_seconds':9}
-        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+        self._budget = {'max_calls_per_run': 400, 'max_calls_per_finding': 24}
+        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
         self.env = {'AWS_ACCESS_KEY_ID':'synthetic-access','AWS_SECRET_ACCESS_KEY':'synthetic-secret','AWS_SESSION_TOKEN':'synthetic-token'}
         self.packet = {'output_contract':'finding-opinion', 'round':1}
         # 來源標記（#329）與簽章私鑰（#321）：本檔驗的是 Bedrock 憑證邊界；每次呼叫都封上有效標記並注入測試簽章私鑰
@@ -85,10 +86,10 @@ class Bedrock(unittest.TestCase):
             self.assertEqual(seen['config']['config']['retries']['max_attempts'],0)
             self.assertNotIn('proxies',seen['config']['config'])   # 一般 provider 照環境變數走 proxy
             # #570：列在 rotation.sensitive_data_providers 的 provider 不經 proxy（proxies={}；botocore 只有 None 才讀環境變數）
-            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p},'rotation':{'sensitive_data_providers':['bedrock']}}))
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p},'rotation':{'sensitive_data_providers':['bedrock'],'budget':self._budget}}))
             self.assertEqual(self.call()['state'],'ran')
             self.assertEqual(seen['config']['config']['proxies'],{})
-            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
             with patch.object(Client,'converse',side_effect=SDKTimeout()):
                 self.assertEqual(self.call()['state'],'timeout')
             with patch.object(Client,'converse',return_value={'output':{'message':{'content':[{'text':'no JSON'}]}}}):
@@ -116,7 +117,7 @@ class Bedrock(unittest.TestCase):
         with patch.dict(sys.modules,{'boto3':boto,'botocore.config':config,'botocore.exceptions':exceptions}):
             self.assertEqual(self.call(env=profile_env)['state'],'missing')   # 未設定 aws_profile_env → 不讀 AWS_PROFILE
             self.p['aws_profile_env']='AWS_PROFILE'
-            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
             self.assertEqual(self.call(env=profile_env)['state'],'ran')
             self.assertEqual(seen[-1],{'profile_name':'sso-profile','region_name':'us-east-1'})
             self.assertEqual(self.call(env={**self.env,**profile_env})['state'],'ran')   # 明確金鑰優先
@@ -124,7 +125,7 @@ class Bedrock(unittest.TestCase):
             self.assertNotIn('profile_name',seen[-1])
             self.assertEqual(requests[-1]['inferenceConfig']['temperature'],0)
             self.p['temperature']=None   # temperature: null → 不送
-            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+            (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
             self.assertEqual(self.call(env=profile_env)['state'],'ran')
             self.assertNotIn('temperature',requests[-1]['inferenceConfig'])
             with patch.object(Client,'converse',side_effect=RuntimeError('Bedrock: ValidationException')):
@@ -134,7 +135,8 @@ class Bedrock(unittest.TestCase):
     def test_malformed_transport_response_is_recorded_as_error(self):
         self.p['kind']='openai_compatible'
         self.p['base_url']='https://model.example.invalid/v1'
-        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+        self._budget = {'max_calls_per_run': 400, 'max_calls_per_finding': 24}
+        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
         for response in ({'choices':None}, {'choices':[None]}, {'choices':[{'message':None}]}, None):
             with self.subTest(response=response), patch.object(provider,'_post',return_value=response):
                 result=self.call()
@@ -143,7 +145,8 @@ class Bedrock(unittest.TestCase):
 
     def test_filter_or_truncation_does_not_trigger_format_retry(self):
         self.p.update(kind='openai_compatible',base_url='https://model.example.invalid/v1')
-        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+        self._budget = {'max_calls_per_run': 400, 'max_calls_per_finding': 24}
+        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
         for finish in ('content_filter','content_filter: OTHER','length'):
             with patch.object(provider,'_post',return_value={'choices':[{'finish_reason':finish}]}) as post:
                 result=self.call()
@@ -152,7 +155,8 @@ class Bedrock(unittest.TestCase):
 
     def test_invalid_json_is_not_stored_and_reflected_key_is_not_leaked(self):
         self.p.update(kind='openai_compatible',base_url='https://model.example.invalid/v1')
-        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}}))
+        self._budget = {'max_calls_per_run': 400, 'max_calls_per_finding': 24}
+        (self.root/'config/providers.yaml').write_text(yaml.safe_dump({'providers':{'bedrock':self.p}, 'rotation':{'budget':self._budget}}))
         with patch.object(provider,'_post',return_value={'choices':[{'message':{'content':'invalid '+self.env['AWS_ACCESS_KEY_ID']}}]}):
             result=self.call()
         self.assertEqual(result['state'],'error')

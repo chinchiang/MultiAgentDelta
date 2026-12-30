@@ -734,6 +734,9 @@ def _check_providers():
     except Exception as e:
         err(f"{rel} 讀不到：{type(e).__name__}"); return
     problems = _vp.config_problems(doc if isinstance(doc, dict) else {})
+    _, _budget_err = _vp.rotation_budget(doc if isinstance(doc, dict) else {})
+    if _budget_err:
+        problems.append(_budget_err)
     for p in problems:
         err(f"{rel}：{p}")
     try:

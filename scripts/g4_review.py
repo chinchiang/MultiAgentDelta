@@ -89,12 +89,14 @@ def load_cfg(root: pathlib.Path = ROOT) -> dict:
     # sub-agent 不在 providers.yaml、沒有開關，視為啟用；它是否計入只看 model
     enabled = {name: (meta or {}).get("enabled") is True for name, meta in pv.items()}
     enabled.update({name: True for name in PROVIDER_ALIASES})
+    budget, budget_problem = vibesec_providers.rotation_budget(config)
     return {"roles": list(g4.get("roles") or ["architecture", "identity-authz"]),
             "min_families": int(review.get("min_families_for_high_risk", 2)),
             "max_round": 1 + int(review.get("max_cross_rounds", 2)),
             "provider_family": families, "provider_classes": classes, "rule_controls": rule_controls(),
             "provider_enabled": enabled, "model_families": config.get("model_families"),
-            "local_providers": sorted((config.get("rotation") or {}).get("sensitive_data_providers") or [])}
+            "local_providers": sorted((config.get("rotation") or {}).get("sensitive_data_providers") or []),
+            "budget": budget, "budget_problem": budget_problem}
 
 
 def counted_family(cfg: dict, provider: str, model) -> tuple[str | None, str | None]:
@@ -308,6 +310,20 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
     if errors:
         return {"errors": errors, "incomplete": [], "coverage_gaps": [], "findings": [], "families": 0, "family_notes": [], "opinion_counts": [], "scope_union": {}}
     incomplete: list[str] = []
+    # 審查預算事後核對（#435）：總呼叫數（含 sub-agent 與外部 provider）或單一發現呼叫數超過 config/providers.yaml 的
+    # rotation.budget，或設定缺漏 → 閘門 incomplete（剩餘未裁決高風險發現維持 pending，不得放行）
+    budget = cfg.get("budget")
+    if budget is None:
+        incomplete.append(f"無法確認多模型審查預算：{cfg.get('budget_problem') or 'config/providers.yaml 缺少 rotation.budget'}（AGENTS.md 規則 2）")
+    else:
+        all_findings = record.get("findings") or []
+        total_calls = sum(len(f.get("opinions") or []) for f in all_findings)
+        if total_calls > budget["max_calls_per_run"]:
+            incomplete.append(f"review budget exhausted：審查紀錄共 {total_calls} 次呼叫超過上限 max_calls_per_run={budget['max_calls_per_run']}（剩餘高風險發現須維持 pending）")
+        for f in all_findings:
+            f_calls = len(f.get("opinions") or [])
+            if f_calls > budget["max_calls_per_finding"]:
+                incomplete.append(f"review budget exhausted：發現 {f.get('id')} 共 {f_calls} 次呼叫超過上限 max_calls_per_finding={budget['max_calls_per_finding']}")
     # reviews/g4/<commit>.yaml（本 repo）與 reviews/g4/external/<commit>.yaml（外部專案）都以審查的 commit 命名
     if path is not None and path.parent.name in ("g4", "external") and path.stem != record["commit"]:
         errors.append(f"檔名 {path.name} 與 commit {record['commit']} 不一致（必須是 {path.parent.name}/<commit>.yaml）")

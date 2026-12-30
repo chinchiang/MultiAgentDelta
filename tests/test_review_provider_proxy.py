@@ -73,7 +73,8 @@ class ProviderProxy(unittest.TestCase):
                            "model": "m", "timeout_seconds": 5, "allowed_data_classes": every, "enabled": True, **kw}
         (self.root / "config/providers.yaml").write_text(yaml.safe_dump({
             "providers": {"onprem": mk(), "onprem-anthropic": mk(kind="anthropic"), "plain": mk(allowed_data_classes=["public", "internal"])},
-            "rotation": {"sensitive_data_providers": ["onprem", "onprem-anthropic"]}}), encoding="utf-8")
+            "rotation": {"sensitive_data_providers": ["onprem", "onprem-anthropic"],
+                         "budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}), encoding="utf-8")
         import subprocess, vibesec_signing
         skey = self.root / "test-signing-key"
         subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)

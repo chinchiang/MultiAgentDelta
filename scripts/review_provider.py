@@ -33,6 +33,41 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONFIDENCE_KEYS = re.compile(r"confidence|certainty|probability|信心", re.I)
 VERDICTS = ("confirm", "refute", "uncertain")
 DATA_CLASSES = ("public", "internal", "confidential", "pii")   # 由寬到嚴；與 providers.yaml data_classes 一致
+BUDGET_EXHAUSTED_NOTE = "review budget exhausted"
+_BUDGET_COUNTED_STATES = frozenset({"ran", "timeout", "error"})
+
+
+def _count_budget_calls(budget_dir: pathlib.Path, finding_id: str | None) -> tuple[int, int]:
+    """統計 budget_dir 內既有已嘗試呼叫紀錄（*.json）的總次數與同一 finding_id 次數（#435）。
+    只計入實際送出的狀態（ran／timeout／error）；refused／missing 不計入。無法解析的 JSON 檔略過。"""
+    if not budget_dir.is_dir():
+        return 0, 0
+    run_calls = 0
+    finding_calls = 0
+    for p in sorted(budget_dir.glob("*.json")):
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        payload = doc.get("payload") if isinstance(doc.get("payload"), dict) else doc
+        if payload.get("state") not in _BUDGET_COUNTED_STATES:
+            continue
+        run_calls += 1
+        if finding_id:
+            if payload.get("finding_id") == finding_id:
+                finding_calls += 1
+            else:
+                op = payload.get("opinion")
+                if isinstance(op, dict):
+                    if op.get("finding_id") == finding_id:
+                        finding_calls += 1
+                    elif any(isinstance(o, dict) and o.get("finding_id") == finding_id for o in (op.get("opinions") or [])):
+                        finding_calls += 1
+    return run_calls, finding_calls
 
 
 class BadResponse(ValueError):
@@ -247,7 +282,8 @@ def redact_key(value, key):
 NO_ENV_VAR_SETTING = "providers.yaml 沒有設定 api_key_env"   # 以前 note 會寫成「None 未設定」
 
 
-def _sign_call_record(result: dict, requested_model, stripped_packet: dict | None, signing_key: pathlib.Path | None) -> dict:
+def _sign_call_record(result: dict, requested_model, stripped_packet: dict | None, signing_key: pathlib.Path | None,
+                      finding_id: str | None = None) -> dict:
     """為 missing 以外的呼叫結果產生並簽章呼叫紀錄（#321、ADR 0007）。"""
     if result.get("state") == "missing" or signing_key is None:
         return result
@@ -269,24 +305,28 @@ def _sign_call_record(result: dict, requested_model, stripped_packet: dict | Non
         "review_scope": stripped_packet.get("review_scope") if isinstance(stripped_packet, dict) else None,
         "opinion": result.get("opinion"),
     }
+    if finding_id is not None:
+        payload["finding_id"] = finding_id
     raw_bytes = vibesec_signing.canonical_bytes(payload)
     sig = vibesec_signing.sign(raw_bytes, signing_key)
     sha = hashlib.sha256(raw_bytes).hexdigest()
     return {**result, "call_record": {"payload": payload, "signature": sig, "namespace": vibesec_signing.NAMESPACE, "sha256": sha}}
 
 
-def call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ) -> dict:
+def call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ,
+         *, budget_dir: pathlib.Path | str | None = None, finding_id: str | None = None) -> dict:
     p = load_provider(provider, root)
     names = [vibesec_providers.setting(p, "api_key_env")]
     if p.get("kind") == "bedrock":
         names += ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]
-    result = _call(provider, role, data_class, packet, root, env)
+    result = _call(provider, role, data_class, packet, root, env, budget_dir=budget_dir, finding_id=finding_id)
     for name in names:
         result = redact_key(result, env.get(name, ""))
     return result
 
 
-def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ) -> dict:
+def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib.Path = ROOT, env=os.environ,
+          *, budget_dir: pathlib.Path | str | None = None, finding_id: str | None = None) -> dict:
     p = load_provider(provider, root)
     system, prompt_version = load_role(role, root)
     requested_model = p.get("model")
@@ -345,8 +385,27 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
     # enabled、allowed_data_classes、confidential／pii 只走 sensitive_data_providers：判斷在 vibesec_providers.may_send（#356）
     config = vibesec_providers.load_config(root)
     allowed, why = vibesec_providers.may_send(config, provider, data_class)
+    eff_fid = finding_id or ((packet.get("finding") or {}).get("id") if isinstance(packet.get("finding"), dict) else None)
     if not allowed:
-        return _sign_call_record({**out, "state": "refused", "note": why}, requested_model, packet, signing_key)
+        return _sign_call_record({**out, "state": "refused", "note": why}, requested_model, packet, signing_key, eff_fid)
+    # 審查預算（#435）：config/providers.yaml 缺 rotation.budget 或超過上限 → state=refused、不送出外部請求（規則 2）
+    budget, budget_err = vibesec_providers.rotation_budget(config)
+    if budget is None:
+        return _sign_call_record({**out, "state": "refused",
+                                  "note": f"{budget_err}（未送出任何內容，AGENTS.md 規則 2）"},
+                                 requested_model, packet, signing_key, eff_fid)
+    if budget_dir is not None:
+        run_calls, finding_calls = _count_budget_calls(pathlib.Path(budget_dir), eff_fid)
+        if run_calls >= budget["max_calls_per_run"]:
+            return _sign_call_record(
+                {**out, "state": "refused", "budget_exhausted": True,
+                 "note": f"{BUDGET_EXHAUSTED_NOTE}：本次執行累計呼叫 {run_calls} 次已達上限 max_calls_per_run={budget['max_calls_per_run']}（未送出任何內容）"},
+                requested_model, packet, signing_key, eff_fid)
+        if eff_fid and finding_calls >= budget["max_calls_per_finding"]:
+            return _sign_call_record(
+                {**out, "state": "refused", "budget_exhausted": True,
+                 "note": f"{BUDGET_EXHAUSTED_NOTE}：發現 {eff_fid} 累計呼叫 {finding_calls} 次已達上限 max_calls_per_finding={budget['max_calls_per_finding']}（未送出任何內容）"},
+                requested_model, packet, signing_key, eff_fid)
     # 簽章私鑰檢查（#321、ADR 0007）：沒有私鑰 → 在送出審查包前停下，回 state=missing，不呼叫模型
     if signing_key is None:
         return {**out, "state": "missing", "note": f"簽章私鑰不可用：{signing_err}（未送出任何內容）"}
@@ -418,7 +477,7 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
               "note": "；".join(notes) or None}
     if attempts:
         result["rejected_attempts"] = attempts
-    return _sign_call_record(result, requested_model, packet, signing_key)
+    return _sign_call_record(result, requested_model, packet, signing_key, eff_fid)
 
 
 # ------------------------------------------------------------------ selftest
@@ -492,7 +551,8 @@ def selftest() -> list[str]:
             "noenv": mk("m", api_key_env=None),                  # 設定漏了 api_key_env
             "bednoenv": mk("m", kind="bedrock", api_key_env=None, aws_profile_env="AWS_PROFILE_X"),
             "flip": mk("flip"), "needhint": mk("needhint"), "bad": mk("bad"), "nojson": mk("nojson"), "noopinions": mk("noopinions"), "badconcern": mk("badconcern"), "badverdict": mk("badverdict"), "norationale": mk("norationale"), "noev": mk("noev"), "http500": mk("http500")},
-            "rotation": {"sensitive_data_providers": ["onprem"]}}))
+            "rotation": {"sensitive_data_providers": ["onprem"],
+                         "budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}))
         # 來源標記（#329）與簽章私鑰（#321）：皆以暫存測試金鑰注入，不碰真的家目錄
         from vibesec_provenance import PEPPER_ENV, seal
         PK, home = "p" * 40, str(root)
@@ -697,13 +757,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--packet", required=True, help="審查包 JSON 檔")
     ap.add_argument("--round", dest="round_no", type=int, choices=(1, 2, 3), help="選填：核對審查包內的輪次（1–3）")
     ap.add_argument("--call-record-dir", default="reports/raw/G4/calls", help="簽章呼叫紀錄輸出目錄（預設 reports/raw/G4/calls）")
+    ap.add_argument("--budget-dir", help="選填：累計呼叫次數的目錄（預設沿用 --call-record-dir，#435）")
+    ap.add_argument("--finding-id", help="選填：本次審查的 finding ID，用於 max_calls_per_finding 累計（#435）")
     ap.add_argument("--out", help="輸出檔；省略則印到 stdout")
     a = ap.parse_args(argv[1:])
     try:
         packet = json.loads(pathlib.Path(a.packet).read_text(encoding="utf-8"))
         if a.round_no is not None and packet.get("round") is not None and packet.get("round") != a.round_no:
             raise ValueError(f"--round {a.round_no} 與審查包輪次 {packet.get('round')!r} 不符")
-        res = call(a.provider, a.role, a.data_class, packet)
+        bdir = a.budget_dir if a.budget_dir is not None else (a.call_record_dir or (str(pathlib.Path(a.out).parent) if a.out else None))
+        res = call(a.provider, a.role, a.data_class, packet, budget_dir=bdir, finding_id=a.finding_id)
     except (OSError, ValueError, KeyError) as e:
         print(f"設定錯誤：{e}", file=sys.stderr); return 4
     if res.get("call_record") and a.call_record_dir:

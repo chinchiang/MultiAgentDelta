@@ -40,6 +40,7 @@
         "state": { "type": "string", "enum": ["ran", "refused", "timeout", "error"] },
         "packet_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
         "round": { "type": ["integer", "null"], "minimum": 1, "maximum": 3 },
+        "finding_id": { "type": ["string", "null"], "description": "選填：單一發現審查時的 finding ID，供 rotation.budget 的 max_calls_per_finding 累計計數（#435）" },
         "peer_opinions_included": { "type": ["boolean", "null"] },
         "review_scope": {
           "type": ["object", "null"],
