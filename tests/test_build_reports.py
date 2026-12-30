@@ -781,6 +781,32 @@ class FamilyThresholdTest(ReportsTestCase):
         self.assertEqual(len(got), 1)
         self.assertIn("高風險（blocking）只有 1 個 family（需 ≥ 2）", got[0])
 
+    def test_release_trust_g1_advisory_requires_two_families(self):
+        # #423：G1 的發布信任類 advisory finding（low-download-package）只有 1 個 family、requires_human=false → 違規
+        def g1_finding(**overrides):
+            base = {
+                "id": "VS-20261005-11223344", "gate": "G1", "rule_id": "vibesec.g1.low-download-package",
+                "policy_tier": "advisory", "validation_status": "pending",
+                "review": {"opinions": self.ONE_FAMILY, "requires_human": False, "ruling_ref": None},
+            }
+            base.update(overrides)
+            return base
+
+        got = build_reports.family_violations([g1_finding()], self.ctx)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][0], "G1")
+        self.assertIn("供應鏈發布信任類", got[0][2])
+
+        # 同一筆有兩個 family → 不違規
+        self.assertEqual(build_reports.family_violations(
+            [g1_finding(review={"opinions": OPINIONS, "requires_human": False, "ruling_ref": None})], self.ctx), [])
+
+        # 有人工裁決 → 依裁決、不違規
+        self.assertEqual(build_reports.family_violations(
+            [g1_finding(validation_status="confirmed",
+                        review={"opinions": self.ONE_FAMILY, "requires_human": False, "ruling_ref": "rulings/x.yaml"})],
+            self.ctx), [])
+
     def test_no_violation_cases(self):
         cases = [
             ("兩個 family", review_finding(requires_human=False)),
