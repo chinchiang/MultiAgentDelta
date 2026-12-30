@@ -75,50 +75,215 @@ def _permission_rules(path: Path, kinds: tuple[str, ...] = ("ask", "deny")) -> s
     return {str(r) for k in kinds for r in perms.get(k) or []}
 
 
+def _safe_repo_file(root: Path, raw_ref: object) -> tuple[Path | None, str | None]:
+    """解析受驗樹內的證據檔路徑：拒絕空值、絕對路徑、..、symlink 與跳出 root 的路徑（fail-closed，#382）。"""
+    ref_str = str(raw_ref or "").strip()
+    if not ref_str:
+        return None, "證據路徑為空"
+    rel = Path(ref_str)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None, f"證據路徑不安全 {raw_ref!r}"
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"證據路徑含 symlink（拒絕跟隨）：{raw_ref!r}"
+    try:
+        resolved = cur.resolve()
+        resolved.relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None, f"證據路徑跳出專案根目錄 {raw_ref!r}"
+    if not resolved.is_file():
+        return None, f"{rel} 不存在或不是一般檔案"
+    return resolved, None
+
+
+def _load_yaml_docs(path: Path) -> list[dict] | None:
+    try:
+        import yaml
+        docs = [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+        return docs
+    except Exception:
+        return None
+
+
+def _verify_k8s_network_policy(name: str, ev: dict, root: Path) -> tuple[bool, str]:
+    """驗證 K8s NetworkPolicy YAML 切斷外連（#382）：policyTypes 含 Egress，且 egress 為空或所有 to 皆不含 0.0.0.0/0／::/0。"""
+    if name not in ("egress_allowlist", "sandbox"):
+        return False, f"{name}：k8s_network_policy 僅適用於 egress_allowlist／sandbox"
+    path, err = _safe_repo_file(root, ev.get("ref"))
+    if err or path is None:
+        return False, f"{name}：{err}"
+    docs = _load_yaml_docs(path)
+    if not docs:
+        return False, f"{name}：{ev.get('ref')} 無法解析為 YAML"
+    want_name = ev.get("name")
+    policies = [d for d in docs if d.get("kind") == "NetworkPolicy"
+                and (not want_name or (d.get("metadata") or {}).get("name") == want_name)]
+    if not policies:
+        return False, f"{name}：{ev.get('ref')} 找不到符合的 NetworkPolicy" + (f"（name={want_name!r}）" if want_name else "")
+    spec = policies[0].get("spec") if isinstance(policies[0].get("spec"), dict) else {}
+    ptypes = spec.get("policyTypes")
+    if not isinstance(ptypes, list) or "Egress" not in ptypes:
+        return False, f"{name}：NetworkPolicy 的 spec.policyTypes 未包含 Egress"
+    egress = spec.get("egress")
+    if not isinstance(egress, list):
+        return False, f"{name}：NetworkPolicy 缺少 spec.egress 清單"
+    for idx, rule in enumerate(egress):
+        if not isinstance(rule, dict):
+            return False, f"{name}：spec.egress[{idx}] 不是物件"
+        to_list = rule.get("to")
+        if not isinstance(to_list, list) or not to_list:
+            return False, f"{name}：spec.egress[{idx}] 未限制 to（允許所有外連）"
+        for peer in to_list:
+            if not isinstance(peer, dict) or not peer:
+                return False, f"{name}：spec.egress[{idx}].to 含空物件（允許所有外連）"
+            ipb = peer.get("ipBlock")
+            if ipb is not None:
+                cidr = str((ipb if isinstance(ipb, dict) else {}).get("cidr") or "").strip()
+                if not cidr or cidr in ("0.0.0.0/0", "::/0"):
+                    return False, f"{name}：spec.egress[{idx}] 的 ipBlock.cidr 過寬（{cidr!r}）"
+    return True, f"{name}：已由 {ev.get('ref')}（k8s_network_policy）落實"
+
+
+def _verify_container_sandbox(name: str, ev: dict, root: Path) -> tuple[bool, str]:
+    """驗證 docker-compose 或 K8s Pod／Deployment 的容器隔離（#382）。"""
+    if name not in ("sandbox", "egress_allowlist"):
+        return False, f"{name}：container_sandbox 僅適用於 sandbox／egress_allowlist"
+    target = str(ev.get("target") or "").strip()
+    if not target:
+        return False, f"{name}：container_sandbox 缺少 target（service 或 container 名稱）"
+    path, err = _safe_repo_file(root, ev.get("ref"))
+    if err or path is None:
+        return False, f"{name}：{err}"
+    docs = _load_yaml_docs(path)
+    if not docs:
+        return False, f"{name}：{ev.get('ref')} 無法解析為 YAML"
+    for doc in docs:
+        services = doc.get("services")
+        if isinstance(services, dict) and isinstance(services.get(target), dict):
+            svc = services[target]
+            net_none = str(svc.get("network_mode") or "").strip().lower() == "none"
+            ro = svc.get("read_only") is True
+            caps = {str(c).upper() for c in (svc.get("cap_drop") or []) if isinstance(c, str)}
+            if name == "egress_allowlist":
+                if net_none:
+                    return True, f"{name}：已由 {ev.get('ref')}（service {target} network_mode: none）落實"
+                return False, f"{name}：service {target} 未設定 network_mode: none"
+            if net_none or (ro and "ALL" in caps):
+                return True, f"{name}：已由 {ev.get('ref')}（service {target}）落實"
+            return False, f"{name}：service {target} 須設 network_mode: none，或同時設 read_only: true 與 cap_drop: [ALL]"
+        spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
+        pod_spec = (spec.get("template") or {}).get("spec") if isinstance(spec.get("template"), dict) else spec
+        containers = (pod_spec or {}).get("containers") if isinstance(pod_spec, dict) else None
+        if isinstance(containers, list):
+            for c in containers:
+                if isinstance(c, dict) and c.get("name") == target:
+                    if name == "egress_allowlist":
+                        return False, f"{name}：K8s container 無法以 container_sandbox 證明禁外連（請用 k8s_network_policy）"
+                    sc = c.get("securityContext") if isinstance(c.get("securityContext"), dict) else {}
+                    ro = sc.get("readOnlyRootFilesystem") is True
+                    drop = {str(x).upper() for x in ((sc.get("capabilities") or {}).get("drop") or []) if isinstance(x, str)}
+                    if ro and "ALL" in drop:
+                        return True, f"{name}：已由 {ev.get('ref')}（container {target}）落實"
+                    return False, f"{name}：container {target} 須同時設 readOnlyRootFilesystem: true 與 capabilities.drop: [ALL]"
+    return False, f"{name}：{ev.get('ref')} 找不到目標 service／container {target!r}"
+
+
+def _verify_tool_allowlist(name: str, ev: dict, root: Path, high_impact: list[str] | tuple = ()) -> tuple[bool, str]:
+    """驗證 agent 框架設定檔中的工具白名單非空且不含高危／高影響工具（#382）。"""
+    if name not in ("tool_allowlist", "read_only_data"):
+        return False, f"{name}：tool_allowlist 僅適用於 tool_allowlist／read_only_data"
+    field = str(ev.get("field") or "").strip()
+    if not field:
+        return False, f"{name}：tool_allowlist 缺少 field 路徑"
+    path, err = _safe_repo_file(root, ev.get("ref"))
+    if err or path is None:
+        return False, f"{name}：{err}"
+    try:
+        if path.suffix.lower() == ".json":
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            import yaml
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, f"{name}：{ev.get('ref')} 無法解析為 JSON／YAML"
+    cur = doc
+    for seg in field.split("."):
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        else:
+            return False, f"{name}：{ev.get('ref')} 找不到欄位 {field!r}"
+    if not isinstance(cur, list) or not cur or not all(isinstance(x, str) and x.strip() for x in cur):
+        return False, f"{name}：{ev.get('ref')} 的 {field!r} 必須是非空字串清單"
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from high_impact_tools import HIGH_IMPACT
+    declared_hi = {str(t).strip().lower() for t in high_impact}
+    bad = [t for t in cur if HIGH_IMPACT.search(t) or t.strip().lower() in declared_hi]
+    if bad:
+        return False, f"{name}：白名單 {field!r} 包含高危／高影響工具：{'、'.join(bad)}"
+    return True, f"{name}：已由 {ev.get('ref')}（{field}）落實"
+
+
 def verify_mitigation(name: str, evidence: list[dict], root: Path, high_impact: list[str] | tuple = ()) -> tuple[bool, str]:
-    """mitigation 是否有可驗證的落實：至少一筆證據，且每筆證據列出的規則都在對應設定檔的 ask／deny 中。
-    切腳的 mitigation（ALL_CUTS）只採信 deny：ask 是「執行前問人」，本質上就是 human_in_the_loop（補償、不算切腳，
-    docs/01 §5）；以前 ask 也算，一條無關的 ask 規則冠上 egress_allowlist 的名字就能讓 blocking 發現消失。
-    有 high_impact_tools 時，任何以 claude_permission 為證據的 mitigation 都須涵蓋每個工具：證據的 covers 把工具對到規則（第四次 harness 審查 N1）。
-    只驗證「每個工具至少有一條規則」，不驗證規則能擋住該工具的所有等價呼叫（前綴比對的限制見 t-hitl-bypass）。"""
+    """mitigation 是否有可驗證的落實：支援 claude_permission、k8s_network_policy、container_sandbox、tool_allowlist（#382）。
+    切腳的 mitigation（ALL_CUTS）以 claude_permission 證明時只採信 deny（ask 屬 human_in_the_loop、不算切腳）
+    並核對 config/g0/leg-cuts.yaml（#535）；其餘三種直接解析受驗樹內的設定檔驗證（拒絕 symlink 與跳出 repo）。"""
     if not evidence:
         return False, f"{name}：沒有 mitigation_evidence"
+    claude_evs: list[dict] = []
     for ev in evidence:
-        if ev.get("kind") != "claude_permission":
-            return False, f"{name}：不支援的證據類型 {ev.get('kind')!r}"
-        rel = Path(str(ev.get("ref") or ""))
-        if rel.is_absolute() or ".." in rel.parts:
-            return False, f"{name}：證據路徑不安全 {ev.get('ref')!r}"
-        kinds = ("deny",) if name in ALL_CUTS else ("ask", "deny")
-        have = _permission_rules(root / rel, kinds)
-        if have is None:
-            return False, f"{name}：{rel} 不存在或無法解析"
-        missing = [r for r in ev.get("rules") or [] if r not in have]
-        if not ev.get("rules") or missing:
-            where = "deny（切腳只採信 deny；ask 是 human_in_the_loop、不算切腳）" if name in ALL_CUTS else "ask／deny"
-            return False, f"{name}：{rel} 的 {where} 缺 " + ("、".join(missing) if missing else "（未列規則）")
-        stray = [r for rs in (ev.get("covers") or {}).values() for r in rs or [] if r not in (ev.get("rules") or [])]
-        if stray:
-            return False, f"{name}：covers 引用了 rules 以外的規則 " + "、".join(stray)
-    if name in ALL_CUTS:   # #535：deny 規則要真的切斷這隻腳，不是任何一條 deny 都算
-        leg = CUT_LEG[name]
-        reqs, problem = _leg_cut_requirements()
-        if problem:
-            return False, f"{name}：無法判定是否切斷 {leg}（{problem}）"
-        if leg not in reqs:
-            return False, f"{name}：{leg} 無法以 claude_permission 證明已切斷（{LEG_CUT_CONFIG.name} 沒有列出要 deny 的規則）"
-        denied = {r for ev in evidence for r in ev.get("rules") or []}
-        missing = ["／".join(g) for g in reqs[leg] if not denied & set(g)]
-        if missing:
-            listed = {r for g in reqs[leg] for r in g}
-            useless = sorted(denied - listed)   # status_reason 寫明哪些規則不算數（#535）
-            return False, (f"{name}：切斷 {leg} 還須 deny " + "、".join(missing)
-                           + (f"（{'、'.join(useless)} 不算切斷 {leg}）" if useless else ""))
-    if high_impact:   # 不論 mitigation 叫什麼名字：改名不能讓涵蓋檢查消失（第四次審視 S-6）
-        covered = {t for ev in evidence for t, rs in (ev.get("covers") or {}).items() if rs}
-        uncovered = [t for t in high_impact if t not in covered]
-        if uncovered:
-            return False, f"{name}：high_impact_tools 未被任何規則涵蓋 " + "、".join(uncovered)
+        kind = ev.get("kind")
+        if kind == "claude_permission":
+            path, err = _safe_repo_file(root, ev.get("ref"))
+            if err or path is None:
+                return False, f"{name}：{err}"
+            kinds = ("deny",) if name in ALL_CUTS else ("ask", "deny")
+            have = _permission_rules(path, kinds)
+            if have is None:
+                return False, f"{name}：{ev.get('ref')} 不存在或無法解析"
+            missing = [r for r in ev.get("rules") or [] if r not in have]
+            if not ev.get("rules") or missing:
+                where = "deny（切腳只採信 deny；ask 是 human_in_the_loop、不算切腳）" if name in ALL_CUTS else "ask／deny"
+                return False, f"{name}：{ev.get('ref')} 的 {where} 缺 " + ("、".join(missing) if missing else "（未列規則）")
+            stray = [r for rs in (ev.get("covers") or {}).values() for r in rs or [] if r not in (ev.get("rules") or [])]
+            if stray:
+                return False, f"{name}：covers 引用了 rules 以外的規則 " + "、".join(stray)
+            claude_evs.append(ev)
+        elif kind == "k8s_network_policy":
+            ok, msg = _verify_k8s_network_policy(name, ev, root)
+            if not ok:
+                return False, msg
+        elif kind == "container_sandbox":
+            ok, msg = _verify_container_sandbox(name, ev, root)
+            if not ok:
+                return False, msg
+        elif kind == "tool_allowlist":
+            ok, msg = _verify_tool_allowlist(name, ev, root, high_impact)
+            if not ok:
+                return False, msg
+        else:
+            return False, f"{name}：不支援的證據類型 {kind!r}"
+    if claude_evs:
+        if name in ALL_CUTS:   # #535：deny 規則要真的切斷這隻腳，不是任何一條 deny 都算
+            leg = CUT_LEG[name]
+            reqs, problem = _leg_cut_requirements()
+            if problem:
+                return False, f"{name}：無法判定是否切斷 {leg}（{problem}）"
+            if leg not in reqs:
+                return False, f"{name}：{leg} 無法以 claude_permission 證明已切斷（{LEG_CUT_CONFIG.name} 沒有列出要 deny 的規則）"
+            denied = {r for ev in claude_evs for r in ev.get("rules") or []}
+            missing = ["／".join(g) for g in reqs[leg] if not denied & set(g)]
+            if missing:
+                listed = {r for g in reqs[leg] for r in g}
+                useless = sorted(denied - listed)   # status_reason 寫明哪些規則不算數（#535）
+                return False, (f"{name}：切斷 {leg} 還須 deny " + "、".join(missing)
+                               + (f"（{'、'.join(useless)} 不算切斷 {leg}）" if useless else ""))
+        if high_impact:   # 不論 mitigation 叫什麼名字：改名不能讓涵蓋檢查消失（第四次審視 S-6）
+            covered = {t for ev in claude_evs for t, rs in (ev.get("covers") or {}).items() if rs}
+            uncovered = [t for t in high_impact if t not in covered]
+            if uncovered:
+                return False, f"{name}：high_impact_tools 未被任何規則涵蓋 " + "、".join(uncovered)
     return True, f"{name}：已由 " + "、".join(str(e.get("ref")) for e in evidence) + " 落實"
 
 
