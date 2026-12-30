@@ -36,6 +36,5 @@ tool_notifications:
   - {tool: semgrep, rule: "", file: config/promptfoo/tests.yaml, issue: 457}
   - {tool: semgrep, rule: "", file: config/slopsquat/allowlist.yaml, issue: 457}
   - {tool: semgrep, rule: "", file: config/slopsquat/blacklist.yaml, issue: 457}
-  - {tool: semgrep, rule: "", file: config/zap/two-account-context.yaml, issue: 457}
   - {tool: semgrep, rule: "", file: docs/templates/threat-model.yaml, issue: 457}
   - {tool: semgrep, rule: "", file: docs/threat-model.yaml, issue: 457}
