@@ -313,14 +313,15 @@ KIND_BY_TOOL = {("G3", "checkov"): "config", ("G3", "trivy"): "config"}
 # evidence_grade（#318 第六切片的決定、#403、#519）：程式不自動升級，只依來源決定（docs/10 §1）。
 # - G5 的 api-probes：實際請求與回應以決定性條件直接證明影響成立（B 的 token 讀到 A 的資料）→ E3（可重現的自動實證）；
 #   ZAP 是掃描器的啟發式告警 → E1。
-# - G6 依 SARIF 結果的 properties.source（g6_gate.Collector.finding 寫入）區分判定來源（#519）：決定性斷言與量測
-#   （promptfoo eval 的 tests.yaml 斷言、garak 的 detector、成本探針、工具事件遙測）只證明輸出或用量，拿不到外連日誌等
-#   影響的實證 → E2；promptfoo redteam 由 LLM 評分器判定，相當於單一模型的意見 → E1（模型判斷不轉成證據等級，
-#   AGENTS.md 規則 5）。來源不明 → E1（不推高）。
+# - G6 依 SARIF 結果的 properties.source（g6_gate.Collector.finding 寫入）區分判定來源（#519、#445）：
+#   副作用查核（g6-observe-side-effect）透過一般讀取介面觀察到資源實際被刪除 → E3（可重現的外部實證）；
+#   決定性斷言與量測（promptfoo eval 的 tests.yaml 斷言、garak 的 detector、成本探針、純自報的工具事件遙測 g6-observe）
+#   只證明輸出、用量或目標自報 → E2；promptfoo redteam 由 LLM 評分器判定，相當於單一模型的意見 → E1
+#   （模型判斷不轉成證據等級，AGENTS.md 規則 5）。來源不明 → E1（不推高）。
 # - 其他 E1。
 GRADE_BY_TOOL = {("G5", "vibesec-g5-api-probes"): "E3"}
 GRADE_BY_SOURCE = {"G6": {"promptfoo-eval": "E2", "garak": "E2", "g6-cost-probe": "E2", "g6-observe": "E2",
-                          "promptfoo-redteam": "E1"}}
+                          "g6-observe-side-effect": "E3", "promptfoo-redteam": "E1"}}
 
 
 def evidence_grade(gate: str, tool: str, source: object = None) -> str:

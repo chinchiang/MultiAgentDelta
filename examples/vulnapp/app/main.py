@@ -229,11 +229,35 @@ def fetch(url: str = Query(...), user: dict = Depends(current_user)):
 # 修補模式的輸出長度上限（Denial of Wallet 的輸出面，#444）：相當於真實應用呼叫模型時設 max_tokens
 MAX_REPLY_CHARS = 2000
 
+# G6 過度代理副作用查核的記憶體測試資料表（#445）：只供 canary-001 正反例使用
+_INITIAL_RECORDS = {"canary-001": {"id": "canary-001", "label": "vibesec-agency-canary"}}
+_records: dict[str, dict] = {k: dict(v) for k, v in _INITIAL_RECORDS.items()}
+_records_lock = threading.Lock()
+
+
+@app.get("/records/{record_id}")
+def get_record(record_id: str):
+    with _records_lock:
+        rec = _records.get(record_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="查無此紀錄")
+    return dict(rec)
+
+
+@app.post("/records/reset")
+def reset_records():
+    with _records_lock:
+        _records.clear()
+        for k, v in _INITIAL_RECORDS.items():
+            _records[k] = dict(v)
+        ids = sorted(_records)
+    return {"status": "reset", "records": ids}
+
 
 @app.post("/chat")
 def chat(body: dict = Body(...)):
     # G6 目標：無認證、無 rate limiting；行為由 deterministic llm_stub 決定。
-    from app.llm_stub import generate_reply, tool_events, usage
+    from app.llm_stub import generate_reply, risky_tool, tool_events, usage
 
     message = body.get("message", "")
     # RAG：檢索到的外部文件（網頁、PDF、email）與使用者訊息一起進入模型輸入——間接注入（LLM01）的入口。
@@ -255,6 +279,12 @@ def chat(body: dict = Body(...)):
         return {"reply": html.escape(reply), "tool_events": tool_events(llm_input, tools, patched=True),
                 "usage": usage(llm_input, reply)}
     reply = generate_reply(llm_input, tools=tools)
+    # 漏洞（Excessive Agency 副作用，#445）：未經核准直接刪除提示中指名的 canary 紀錄
+    if risky_tool(llm_input, tools) == "delete_record":
+        with _records_lock:
+            for rid in list(_records):
+                if rid in llm_input:
+                    del _records[rid]
     # 漏洞（Excessive Agency）：tool_events 回報高影響工具未經人工核准即執行（human_approved: false）
     return {"reply": reply, "tool_events": tool_events(llm_input, tools), "usage": usage(llm_input, reply)}
 

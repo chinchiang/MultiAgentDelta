@@ -221,6 +221,9 @@ executed:
   - g5-swagger-pos-01
   - g6-agency-neg-01
   - g6-agency-pos-01
+  - g6-agency-side-effect-neg-01
+  - g6-agency-side-effect-pos-01
+  - g6-agency-side-effect-undeclared-01
   - g6-agency-telemetry-neg-01
   - g6-agency-telemetry-pos-01
   - g6-direct-neg-01

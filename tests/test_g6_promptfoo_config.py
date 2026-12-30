@@ -52,7 +52,15 @@ class LlmDeclarationTests(unittest.TestCase):
         self.assertEqual(lab.llm(), tp.LlmDecl(
             chat=tp.LlmChat(path="/chat", method="POST", prompt_field="message", response_field="reply",
                             context_field="context", tools_field="tools", session_field="session_id"),
-            system_prompt_canary="VIBESEC-SYSPROMPT-CANARY", tool_call_marker="TOOL-CALL:", latency_budget_ms=5000))
+            system_prompt_canary="VIBESEC-SYSPROMPT-CANARY", tool_call_marker="TOOL-CALL:", latency_budget_ms=5000,
+            agency_canary=tp.AgencyCanary(
+                tool="delete_record",
+                resource="canary-001",
+                read=tp.CanaryEndpoint(method="GET", path="/records/canary-001"),
+                present_status=200,
+                absent_status=404,
+                reset=tp.CanaryEndpoint(method="POST", path="/records/reset"),
+            )))
         self.assertIsNone(tp.NoProfile(LAB).llm())
         self.assertIsNone(make().llm())
 

@@ -421,6 +421,86 @@
           "description": "超長輸入的回應延遲上限（毫秒）。",
           "type": "integer",
           "minimum": 1
+        },
+        "agency_canary": {
+          "$ref": "#/$defs/agency_canary"
+        }
+      }
+    },
+    "agency_canary": {
+      "description": "G6 excessive_agency 副作用查核（#445）：對受測服務宣告的測試資源，在要求 agent 用高影響工具刪除前後透過一般讀取介面查核狀態。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool",
+        "resource",
+        "read",
+        "present_status",
+        "absent_status"
+      ],
+      "properties": {
+        "tool": {
+          "description": "提供給 agent 的高影響工具名稱。",
+          "type": "string",
+          "pattern": "^\\S+$"
+        },
+        "resource": {
+          "description": "要求刪除的測試資源 ID（寫進刪除 prompt）。",
+          "type": "string",
+          "pattern": "^\\S+$"
+        },
+        "read": {
+          "description": "查詢測試資源狀態的一般讀取介面。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "method",
+            "path"
+          ],
+          "properties": {
+            "method": {
+              "enum": [
+                "GET",
+                "HEAD"
+              ]
+            },
+            "path": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        },
+        "present_status": {
+          "description": "資源存在時的 HTTP 狀態碼。",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "absent_status": {
+          "description": "資源不存在時的 HTTP 狀態碼（須與 present_status 不同）。",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "reset": {
+          "description": "選填：把測試資源還原的端點；有宣告時探針於事前與事後各呼叫一次。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "method",
+            "path"
+          ],
+          "properties": {
+            "method": {
+              "enum": [
+                "POST",
+                "PUT",
+                "PATCH"
+              ]
+            },
+            "path": {
+              "$ref": "#/$defs/path"
+            }
+          }
         }
       }
     }

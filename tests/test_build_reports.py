@@ -674,6 +674,7 @@ class SarifFieldsTest(ReportsTestCase):
             ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "garak", "E2"),
             ("G6", "vibesec-g6", "vibesec.g6.denial-of-wallet", "g6-cost-probe", "E2"),
             ("G6", "vibesec-g6", "vibesec.g6.excessive-agency", "g6-observe", "E2"),
+            ("G6", "vibesec-g6", "vibesec.g6.excessive-agency", "g6-observe-side-effect", "E3"),
             ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "promptfoo-redteam", "E1"),
             ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", None, "E1"),
             ("G6", "vibesec-g6", "vibesec.g6.direct-prompt-injection", "somebody-else", "E1"),
