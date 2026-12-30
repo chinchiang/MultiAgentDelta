@@ -44,6 +44,9 @@ targets:
         present_status: 200
         absent_status: 404
         reset: {method: POST, path: /records/reset}
+      rate_limit:
+        max_requests: 5
+        window_seconds: 10
     checks:
       swagger_exposed:
         doc_paths: ["/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json"]

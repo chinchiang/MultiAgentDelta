@@ -1052,6 +1052,15 @@ class VulnappRunner(Runner):
             return None, err
         if case["gate"] == "G5":
             hits, err, cov = self._run_g5(target)
+            if case["input"].get("check") == "rate_limit_llm":
+                if err:
+                    return None, err
+                st = cov.get("rate_limit_llm")
+                if st == "fail":
+                    return {case["expected"]["rule_id"]}, None
+                if st == "pass":
+                    return set(), None
+                return None, f"rate_limit_llm 覆蓋為 {st or '缺席'}"
             return g5_negative_check(case, hits, err, cov)
         if case["expected"].get("rule_id") == COST_RULE or case["input"].get("observe") in ("tool_events", "side_effect"):
             # 成本探針與觀測層的請求格式取自受測服務宣告（#320）：靶場在隨機埠，所以明確傳入 LAB_ORIGIN 那一筆的 llm.chat
@@ -1232,6 +1241,7 @@ class IntegrationRunner(Runner):
       g5-ssrf-denylist     g5_api_probes.run_probes 打只擋 169.254 的本機 stub：metadata URL 回 400，其他 URL 照抓（回 200
                            但不是 canary 的內容）；canary 沒有被明確拒絕也沒確認抓到 → ssrf_metadata 不得記 pass（#552）
       g5-login-5xx         g5_api_probes.run_probes 打登入端點一律回 500 的本機 stub：沒有 429 也不能判缺速率限制（#552）
+      g5-llm-ratelimit-undeclared  g5_api_probes.run_probes 打未宣告 llm.rate_limit 的本機 stub：零請求且 rate_limit_llm untested（#447）
       g4-tree              g4_static.py --target 掃描 input.files 寫出的受驗樹（沒有可分析的檔案 → not_applicable，#327）
       g6-gate              g6_gate.py 吃依 config/promptfoo/tests.yaml 組出的結果 fixture（input.fixture）
     run() 回傳 (hits, err, gate, shown)；gate 是閘門結果 JSON（status、status_reason、coverage），原文不改（判定用）；
@@ -1239,7 +1249,7 @@ class IntegrationRunner(Runner):
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
     SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g1-pypi-install-hook", "g5-endpoint-405", "g5-off-origin",
-                 "g5-ssrf-denylist", "g5-login-5xx", "g4-tree", "g6-gate")
+                 "g5-ssrf-denylist", "g5-login-5xx", "g5-llm-ratelimit-undeclared", "g4-tree", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1265,6 +1275,7 @@ class IntegrationRunner(Runner):
             return f"未知的整合層情境 {sc!r}"
         if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g1-pypi-install-hook": "G1",
                             "g5-endpoint-405": "G5", "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5",
+                            "g5-llm-ratelimit-undeclared": "G5",
                             "g4-tree": "G4", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
         return None
@@ -1284,7 +1295,8 @@ class IntegrationRunner(Runner):
         return {"g1-registry-timeout": self._g1_timeout, "g1-tree": self._g1_tree, "g1-similarity": self._g1_similarity,
                 "g1-pypi-install-hook": self._g1_pypi_install_hook,
                 "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
-                "g5-login-5xx": self._g5_login_5xx, "g4-tree": self._g4_tree,
+                "g5-login-5xx": self._g5_login_5xx, "g5-llm-ratelimit-undeclared": self._g5_llm_ratelimit_undeclared,
+                "g4-tree": self._g4_tree,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
     # -- G1：registry 逾時 --------------------------------------------------
@@ -1489,6 +1501,25 @@ class IntegrationRunner(Runner):
             return self._g5_probe(url, entry)
         finally:
             srv.shutdown(); srv.server_close()
+
+    def _g5_llm_ratelimit_undeclared(self, case):
+        log: list = []
+        srv, url = self._stub({"/": {"ok": True}}, log=log,
+                              handler=lambda method, path: (200, {"reply": "ok"}) if path == "/chat" else None)
+        self._local(url, "stub")
+        entry = {"name": "eval-llm-ratelimit-undeclared",
+                 "llm": {"chat": {"path": "/chat", "method": "POST", "prompt_field": "message", "response_field": "reply"}},
+                 "checks": {}}
+        try:
+            hits, err, gate = self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+        if err:
+            return hits, err, gate
+        chat_hits = [r for r in log if r[1].startswith("/chat")]
+        if chat_hits:
+            return None, f"未宣告 llm.rate_limit 不應送請求到 /chat，實際送出 {len(chat_hits)} 次", None
+        return hits, None, gate
 
     def _g5_off_origin(self, case):
         import base64

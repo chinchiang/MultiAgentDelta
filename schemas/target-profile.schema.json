@@ -76,6 +76,9 @@
                 }
               ]
             },
+            "rate_limit_llm": {
+              "$ref": "#/$defs/not_applicable"
+            },
             "graphql_introspection": {
               "oneOf": [
                 {
@@ -424,6 +427,30 @@
         },
         "agency_canary": {
           "$ref": "#/$defs/agency_canary"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/llm_rate_limit"
+        }
+      }
+    },
+    "llm_rate_limit": {
+      "description": "G5 rate_limit_llm 宣告（#447）：LLM 聊天端點在 window_seconds 內允許的請求次數。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_requests",
+        "window_seconds"
+      ],
+      "properties": {
+        "max_requests": {
+          "description": "時間窗內允許的最大請求次數（正整數）。",
+          "type": "integer",
+          "minimum": 1
+        },
+        "window_seconds": {
+          "description": "速率限制時間窗長度（秒，正整數）。",
+          "type": "integer",
+          "minimum": 1
         }
       }
     },

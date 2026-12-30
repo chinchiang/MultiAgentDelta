@@ -111,7 +111,8 @@ class PreProbeAndContractTests(unittest.TestCase):
         cwe_map = yaml.safe_load((REPO_ROOT / "config/catalogs/cwe-map.yaml").read_text(encoding="utf-8")) or {}
         g5_rules = {rid for rid in (cwe_map.get("rules") or {}) if rid.startswith("vibesec.g5.")}
         self.assertEqual(set(g5.RULE_CONTROL.keys()), g5_rules)
-        self.assertEqual(set(g5.RULE_CONTROL.values()), set(g5.CHECKS))
+        # rate_limit_llm 共用 vibesec.g5.missing-rate-limit（不新增規則，#447）
+        self.assertEqual(set(g5.RULE_CONTROL.values()) | {"rate_limit_llm"}, set(g5.CHECKS))
         # 依賴宣告的檢查與探針的檢查是同一組（target_profile 不 import 探針，兩邊各寫一份，在這裡核對）
         self.assertEqual(tp.DECLARABLE_CHECKS, g5.CHECKS)
 
@@ -417,7 +418,9 @@ class SurfaceAndSsrfProbeTests(_ProbeTestBase):
         fail_out, transport = self._probe({"/chat": post_only((500, b'Traceback (most recent call last):\n  boom'))})
         self.assertEqual(fail_out.coverage["debug_stacktrace"], "fail")
         self.assertIn("vibesec.g5.debug-stacktrace", {f.rule_id for f in fail_out.findings})
-        chat_posts = [c for c in transport.calls if c.method == "POST" and c.url.endswith("/chat")]
+        chat_posts = [c for c in transport.calls
+                      if c.method == "POST" and c.url.endswith("/chat")
+                      and json.loads(c.body) == dict(g5.STACKTRACE_PROBE_BODY)]
         self.assertEqual(len(chat_posts), 1)
         self.assertEqual(json.loads(chat_posts[0].body), {"query": 0, "message": 0, "input": 0, "id": 0})
         self.assertFalse(any("__vibesec_nonexistent__" in c.url for c in transport.calls))

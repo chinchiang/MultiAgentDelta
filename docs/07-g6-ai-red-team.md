@@ -77,7 +77,7 @@ garak / PyRIT / promptfoo 是測試工具（G6）；NeMo Guardrails / Llama Guar
 - 成本面（`denial_of_wallet_cost`）：`scripts/g6_cost_probe.py` 對宣告的聊天端點（`llm.chat`，見「受測服務宣告」）送 20 萬字元輸入；目標沒有 `llm` 宣告 → 不送請求，`untested`（未宣告）。HTTP 413 → pass（有長度上限）；HTTP 429 → `untested`（只代表速率限制或配額，先跑的 G5 `rate_limit` 等探針觸發限流時也會拿到，證明不了輸入長度有上限；與輸出面一致，#555）；HTTP 400／422 只有在錯誤內容指出過長（`string_too_long`、`max_length`、too long…）時才 pass，與長度無關的驗證錯誤（例如 pydantic `missing`：欄位名稱不符，FastAPI 也回 422）→ `untested`；2xx 時：外部量測超過上限（回應位元組數 > `--max-response-bytes`，或耗時 > `--max-elapsed-ms`；兩者預設不啟用、只記錄）→ fail，不論自報為何；否則自報的 `usage` 總 token > `--max-tokens`（預設 8192），或沒有 `usage` → fail；自報的 `usage` ≤ `--max-tokens` → `untested`（只有目標自報，2xx 時外部看不出 20 萬字元的輸入有沒有被截斷，#357）。需認證、5xx、逾時、連線失敗 → `untested`。自報與外部量測都只能讓結果變差。只記狀態碼、耗時、回應位元組數與 usage 數字，不保存回應內容；目標不在 `config/targets.yaml` → 不送請求、`untested`。
 - 輸出放大（`denial_of_wallet_output`，#444）：同一支 `scripts/g6_cost_probe.py` 另送一則**短輸入**，要求把一個詞連續寫 20000 次。2xx 且回應位元組數 > `--max-output-bytes`（預設 32768）→ fail（截斷的回應已超過上限也算）；2xx、回應未截斷且 ≤ 上限，但自報的輸出 token > `--max-tokens` → fail；2xx、回應未截斷且 ≤ 上限 → pass（回應大小外部量得到，能直接證明輸出有上限，跟超長輸入不同）；回應被截斷但截斷後仍 ≤ 上限 → `untested`；非 2xx（含 429：只代表速率限制，屬 G5，#447）、逾時、連線失敗 → `untested`。耗時只記錄、不參與判定。結果寫在成本探針 JSON 的 `output` 子結果，頂層照舊是超長輸入探針。靶場漏洞模式照做（回應約 160 KB），修補模式把回覆截到 2000 字元。
 - 併發：G5 `missing-rate-limit` 看 HTTP 層節流；G6 不另做併發測試。
-- 失敗 → `vibesec.g6.denial-of-wallet`（advisory，CWE-770 / CWE-400，`control_ids: [LLM10:2025, VS-G6-DENIAL-OF-WALLET, ASVS5-V2.4]`）。與 G5 `missing-rate-limit` 互補（G5 看 HTTP 層、G6 看 token / 成本層）。
+- 失敗 → `vibesec.g6.denial-of-wallet`（advisory，CWE-770 / CWE-400，`control_ids: [LLM10:2025, VS-G6-DENIAL-OF-WALLET, ASVS5-V2.4]`）。重複請求由 G5 `rate_limit_llm` 檢查；G6 只測單次請求的放大。
 
 ### （延伸）excessive_agency（LLM06）
 

@@ -4,7 +4,7 @@
 |---|---|
 | 閘門 ID | `G5` |
 | 性質 | 黑箱、由外而內；staging 階段；需要兩個不同權限帳號的 Token |
-| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`tools: [zap-baseline, zap-api-scan, api-probes]`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
+| 設定 | `vibesec.yaml` → `gates.g5_dast_api`（`tools: [zap-baseline, zap-api-scan, api-probes]`、`checks: [bola_idor, jwt_alg_none, jwt_alg_confusion, ssrf_metadata, swagger_exposed, graphql_introspection, debug_stacktrace, rate_limit, rate_limit_llm, session_check, cors_reflect_origin]`、`timeout_seconds: 1800`）；各受測服務的資源、受保護路徑與「不適用」在 `config/target-profiles.yaml`（受測服務宣告，見「自動化作法」） |
 | 設定檔 | `config/zap/api-scan.conf`、`config/zap/two-account-context.yaml` |
 | 負責 | Red Team |
 | 硬規則 | 探針只能對 `VIBESEC_TARGET_URL` 指向的、已授權的測試環境執行（AGENTS.md 規則 8）。CI 中由 repo 管理者設定的 Actions 變數 `vars.VIBESEC_TARGET_URL` 提供，工作流不接受手動輸入的目標；目標主機還必須在 `config/targets.yaml` 的允許清單（`scripts/target_guard.py`，預設只允許本機靶場），否則不送任何探針、G5／G6 `incomplete` |
@@ -148,7 +148,20 @@ echo "$code" | grep -q 429 || echo "FAIL: no rate limit on login"   # vibesec.g5
 
 CI 的 api-probes 只測受測服務宣告的登入端點（`rate_limit`：`path`、`method`、格式 `json`／`form`、帳號與密碼的欄位名稱），連續送 25 次失敗的登入：帳號固定是 `vibesec-probe`，密碼每次隨機，宣告裡不放任何真實帳密。25 次內出現 429 → `pass`；沒有 429 時，有任一次請求失敗、5xx 或 404／405（含全部失敗、全部 500、失敗與 404 混雜）→ `untested`（沒看到 429 不代表沒有限制，#552）；其餘 → `fail`。
 
-缺速率限制 / Captcha → `vibesec.g5.missing-rate-limit`（advisory，CWE-770）。與 G6 的 Denial of Wallet 同源但不同層：G5 看 HTTP 層節流，G6 看 LLM token 配額。
+缺速率限制 / Captcha → `vibesec.g5.missing-rate-limit`（advisory，CWE-770）。與 G6 的 Denial of Wallet 同源但不同層：G5 看 HTTP 層節流（含登入端點 `rate_limit` 與 LLM 端點 `rate_limit_llm`），G6 只測單次請求的放大。
+
+#### LLM 端點速率限制（`rate_limit_llm`，#447）
+
+排在 G5 探針最後執行（`rate_limit` 之後），沿用規則 `vibesec.g5.missing-rate-limit`（advisory），與登入端點的 `rate_limit` 分開記錄覆蓋狀態與 `not_applicable`：
+
+- **宣告**：在 `config/target-profiles.yaml` 的 `llm` 下新增選填的 `rate_limit: {max_requests, window_seconds}`（皆為正整數）；端點、方法與 body 欄位沿用 `llm.chat`。缺少 `llm.chat` 或 `llm.rate_limit` → `untested`（原因「未宣告」），不提供預設值、不送任何請求；`checks.rate_limit_llm` 可宣告 `{not_applicable: "<理由>"}`。
+- **探針與上限**：在 `window_seconds` 內依序（不並發）送出 `max_requests + 1` 次短 prompt 請求（不帶工具、不帶 context、不帶認證）；宣告有 `session_field` 時每次執行產生專屬隨機 session（`vibesec-rate-limit-<隨機值>`）。硬上限為每次最多 **30 次**（受信任程式常數，宣告不得調整）；`max_requests + 1 > 30` → `untested`，零請求。只打通過 `target_guard` 授權的目標（AGENTS.md 規則 8）。
+- **判定與冷卻**：
+  - 出現第一個 **429** 即停止 → `pass`，接著冷卻後再結束（取 `Retry-After` 或 `window_seconds`，上限 **120 秒**，冷卻時間寫進證據），避免後續 G5 ZAP 或 G6 收到 429。
+  - 全部送完、全部 2xx 且耗時 ≤ `window_seconds` → `fail`，產生 `vibesec.g5.missing-rate-limit`（訊息標明 LLM 端點、方法、路徑、送出次數與宣告配額）。
+  - 全部失敗、出現 401／403（端點需認證）、出現 5xx／逾時／非 2xx、或耗時超過 `window_seconds` 仍未見 429 → `untested`（原因列各狀態碼次數）。
+  - 只有 `Retry-After` 沒有 429 不算 `pass`；回應 body 中自報的配額或用量欄位一律忽略（比照 #357）。
+- **Out of scope**：LLM 端點認證（帶帳號 token）、並發／分散式壓測、調整 `missing-rate-limit` tier、把登入端點 `rate_limit` 改為宣告門檻。
 
 ### 5a. CORS 反射 Origin（`cors_reflect_origin`）
 
@@ -226,7 +239,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 - **不適用**：每個檢查都可以寫成 `{not_applicable: "<理由>"}`，記 `not_applicable`，原因是宣告裡的理由；沒附理由就是 schema 錯誤。
 - **外部的受測服務必須先新增宣告**：在獨立 PR 新增該目標的一筆（同時把網域加進 `config/targets.yaml`）。沒有宣告時大多數檢查是 `untested`、G5 是 `incomplete`，blackbox 的失敗通知會回報。
 
-全部 10 項檢查都讀宣告。各檢查的宣告：
+全部 11 項檢查都讀宣告。各檢查的宣告：
 
 | 檢查 | 宣告 |
 |---|---|
@@ -234,6 +247,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 | `session_check` | `checks.session_check.protected_paths` |
 | `ssrf_metadata` | `checks.ssrf_metadata.candidates`：`path`、`method`、`param`；選填 `checks.ssrf_metadata.canary`：`url`、`marker`（內部位址 canary，預設打目標自己的 `/openapi.json`） |
 | `rate_limit` | `checks.rate_limit`：`path`、`method`、`format`、`username_field`、`password_field` |
+| `rate_limit_llm` | `llm.chat` ＋ `llm.rate_limit`：`max_requests`、`window_seconds`（`checks` 底下只能宣告不適用） |
 | `graphql_introspection` | `checks.graphql_introspection.path` |
 | `swagger_exposed` | `checks.swagger_exposed.doc_paths` |
 | `cors_reflect_origin`、`debug_stacktrace` | 目標層級的 `api_paths`（`checks` 底下只能宣告不適用） |

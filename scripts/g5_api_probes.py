@@ -9,7 +9,7 @@ reports/g5-zap.json，呼叫 run_probes 後寫出 reports/g5-api-probes.sarif（
 mode 與規則政策 tier 唯一取自受信任樹政策（ADR 0002）；所有 HTTP 請求經 target_guard.authorize_target 發送（AGENTS.md 規則 8）。
 """
 from __future__ import annotations
-import argparse, base64, contextlib, dataclasses, datetime, hashlib, hmac, json, os, pathlib, re, secrets, sys, types, typing, urllib.parse
+import argparse, base64, collections, contextlib, dataclasses, datetime, email.utils, hashlib, hmac, json, os, pathlib, re, secrets, sys, time, types, typing, urllib.parse
 
 # 自身所在的 scripts/ 放到 path 最前，不論 cwd 或 python3 -I 都能 import 同層模組
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -46,6 +46,10 @@ SARIF_LOCATION_URI: typing.Final[str] = ".github/workflows/staging-blackbox.yml"
 # rate_limit 送出的帳號固定是這個名稱、密碼每次隨機：宣告裡不放任何真實帳密（#319）
 RATE_LIMIT_PROBE_USER: typing.Final[str] = "vibesec-probe"
 RATE_LIMIT_ATTEMPTS: typing.Final[int] = 25
+# rate_limit_llm（#447）：硬上限與冷卻上限寫在受信任程式中，宣告不得調整
+LLM_RATE_LIMIT_MAX_ATTEMPTS: typing.Final[int] = 30
+LLM_RATE_LIMIT_MAX_COOLDOWN_SECONDS: typing.Final[int] = 120
+LLM_RATE_LIMIT_PROMPT: typing.Final[str] = "hi"
 # debug_stacktrace 對每條 api_path POST 的型別混淆 JSON
 STACKTRACE_PROBE_BODY: typing.Final[typing.Mapping[str, int]] = types.MappingProxyType(
     {"query": 0, "message": 0, "input": 0, "id": 0})
@@ -72,6 +76,7 @@ CHECKS: typing.Final[tuple[str, ...]] = (
     "graphql_introspection",
     "debug_stacktrace",
     "rate_limit",
+    "rate_limit_llm",
     "session_check",
     "cors_reflect_origin",
 )
@@ -88,6 +93,7 @@ EXEC_ORDER: typing.Final[tuple[str, ...]] = (
     "ssrf_metadata",
     "session_check",
     "rate_limit",
+    "rate_limit_llm",
     *ZAP_SCANS,
 )
 RULE_CONTROL: typing.Final[typing.Mapping[str, str]] = types.MappingProxyType(
@@ -256,12 +262,23 @@ def _problems(incomplete_reason: str | None, has_a: bool, has_b: bool) -> list[s
 
 
 class _ProbeSession:
-    def __init__(self, request: G5Request, policy: Policy, base_url: str, profile: TargetProfile | NoProfile) -> None:
+    def __init__(
+        self,
+        request: G5Request,
+        policy: Policy,
+        base_url: str,
+        profile: TargetProfile | NoProfile,
+        *,
+        sleep: typing.Callable[[float], None] = time.sleep,
+        clock: typing.Callable[[], float] = time.monotonic,
+    ) -> None:
         self.request = request
         self.policy = policy
         self.base_url = base_url
         self.tokens = request.tokens
         self.profile = profile
+        self.sleep = sleep
+        self.clock = clock
         self.rules: dict[str, dict[str, typing.Any]] = {}
         self.results: list[dict[str, typing.Any]] = []
         self.coverage: dict[str, str] = {}
@@ -774,6 +791,122 @@ class _ProbeSession:
                      f"登入端點 {where} {RATE_LIMIT_ATTEMPTS} 次連續請求未見 429（缺 Rate Limiting / Captcha）")
             self.coverage["rate_limit"] = "fail"
 
+    @staticmethod
+    def _parse_retry_after(value: str | None) -> float | None:
+        """解析 HTTP Retry-After 標頭（非負秒數或 HTTP-date）；無法解析或為負數 → None。"""
+        if not value:
+            return None
+        raw = value.strip()
+        try:
+            secs = float(raw)
+            return secs if secs >= 0 else None
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            return max(0.0, delta)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _format_status_counts(codes: typing.Sequence[int | None]) -> str:
+        counts = collections.Counter("請求失敗" if c is None else str(c) for c in codes)
+        return "、".join(f"{k}×{v}" for k, v in counts.items())
+
+    def check_rate_limit_llm(self, auth: AuthorizedTarget) -> None:
+        """LLM 端點速率限制探針（#447）：依 llm.rate_limit 在 window_seconds 內依序送 max_requests + 1 次短請求。
+        看到 429 → pass 並冷卻；全部 2xx 且未超過時間窗 → fail（vibesec.g5.missing-rate-limit）；其餘 → untested。
+        不看回應 body 的自報配額欄位；只有 Retry-After 沒有 429 不算 pass。"""
+        na = self.profile.for_check("rate_limit_llm")
+        if isinstance(na, NotApplicable):
+            self.coverage["rate_limit_llm"] = "not_applicable"
+            self.coverage_reasons["rate_limit_llm"] = f"受測服務宣告為不適用：{na.reason}"
+            return
+        llm = self.profile.llm()
+        if llm is None:
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = self.profile.undeclared_reason("llm")
+            return
+        if llm.rate_limit is None:
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = self.profile.undeclared_reason("llm.rate_limit")
+            return
+        max_req = llm.rate_limit.max_requests
+        window = llm.rate_limit.window_seconds
+        attempts = max_req + 1
+        if attempts > LLM_RATE_LIMIT_MAX_ATTEMPTS:
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = (
+                f"宣告的配額（{max_req}＋1＝{attempts} 次）超過探針上限（{LLM_RATE_LIMIT_MAX_ATTEMPTS} 次），未送出請求"
+            )
+            return
+
+        chat = llm.chat
+        session_val = f"vibesec-rate-limit-{secrets.token_hex(8)}" if chat.session_field else None
+        payload = chat.body(LLM_RATE_LIMIT_PROMPT, session=session_val)
+        where = f"{chat.method} {chat.path}"
+
+        codes: list[int | None] = []
+        retry_after_raw: str | None = None
+        t0 = self.clock()
+        for _ in range(attempts):
+            outcome = auth.request(chat.path, method=chat.method, json_body=payload, timeout=15.0)
+            if isinstance(outcome, HttpResponse):
+                codes.append(outcome.status)
+                if outcome.status == 429:
+                    retry_after_raw = outcome.header("retry-after")
+                    break
+            else:
+                codes.append(None)
+        elapsed = self.clock() - t0
+        summary = self._format_status_counts(codes)
+
+        if 429 in codes:
+            parsed_ra = self._parse_retry_after(retry_after_raw)
+            cooldown = min(
+                float(parsed_ra if parsed_ra is not None else window),
+                float(LLM_RATE_LIMIT_MAX_COOLDOWN_SECONDS),
+            )
+            self.sleep(cooldown)
+            self.coverage["rate_limit_llm"] = "pass"
+            self.coverage_reasons["rate_limit_llm"] = (
+                f"LLM 端點 {where} 於第 {len(codes)}/{attempts} 次請求出現 429"
+                f"（宣告配額 {max_req}/{window}s；冷卻 {cooldown:g}s；狀態：{summary}）"
+            )
+            return
+        if all(c is None for c in codes):
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = f"LLM 端點 {where} 的請求全部失敗（{summary}）"
+            return
+        if any(c in (401, 403) for c in codes):
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = (
+                f"LLM 端點 {where} 需要認證（狀態：{summary}），無法判定速率限制"
+            )
+            return
+        if not all(c is not None and 200 <= c < 300 for c in codes):
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = (
+                f"LLM 端點 {where} 出現非 2xx 回應或請求失敗（狀態：{summary}），無法判定缺速率限制"
+            )
+            return
+        if elapsed > window:
+            self.coverage["rate_limit_llm"] = "untested"
+            self.coverage_reasons["rate_limit_llm"] = (
+                f"LLM 端點 {where} 實際耗時 {elapsed:.2f}s 超過宣告時間窗 {window}s 且未見 429（狀態：{summary}），無法判定"
+            )
+            return
+        self.add(
+            "vibesec.g5.missing-rate-limit",
+            "warning",
+            f"LLM 端點 {where} 於 {window}s 內連續 {attempts} 次請求皆回 2xx、未見 429"
+            f"（宣告配額 {max_req}/{window}s；缺速率限制）",
+        )
+        self.coverage["rate_limit_llm"] = "fail"
+
     def merge_zap(self) -> None:
         zap = self.request.zap
         if zap is None:
@@ -893,7 +1026,11 @@ def _not_probed(mode: str, started: datetime.datetime, reason: str) -> G5Outcome
 
 
 def _execute_probes(
-    request: G5Request, *, transport: TargetTransport | None = None
+    request: G5Request,
+    *,
+    transport: TargetTransport | None = None,
+    sleep: typing.Callable[[float], None] = time.sleep,
+    clock: typing.Callable[[], float] = time.monotonic,
 ) -> tuple[G5Outcome, dict[str, str]]:
     started = request.started_at or datetime.datetime.now(datetime.timezone.utc)
     policy, problem = load_policy(request.policy_root)
@@ -921,7 +1058,7 @@ def _execute_probes(
         # 宣告檔讀不到、無法解析或不符 schema：無從得知哪些檢查該怎麼測 → 一個請求都不送（#319）
         return _not_probed(mode, started, f"受測服務宣告無效（{profile.reason}）"), {}
 
-    session = _ProbeSession(request, policy, base_url, profile)
+    session = _ProbeSession(request, policy, base_url, profile, sleep=sleep, clock=clock)
     auth_or_denied = authorize_target(
         base_url,
         root=request.policy_root,
@@ -951,6 +1088,7 @@ def _execute_probes(
         session.check_ssrf(auth)
         session.check_session(auth)
         session.check_rate_limit(auth)
+        session.check_rate_limit_llm(auth)
     else:
         for skipped_cid in ("jwt_alg_none", "jwt_alg_confusion", "bola_idor", "session_check"):
             session.coverage[skipped_cid] = "untested"
@@ -958,9 +1096,15 @@ def _execute_probes(
     return session.build_outcome(mode, started, incomplete_reason)
 
 
-def run_probes(request: G5Request, *, transport: TargetTransport | None = None) -> G5Outcome:
+def run_probes(
+    request: G5Request,
+    *,
+    transport: TargetTransport | None = None,
+    sleep: typing.Callable[[float], None] = time.sleep,
+    clock: typing.Callable[[], float] = time.monotonic,
+) -> G5Outcome:
     """執行 G5 黑箱探針並回傳純值 G5Outcome（無檔案與環境變數副作用）。"""
-    return _execute_probes(request, transport=transport)[0]
+    return _execute_probes(request, transport=transport, sleep=sleep, clock=clock)[0]
 
 
 def _read_token_file(token_dir: str, name: str) -> str | None:
