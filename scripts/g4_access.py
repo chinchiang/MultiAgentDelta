@@ -708,7 +708,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             fails.append(f"靜態檢查腳本：沒有 MCP → coverage 應含 {MCP_CONTROL} not_applicable 並附理由（exit {rc}，{cov}）")
         elif g:
             check(g, "靜態檢查腳本（無 MCP）")
-        for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "schemas/blocking-policy.schema.json",
+        for rel in ("vibesec.yaml", "config/policy/blocking-policy.yaml", "config/policy/dangerous-tools.json",
+                    "schemas/blocking-policy.schema.json",
                     "scripts/vibesec_policy.py", "scripts/policy_dates.py", "scripts/gate_verdict.py",
                     "scripts/vibesec_mode.py", "scripts/gate_result.py", "scripts/agent_signals.py", "scripts/g4_static.py"):
             (trusted / rel).write_text((shadow_tree / rel).read_text(encoding="utf-8"), encoding="utf-8")   # 固定 shadow 的樹
