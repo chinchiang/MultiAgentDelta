@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "description": "vibesec.g4.agent-tool-overexposure 的高危工具名稱樣式（由 scripts/g4_static.py 以純 stdlib 讀取，與 missing-hitl 的 scripts/high_impact_tools.py 維持分層；#346）",
+  "categories": {
+    "arbitrary_sql": [
+      "execute_sql",
+      "run_raw_sql",
+      "raw_sql",
+      "sql_query",
+      "exec_sql"
+    ],
+    "arbitrary_shell": [
+      "exec_shell",
+      "run_shell",
+      "bash_exec",
+      "run_command",
+      "exec_command",
+      "shell_exec"
+    ],
+    "destructive_data": [
+      "delete_user",
+      "drop_table",
+      "truncate_table",
+      "drop_database"
+    ],
+    "arbitrary_file_mutation": [
+      "write_file",
+      "delete_file",
+      "remove_file",
+      "rm_rf"
+    ]
+  }
+}

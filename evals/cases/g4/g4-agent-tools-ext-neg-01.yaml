@@ -1,0 +1,26 @@
+id: g4-agent-tools-ext-neg-01
+gate: G4
+domain: ai_agent_security
+title: dangerous-tools.json 擴充樣式：TSX 僅註冊唯讀工具 search_docs
+input:
+  kind: code
+  language: typescript
+  path: app/agent/tools.tsx
+  snippet: |
+    import { tool } from "ai";
+    import { z } from "zod";
+
+    export const tools = {
+      search_docs: tool({
+        description: "Search documentation",
+        parameters: z.object({ q: z.string() }),
+        execute: async ({ q }) => q,
+      }),
+    };
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: false
+notes: 與 g4-agent-tools-ext-pos-01 成對（#346）。

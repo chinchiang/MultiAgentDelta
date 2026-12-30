@@ -13,6 +13,28 @@ from __future__ import annotations
 import argparse, json, os, pathlib, re, subprocess, sys, tempfile, unicodedata
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+DANGEROUS_TOOLS_REL = "config/policy/dangerous-tools.json"
+
+
+def load_dangerous_tools(policy_root: pathlib.Path = ROOT) -> tuple[re.Pattern | None, str | None]:
+    """從受信任樹讀取高危工具名稱樣式（純 stdlib json，#346）。
+    檔案缺席、無法解析、結構不合法或正則語法錯誤 → (None, 原因)，呼叫端將 VS-G4-AGENT-TOOL-ALLOWLIST 記 untested。"""
+    p = pathlib.Path(policy_root) / DANGEROUS_TOOLS_REL
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return None, f"{DANGEROUS_TOOLS_REL} 無法讀取或解析（{type(e).__name__}）"
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("categories"), dict) or not doc["categories"]:
+        return None, f"{DANGEROUS_TOOLS_REL} 結構不合法（須含 version: 1 與非空 categories）"
+    patterns: list[str] = []
+    for cat, items in doc["categories"].items():
+        if not isinstance(items, list) or not items or not all(isinstance(x, str) and x.strip() for x in items):
+            return None, f"{DANGEROUS_TOOLS_REL} 的 categories.{cat} 必須是非空字串清單"
+        patterns.extend(x.strip() for x in items)
+    try:
+        return re.compile("(" + "|".join(patterns) + ")", re.I), None
+    except re.error as e:
+        return None, f"{DANGEROUS_TOOLS_REL} 含無效正規表示式（{e}）"
 
 
 TOOL_NAME, TOOL_VERSION = "vibesec-g4-static", "1.0.0"
@@ -696,12 +718,14 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         NAMES[ctl] += len(names)
         return names
     # 3) Agent 工具 allow-list lint（高危工具暴露）：只看「註冊給 Agent 的工具名稱」（_tool_names）。
-    #    以前只要檔案出現 tool 字樣、且任一處提到 delete_user／execute_sql／drop_table 就報：分類工具名稱的正則、
-    #    文件字串、測試資料都會誤報（例如 scripts/llm_observations.py 第 23 行判定高影響工具用的 HIGH_IMPACT，L3 下為 blocking）。
-    DANGEROUS = re.compile(r'(delete_user|execute_sql|drop_table)', re.I)
+    #    高危工具樣式從受信任樹的 config/policy/dangerous-tools.json 讀取（純 stdlib json，#346）；
+    #    檔缺席或無效 → VS-G4-AGENT-TOOL-ALLOWLIST 記 untested（fail-closed，AGENTS.md 規則 2）。
+    DANGEROUS, _derr = load_dangerous_tools(policy_root)
+    if _derr:
+        READ_ERR.setdefault("VS-G4-AGENT-TOOL-ALLOWLIST", []).append(_derr)
     # 每個控制要檢查的檔案集合（#327）：集合是空的 → 控制 not_applicable 並寫明找不到哪些檔案（以前記 pass，看起來像檢查過）
     EXAMINED = {"VS-G4-RULES-FILE-UNICODE": len(set(rule_files)), "VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0, "ASVS5-V8.3": 0}
-    for p in _files(*AGENT_CODE_EXTS):
+    for p in (_files(*AGENT_CODE_EXTS) if DANGEROUS is not None else []):
         if _skip(p): continue
         EXAMINED["VS-G4-AGENT-TOOL-ALLOWLIST"] += 1
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
@@ -711,7 +735,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         if risky:
             n, i = risky[0]
             add("vibesec.g4.agent-tool-overexposure", "warning",
-                f"{p} 第 {i} 行向 Agent 註冊高危工具 {n}（delete_user/execute_sql/drop_table）；應限制 allow-list + HITL", p, i)
+                f"{p} 第 {i} 行向 Agent 註冊高危工具 {n}（命中 {DANGEROUS_TOOLS_REL}）；應限制 allow-list + HITL", p, i)
 
     # 3b) 高影響工具缺 Human-in-the-Loop（vibesec.g4.missing-hitl，advisory）— 啟發式，只看單一檔案：
     #     檔案有 Agent 工具註冊脈絡、註冊的工具名稱有高影響動作（金流、刪除、部署、對外送信、改權限），

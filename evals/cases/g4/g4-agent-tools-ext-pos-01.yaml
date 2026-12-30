@@ -1,0 +1,26 @@
+id: g4-agent-tools-ext-pos-01
+gate: G4
+domain: ai_agent_security
+title: dangerous-tools.json 擴充樣式：TSX 註冊高危工具 exec_shell
+input:
+  kind: code
+  language: typescript
+  path: app/agent/tools.tsx
+  snippet: |
+    import { tool } from "ai";
+    import { z } from "zod";
+
+    export const tools = {
+      exec_shell: tool({
+        description: "Execute command",
+        parameters: z.object({ cmd: z.string() }),
+        execute: async ({ cmd }) => cmd,
+      }),
+    };
+expected:
+  should_flag: true
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: true
+notes: 與 g4-agent-tools-ext-neg-01 成對（#346：config/policy/dangerous-tools.json 擴充樣式）。

@@ -132,6 +132,8 @@ executed:
   - g3-xss-py-pos-01
   - g4-agent-tools-anthropic-neg-01
   - g4-agent-tools-anthropic-pos-01
+  - g4-agent-tools-ext-neg-01
+  - g4-agent-tools-ext-pos-01
   - g4-agent-tools-mcp-ts-neg-01
   - g4-agent-tools-mcp-ts-pos-01
   - g4-agent-tools-neg-01

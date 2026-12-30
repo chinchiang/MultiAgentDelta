@@ -763,6 +763,16 @@ def _check_reviewer_prompts():
         ok("reviewer sub-agent 工具與角色提示條款 ok（#498）")
 _check_reviewer_prompts()
 
+
+def _check_dangerous_tools():
+    import g4_static as _g4s
+    _, _derr = _g4s.load_dangerous_tools(ROOT)
+    if _derr:
+        err(f"G4 高危工具設定：{_derr}（#346）")
+    else:
+        ok(f"G4 高危工具設定 ok: {_g4s.DANGEROUS_TOOLS_REL}")
+_check_dangerous_tools()
+
 # --- 受測服務宣告（#319、#453）：config/target-profiles.yaml 符合 schema、鍵是正規化後的 origin；
 #     protected_paths 已從 vibesec.yaml 搬進宣告，再出現就報錯（探針不讀它，會誤以為已設定）
 def _check_target_profiles():
