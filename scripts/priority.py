@@ -21,6 +21,7 @@ SECRET_RULES = frozenset({"vibesec.g2.hardcoded-secret", "vibesec.g2.hardcoded-l
 
 # notes 的固定字樣（docs/10 §5 列出；改字樣要同步文件）
 CANDIDATE_NOTE = "priority 為候選優先序（validation_status: pending），確認或駁回後改成正式的優先序或 null"
+INCIDENT_NOTE = "人工裁決已確認入侵／外洩跡象（incident_confirmed），直接升為正式 P0（#473）"
 SECRET_NOTE = "secret_live 未驗證，需人工確認是否為正式環境的有效高權限金鑰"
 EXPOSURE_DEFAULT_NOTE = "exposure 未宣告，視為 public"
 NO_SEVERITY_NOTE = "priority：severity 未知，無法查表，填 null（不猜測，#347）"
@@ -56,31 +57,35 @@ def sla_days(cfg) -> tuple[dict | None, str | None]:
 
 def priority_for(finding: dict, exposure: str, risk_class: str | None) -> tuple[str | None, list[str]]:
     """docs/10 §5 的查表：由上往下，第一個符合的列決定 priority。
-    finding 只讀 validation_status、severity、kev、rule_id、location.kind；exposure 是 exposure_of 的結果；
-    risk_class 是 review_risk.risk_class 的分類（authorization／release_trust／None），不在這裡另寫一份清單。"""
+    finding 只讀 validation_status、severity、kev、rule_id、location.kind、review.incident_confirmed；
+    exposure 是 exposure_of 的結果；risk_class 是 review_risk.risk_class 的分類（authorization／release_trust／None），
+    不在這裡另寫一份清單。"""
     status, sev = finding.get("validation_status"), finding.get("severity")
     kind = (finding.get("location") or {}).get("kind")
+    incident = (finding.get("review") or {}).get("incident_confirmed") is True
     pending = status == "pending"
     cand = [CANDIDATE_NOTE] if pending else []
     if status == "refuted":                                                        # 1
         return None, []
-    if finding.get("rule_id") in SECRET_RULES:                                     # 2（入侵標記那一列本則跳過，#473）
+    if status == "confirmed" and incident:                                         # 2（人工確認入侵／外洩，只升不降，#473）
+        return "P0", [INCIDENT_NOTE]
+    if finding.get("rule_id") in SECRET_RULES:                                     # 3
         return "P0", [SECRET_NOTE] + cand
-    if finding.get("kev") is True and exposure in ("public", "partner"):          # 3
+    if finding.get("kev") is True and exposure in ("public", "partner"):          # 4
         return "P1", cand
-    if status == "confirmed" and sev in ("critical", "high"):                     # 4
+    if status == "confirmed" and sev in ("critical", "high"):                     # 5
         return "P1", []
-    if status == "confirmed" and risk_class in ("authorization", "release_trust"):  # 5
+    if status == "confirmed" and risk_class in ("authorization", "release_trust"):  # 6
         return "P1", []
-    if pending and sev in ("critical", "high"):                                    # 6
+    if pending and sev in ("critical", "high"):                                    # 7
         return "P1", cand
-    if status == "confirmed" and sev == "medium":                                  # 7
+    if status == "confirmed" and sev == "medium":                                  # 8
         return "P2", []
-    if pending and sev == "medium":                                                # 8
+    if pending and sev == "medium":                                                # 9
         return "P2", cand
-    if sev in ("low", "info") or kind == "architecture":                           # 9
+    if sev in ("low", "info") or kind == "architecture":                           # 10
         return "P3", cand
-    return None, [NO_SEVERITY_NOTE]                                                # 10
+    return None, [NO_SEVERITY_NOTE]                                                # 11
 
 
 def due_date(created_at: str, priority: str | None, sla: dict | None) -> str | None:
@@ -99,6 +104,9 @@ def selftest() -> list[str]:
     f = lambda **kw: {"validation_status": "pending", "severity": None, "kev": None, "rule_id": "r", "location": {"kind": "code"}, **kw}
     cases = [
         ("refuted 的祕密 → null", f(validation_status="refuted", rule_id="vibesec.g2.hardcoded-secret"), "public", None, None),
+        ("refuted 且 incident_confirmed → 仍為 null", f(validation_status="refuted", review={"incident_confirmed": True}), "internal", None, None),
+        ("confirmed 且 incident_confirmed → 正式 P0", f(validation_status="confirmed", severity="low", review={"incident_confirmed": True}), "internal", None, "P0"),
+        ("pending 且 incident_confirmed → 不升為正式 P0", f(severity="low", review={"incident_confirmed": True}), "internal", None, "P3"),
         ("pending 的祕密 → P0", f(rule_id="vibesec.g2.hardcoded-secret"), "public", None, "P0"),
         ("env-committed 不是 P0", f(rule_id="vibesec.g2.env-committed", severity="high"), "public", None, "P1"),
         ("KEV public → P1", f(kev=True, severity="low"), "public", None, "P1"),

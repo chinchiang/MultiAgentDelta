@@ -28,6 +28,11 @@
       "enum": ["confirm", "refute", "defer"],
       "description": "confirm → validation_status confirmed 且 E3；refute → refuted；defer → 維持 pending 並保留 requires_human"
     },
+    "incident_confirmed": {
+      "type": "boolean",
+      "default": false,
+      "description": "選填（預設 false）：人工確認此發現已伴隨實際入侵或外洩跡象，僅允許搭配 decision: confirm。設為 true 時，優先序查表直接升為正式 P0（0 天 SLA，只升不降；#473）"
+    },
     "basis": {
       "type": "string",
       "enum": ["reproduced", "manual_review", "scope_exclusion", "compensating_control", "insufficient_evidence"],

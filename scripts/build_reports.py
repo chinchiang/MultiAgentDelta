@@ -137,7 +137,8 @@ REVIEW_ENTRY = {"id": lambda v: isinstance(v, str) and FINDING_ID.match(v), "rul
                 "title": lambda v: isinstance(v, str), "evidence_grade": lambda v: isinstance(v, str),
                 "policy_tier": lambda v: isinstance(v, str), "validation_status": lambda v: isinstance(v, str),
                 "opinions": lambda v: isinstance(v, list) and all(isinstance(o, dict) for o in v),
-                "requires_human": lambda v: isinstance(v, bool), "ruling_ref": _str_or_none}
+                "requires_human": lambda v: isinstance(v, bool), "ruling_ref": _str_or_none,
+                "incident_confirmed": lambda v: v is None or isinstance(v, bool)}
 
 
 def _entries(doc: dict, label: str, shape: dict, reject) -> list[dict]:
@@ -238,6 +239,9 @@ def _review_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict
     for f in _entries(doc, "審查發現", REVIEW_ENTRY, reject):
         meta = ctx.rules.get(f["rule_id"]) or {}
         control_id, notes = _control_fields(meta)
+        review = {"opinions": f["opinions"], "requires_human": f["requires_human"], "ruling_ref": f["ruling_ref"]}
+        if f.get("incident_confirmed") is True:
+            review["incident_confirmed"] = True
         finding = _finding_or_reject(
             f"{f['id']}（{f['rule_id']}）", reject,
             gate="G4", rule_id=f["rule_id"], title=f["title"], evidence_grade=f["evidence_grade"],
@@ -246,7 +250,7 @@ def _review_findings(doc: dict, gate: dict, ctx: "Context", reject) -> list[dict
             location={"kind": "architecture", "path": None, "start_line": None},
             commit=gate.get("commit"), created_at=gate["finished_at"], cwe=meta.get("cwe"), control_id=control_id,
             evidence_refs=[{"kind": "model_review", "ref": doc["record"]}] if doc.get("record") else [],
-            review={"opinions": f["opinions"], "requires_human": f["requires_human"], "ruling_ref": f["ruling_ref"]},
+            review=review,
             notes=_append_notes(f.get("notes"), *notes))
         if finding is None:
             continue

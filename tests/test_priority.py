@@ -54,6 +54,24 @@ class LookupRowsTest(Implemented):
         # 剛好不成立：同樣的祕密，pending → 第 2 列
         self.assertEqual(p(f(rule_id="vibesec.g2.hardcoded-secret")), "P0")
 
+    def test_row2_incident_confirmed_escalates_to_official_p0(self):
+        """#473：confirmed + review.incident_confirmed=True → 正式 P0（無候選字樣、只升不降）。"""
+        got, notes = priority.priority_for(
+            f(validation_status="confirmed", severity="low", review={"incident_confirmed": True}), "internal", None)
+        self.assertEqual((got, notes), ("P0", [priority.INCIDENT_NOTE]))
+        self.assertNotIn(priority.CANDIDATE_NOTE, notes)
+        # 即使同時命中祕密規則，已確認入侵時直接升為正式 P0（無候選與 secret_live 字樣）
+        got_s, notes_s = priority.priority_for(
+            f(validation_status="confirmed", rule_id="vibesec.g2.hardcoded-secret", review={"incident_confirmed": True}),
+            "public", None)
+        self.assertEqual((got_s, notes_s), ("P0", [priority.INCIDENT_NOTE]))
+        # 剛好不成立：refuted 仍在第 1 列（null）；pending 不得升為正式 P0；incident_confirmed=False 不降級
+        self.assertIsNone(p(f(validation_status="refuted", review={"incident_confirmed": True}), "public", None))
+        self.assertEqual(p(f(validation_status="pending", severity="low", review={"incident_confirmed": True}), "internal", None), "P3")
+        self.assertEqual(p(f(validation_status="confirmed", severity="high", review={"incident_confirmed": False}), "internal", None), "P1")
+        self.assertEqual(p(f(validation_status="confirmed", rule_id="vibesec.g2.hardcoded-secret",
+                             review={"incident_confirmed": False}), "internal", None), "P0")
+
     def test_row2_both_secret_rules_are_p0_whatever_the_status(self):
         for rule in sorted(priority.SECRET_RULES):
             for status in ("pending", "confirmed"):
@@ -140,6 +158,7 @@ class DocsExamplesTest(Implemented):
     def test_examples(self):
         rows = [
             (f(validation_status="refuted", rule_id="vibesec.g2.hardcoded-secret", kev=True, severity="critical"), "public", None, None),
+            (f(validation_status="confirmed", severity="low", review={"incident_confirmed": True}), "internal", None, "P0"),
             (f(kev=True, severity="medium"), "public", None, "P1"),
             (f(validation_status="confirmed", kev=True, severity="medium"), "internal", None, "P2"),
             (f(kev=True, severity="medium"), "internal", None, "P2"),
@@ -155,7 +174,7 @@ class DocsExamplesTest(Implemented):
 
     def test_fixed_note_strings_are_in_docs(self):
         doc = (pathlib.Path(__file__).resolve().parents[1] / "docs/10-evidence-scoring-and-findings.md").read_text(encoding="utf-8")
-        for note in (priority.CANDIDATE_NOTE, priority.SECRET_NOTE, priority.EXPOSURE_DEFAULT_NOTE, priority.NO_SEVERITY_NOTE):
+        for note in (priority.CANDIDATE_NOTE, priority.INCIDENT_NOTE, priority.SECRET_NOTE, priority.EXPOSURE_DEFAULT_NOTE, priority.NO_SEVERITY_NOTE):
             self.assertIn(note, doc)
 
 
@@ -311,6 +330,63 @@ class BuildReportsPriorityTest(Implemented, ReportsTestCase):
         ctx = dataclasses.replace(self.ctx, sla_days=None, sla_problem="測試：沒有 SLA")
         x = self.build([self.g2("aws-access-token")], ctx)["findings"]["findings"][0]
         self.assertEqual((x["priority"], x["due_date"]), (None, None))
+
+    def test_review_finding_incident_confirmed_propagates_to_official_p0(self):
+        """#473：G4 審查發現帶 incident_confirmed=True → build_reports 寫入 review.incident_confirmed，
+        priority 升為正式 P0（0 天 SLA，無候選字樣），並通過 finding schema 驗證；未設時維持原本 P1（只升不降）。"""
+        op = [{"role": "identity-authz", "provider": "anthropic-cloud", "family": "anthropic",
+               "round": 1, "verdict": "confirm"}]
+        for inc, want_p, want_due in ((True, "P0", "2026-12-03"), (False, "P1", "2026-12-10"), (None, "P1", "2026-12-10")):
+            with self.subTest(incident_confirmed=inc):
+                entry = {"id": "VS-20261203-1234abcd", "rule_id": "vibesec.g4.missing-owner-filter",
+                         "title": "缺 owner 過濾", "evidence_grade": "E3", "policy_tier": "blocking",
+                         "validation_status": "confirmed", "opinions": op, "requires_human": False,
+                         "ruling_ref": "rulings/VS-20261203-1234abcd.yaml"}
+                if inc is not None:
+                    entry["incident_confirmed"] = inc
+                rf = {"gate": "G4", "record": "reviews/g4/abc.yaml", "commit": "a" * 40, "reason": None, "findings": [entry]}
+                out = build_reports.build({"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": rf}, self.ctx)
+                x = out["findings"]["findings"][0]
+                self.assertEqual((x["priority"], x["due_date"]), (want_p, want_due))
+                self.assertEqual((x.get("review") or {}).get("incident_confirmed") is True, inc is True)
+                self.assertEqual(priority.INCIDENT_NOTE in (x.get("notes") or ""), inc is True)
+                self.assertNotIn(priority.CANDIDATE_NOTE, x.get("notes") or "")
+                self.assertEqual([e.message for e in gate_result._finding_validator().iter_errors(x)], [])
+
+    def test_g4_evaluate_to_build_reports_incident_confirmed(self):
+        """#473 端到端：human-ruling.yaml (incident_confirmed: true) → g4_review.evaluate() → findings_out() → build_reports → 正式 P0。"""
+        import copy, datetime, yaml
+        import g4_review
+        rec = copy.deepcopy(g4_review._example())
+        f0 = rec["findings"][0]
+        ruling_ref = f"rulings/{f0['id']}.yaml"
+        f0["ruling_ref"] = ruling_ref
+        ruling = yaml.safe_load((pathlib.Path(__file__).resolve().parents[1] / "docs/templates/human-ruling.example.yaml").read_text(encoding="utf-8"))
+        ruling["finding_id"] = f0["id"]
+        ruling["rule_id"] = f0["rule_id"]
+        ruling["commit"] = rec["commit"]
+        ruling["decision"] = "confirm"
+        ruling["incident_confirmed"] = True
+        ruling["minority_acknowledged"] = [
+            {"role": o["role"], "provider": o["provider"], "response": "rejected", "comment": "人工重現確認"}
+            for o in f0["opinions"] if o["verdict"] != "confirm"
+        ]
+        policy, problem = load_policy(pathlib.Path(__file__).resolve().parents[1])
+        self.assertIsNone(problem)
+        now = datetime.datetime(2026, 10, 10, tzinfo=datetime.timezone.utc)
+        ev = g4_review.evaluate(rec, g4_review.load_cfg(),
+                                ruling_loader=lambda ref: ruling if ref == ruling_ref else None,
+                                policy_load=(policy, problem), now=now)
+        self.assertEqual(ev["errors"], [])
+        rf = g4_review.findings_out(rec, ev, "reviews/g4/example.yaml", None)
+        self.assertTrue(rf["findings"][0]["incident_confirmed"])
+        out = build_reports.build({"gates": {"G4": gate_json("G4")}, "sarif": [], "review_findings": rf}, self.ctx)
+        x = out["findings"]["findings"][0]
+        self.assertEqual((x["priority"], x["due_date"]), ("P0", "2026-12-03"))
+        self.assertTrue((x.get("review") or {}).get("incident_confirmed"))
+        self.assertIn(priority.INCIDENT_NOTE, x.get("notes") or "")
+        self.assertNotIn(priority.CANDIDATE_NOTE, x.get("notes") or "")
+        self.assertEqual([e.message for e in gate_result._finding_validator().iter_errors(x)], [])
 
 
 if __name__ == "__main__":

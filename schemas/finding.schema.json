@@ -93,7 +93,8 @@
         },
         "requires_human": { "type": "boolean" },
         "human_decision": { "type": ["string", "null"] },
-        "ruling_ref": { "type": ["string", "null"], "description": "人工裁決紀錄路徑，例如 rulings/VS-20261003-1a2b3c4d.yaml（docs/09 §12）" }
+        "ruling_ref": { "type": ["string", "null"], "description": "人工裁決紀錄路徑，例如 rulings/VS-20261003-1a2b3c4d.yaml（docs/09 §12）" },
+        "incident_confirmed": { "type": "boolean", "default": false, "description": "選填（預設 false）：由人工裁決（incident_confirmed: true）傳遞；為 true 且 validation_status=confirmed 時，優先序查表直接升為正式 P0（#473）" }
       }
     },
     "retest_result": { "type": ["string", "null"], "enum": ["fixed", "still_present", "regressed", "not_retested", null] },
