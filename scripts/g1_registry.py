@@ -84,6 +84,8 @@ class Facts:
     # PyPI 發布檔是否保證不執行安裝腳本（#541）：True = 僅含 wheel 或含純 Python 3 通用 wheel；
     # False = 含 sdist 且無通用 wheel；Unknown = 無有效發布檔或缺 packagetype；None = 非 PyPI 或未提供
     pypi_wheel_safe: bool | Unknown | None = None
+    # PyPI 該版本所有未撤回 bdist_wheel 的 SHA-256 雜湊集合（小寫）：供 --hash=sha256:… 鎖定檔驗證僅允許 wheel
+    wheel_sha256s: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,24 @@ def _pypi_wheel_safe(rel) -> bool | Unknown:
            for f, t in zip(active, types)):
         return True
     return False
+
+
+_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _pypi_wheel_sha256s(rel) -> frozenset[str]:
+    """收集 PyPI 該版本所有未撤回 bdist_wheel 的 SHA-256 雜湊（小寫）；格式不符時回空集合（fail-closed）。"""
+    if not isinstance(rel, list):
+        return frozenset()
+    out: set[str] = set()
+    for f in rel:
+        if not isinstance(f, dict) or f.get("yanked") or f.get("packagetype") != "bdist_wheel":
+            continue
+        digests = f.get("digests")
+        sha = digests.get("sha256") if isinstance(digests, dict) else None
+        if isinstance(sha, str) and _SHA256_HEX.match(sha):
+            out.add(sha.lower())
+    return frozenset(out)
 
 
 def _pypi_history(releases) -> tuple[str | Unknown, int | Unknown]:
@@ -218,7 +238,7 @@ class HttpRegistry:
             return Unavailable(f"回應格式不符（{type(e).__name__}）")
         first, count = _pypi_history(releases)
         return Found(Facts("pypi", name, target, upload if isinstance(upload, str) and upload else Unknown("版本不在發布紀錄或發布時間不明"), None, None,
-                           first, count, _pypi_wheel_safe(rel)))
+                           first, count, _pypi_wheel_safe(rel), _pypi_wheel_sha256s(rel)))
 
     def requires(self, name, ver):
         """該版本在 PyPI 宣告的相依名稱（PEP 503 正規化；含 extra 與環境標記限定的相依）。查不到回空集合。"""

@@ -130,6 +130,8 @@ class Dep:
     name: str
     version: str | None      # 鎖定版本；tag／範圍／未釘選為 None
     direct: bool | None      # True＝直接相依；False＝只因其他套件宣告而出現；None＝無法確定，呼叫端一律視同直接（較嚴的一側）
+    # requirements*.txt 以 --hash=sha256:<64 hex> 釘選的所有雜湊（小寫、去重）；未釘選或含非 sha256 雜湊時為 ()
+    hashes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -186,13 +188,54 @@ REQ_INCLUDE = re.compile(r'^(?:-r|--requirement)(?:\s*=\s*|\s+|(?=[^\s-]))(\S+)'
 REQ_SOURCE = re.compile(r'^(-i|--index-url|--extra-index-url|-f|--find-links|--no-index)\b(?:\s*=\s*|\s+)?(\S*)')
 
 
+_HASH_ANY_RE = re.compile(r"--hash=\S+")
+_HASH_SHA256_RE = re.compile(r"^--hash=sha256:([0-9a-fA-F]{64})$")
+
+
+def _join_req_lines(text: str) -> list[str]:
+    """依 pip requirements 規則合併反斜線續行（保留每條需求與其所有 --hash=… 選項在同一邏輯行）。"""
+    out: list[str] = []
+    buf = ""
+    for raw in text.splitlines():
+        part = raw.split(" #", 1)[0].strip()
+        if not part or part.startswith("#"):
+            if buf:
+                out.append(buf.strip())
+                buf = ""
+            continue
+        if part.endswith("\\"):
+            buf += " " + part[:-1].rstrip()
+        else:
+            out.append((buf + " " + part).strip())
+            buf = ""
+    if buf:
+        out.append(buf.strip())
+    return out
+
+
+def _extract_req_hashes(line: str) -> tuple[str, tuple[str, ...]]:
+    """抽出 --hash=sha256:<64 hex> 雜湊並回傳 (去掉 --hash 後的需求行, 雜湊 tuple)。
+    含任何非 sha256 或格式不符的 --hash= 選項時，fail-closed 回傳 ()。"""
+    tokens = _HASH_ANY_RE.findall(line)
+    cleaned = _HASH_ANY_RE.sub("", line).strip()
+    if not tokens:
+        return cleaned, ()
+    sha256s: list[str] = []
+    for tok in tokens:
+        m = _HASH_SHA256_RE.match(tok)
+        if not m:
+            return cleaned, ()
+        sha256s.append(m.group(1).lower())
+    return cleaned, tuple(dict.fromkeys(sha256s))
+
+
 def _requirements(path, boundary, ancestors=frozenset()):
-    """requirements 檔（含 -r 遞迴引入）→ ([(名稱, 版本)], [無法驗證的條目])。
+    """requirements 檔（含 -r 遞迴引入）→ ([(名稱, 版本, sha256_hashes)], [無法驗證的條目])。
     -r 的檔案相對於引入它的檔案；不存在、超出 boundary（目標專案根目錄）、讀不到或無法解碼、循環引入 → 記入無法驗證。
     循環只看目前遞迴路徑上的祖先（ancestors，#311）：鑽石型引入（requirements.txt 引入 a.txt 與 b.txt，兩者都引入
     common.txt）照常展開，重複的套件由 parse_manifest 去重；以前跨分支共用一個 seen，第二次引入 common.txt 被誤報成循環。
     套件來源不是公開 PyPI（私有／額外 index、find-links、--no-index）→ 記入無法驗證：registry 檢查查的是 PyPI。
-    -c／--constraint 只限制版本、不安裝套件，與其他選項（--hash、--pre…）一樣略過。"""
+    -c／--constraint 只限制版本、不安裝套件，與其他選項一樣略過；--hash=sha256:… 保留於 Dep.hashes 供 G1 驗證 wheel-only 鎖定。"""
     path = Path(path)
     real = path.resolve()
     if real in ancestors:
@@ -202,8 +245,7 @@ def _requirements(path, boundary, ancestors=frozenset()):
     except TextUnreadable as e:
         return [], [f"{path.name}: {e}，其中的套件未檢查"]
     out, bad = [], []
-    for raw in text.splitlines():
-        line = raw.split(" #", 1)[0].strip().rstrip("\\").strip()
+    for line in _join_req_lines(text):
         m = REQ_INCLUDE.match(line)
         if m:
             ref = m.group(1)
@@ -224,9 +266,10 @@ def _requirements(path, boundary, ancestors=frozenset()):
             if not (opt in ("-i", "--index-url") and url in REQ_PYPI_INDEXES):
                 bad.append(f"{path.name}: {line[:80]}（套件來源不是公開 PyPI，registry 檢查不代表實際安裝的套件）")
             continue
-        x = pep508(line)
+        cleaned, hashes = _extract_req_hashes(line)
+        x = pep508(cleaned)
         if x:
-            out.append(x)
+            out.append((x[0], x[1], hashes))
         elif x is False:
             bad.append(f"{path.name}: {line[:60]}")
     return out, bad
@@ -829,6 +872,13 @@ def _merge_direct(a, b):
     return False
 
 
+def _merge_hashes(a: tuple[str, ...], b: tuple[str, ...]) -> tuple[str, ...]:
+    """同一套件出現多次時保守合併雜湊：任一次未釘選雜湊 → ()（可能安裝 sdist）；皆釘選則取聯集（每個雜湊都須為 wheel）。"""
+    if not a or not b:
+        return ()
+    return tuple(dict.fromkeys(a + b))
+
+
 def parse_manifest(paths, *, root) -> Parsed:
     """清單檔 → Parsed。root：-r 引入的包含邊界（目標專案根目錄）。檔案在 root 之下時邊界是 root；
     不在 root 之下（例如單獨傳入樹外的檔案）時退回該檔所在目錄。
@@ -900,19 +950,21 @@ def parse_manifest(paths, *, root) -> Parsed:
             bad += [f"{p.name}: {x}" for x in b]
         elif REQUIREMENTS_RE.search(p.as_posix()):
             e, b = _requirements(p, root if root in p.resolve().parents else p.resolve().parent)
-            out += [("pypi", n, v, None) for n, v in e]
+            out += [("pypi", n, v, None, h) for n, v, h in e]
             bad += b
         else:
             # 被當成 manifest 卻沒有對應的解析器：套件一個都沒查，不能當成「沒有相依」（incomplete ≠ pass）
             bad.append(f"{p.name}: 沒有對應的解析器，其中的套件未檢查")
     # 去重
     seen, uniq = {}, []
-    for eco, n, v, d in out:
+    for row in out:
+        eco, n, v, d = row[:4]
+        h = row[4] if len(row) > 4 else ()
         k = (eco, n.lower(), v)
         if k in seen:
             i = seen[k]
-            uniq[i] = Dep(eco, uniq[i].name, v, _merge_direct(uniq[i].direct, d))
+            uniq[i] = Dep(eco, uniq[i].name, v, _merge_direct(uniq[i].direct, d), _merge_hashes(uniq[i].hashes, h))
         else:
             seen[k] = len(uniq)
-            uniq.append(Dep(eco, n, v, d))
+            uniq.append(Dep(eco, n, v, d, h))
     return Parsed(tuple(uniq), tuple(dict.fromkeys(bad)), tuple(unparsed))   # 鑽石型 -r 會讓同一筆原因出現兩次
