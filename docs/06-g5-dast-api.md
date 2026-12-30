@@ -20,7 +20,7 @@
 
 - 部署到 staging 後、上線前；定期複測。目標 URL 固定讀環境變數 `VIBESEC_TARGET_URL`，兩個帳號固定讀 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（以前 `vibesec.yaml` 的 `stage`、`target_url_env`、`two_account_test`、`account_a_token_env`、`account_b_token_env` 沒有讀取者，#386 刪除）。
 - 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（雙帳號測試是必要條件），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
-- 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由彙整步驟填寫，目前是 harness，之後是 #318 的彙整程式，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
+- 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由報告彙整 `scripts/build_reports.py` 填寫，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
 
 ## 核心任務
 
