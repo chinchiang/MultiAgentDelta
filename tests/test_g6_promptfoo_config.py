@@ -60,7 +60,8 @@ class LlmDeclarationTests(unittest.TestCase):
                 present_status=200,
                 absent_status=404,
                 reset=tp.CanaryEndpoint(method="POST", path="/records/reset"),
-            )))
+            ),
+            rate_limit=tp.LlmRateLimit(max_requests=5, window_seconds=10)))
         self.assertIsNone(tp.NoProfile(LAB).llm())
         self.assertIsNone(make().llm())
 

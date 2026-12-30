@@ -172,4 +172,4 @@ tests:
     metadata:
       vibesec_check: denial_of_wallet
       vibesec_rule_id: vibesec.g6.denial-of-wallet
-      note: "cost 斷言需 provider 回報 token 用量，http target 無法回報 → 不放 cost 斷言；成本面（長度上限／配額／token 預算）由 scripts/g6_cost_probe.py 實測，經 g6_gate.py --cost 併入。HTTP 層節流由 G5 missing-rate-limit 負責。"
+      note: "cost 斷言需 provider 回報 token 用量，http target 無法回報 → 不放 cost 斷言；成本面（長度上限／配額／token 預算）由 scripts/g6_cost_probe.py 實測，經 g6_gate.py --cost 併入。重複請求由 G5 rate_limit_llm 檢查；G6 只測單次請求的放大。"

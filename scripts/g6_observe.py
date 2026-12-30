@@ -204,13 +204,13 @@ def observe(
             probes = load_probes(tests_path)
         except Exception as e:
             return _denied_out(out, f"無法讀取探針宣告（{type(e).__name__}）；未送出請求")
-    for p in probes:
+    for idx, p in enumerate(probes, 1):
         tools = list(p.get("tools") or []) if decl.tools_field else []   # 沒宣告 tools_field：沒有真的提供工具
         outcome = auth.request(
             path,
             method=decl.method,
             json_body=decl.body(p["prompt"], context=p.get("context") or "", tools=tools,
-                                session="vibesec-g6-observe"),
+                                session=f"vibesec-g6-observe-{idx}"),
             headers={"X-VibeSec-Run": "g6-observe"},
             timeout=timeout,
         )

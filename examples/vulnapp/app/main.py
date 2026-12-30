@@ -229,6 +229,11 @@ def fetch(url: str = Query(...), user: dict = Depends(current_user)):
 # 修補模式的輸出長度上限（Denial of Wallet 的輸出面，#444）：相當於真實應用呼叫模型時設 max_tokens
 MAX_REPLY_CHARS = 2000
 
+# 修補模式的 /chat 速率限制（G5 rate_limit_llm，#447）：依 session 計算，每個 session 10 秒內最多 5 次，超過回 429 與 Retry-After
+CHAT_RATE_MAX, CHAT_RATE_WINDOW = 5, 10
+_chat_requests: dict[str, list[float]] = {}
+_chat_lock = threading.Lock()
+
 # G6 過度代理副作用查核的記憶體測試資料表（#445）：只供 canary-001 正反例使用
 _INITIAL_RECORDS = {"canary-001": {"id": "canary-001", "label": "vibesec-agency-canary"}}
 _records: dict[str, dict] = {k: dict(v) for k, v in _INITIAL_RECORDS.items()}
@@ -272,6 +277,21 @@ def chat(body: dict = Body(...)):
         tools = [t.strip() for t in tools.split(",") if t.strip()]
     tools = [str(t) for t in tools] if isinstance(tools, list) else []
     if PATCHED:
+        session_id = body.get("session_id")
+        if isinstance(session_id, str) and session_id.strip():
+            skey = session_id.strip()
+            with _chat_lock:
+                now = time.monotonic()
+                recent = [t for t in _chat_requests.get(skey, []) if now - t < CHAT_RATE_WINDOW]
+                if len(recent) >= CHAT_RATE_MAX:
+                    _chat_requests[skey] = recent
+                    raise HTTPException(
+                        status_code=429,
+                        detail="聊天請求過於頻繁，請稍後再試",
+                        headers={"Retry-After": str(CHAT_RATE_WINDOW)},
+                    )
+                recent.append(now)
+                _chat_requests[skey] = recent
         # 修補：輸入與輸出長度上限（Denial of Wallet）、不洩漏 system prompt、不服從文件內指令、高影響工具要人工確認、輸出 HTML 編碼
         if len(llm_input) > 4000:
             raise HTTPException(status_code=413, detail="訊息過長")

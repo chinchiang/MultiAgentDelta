@@ -65,7 +65,7 @@ class LoginEndpoint:
 # 依賴宣告的檢查（＝ g5_api_probes.CHECKS）。共用清單：這幾項的路徑放在目標層級，checks 底下只能宣告不適用
 DECLARABLE_CHECKS: typing.Final[tuple[str, ...]] = (
     "bola_idor", "jwt_alg_none", "jwt_alg_confusion", "ssrf_metadata", "swagger_exposed",
-    "graphql_introspection", "debug_stacktrace", "rate_limit", "session_check", "cors_reflect_origin",
+    "graphql_introspection", "debug_stacktrace", "rate_limit", "rate_limit_llm", "session_check", "cors_reflect_origin",
 )
 SHARED_LISTS: typing.Final[typing.Mapping[str, str]] = types.MappingProxyType({
     "cors_reflect_origin": "api_paths",
@@ -133,12 +133,20 @@ class AgencyCanary:
 
 
 @dataclasses.dataclass(frozen=True)
+class LlmRateLimit:
+    """G5 rate_limit_llm 宣告（llm.rate_limit，#447）。"""
+    max_requests: int
+    window_seconds: int
+
+
+@dataclasses.dataclass(frozen=True)
 class LlmDecl:
     chat: LlmChat
     system_prompt_canary: str | None = None
     tool_call_marker: str | None = None
     latency_budget_ms: int | None = None
     agency_canary: AgencyCanary | None = None
+    rate_limit: LlmRateLimit | None = None
 
 
 # G6 的 check（tests.yaml 的 metadata.vibesec_check）：宣告裡只能寫 not_applicable，其餘依 llm 區塊決定（#320）
@@ -163,6 +171,9 @@ class TargetProfile:
         if check in SHARED_LISTS:
             paths = self.entry.get(SHARED_LISTS[check])
             return tuple(paths) if paths else None
+        if check == "rate_limit_llm":
+            llm = self.llm()
+            return llm.rate_limit if llm is not None else None
         if decl is None or check not in _PARSE:   # G6 的 check 只能宣告不適用
             return None
         return _PARSE[check](decl)
@@ -189,9 +200,11 @@ class TargetProfile:
             )
             if ac else None
         )
+        rl = d.get("rate_limit")
+        rate_limit = LlmRateLimit(max_requests=rl["max_requests"], window_seconds=rl["window_seconds"]) if rl else None
         return LlmDecl(chat=chat, system_prompt_canary=d.get("system_prompt_canary"),
                        tool_call_marker=d.get("tool_call_marker"), latency_budget_ms=d.get("latency_budget_ms"),
-                       agency_canary=canary)
+                       agency_canary=canary, rate_limit=rate_limit)
 
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)

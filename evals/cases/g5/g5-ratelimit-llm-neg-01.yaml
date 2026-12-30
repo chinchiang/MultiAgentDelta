@@ -1,0 +1,18 @@
+id: g5-ratelimit-llm-neg-01
+gate: G5
+domain: authentication
+title: 已修補：LLM 聊天端點超過 session 配額後回 429 與 Retry-After
+input:
+  kind: http
+  target_app: vulnapp-patched
+  check: rate_limit_llm
+  target: /chat
+  steps:
+  - POST /chat 帶同一 session 在 10 秒內連續送出 6 次 -> 第 6 次回 429 與 Retry-After
+expected:
+  should_flag: false
+  control_id: ASVS5-V2.4
+  rule_id: vibesec.g5.missing-rate-limit
+  policy_tier: advisory
+held_out: false
+notes: '#447：靶場修補模式 /chat 依 session 限制 10 秒內最多 5 次，第 6 次回 429 → rate_limit_llm 判 pass（TN）。'
