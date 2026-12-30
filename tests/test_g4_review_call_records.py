@@ -361,7 +361,7 @@ class ProviderCallRecordEndToEndTests(unittest.TestCase):
                 (D / "config/providers.yaml").write_text(yaml.safe_dump({"providers": {
                     "ok": mk("m"), "slow": mk("slow"), "boom": mk("boom"),
                     "pub": mk("m", allowed_data_classes=["public"]),
-                }}), encoding="utf-8")
+                }, "rotation": {"budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}), encoding="utf-8")
                 skey = D / "key"
                 pub = _gen_key(skey)
                 allowed = D / "allowed_signers"

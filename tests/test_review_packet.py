@@ -160,7 +160,8 @@ class CrossRoundPeerOpinions(unittest.TestCase):
                         "base_url": f"http://127.0.0.1:{srv.server_address[1]}",
                         "api_key_env": "K", "model": "m", "timeout_seconds": 5,
                         "allowed_data_classes": ["public", "internal", "confidential"], "enabled": True}},
-                    "rotation": {"sensitive_data_providers": ["onprem"]},
+                    "rotation": {"sensitive_data_providers": ["onprem"],
+                                 "budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}},
                 }))
                 skey = pathlib.Path(d) / "test-signing-key"
                 subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(skey), "-q"], check=True, timeout=30)

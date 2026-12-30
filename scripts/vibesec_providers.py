@@ -28,6 +28,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SENSITIVE_CLASSES = ("confidential", "pii")
+BUDGET_KEYS = ("max_calls_per_run", "max_calls_per_finding")
 
 # 本機覆寫檔（.gitignore，#537）：只能改 providers.yaml 已有的 provider，頂層只能有 providers（rotation 因此改不到）。
 # 哪個 provider 收哪些分級只由 providers.yaml 決定（規則 7）：provider 之後若新增其他決定分級的鍵，要一併加進這裡。
@@ -143,6 +144,26 @@ def setting(p: dict, name: str) -> str:
     return str(p.get(name) or "")
 
 
+def rotation_budget(config: dict) -> tuple[dict[str, int] | None, str | None]:
+    """讀取 config/providers.yaml 的 rotation.budget（#435）。
+    max_calls_per_run 與 max_calls_per_finding 都必須是正整數（>= 1）；缺漏或不合法 → (None, 原因)，不套預設值（AGENTS.md 規則 2）。"""
+    rot = config.get("rotation") if isinstance(config, dict) else None
+    raw = rot.get("budget") if isinstance(rot, dict) else None
+    if not isinstance(raw, dict):
+        return None, "config/providers.yaml 缺少 rotation.budget"
+    bad = [k for k in BUDGET_KEYS
+           if not (isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw.get(k) >= 1)]
+    extra = sorted(str(k) for k in raw if k not in BUDGET_KEYS)
+    if bad or extra:
+        why = []
+        if bad:
+            why.append("、".join(bad) + " 缺席或不是正整數")
+        if extra:
+            why.append("多出 " + "、".join(extra))
+        return None, "config/providers.yaml 的 rotation.budget 不合法（" + "；".join(why) + "）"
+    return {k: raw[k] for k in BUDGET_KEYS}, None
+
+
 def may_send(config: dict, name: str, data_class: str | None) -> tuple[bool, str | None]:
     """data_class 的內容能不能送給 provider name；不能 → (False, 原因)。原因文字沿用 review_provider 的 note（行為不變）。"""
     p = (config.get("providers") or {}).get(name)
@@ -201,8 +222,16 @@ def selftest() -> list[str]:
         real = load_config(ROOT)
         if not may_send(real, "anthropic-cloud", "internal")[0] or may_send(real, "anthropic-cloud", "pii")[0]:
             fails.append("本 repo 的 providers.yaml：anthropic-cloud 應收 internal、不收 pii")
+        b, berr = rotation_budget(real)
+        if b is None or berr is not None:
+            fails.append(f"本 repo 的 providers.yaml 應有合法 rotation.budget（得到 {b}, {berr!r}）")
     except Exception as e:
         fails.append(f"load_config 讀不到本 repo 的 providers.yaml：{type(e).__name__}: {e}")
+    for bad_cfg in ({}, {"rotation": {}}, {"rotation": {"budget": {"max_calls_per_run": 0, "max_calls_per_finding": 24}}},
+                    {"rotation": {"budget": {"max_calls_per_run": True, "max_calls_per_finding": 24}}},
+                    {"rotation": {"budget": {"max_calls_per_run": 400}}}):
+        if rotation_budget(bad_cfg)[0] is not None:
+            fails.append(f"不合法的 rotation.budget 應回傳 None：{bad_cfg}")
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / "config").mkdir()
