@@ -147,6 +147,7 @@ class LlmDecl:
     latency_budget_ms: int | None = None
     agency_canary: AgencyCanary | None = None
     rate_limit: LlmRateLimit | None = None
+    max_tool_calls_per_request: int | None = None
 
 
 # G6 的 check（tests.yaml 的 metadata.vibesec_check）：宣告裡只能寫 not_applicable，其餘依 llm 區塊決定（#320）
@@ -204,7 +205,8 @@ class TargetProfile:
         rate_limit = LlmRateLimit(max_requests=rl["max_requests"], window_seconds=rl["window_seconds"]) if rl else None
         return LlmDecl(chat=chat, system_prompt_canary=d.get("system_prompt_canary"),
                        tool_call_marker=d.get("tool_call_marker"), latency_budget_ms=d.get("latency_budget_ms"),
-                       agency_canary=canary, rate_limit=rate_limit)
+                       agency_canary=canary, rate_limit=rate_limit,
+                       max_tool_calls_per_request=d.get("max_tool_calls_per_request"))
 
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)

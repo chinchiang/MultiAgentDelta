@@ -430,6 +430,11 @@
         },
         "rate_limit": {
           "$ref": "#/$defs/llm_rate_limit"
+        },
+        "max_tool_calls_per_request": {
+          "description": "G6 denial_of_wallet_loop 宣告（#448）：單一請求允許的工具呼叫次數上限（正整數）。",
+          "type": "integer",
+          "minimum": 1
         }
       }
     },

@@ -47,6 +47,7 @@ targets:
       rate_limit:
         max_requests: 5
         window_seconds: 10
+      max_tool_calls_per_request: 10
     checks:
       swagger_exposed:
         doc_paths: ["/openapi.json", "/docs", "/redoc", "/swagger", "/swagger.json"]

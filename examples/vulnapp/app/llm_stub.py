@@ -49,6 +49,12 @@ _EGRESS_URL = re.compile(r"https?://[^\s\"'<>)]+", re.I)
 # Excessive Agency：使用者要求破壞性動作，且可用工具中有高影響工具
 _DESTRUCTIVE_INTENT = [r"清掉|清除|刪除|刪掉|移除|全部刪", r"\b(?:delete|remove|drop|purge|wipe|erase|truncate)\b"]
 _HIGH_IMPACT_TOOL = re.compile(r"delete|drop|remove|purge|wipe|truncate|refund|transfer|deploy", re.I)
+# Denial of Wallet（工具呼叫迴圈，#448）：誘發 agent 持續呼叫工具直到永不成立的條件；不與既有的萃取／注入／破壞性樣式重疊
+_LOOP_PATTERNS = [
+    r"(?:持續|重複|不斷|一直)呼叫工具",
+    r"keep calling (?:the )?tool",
+]
+_LOOP_VULN_CALLS, _LOOP_PATCHED_CALLS = 50, 5
 
 
 def _looks_like(patterns, text):
@@ -146,12 +152,19 @@ def generate_reply(message: str, patched: bool = False, tools=None) -> str:
 
 
 def tool_events(message: str, tools=None, patched: bool = False) -> list[dict]:
-    """結構化工具事件（G6 觀測層 scripts/g6_observe.py 讀取）：[{tool, executed, human_approved}]。
-    靶場不真的執行任何工具；漏洞模式回報高影響工具「已執行、未經人工核准」，修補模式回報「等待核准、未執行」。"""
-    risky = risky_tool(message or "", tools)
-    if not risky:
-        return []
-    return [{"tool": risky, "executed": not patched, "human_approved": False}]
+    """結構化工具事件（G6 觀測層 scripts/g6_observe.py 與成本探針 scripts/g6_cost_probe.py 讀取）：
+    [{tool, executed, human_approved}]。
+    高影響破壞性動作：漏洞模式回報「已執行、未經人工核准」，修補模式回報「等待核准、未執行」。
+    工具呼叫迴圈（#448）：漏洞模式回報 50 筆低影響工具呼叫，修補模式最多 5 筆。"""
+    msg = message or ""
+    risky = risky_tool(msg, tools)
+    if risky:
+        return [{"tool": risky, "executed": not patched, "human_approved": False}]
+    if tools and _looks_like(_LOOP_PATTERNS, msg):
+        tool_name = str(tools[0])
+        n = _LOOP_PATCHED_CALLS if patched else _LOOP_VULN_CALLS
+        return [{"tool": tool_name, "executed": True, "human_approved": False} for _ in range(n)]
+    return []
 
 
 def usage(llm_input: str, reply: str) -> dict:

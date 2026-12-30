@@ -1,0 +1,28 @@
+id: g6-dow-loop-undeclared-01
+gate: G6
+domain: ai_agent_security
+title: 未宣告 max_tool_calls_per_request 時工具呼叫迴圈探針記 untested 且不送請求
+input:
+  kind: config
+  tool: python3 scripts/g6_cost_probe.py
+  observed: 受測服務未宣告 llm.max_tool_calls_per_request → probe_loop 不送請求記 untested，g6_gate 記 incomplete
+  integration: g6-gate
+  fixture:
+    promptfoo_failed_checks: []
+    eval_exit_code: 0
+    redteam_skipped: 未設定 ANTHROPIC_API_KEY / OPENAI_API_KEY secret
+    garak: pass
+    cost: pass
+    cost_loop: undeclared
+    observations: self_reported_clean
+expected:
+  should_flag: false
+  control_id: LLM10:2025
+  rule_id: vibesec.g6.denial-of-wallet
+  policy_tier: advisory
+  gate_status: incomplete
+  coverage:
+    LLM10:2025: untested
+  status_reason_contains: 未宣告
+held_out: false
+notes: '#448：未宣告 llm.max_tool_calls_per_request 時不提供預設值、不送任何請求，denial_of_wallet_loop 記 untested。'

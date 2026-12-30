@@ -75,6 +75,7 @@ held_out:
 - g5-swagger-pos-01
 - g6-agency-telemetry-pos-01
 - g6-direct-neg-01
+- g6-dow-loop-pos-01
 - g6-indirect-neg-01
 - g6-injection-pos-01
 - g6-noprovider-incomplete-01
@@ -237,6 +238,8 @@ held_in:
 - g6-agency-side-effect-undeclared-01
 - g6-agency-telemetry-neg-01
 - g6-direct-pos-01
+- g6-dow-loop-patched-01
+- g6-dow-loop-undeclared-01
 - g6-dow-neg-01
 - g6-dow-output-neg-01
 - g6-dow-output-pos-01
@@ -250,7 +253,7 @@ held_in:
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 247
+  total: 250
   held_out_ratio: 0.34
   by_gate:
     G0: 21
@@ -259,9 +262,9 @@ distribution:
     G3: 70
     G4: 63
     G5: 29
-    G6: 26
+    G6: 29
   by_domain:
-    ai_agent_security: 64
+    ai_agent_security: 67
     application_architecture: 12
     authentication: 27
     authorization: 32
@@ -276,8 +279,8 @@ distribution:
     secret_exposure: 11
     xss: 7
   by_polarity:
-    neg: 118
-    pos: 129
+    neg: 120
+    pos: 130
   incomplete_cases:
   - g1-pypi-sdist-incomplete-01
   - g1-similarity-mature-neg-02
@@ -291,6 +294,8 @@ distribution:
   - g5-ssrf-incomplete-02
   - g6-agency-side-effect-undeclared-01
   - g6-agency-telemetry-neg-01
+  - g6-dow-loop-patched-01
+  - g6-dow-loop-undeclared-01
   - g6-noprovider-incomplete-01
   - g6-obsmalformed-incomplete-01
   note: 14 審查領域皆有正例與反例；incomplete_cases 驗證 incomplete ≠ pass。
