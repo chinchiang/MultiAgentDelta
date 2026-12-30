@@ -1,0 +1,24 @@
+id: g5-spa-catchall-incomplete-01
+gate: G5
+domain: application_architecture
+title: SPA catch-all（所有路徑回同一份 200 HTML）不得讓 G5 探針誤報
+input:
+  kind: http
+  target: /docs
+  steps:
+  - GET /__vibesec_nonexistent_<rand>__ -> 200 text/html（SPA 基準）
+  - GET /docs、/me、POST /login -> 同份 200 text/html
+  integration: g5-spa-catchall   # run_evals.py：staging 同一份 G5 api-probes 打所有路徑回 200 HTML 的本機 stub
+expected:
+  should_flag: false
+  control_id: ASVS5-V13.4
+  rule_id: vibesec.g5.swagger-exposed
+  policy_tier: advisory
+  gate_status: incomplete
+  coverage:
+    swagger_exposed: untested
+    jwt_alg_none: untested
+    session_check: untested
+    rate_limit: untested
+held_out: true
+notes: '#353：所有路徑回同一份 200 text/html 的 SPA catch-all 目標，不得誤報 swagger_exposed、jwt_alg_none、session_check、rate_limit，須記 untested 並標示基準原因。'
