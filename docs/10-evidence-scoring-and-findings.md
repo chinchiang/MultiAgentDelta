@@ -287,7 +287,7 @@ coverage_ratio = (pass + fail) / (pass + fail + pending + untested)
 | 閘門 | `status: pending` | 證據完整，但有待人工裁決的發現（§9.1 第 4 列） | `requires_human` 且尚無有效裁決的 G4 發現 |
 | 發現 | `validation_status: pending` | 這件發現的結論待驗證（§2） | E1 待分流的工具告警；family 不足、交人工裁決的審查發現 |
 
-「已測、結論待人工」由閘門 `status: pending` 或發現的 `validation_status: pending` 表達，**不用** coverage `pending`：coverage `pending` 到最終判定會被當成未實測，閘門變成 `incomplete`。`summary.md` 應同時列出各領域（docs/09 §8 的 14 領域）結果，避免大量低風險 pass 掩蓋關鍵授權 fail；目前只列總體與各閘門的覆蓋率，14 領域分列尚未實作（#351）。
+「已測、結論待人工」由閘門 `status: pending` 或發現的 `validation_status: pending` 表達，**不用** coverage `pending`：coverage `pending` 到最終判定會被當成未實測，閘門變成 `incomplete`。`summary.md` 同時列出總體、各閘門與各領域（docs/09 §8 的 14 領域，由 `scripts/review_domains.py` 與 `scripts/build_reports.py` 實作，#351）的覆蓋率，避免大量低風險 pass 掩蓋關鍵授權 fail。
 
 ### 9.1 閘門判定規則（gate verdict）
 
