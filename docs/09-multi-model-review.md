@@ -132,9 +132,9 @@ Round 3（交叉質疑 2） 同上，最後一輪。
 - `policy_tier: blocking` 的發現（含 `tier_overrides` 升級後）。
 - 依 docs/10 §5 查表為 P0 / P1 候選者（例如 severity critical/high、KEV 命中、公開暴露）。**尚未落實**：查表已由 `scripts/priority.py` 實作（#347），但高風險分類（`review_risk.high_risk_reason`）還沒把 P0／P1 候選納入；納入等於擴大需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
 - 所有 Authorization 類控制（BOLA/IDOR、跨租戶、單層 middleware、RLS、Agent 工具越權）。判斷方式：規則在 cwe-map 的 `control_ids` 含 ASVS 授權章節（`ASVS5-V8.*`），或 Agent 工具越權的 `VS-G4-AGENT-TOOL-ALLOWLIST`（#407）。
-- 供應鏈「發布信任」類控制（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺 / 冷卻期套件）。**尚未落實**：這些規則都在 G1／G3，而審查紀錄（`schemas/g4-review.schema.json`）只收 `vibesec.g4.*`，見 #423。
+- 供應鏈「發布信任」類控制（registry 信任、產物簽章、provenance、Actions 高權限工作、幻覺 / 冷卻期套件）。判斷方式：規則 ID 列於 `scripts/review_risk.py` 的 `RELEASE_TRUST_RULES`（G1／G3 規則）；執行點在報告彙整程式 `scripts/build_reports.py`（`family_violations`，涵蓋所有閘門帶 `review.opinions` 的發現，不限 G4 審查紀錄，#423）：family 數不足且無人工裁決時，`requires_human` 必須為 `true`、`validation_status` 必須是 `pending`，違反者所屬閘門記 `incomplete` 並於 `summary.md` 的「需人工裁決」節列出理由。
 
-高風險分類在 `scripts/review_risk.py`（`high_risk_reason`，G4 審查紀錄由 `scripts/g4_review.py` 呼叫）：政策 tier 先算（blocking 優先），再看控制類別；cwe-map 讀不到 → 無法判斷類別，從嚴視為高風險。高風險的理由寫進錯誤訊息與有效發現的 `high_risk` 欄位，`check` 子指令逐筆列出。
+高風險分類在 `scripts/review_risk.py`（`high_risk_reason`，由 `scripts/g4_review.py` 與 `scripts/build_reports.py` 共用）：政策 tier 先算（blocking 優先），再看控制類別；cwe-map 讀不到 → 無法判斷類別，從嚴視為高風險。高風險的理由寫進錯誤訊息與有效發現的 `high_risk` 欄位，`check` 子指令逐筆列出。
 
 非高風險發現可只用一個 family，但角色提示相同、`prompt_version` 照記。
 
