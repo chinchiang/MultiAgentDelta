@@ -153,6 +153,8 @@ def ruling_errors(ruling: dict, now: datetime.datetime | None = None) -> list[st
             errs.append("defer 必須填 next_review_by")
     if dec != "defer" and ruling.get("next_review_by"):
         errs.append("next_review_by 只用於 defer")
+    if ruling.get("incident_confirmed") is True and dec != "confirm":
+        errs.append("incident_confirmed 只能在 decision 為 confirm 時設為 true（#473）")
     return errs
 
 
@@ -292,7 +294,7 @@ def trust_main(a) -> int:
 
 
 def apply(ruling: dict, finding: dict, ruling_path: str) -> dict:
-    """只改 validation_status / evidence_grade / requires_human / human_decision / ruling_ref 與 evidence_refs。"""
+    """只改 validation_status / evidence_grade / requires_human / human_decision / ruling_ref / incident_confirmed 與 evidence_refs。"""
     f = copy.deepcopy(finding)
     dec = ruling["decision"]
     f["validation_status"] = {"confirm": "confirmed", "refute": "refuted", "defer": "pending"}[dec]
@@ -304,6 +306,10 @@ def apply(ruling: dict, finding: dict, ruling_path: str) -> dict:
     first = " ".join(ruling["rationale"].split())[:120]
     review["human_decision"] = f"{day} {ruling['decided_by']['handle']}（{ruling['decided_by']['role']}）：{dec} — {first}"
     review["ruling_ref"] = ruling_path
+    if dec == "confirm" and ruling.get("incident_confirmed") is True:
+        review["incident_confirmed"] = True
+    else:
+        review.pop("incident_confirmed", None)
     have = {(e["kind"], e["ref"]) for e in f.get("evidence_refs", [])}
     for e in ruling.get("evidence_refs") or []:
         if (e["kind"], e["ref"]) not in have:
@@ -421,6 +427,19 @@ def selftest() -> list[str]:
     bad("confirm 只有 human_note（#586）", lambda f, r: r.update(evidence_refs=[{"kind": "human_note", "ref": "x"}]), "human_note")
     bad("refute（manual_review）只有 human_note（#586）",
         lambda f, r: r.update(decision="refute", basis="manual_review", evidence_refs=[{"kind": "human_note", "ref": "x"}]), "human_note")
+    bad("refute 設 incident_confirmed: true（#473）",
+        lambda f, r: r.update(decision="refute", basis="manual_review", incident_confirmed=True), "incident_confirmed")
+    bad("defer 設 incident_confirmed: true（#473）",
+        lambda f, r: r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01",
+                              evidence_refs=[], incident_confirmed=True), "incident_confirmed")
+    f_inc, r_inc = _synthetic()
+    r_inc["incident_confirmed"] = True
+    if check(r_inc, f_inc, now=now):
+        fails.append(f"confirm + incident_confirmed: true 應通過：{check(r_inc, f_inc, now=now)}")
+    else:
+        applied_inc = apply(r_inc, f_inc, "rulings/x.yaml")
+        if applied_inc["review"].get("incident_confirmed") is not True:
+            fails.append("apply 應寫入 review.incident_confirmed = True（#473）")
     f, r = _synthetic(); r.update(decision="defer", basis="insufficient_evidence", next_review_by="2026-11-01", evidence_refs=[])
     r["minority_acknowledged"].append({"role": "identity-authz", "provider": "anthropic-cloud", "response": "rejected",
                                        "comment": "待重現後再判斷，暫不採納"})   # defer：confirm 與 refute 兩方都要回應（#500）

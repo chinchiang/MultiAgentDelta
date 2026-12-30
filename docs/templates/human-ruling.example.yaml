@@ -11,6 +11,7 @@ decided_by:
   employee_id: null             # 選填：工號（只供稽核對照，不用來核對身分）
 decided_at: "2026-10-03T09:30:00Z"
 decision: confirm            # confirm | refute | defer
+incident_confirmed: false    # 選填（預設 false）：僅 decision: confirm 時可設為 true；確認已伴隨入侵／外洩跡象，升為正式 P0（#473）
 basis: reproduced            # reproduced | manual_review | scope_exclusion | compensating_control | insufficient_evidence
 evidence_refs:
   - kind: http_exchange

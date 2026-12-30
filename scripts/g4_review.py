@@ -559,10 +559,12 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 errors.append(f"{fid}: 只有模型意見時 evidence_grade 最高 E2（docs/09 §4）")
         # 有效狀態：裁決優先；否則照紀錄
         expired = None
+        incident_confirmed = False
         if ruling is not None and not any(s.startswith(f"{fid}: 裁決") for s in errors):
             dec = ruling["decision"]
             status = {"confirm": "confirmed", "refute": "refuted", "defer": "pending"}[dec]
             req_human = dec == "defer"
+            incident_confirmed = dec == "confirm" and ruling.get("incident_confirmed") is True
             # 過期的 defer（#586）：狀態和有效的 defer 一樣是 pending＋requires_human，但它不再是有效的延後，理由要寫出來。
             # 不列為紀錄違規：紀錄一旦作廢，這筆待裁決的 blocking 發現就從 findings_count 消失（變寬）
             expired = ruling_tool.defer_expired(ruling, now)
@@ -575,7 +577,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         if policy:   # 政策讀不到 → 不分類：tier 只用來驗證，不產出發現
             effective.append({"id": fid, "rule_id": f["rule_id"], "title": f["title"], "policy_tier": tier,
                               "validation_status": status, "requires_human": req_human, "ruling_ref": f.get("ruling_ref"),
-                              "high_risk": risk, "ruling_expired": expired})
+                              "incident_confirmed": incident_confirmed, "high_risk": risk, "ruling_expired": expired})
     return {"errors": errors, "incomplete": incomplete, "coverage_gaps": coverage_gaps, "findings": effective,
             "families": len(families), "family_notes": family_notes, "opinion_counts": op_counts,
             "scope_union": scope_union}
@@ -854,7 +856,8 @@ def findings_out(record: dict | None, ev: dict | None, record_ref: str | None, r
         f = by_id[e["id"]]
         out.append({"id": e["id"], "rule_id": f["rule_id"], "title": f["title"], "policy_tier": e["policy_tier"],
                     "evidence_grade": f["evidence_grade"], "validation_status": e["validation_status"],
-                    "requires_human": e["requires_human"], "ruling_ref": e["ruling_ref"], "high_risk": e["high_risk"],
+                    "requires_human": e["requires_human"], "ruling_ref": e["ruling_ref"],
+                    "incident_confirmed": bool(e.get("incident_confirmed")), "high_risk": e["high_risk"],
                     "opinions": f["opinions"], "notes": f.get("notes")})
     return {"gate": "G4", "record": record_ref, "commit": record["commit"], "reason": None, "findings": out}
 
@@ -1681,7 +1684,7 @@ def _findings_out_selftest() -> list[str]:
           "findings": [{"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter",
                         "title": "GET /users/{id}/notes 未將 id 綁定當前主體", "policy_tier": "blocking", "evidence_grade": "E1",
                         "validation_status": "confirmed", "requires_human": False,
-                        "ruling_ref": "rulings/VS-20261005-9f3e2a1c.yaml", "high_risk": "blocking",
+                        "ruling_ref": "rulings/VS-20261005-9f3e2a1c.yaml", "incident_confirmed": False, "high_risk": "blocking",
                         "opinions": rec["findings"][0]["opinions"], "notes": None}]}
     try:
         got_ruled = findings_out(ruled, ev_ruled, "reviews/g4/y.yaml", None)
@@ -1696,7 +1699,8 @@ def _findings_out_selftest() -> list[str]:
          {"gate": "G4", "record": "reviews/g4/x.yaml", "commit": "0123456789abcdef0123456789abcdef01234567", "reason": None,
           "findings": [{"id": "VS-20261005-9f3e2a1c", "rule_id": "vibesec.g4.missing-owner-filter",
                         "title": "GET /users/{id}/notes 未將 id 綁定當前主體", "policy_tier": "blocking", "evidence_grade": "E1",
-                        "validation_status": "pending", "requires_human": True, "ruling_ref": None, "high_risk": "blocking",
+                        "validation_status": "pending", "requires_human": True, "ruling_ref": None,
+                        "incident_confirmed": False, "high_risk": "blocking",
                         "opinions": rec["findings"][0]["opinions"], "notes": None}]}),
         ("沒有可用的紀錄", (None, None, None, "沒有紀錄的理由"),
          {"gate": "G4", "record": None, "commit": None, "reason": "沒有紀錄的理由", "findings": []}),
