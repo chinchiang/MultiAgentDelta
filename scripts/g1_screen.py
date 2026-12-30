@@ -1319,6 +1319,27 @@ def screen(request: Request, env: Env) -> Outcome:
         if f:
             f["manifest"] = rel_path(root, m)
             findings.append(apply_exceptions(f, project))
+    # 每個待檢 PyPI (name.lower(), ver) 在本次受檢來源中的雜湊釘選狀態：任一來源未釘選雜湊（含規則檔、安裝指令檔、
+    # 無 --hash 的清單）→ ()（保守視同可能裝 sdist）；所有來源皆有 --hash=sha256:… → 取聯集，全部皆須對應 PyPI wheel
+    pypi_hashes: dict[tuple[str, str | None], tuple[str, ...]] = {}
+    for source, packages, from_rules in targets:
+        src_map = (
+            {(d.name.lower(), d.version): d.hashes for d in parsed[source].entries if d.eco == "pypi"}
+            if (not from_rules and source in parsed)
+            else {}
+        )
+        for eco, name, ver in packages:
+            if eco != "pypi":
+                continue
+            key = (name.lower(), ver)
+            h = src_map.get(key, ())
+            if key not in pypi_hashes:
+                pypi_hashes[key] = h
+            elif not pypi_hashes[key] or not h:
+                pypi_hashes[key] = ()
+            else:
+                pypi_hashes[key] = tuple(dict.fromkeys(pypi_hashes[key] + h))
+
     pypi_hook_untested = 0
     pypi_wheel_safe = 0
     for e, n, v in jobs:
@@ -1326,7 +1347,9 @@ def screen(request: Request, env: Env) -> Outcome:
             continue
         r = env.registry.facts(e, n, v)   # 已由 _MemoRegistry 快取，不重複查詢
         if isinstance(r, Found):
-            if r.facts.pypi_wheel_safe is True:
+            hashes = pypi_hashes.get((n.lower(), v), ())
+            wheel_locked = bool(hashes) and bool(r.facts.wheel_sha256s) and set(hashes) <= r.facts.wheel_sha256s
+            if r.facts.pypi_wheel_safe is True or wheel_locked:
                 pypi_wheel_safe += 1
             else:
                 pypi_hook_untested += 1
