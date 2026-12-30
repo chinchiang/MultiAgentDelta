@@ -63,7 +63,7 @@
 
 | 維度 | 採用方式 | 欄位 |
 |---|---|---|
-| 技術嚴重度 | CVSS v4.0，保存完整向量與每項判定依據，由確定性計算器計分（計算器尚未實作，目前僅 `g1_kev.py` 沿用 grype 提供的向量與分數；`scoring.cvss_version: "4.0"`）；工具只給 v3.1 時照記 `cvss_version: "3.1"`，不換算 | `severity`、`cvss_version`、`cvss_vector`、`cvss_score` |
+| 技術嚴重度 | CVSS v4.0，保存完整向量與每項判定依據，由確定性計算器 `scripts/cvss.py` 計分（純 stdlib，支援 v4.0 Base＋Threat＋Environmental 與 v3.1 Base，並由 `gate_result.consistency_errors()` 檢查 `cvss_score` 與 `cvss_vector` 精確一致，#474；`scoring.cvss_version: "4.0"`）；工具只給 v3.1 時照記 `cvss_version: "3.1"`，不換算（v3.1 Temporal／Environmental 明確回報不支援） | `severity`、`cvss_version`、`cvss_vector`、`cvss_score` |
 | 企業情境 | 已知時補 Threat（E）/ Environmental（CR/IR/AR、Modified Base）指標，寫入同一向量；未知前提在 `notes` 明列 | `cvss_vector`（含 `/E:`、`/CR:` 等段）、`notes` |
 | 外部利用訊號 | 有 CVE 時由 `scripts/enrich_cve.py` 產出富化檔（每筆記 `epss_status`: `ok`/`not_found`/`error`/`skipped`、總狀態 `complete`/`partial`/`unavailable`），再由 `scripts/build_reports.py --enrichment` 併入 finding（`epss`、`epss_date`、`kev`、`kev_date`；`kev: false` 時 `kev_date` 為 `kev_checked_at` 的日期，#348、#349）；無 CVE 全填 `null` | `epss`、`epss_date`、`kev`、`kev_date` |
 | 證據可信度 | E0–E3；低可信度不把高衝擊問題自動降為低風險 | `evidence_grade` |

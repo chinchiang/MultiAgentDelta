@@ -135,7 +135,7 @@ class Rule3ScoreNeedsVectorTest(ConsistencyTestCase):
 
     def test_vector_without_score_is_fine(self):
         self.ok(cvss_version="4.0", cvss_vector=V4_BASE)
-        self.ok(cvss_version="4.0", cvss_vector=V4_BASE, cvss_score=9.3)
+        self.ok(cvss_version="4.0", cvss_vector=V4_BASE, cvss_score=10.0)
 
 
 class Rule4KevTest(ConsistencyTestCase):
@@ -192,15 +192,17 @@ class Rule8ScoreRangeTest(ConsistencyTestCase):
                 self.bad("cvss_score 要在 0.0–10.0", cvss_version="4.0", cvss_vector=V4_BASE, cvss_score=score)
 
     def test_bounds(self):
-        for score in (0.0, 10.0, 0, 10):
-            with self.subTest(score=score):
-                self.ok(cvss_version="4.0", cvss_vector=V4_BASE, cvss_score=score)
+        v4_zero = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N"
+        for vec, score in ((v4_zero, 0.0), (v4_zero, 0), (V4_ALL_HIGH, 10.0), (V4_ALL_HIGH, 10)):
+            with self.subTest(vec=vec, score=score):
+                self.ok(cvss_version="4.0", cvss_vector=vec, cvss_score=score)
 
 
 class IssueExamplesStillPassTest(ConsistencyTestCase):
-    def test_example1_all_high_vector_with_low_score(self):
-        """例 1：全部 High 的 v4.0 向量配 0.1 分仍然通過：分數與向量是否相符需要 CVSS v4.0 計算器，另開 #474。"""
-        self.ok(cvss_version="4.0", cvss_vector=V4_ALL_HIGH, cvss_score=0.1)
+    def test_example1_all_high_vector_with_low_score_is_now_rejected(self):
+        """#474：全部 High 的 v4.0 向量（計算結果 10.0）配 0.1 分現在會被拒絕。"""
+        self.bad("cvss_score（0.1）與 cvss_vector 計算結果（10.0）不符",
+                 cvss_version="4.0", cvss_vector=V4_ALL_HIGH, cvss_score=0.1)
 
     def test_example2_kev_with_p3(self):
         """例 2：KEV 配 P3 仍然通過：KEV 對應到 P1 要看威脅模型的 exposure（internal 時本來就不是 P1），由 #347 的查表負責。"""
@@ -246,8 +248,12 @@ class CliTest(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("欄位不一致（#349）", err)
 
-    def test_examples_1_and_2_exit_0(self):
-        for fields in ({"cvss_version": "4.0", "cvss_vector": V4_ALL_HIGH, "cvss_score": 0.1},
+    def test_examples_1_and_2_cli(self):
+        # #474：例 1（全 High 配 0.1）現在拒絕（exit 2）；全 High 配 10.0 與例 2（KEV 配 P3）通過（exit 0）
+        code, out, err = self.run_cli({"cvss_version": "4.0", "cvss_vector": V4_ALL_HIGH, "cvss_score": 0.1})
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cvss_score（0.1）與 cvss_vector 計算結果（10.0）不符", err)
+        for fields in ({"cvss_version": "4.0", "cvss_vector": V4_ALL_HIGH, "cvss_score": 10.0},
                        {"cve": CVE, "kev": True, "kev_date": "2021-12-10", "priority": "P3", "due_date": "2027-03-03"}):
             with self.subTest(fields=fields):
                 code, out, err = self.run_cli(fields)

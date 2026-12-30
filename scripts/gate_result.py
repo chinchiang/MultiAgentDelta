@@ -488,24 +488,38 @@ def cvss_vector_errors(vector: str) -> list[str]:
 
 
 def consistency_errors(f: dict) -> list[str]:
-    """發現欄位之間的一致性（#349）：回傳全部違反的規則，空清單 ＝ 一致。
-    不檢查：CVSS 分數與向量是否相符（需要計算器，#474）、KEV 與 priority（查表要看 exposure，#347）、
-    severity 與 cvss_score（分欄記錄，AGENTS.md 規則 4）、due_date 的值是否等於 created_at + SLA（#347）。"""
+    """發現欄位之間的一致性（#349、#474）：回傳全部違反的規則，空清單 ＝ 一致。
+    當 cvss_vector 與 cvss_score 皆有值時，呼叫 scripts/cvss.py 驗證分數與向量計算結果精確相符（小數第 1 位；
+    v3.1 未支援 Temporal／Environmental 時明確回報不支援；cvss_score 為 null 時不自動回填，#474）。
+    不檢查：KEV 與 priority（查表要看 exposure，#347）、severity 與 cvss_score（分欄記錄，AGENTS.md 規則 4）、
+    due_date 的值是否等於 created_at + SLA（#347）。"""
     g = f.get
     errs = []
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
     version, vector, score = g("cvss_version"), g("cvss_vector"), g("cvss_score")
+    vec_ok = False
     if (version is None) != (vector is None):                                        # 1
         errs.append("cvss_version 與 cvss_vector 要同時有值或同時是 null")
     elif vector is not None:
         if not isinstance(vector, str) or not vector.startswith(f"CVSS:{version}/"):
             errs.append(f"cvss_vector 的開頭要和 cvss_version 一致（CVSS:{version}/，得到 {vector!r}）")
         else:
-            errs += cvss_vector_errors(vector)                                       # 2
+            vec_errs = cvss_vector_errors(vector)                                    # 2
+            errs += vec_errs
+            vec_ok = not vec_errs
     if score is not None and vector is None:                                         # 3
         errs.append("有 cvss_score 就必須有 cvss_vector")
     if score is not None and not (num(score) and 0.0 <= score <= 10.0):              # 8
         errs.append(f"cvss_score 要在 0.0–10.0（得到 {score!r}）")
+    elif score is not None and vec_ok:                                               # 9（#474）
+        import cvss
+        try:
+            expected = cvss.score(vector)
+        except cvss.UnsupportedCVSSError as e:
+            errs.append(str(e))
+        else:
+            if float(score) != expected:
+                errs.append(f"cvss_score（{score}）與 cvss_vector 計算結果（{expected:.1f}）不符（#474）")
     if g("kev") is not None and g("kev_date") is None:                               # 4
         errs.append("kev 不是 null 時 kev_date 必須有值（true：收錄日；false：查詢日）")
     if g("kev") is None and g("kev_date") is not None:
