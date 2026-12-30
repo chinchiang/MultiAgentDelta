@@ -70,6 +70,7 @@ held_out:
 - g5-ratelimit-incomplete-01
 - g5-ratelimit-neg-01
 - g5-session-neg-01
+- g5-spa-catchall-incomplete-01
 - g5-ssrf-neg-01
 - g5-stacktrace-pos-02
 - g5-swagger-pos-01
@@ -253,7 +254,7 @@ held_in:
 distribution:
   # 由 scripts/validate.py 依 evals/cases/ 重算核對；新增或移除案例時一併更新（不一致即 error）。
   # by_polarity 依 expected.should_flag（pos = 應偵測到）；incomplete_cases 為 expected.gate_status 是 incomplete 的案例。
-  total: 250
+  total: 251
   held_out_ratio: 0.34
   by_gate:
     G0: 21
@@ -261,11 +262,11 @@ distribution:
     G2: 11
     G3: 70
     G4: 63
-    G5: 29
+    G5: 30
     G6: 29
   by_domain:
     ai_agent_security: 67
-    application_architecture: 12
+    application_architecture: 13
     authentication: 27
     authorization: 32
     build_supply_chain: 6
@@ -279,7 +280,7 @@ distribution:
     secret_exposure: 11
     xss: 7
   by_polarity:
-    neg: 120
+    neg: 121
     pos: 130
   incomplete_cases:
   - g1-pypi-sdist-incomplete-01
@@ -290,6 +291,7 @@ distribution:
   - g5-jwksorigin-incomplete-01
   - g5-ratelimit-incomplete-01
   - g5-ratelimit-llm-undeclared-01
+  - g5-spa-catchall-incomplete-01
   - g5-ssrf-incomplete-01
   - g5-ssrf-incomplete-02
   - g6-agency-side-effect-undeclared-01

@@ -128,6 +128,7 @@ curl -s "$VIBESEC_TARGET_URL/api/todos/not-an-int" -H "$A" | grep -Eqi 'Tracebac
 CI 的 api-probes 只打受測服務宣告的路徑：
 
 - `swagger_exposed`：逐條 GET `doc_paths`。任一條回 200 → `fail`；有一條請求失敗或回 5xx（伺服器錯誤不代表文件沒有暴露，#552）→ `untested`；每一條都有非 5xx 的回應、沒有 200 → `pass`。
+- **SPA catch-all 基準偵測（#353）**：連線檢查後對已宣告的目標先送一次 `GET /__vibesec_nonexistent_<隨機hex>__`。當基準回應為 `HTTP 200` 且 `Content-Type` 屬 HTML（`text/html`／`application/xhtml+xml`）時，記錄移除請求路徑後的正規化 body SHA-256 作為基準指紋。後續 `swagger_exposed`、`jwt_alg_none`、`jwt_alg_confusion`、`session_check`、`rate_limit` 收到同為 `HTTP 200`、HTML `Content-Type` 且正規化 body SHA-256 與基準相符的回應時，不判 `fail` 也不判 `pass`，一律記 `untested`（原因：「目標回傳 SPA catch-all HTML（與不存在路徑基準相同），無法判定」）；真正的 JSON API 回應不受影響。
 - `debug_stacktrace`：對宣告的每條 `api_paths`（與 CORS 共用）POST 型別混淆的 JSON（`{"query": 0, "message": 0, "input": 0, "id": 0}`）。任一回應含 stack trace 標記（不論狀態碼）→ `vibesec.g5.debug-stacktrace`；有一條請求失敗（逾時、斷線）→ `untested`。只有 2xx、輸入驗證錯誤（400、422）與 500 採計為「沒有外洩」的證據：500 代表輸入進了應用程式、處理時出錯，正是 stack trace 會外洩的情況，乾淨的 500 是直接的證據；404、405、401／403、501–599（可能來自代理或過載，輸入未必到達 handler）等沒有 stack trace 的回應不採計（#492）。沒有一條採計 → `untested`，原因列出路徑與狀態碼；有採計的 → 依採計的條數記 `pass`，原因寫出被排除的條數與路徑。不再請求不存在的路徑，也不讀 `openapi.json` 找 POST 端點（#319）。
 - `graphql_introspection`：只 POST 宣告的 GraphQL 路徑。
 

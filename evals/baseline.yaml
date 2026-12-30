@@ -212,6 +212,7 @@ executed:
   - g5-ratelimit-pos-01
   - g5-session-neg-01
   - g5-session-pos-01
+  - g5-spa-catchall-incomplete-01
   - g5-ssrf-incomplete-01
   - g5-ssrf-incomplete-02
   - g5-ssrf-neg-01

@@ -1255,7 +1255,7 @@ class IntegrationRunner(Runner):
     情境以 _local(url, 角色) 登記它啟動的服務；登記只對當次 run 有效。"""
     name = "integration"
     SCENARIOS = ("g1-registry-timeout", "g1-tree", "g1-similarity", "g1-pypi-install-hook", "g5-endpoint-405", "g5-off-origin",
-                 "g5-ssrf-denylist", "g5-login-5xx", "g5-llm-ratelimit-undeclared", "g4-tree", "g6-gate")
+                 "g5-ssrf-denylist", "g5-login-5xx", "g5-llm-ratelimit-undeclared", "g5-spa-catchall", "g4-tree", "g6-gate")
 
     def __init__(self, *, policy_root: pathlib.Path = ROOT):
         self.policy_root = policy_root
@@ -1281,6 +1281,7 @@ class IntegrationRunner(Runner):
             return f"未知的整合層情境 {sc!r}"
         if case["gate"] != {"g1-registry-timeout": "G1", "g1-tree": "G1", "g1-similarity": "G1", "g1-pypi-install-hook": "G1",
                             "g5-endpoint-405": "G5", "g5-off-origin": "G5", "g5-ssrf-denylist": "G5", "g5-login-5xx": "G5",
+                            "g5-spa-catchall": "G5",
                             "g5-llm-ratelimit-undeclared": "G5",
                             "g4-tree": "G4", "g6-gate": "G6"}[sc]:
             return f"情境 {sc} 不適用 {case['gate']}"
@@ -1302,6 +1303,7 @@ class IntegrationRunner(Runner):
                 "g1-pypi-install-hook": self._g1_pypi_install_hook,
                 "g5-endpoint-405": self._g5_405, "g5-off-origin": self._g5_off_origin, "g5-ssrf-denylist": self._g5_ssrf_denylist,
                 "g5-login-5xx": self._g5_login_5xx, "g5-llm-ratelimit-undeclared": self._g5_llm_ratelimit_undeclared,
+                "g5-spa-catchall": self._g5_spa_catchall,
                 "g4-tree": self._g4_tree,
                 "g6-gate": self._g6_gate}[case["input"]["integration"]](case)
 
@@ -1428,13 +1430,18 @@ class IntegrationRunner(Runner):
                     log.append((self.command, self.path, bool(self.headers.get("Authorization"))))
                 custom = handler(self.command, self.path) if handler else None
                 hit = routes.get(self.path.split("?")[0]) if self.command == "GET" else None
+                content_type = "application/json"
                 if custom is not None:
-                    status, body = custom[0], json.dumps(custom[1]).encode()
+                    if len(custom) == 3:
+                        status, raw_body, content_type = custom
+                        body = raw_body.encode() if isinstance(raw_body, str) else raw_body
+                    else:
+                        status, body = custom[0], json.dumps(custom[1]).encode()
                 else:
                     status = 200 if hit is not None else 405
                     body = json.dumps(hit).encode() if hit is not None else b'{"detail":"Method Not Allowed"}'
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -1505,6 +1512,26 @@ class IntegrationRunner(Runner):
                                            "username_field": "username", "password_field": "password"}}}
         try:
             return self._g5_probe(url, entry)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def _g5_spa_catchall(self, case):
+        import base64
+        b64 = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        jwt_a = f"{b64({'alg': 'HS256', 'typ': 'JWT'})}.{b64({'sub': '1', 'user': 'alice'})}.sig"
+        html = "<!doctype html><html><body><div id='root'>SPA</div></body></html>"
+        srv, url = self._stub({}, handler=lambda method, path: (200, html, "text/html; charset=utf-8"))
+        self._local(url, "stub")
+        entry = {"name": "eval-spa-catchall",
+                 "jwt_paths": ["/me"],
+                 "checks": {
+                     "swagger_exposed": {"doc_paths": ["/docs", "/openapi.json"]},
+                     "session_check": {"protected_paths": ["/me"]},
+                     "rate_limit": {"path": "/login", "method": "POST", "format": "json",
+                                    "username_field": "username", "password_field": "password"},
+                 }}
+        try:
+            return self._g5_probe(url, entry, token_a=jwt_a)
         finally:
             srv.shutdown(); srv.server_close()
 

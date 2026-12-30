@@ -53,6 +53,23 @@ LLM_RATE_LIMIT_PROMPT: typing.Final[str] = "hi"
 # debug_stacktrace 對每條 api_path POST 的型別混淆 JSON
 STACKTRACE_PROBE_BODY: typing.Final[typing.Mapping[str, int]] = types.MappingProxyType(
     {"query": 0, "message": 0, "input": 0, "id": 0})
+# SPA catch-all 基準判定（#353）
+SPA_HTML_TYPES: typing.Final[frozenset[str]] = frozenset({"text/html", "application/xhtml+xml"})
+SPA_CATCHALL_REASON: typing.Final[str] = "目標回傳 SPA catch-all HTML（與不存在路徑基準相同），無法判定"
+
+
+def _is_html_content_type(content_type: str | None) -> bool:
+    media = (content_type or "").split(";", 1)[0].strip().lower()
+    return media in SPA_HTML_TYPES
+
+
+def _normalized_body_hash(body: str | None, path: str) -> str:
+    """移除本次請求路徑後的正規化 body SHA-256（#353）。"""
+    norm = (body or "").replace(path, "")
+    base_path = path.split("?", 1)[0]
+    if base_path and base_path != path:
+        norm = norm.replace(base_path, "")
+    return hashlib.sha256(norm.encode("utf-8", "replace")).hexdigest()
 
 
 # 逐條路徑檢查採計的狀態碼（#492）：只有這些回應代表輸入到達了 handler，可以當成「沒有命中」的證據
@@ -285,6 +302,26 @@ class _ProbeSession:
         self.coverage_reasons: dict[str, str] = {}
         self.jwks_skipped: list[str] = []
         self.zap_tools: list[dict[str, typing.Any]] = []
+        self.spa_baseline_hash: str | None = None
+
+    def probe_spa_baseline(self, auth: AuthorizedTarget) -> None:
+        """#353：連線檢查後送一次隨機不存在路徑基準請求；回 200 且 Content-Type 屬 HTML 時記下正規化 body SHA-256。"""
+        path = f"/__vibesec_nonexistent_{secrets.token_hex(8)}__"
+        outcome = auth.request(path, method="GET", timeout=15.0)
+        if (
+            isinstance(outcome, HttpResponse)
+            and outcome.status == 200
+            and _is_html_content_type(outcome.header("Content-Type"))
+        ):
+            self.spa_baseline_hash = _normalized_body_hash(outcome.text, path)
+
+    def is_spa_catchall(self, outcome: object, path: str) -> bool:
+        """回應是否與 SPA catch-all 基準相同（HTTP 200 ＋ HTML Content-Type ＋ 移除請求路徑後 SHA-256 相符）。"""
+        if self.spa_baseline_hash is None or not isinstance(outcome, HttpResponse):
+            return False
+        if outcome.status != 200 or not _is_html_content_type(outcome.header("Content-Type")):
+            return False
+        return _normalized_body_hash(outcome.text, path) == self.spa_baseline_hash
 
     def declared(self, cid: str, decl: object) -> bool:
         """decl 是 check 的宣告（profile.for_check(cid) 的回傳值）。沒有宣告 → untested（原因「未宣告」）；
@@ -357,16 +394,28 @@ class _ProbeSession:
         rejected: list[str] = []
         unverified: list[str] = []
         for p in paths:
-            s_auth, _ = self.send(auth, p, token=tok_a)
+            resp_auth = auth.request(p, method="GET", bearer_token=tok_a, timeout=15.0)
+            if self.is_spa_catchall(resp_auth, p):
+                unverified.append(f"{p}（{SPA_CATCHALL_REASON}）")
+                continue
+            s_auth = resp_auth.status if isinstance(resp_auth, HttpResponse) else None
             if s_auth != 200:
                 unverified.append(f"{p}（合法 token→{s_auth if s_auth is not None else '請求失敗'}）")
                 continue
             codes: list[int | None] = []
+            catchall_hit = False
             for tok in forged_list:
-                s_forged, _ = self.send(auth, p, token=tok)
+                resp_forged = auth.request(p, method="GET", bearer_token=tok, timeout=15.0)
+                if self.is_spa_catchall(resp_forged, p):
+                    catchall_hit = True
+                    break
+                s_forged = resp_forged.status if isinstance(resp_forged, HttpResponse) else None
                 codes.append(s_forged)
                 if s_forged == 200:
                     return p, rejected, unverified
+            if catchall_hit:
+                unverified.append(f"{p}（{SPA_CATCHALL_REASON}）")
+                continue
             shown = "/".join("請求失敗" if c is None else str(c) for c in codes)
             if all(c in (401, 403) for c in codes):
                 rejected.append(f"{p}→{shown}")
@@ -453,8 +502,23 @@ class _ProbeSession:
         paths = self.profile.for_check("swagger_exposed")
         if not self.declared("swagger_exposed", paths):
             return
-        results = [(p, self.send(auth, p)[0]) for p in paths]
-        self._swept("swagger_exposed", "doc_paths", results, [p for p, st in results if st == 200],
+        results: list[tuple[str, int | None]] = []
+        hits: list[str] = []
+        catchall: list[str] = []
+        for p in paths:
+            outcome = auth.request(p, method="GET", timeout=15.0)
+            if self.is_spa_catchall(outcome, p):
+                catchall.append(p)
+                continue
+            st = outcome.status if isinstance(outcome, HttpResponse) else None
+            results.append((p, st))
+            if st == 200:
+                hits.append(p)
+        if not hits and catchall:
+            self.coverage["swagger_exposed"] = "untested"
+            self.coverage_reasons["swagger_exposed"] = f"{SPA_CATCHALL_REASON}：{'、'.join(catchall)}"
+            return
+        self._swept("swagger_exposed", "doc_paths", results, hits,
                     rule_id="vibesec.g5.swagger-exposed", level="warning",
                     finding="API 文件/schema 對外暴露（開發便利設定外溢）",
                     clean="沒有一條回 200（文件未對外暴露）",
@@ -730,8 +794,13 @@ class _ProbeSession:
         leaked: list[str] = []
         unknown: list[str] = []
         for pth in protected:
-            s_anon, _ = self.send(auth, pth)
-            s_bad, _ = self.send(auth, pth, token="vibesec.invalid.token")
+            resp_anon = auth.request(pth, method="GET", timeout=15.0)
+            resp_bad = auth.request(pth, method="GET", bearer_token="vibesec.invalid.token", timeout=15.0)
+            if self.is_spa_catchall(resp_anon, pth) or self.is_spa_catchall(resp_bad, pth):
+                unknown.append(f"{pth}（{SPA_CATCHALL_REASON}）")
+                continue
+            s_anon = resp_anon.status if isinstance(resp_anon, HttpResponse) else None
+            s_bad = resp_bad.status if isinstance(resp_bad, HttpResponse) else None
             open_codes = [c for c in (s_anon, s_bad) if c is not None and 200 <= c < 300]
             if open_codes:
                 leaked.append(f"{pth}（無 token→{s_anon}、無效 token→{s_bad}）")
@@ -761,14 +830,17 @@ class _ProbeSession:
         assert isinstance(login, LoginEndpoint)
         where = f"{login.method} {login.path}"
         codes: list[int | None] = []
+        catchall_hits = 0
         for _ in range(RATE_LIMIT_ATTEMPTS):
             creds = {login.username_field: RATE_LIMIT_PROBE_USER, login.password_field: secrets.token_urlsafe(18)}
             if login.format == "form":
                 outcome = auth.request(login.path, method=login.method, body=urllib.parse.urlencode(creds).encode(),
                                        headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=15.0)
-                codes.append(outcome.status if isinstance(outcome, HttpResponse) else None)
             else:
-                codes.append(self.send(auth, login.path, login.method, data=creds)[0])
+                outcome = auth.request(login.path, method=login.method, json_body=creds, timeout=15.0)
+            if self.is_spa_catchall(outcome, login.path):
+                catchall_hits += 1
+            codes.append(outcome.status if isinstance(outcome, HttpResponse) else None)
         # 出現 429 才是速率限制的證據；請求失敗、5xx、404／405 混在其中時，沒看到 429 不代表沒有限制（#552：以前只有
         # 全部失敗或全部 404／405 才記 untested，全部 500 或失敗與 404 混雜會誤報缺速率限制）
         odd = [c for c in codes if c is None or c >= 500 or c in (404, 405)]
@@ -776,6 +848,9 @@ class _ProbeSession:
         if 429 in codes:
             self.coverage["rate_limit"] = "pass"
             self.coverage_reasons["rate_limit"] = f"{where} 連續 {RATE_LIMIT_ATTEMPTS} 次失敗的登入內出現 429"
+        elif catchall_hits:
+            self.coverage["rate_limit"] = "untested"
+            self.coverage_reasons["rate_limit"] = f"{where}：{SPA_CATCHALL_REASON}（{catchall_hits}/{RATE_LIMIT_ATTEMPTS} 次回應命中基準）"
         elif all(c is None for c in codes):
             self.coverage["rate_limit"] = "untested"
             self.coverage_reasons["rate_limit"] = f"{where} 的請求全部失敗"
@@ -1078,6 +1153,11 @@ def _execute_probes(
             incomplete_reason = f"目標 {base_url} 無法連線"
 
     if reachable and auth is not None:
+        if any(
+            (d := profile.for_check(cid)) is not None and not isinstance(d, NotApplicable)
+            for cid in ("swagger_exposed", "jwt_alg_none", "jwt_alg_confusion", "session_check", "rate_limit")
+        ):
+            session.probe_spa_baseline(auth)
         session.check_swagger(auth)
         session.check_graphql(auth)
         session.check_cors(auth)
