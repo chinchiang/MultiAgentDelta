@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 RULE = "vibesec.g0.lethal-trifecta-open"
@@ -29,26 +31,39 @@ CUT_LEG = {m: leg for leg, ms in LEG_CUTS.items() for m in ms}
 LEG_CUT_CONFIG = ROOT / "config/g0/leg-cuts.yaml"   # 受信任樹的版本：哪些 deny 規則算切斷哪隻腳（#535）
 
 
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+LEG_SPEC_KEYS = {"deny_all_of": None, "container_isolation": "private_data"}   # 鍵 → 只能用在哪隻腳（None：不限）
+
+
 def leg_cut_config_problems(doc) -> list[str]:
     """config/g0/leg-cuts.yaml 的結構問題（validate 也用）：version 1；legs 的鍵只能是 LEG_CUTS 的腳；
-    每隻腳只有 deny_all_of，是非空的組清單，每組是非空的規則字串清單。"""
+    每隻腳至少有 deny_all_of、container_isolation 之一：
+      - deny_all_of：非空的組清單，每組是非空的規則字串清單（claude_permission 證據，#535）；
+      - container_isolation：只用在 private_data，只有 env_allowlist，是不重複的環境變數名稱清單（#718）。"""
     if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("legs"), dict):
         return ["要有 version: 1 與 legs 物件"]
     out = [f"多出的鍵：{k}" for k in doc if k not in ("version", "legs")]
     for leg, spec in doc["legs"].items():
         if leg not in LEG_CUTS:
             out.append(f"legs.{leg}：不是致命三要素的腳（{'、'.join(LEG_CUTS)}）"); continue
-        groups = spec.get("deny_all_of") if isinstance(spec, dict) else None
-        if not isinstance(spec, dict) or set(spec) != {"deny_all_of"}:
-            out.append(f"legs.{leg}：只能有 deny_all_of")
-        if not isinstance(groups, list) or not groups or not all(
-                isinstance(g, list) and g and all(isinstance(r, str) and r.strip() for r in g) for g in groups):
+        if not isinstance(spec, dict) or not spec or set(spec) - set(LEG_SPEC_KEYS):
+            out.append(f"legs.{leg}：只能有 {'、'.join(LEG_SPEC_KEYS)}，且至少一項"); continue
+        out += [f"legs.{leg}.{k}：只能用在 {only}" for k, only in LEG_SPEC_KEYS.items() if k in spec and only not in (None, leg)]
+        groups = spec.get("deny_all_of")
+        if "deny_all_of" in spec and (not isinstance(groups, list) or not groups or not all(
+                isinstance(g, list) and g and all(isinstance(r, str) and r.strip() for r in g) for g in groups)):
             out.append(f"legs.{leg}.deny_all_of：要是非空的組清單，每組是非空的規則字串清單")
+        iso = spec.get("container_isolation")
+        if "container_isolation" in spec:
+            names = iso.get("env_allowlist") if isinstance(iso, dict) else None
+            if not isinstance(iso, dict) or set(iso) != {"env_allowlist"} or not isinstance(names, list) \
+                    or not all(isinstance(n, str) and _ENV_NAME.fullmatch(n) for n in names) or len(set(names)) != len(names):
+                out.append(f"legs.{leg}.container_isolation：只能有 env_allowlist，是不重複的環境變數名稱清單（大寫、數字、底線）")
     return out
 
 
-def _leg_cut_requirements() -> tuple[dict | None, str | None]:
-    """(腳 → deny 規則組清單, None)；讀不到或結構不對 → (None, 原因)。呼叫端把原因當成「無法證明切腳」（fail-closed）。"""
+def _leg_cut_doc() -> tuple[dict | None, str | None]:
+    """受信任樹的切腳規則表；讀不到或結構不對 → (None, 原因)。呼叫端把原因當成「無法證明切腳」（fail-closed）。"""
     path = LEG_CUT_CONFIG
     try:
         import yaml
@@ -58,7 +73,26 @@ def _leg_cut_requirements() -> tuple[dict | None, str | None]:
     problems = leg_cut_config_problems(doc)
     if problems:
         return None, f"{path.name} 的結構不對：{problems[0]}"
-    return {leg: spec["deny_all_of"] for leg, spec in doc["legs"].items()}, None
+    return doc, None
+
+
+def _leg_cut_requirements() -> tuple[dict | None, str | None]:
+    """(腳 → deny 規則組清單, None)：只列有 deny_all_of 的腳；讀不到或結構不對 → (None, 原因)。"""
+    doc, problem = _leg_cut_doc()
+    if problem:
+        return None, problem
+    return {leg: spec["deny_all_of"] for leg, spec in doc["legs"].items() if "deny_all_of" in spec}, None
+
+
+def _container_env_allowlist() -> tuple[set[str] | None, str | None]:
+    """container_isolation 允許傳進容器的環境變數名稱；規則表沒有列出 → (None, 原因)（fail-closed，#718）。"""
+    doc, problem = _leg_cut_doc()
+    if problem:
+        return None, problem
+    iso = (doc["legs"].get("private_data") or {}).get("container_isolation")
+    if iso is None:
+        return None, f"{LEG_CUT_CONFIG.name} 沒有 private_data 的 container_isolation 環境變數允許清單"
+    return set(iso["env_allowlist"]), None
 
 
 def leg_cut_config_problem() -> str | None:
@@ -190,6 +224,206 @@ def _verify_container_sandbox(name: str, ev: dict, root: Path) -> tuple[bool, st
     return False, f"{name}：{ev.get('ref')} 找不到目標 service／container {target!r}"
 
 
+# ---- container_isolation（#718）：docker compose 的 service 看不到主機的私有資料 ----
+# 採允許清單：compose 的鍵太多，黑名單一定會漏（code review 實測 device_cgroup_rules、develop.watch、build.ssh 都能繞過）。
+# 未列入的鍵一律不採信；值為空（None、False、[]、{}、""）的鍵視同沒寫。
+_COMPOSE_TOP_KEYS = {"services", "volumes", "networks", "name", "version"}   # 另允許 x- 開頭的擴充欄位（YAML 錨點的容器）
+_SERVICE_KEYS = {
+    "image", "build", "volumes", "environment", "command", "entrypoint", "working_dir", "user", "cap_drop", "security_opt",
+    "read_only", "tmpfs", "init", "stdin_open", "tty", "hostname", "container_name", "labels", "restart", "networks",
+    "network_mode", "depends_on", "healthcheck", "stop_signal", "stop_grace_period", "mem_limit", "cpus", "pids_limit",
+    "shm_size", "pid", "ipc", "profiles", "pull_policy", "platform", "expose"}
+_BUILD_KEYS = {"context", "dockerfile", "target"}   # 不含 args（無值的 arg 取自主機環境變數）、ssh、secrets、additional_contexts
+_VOLUME_DECL_KEYS = {"driver", "labels"}   # 不含 driver_opts（可綁主機路徑）、external、name（接上 compose 之外建立的 volume）
+_SECURITY_OPT = re.compile(r"no-new-privileges(?:[:=]true)?")
+# docker compose 會自動讀取的鄰近檔案：override 檔會合併進來；.env 用來展開變數，也能設 COMPOSE_FILE 合併其他檔案
+_COMPOSE_SIDE_FILES = (".env", *(f"{stem}.override.{ext}" for stem in ("compose", "docker-compose") for ext in ("yaml", "yml")))
+_VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+class _Mount(NamedTuple):
+    """service 的一筆 volumes：named_volume 是要再核對頂層宣告的 named volume 名稱（匿名 volume、tmpfs 為 None）。"""
+    named_volume: str | None = None
+    problem: str | None = None
+
+
+def _set_keys(d: dict) -> set[str]:
+    return {k for k, v in d.items() if v not in (None, False, [], {}, "")}
+
+
+def _interpolated_at(obj, where: str) -> str | None:
+    """第一個含 $（變數展開）的字串位置；展開後的值無法從 repo 驗證。"""
+    if isinstance(obj, str):
+        return where if "$" in obj else None
+    items = obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()
+    for k, v in items:
+        hit = _interpolated_at(v, f"{where}.{k}" if isinstance(obj, dict) else f"{where}[{k}]")
+        if hit:
+            return hit
+    return None
+
+
+def _mount(spec) -> _Mount:
+    """只允許 named volume、匿名 volume 與 tmpfs；路徑來源一律視為 bind mount。"""
+    def source(src: str) -> _Mount:
+        if src.startswith(("/", ".", "~")):
+            return _Mount(problem=f"bind mount {src!r}")
+        if not _VOLUME_NAME.fullmatch(src):
+            return _Mount(problem=f"volume 來源 {src!r} 無法驗證")
+        return _Mount(named_volume=src)
+    if isinstance(spec, str):
+        if "\\" in spec:   # Windows 路徑（C:\…）：即使頂層宣告了名為 C 的 volume，仍是 bind mount
+            return _Mount(problem=f"volume 規格 {spec!r} 含反斜線，無法驗證")
+        parts = spec.split(":")
+        return _Mount() if len(parts) == 1 else source(parts[0])
+    if isinstance(spec, dict):
+        kind = spec.get("type", "volume")
+        if kind == "bind":
+            return _Mount(problem=f"bind mount {spec.get('source')!r}")
+        if kind == "tmpfs":
+            return _Mount()
+        if kind != "volume":
+            return _Mount(problem=f"不允許的掛載類型 {kind!r}")
+        src = spec.get("source")   # 長語法不以冒號切分：C:\… 這類來源過不了 named volume 的名稱格式
+        return _Mount() if src in (None, "") else source(str(src))
+    return _Mount(problem=f"volume 規格 {spec!r} 無法驗證")
+
+
+def _compose_problem(docs: list[dict], path: Path) -> str | None:
+    """compose 檔層級：頂層鍵只限允許清單（include、secrets、configs 都會帶入其他檔案）；旁邊不得有自動讀取的檔案。"""
+    for d in docs:
+        extra = sorted(k for k in _set_keys(d) - _COMPOSE_TOP_KEYS if not str(k).startswith("x-"))
+        if extra:
+            return f"頂層鍵 {'、'.join(map(str, extra))} 未列入允許清單（可帶入其他檔案的定義，無法驗證）"
+    side = [n for n in _COMPOSE_SIDE_FILES if (path.parent / n).exists()]
+    if side:
+        return f"旁邊有 {side[0]}（docker compose 會自動讀取：合併 override 或展開變數）"
+    return None
+
+
+def _build_problem(build, compose_dir: Path, root: Path) -> str | None:
+    """build.context 是送進 image 建置的檔案範圍：repo 根目錄會把未進版控的檔案（settings.local.json、scratch/）
+    一起送進去，所以必須是 repo 內的子目錄。"""
+    if isinstance(build, str):
+        build = {"context": build}
+    if not isinstance(build, dict):
+        return "的 build 無法驗證"
+    extra = sorted(_set_keys(build) - _BUILD_KEYS)
+    if extra:
+        return f"的 build 鍵 {'、'.join(extra)} 未列入允許清單（可帶入主機檔案、金鑰或環境變數）"
+    ctx = str(build.get("context") or ".")
+    if "\\" in ctx or "://" in ctx:
+        return f"的 build.context {ctx!r} 無法驗證"
+    try:
+        rel = (compose_dir / ctx).resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return f"的 build.context {ctx!r} 跳出 repo"
+    if rel == Path("."):
+        return f"的 build.context {ctx!r} 是 repo 根目錄（會送進未進版控的檔案）"
+    return None
+
+
+def _service_problem(svc: dict, compose_dir: Path, root: Path) -> str | None:
+    """service 層級：鍵只限允許清單、不得變數展開、不得共用主機或其他容器的 namespace、security_opt 只能加強。"""
+    extra = sorted(_set_keys(svc) - _SERVICE_KEYS)
+    if extra:
+        return f"的鍵 {'、'.join(extra)} 未列入允許清單（可帶入主機檔案或權限，無法驗證）"
+    hit = _interpolated_at({k: v for k, v in svc.items() if k != "environment"}, "")   # environment 另有規則
+    if hit:
+        return f"的 {hit.lstrip('.')} 含變數展開（$），無法驗證"
+    for k in ("pid", "ipc", "network_mode"):
+        mode = str(svc.get(k) or "").strip().lower()
+        if mode == "host":
+            return f"的 {k} 是 host"
+        # 共用其他容器的 pid／ipc namespace：可經 /proc/<pid>/root 讀到那個容器（可能有 bind mount）的檔案；network 只共用網路
+        if k != "network_mode" and mode.startswith(("service:", "container:")):
+            return f"的 {k} 共用其他容器的 namespace（{svc.get(k)}）"
+    opts = svc.get("security_opt") or []
+    if not isinstance(opts, list) or not all(isinstance(o, str) and _SECURITY_OPT.fullmatch(o.strip()) for o in opts):
+        return "的 security_opt 只能是 no-new-privileges（其他選項可能放寬隔離，無法驗證）"
+    return _build_problem(svc["build"], compose_dir, root) if svc.get("build") else None
+
+
+def _environment_problem(env, allowed: set[str]) -> str | None:
+    """environment 只能從主機傳入允許清單上的變數：無值的鍵，或值恰好是同名的 ${KEY}；寫死的值與改名傳入都不採信。"""
+    if env is None:
+        return None
+    if isinstance(env, list):
+        if not all(isinstance(e, str) for e in env):
+            return "無法驗證"
+        pairs = [(e.split("=", 1)[0], e.split("=", 1)[1] if "=" in e else None) for e in env]
+    elif isinstance(env, dict):
+        pairs = [(str(k), v) for k, v in env.items()]
+    else:
+        return "無法驗證（必須是清單或物件）"
+    for key, value in pairs:
+        if key not in allowed:
+            return f"的 {key} 不在允許清單（{'、'.join(sorted(allowed)) or '空'}）"
+        if value is not None and value != f"${{{key}}}":
+            return f"的 {key} 寫死了值或改名傳入（只能是無值的鍵或 ${{{key}}}）"
+    return None
+
+
+def _volumes_problem(svc: dict, compose: dict) -> str | None:
+    """service 的掛載：沒有 bind mount；用到的 named volume 都在頂層宣告，且宣告不能把它綁到主機或外部建立的 volume。"""
+    vols, declared = svc.get("volumes") or [], compose.get("volumes") or {}
+    if not isinstance(vols, list) or not isinstance(declared, dict):
+        return "的 volumes 無法驗證"
+    for spec in vols:
+        m = _mount(spec)
+        if m.problem:
+            return f"有 {m.problem}"
+        if m.named_volume is None:
+            continue
+        if m.named_volume not in declared:
+            return f"的 named volume {m.named_volume!r} 未在頂層 volumes 宣告，無法驗證"
+        decl = declared[m.named_volume] or {}
+        if not isinstance(decl, dict):
+            return f"的 named volume {m.named_volume!r} 宣告無法驗證"
+        extra = sorted(_set_keys(decl) - _VOLUME_DECL_KEYS)
+        if extra:
+            return f"的 named volume {m.named_volume!r} 宣告含不允許的鍵 {'、'.join(extra)}（可綁主機路徑或外部建立的 volume）"
+        hit = _interpolated_at(decl, m.named_volume)
+        if hit:
+            return f"的 named volume 宣告 {hit} 含變數展開（$），無法驗證"
+        if decl.get("driver", "local") != "local":
+            return f"的 named volume {m.named_volume!r} 使用 driver {decl.get('driver')!r}"
+    return None
+
+
+def _verify_container_isolation(name: str, ev: dict, root: Path) -> tuple[bool, str]:
+    """驗證 docker compose 的 service 看不到主機的私有資料：只適用於 read_only_data（#718）。
+    已知限制：主機環境變數 COMPOSE_FILE、docker compose -f 額外指定的檔案無法從 repo 驗證，宣告是否屬實仍屬人工審查。"""
+    if name != "read_only_data":
+        return False, f"{name}：container_isolation 僅適用於 read_only_data"
+    target = str(ev.get("target") or "").strip()
+    if not target:
+        return False, f"{name}：container_isolation 缺少 target（service 名稱）"
+    path, err = _safe_repo_file(root, ev.get("ref"))
+    if err or path is None:
+        return False, f"{name}：{err}"
+    docs = _load_yaml_docs(path)
+    if not docs:
+        return False, f"{name}：{ev.get('ref')} 無法解析為 YAML"
+    hits = [d for d in docs if isinstance(d.get("services"), dict) and isinstance(d["services"].get(target), dict)]
+    if len(hits) != 1:
+        return False, f"{name}：{ev.get('ref')} 找不到唯一的 service {target!r}"
+    problem = _compose_problem(docs, path)
+    if problem:
+        return False, f"{name}：{ev.get('ref')} {problem}"
+    allowed, problem = _container_env_allowlist()
+    if problem:
+        return False, f"{name}：無法取得環境變數允許清單（{problem}）"
+    svc = hits[0]["services"][target]
+    problem = _service_problem(svc, path.parent, root) or _volumes_problem(svc, hits[0])
+    env_problem = _environment_problem(svc.get("environment"), allowed)
+    if env_problem and not problem:
+        problem = f"的 environment {env_problem}"
+    if problem:
+        return False, f"{name}：service {target} {problem}"
+    return True, f"{name}：已由 {ev.get('ref')}（service {target} 無主機掛載）落實"
+
+
 def _verify_tool_allowlist(name: str, ev: dict, root: Path, high_impact: list[str] | tuple = ()) -> tuple[bool, str]:
     """驗證 agent 框架設定檔中的工具白名單非空且不含高危／高影響工具（#382）。"""
     if name not in ("tool_allowlist", "read_only_data"):
@@ -226,9 +460,9 @@ def _verify_tool_allowlist(name: str, ev: dict, root: Path, high_impact: list[st
 
 
 def verify_mitigation(name: str, evidence: list[dict], root: Path, high_impact: list[str] | tuple = ()) -> tuple[bool, str]:
-    """mitigation 是否有可驗證的落實：支援 claude_permission、k8s_network_policy、container_sandbox、tool_allowlist（#382）。
+    """mitigation 是否有可驗證的落實：支援 claude_permission、k8s_network_policy、container_sandbox、container_isolation（#718）、tool_allowlist（#382）。
     切腳的 mitigation（ALL_CUTS）以 claude_permission 證明時只採信 deny（ask 屬 human_in_the_loop、不算切腳）
-    並核對 config/g0/leg-cuts.yaml（#535）；其餘三種直接解析受驗樹內的設定檔驗證（拒絕 symlink 與跳出 repo）。"""
+    並核對 config/g0/leg-cuts.yaml（#535）；其餘四種直接解析受驗樹內的設定檔驗證（拒絕 symlink 與跳出 repo）。"""
     if not evidence:
         return False, f"{name}：沒有 mitigation_evidence"
     claude_evs: list[dict] = []
@@ -256,6 +490,10 @@ def verify_mitigation(name: str, evidence: list[dict], root: Path, high_impact: 
                 return False, msg
         elif kind == "container_sandbox":
             ok, msg = _verify_container_sandbox(name, ev, root)
+            if not ok:
+                return False, msg
+        elif kind == "container_isolation":
+            ok, msg = _verify_container_isolation(name, ev, root)
             if not ok:
                 return False, msg
         elif kind == "tool_allowlist":
@@ -495,6 +733,42 @@ def selftest() -> list[str]:
             got = leg_cut_config_problems(doc)
             if [w for w in want if not any(w in g for g in got)] or (not want and got):
                 fails.append(f"leg_cut_config_problems（{label}）：預期 {want or '無問題'}，得到 {got}")
+        for label, legs, want in [
+                ("container_isolation 用在 external_comms", {"external_comms": {"container_isolation": {"env_allowlist": []}}},
+                 ["只能用在 private_data"]),
+                ("env_allowlist 不是變數名稱", {"private_data": {"container_isolation": {"env_allowlist": ["gh token"]}}},
+                 ["container_isolation"]),
+                ("private_data 是空的", {"private_data": {}}, ["至少一項"])]:
+            got = leg_cut_config_problems({"version": 1, "legs": legs})
+            if [w for w in want if not any(w in g for g in got)]:
+                fails.append(f"leg_cut_config_problems（{label}）：預期 {want}，得到 {got}")
+        # container_isolation（#718）：named volume、環境變數只限允許清單 → 切斷 private_data；bind mount、寫死值 → 不採信
+        import yaml
+        iso = lambda svc: {"read_only_data": [{"kind": "container_isolation", "ref": "compose.yaml", "target": svc}]}
+        (root / "compose.yaml").write_text(yaml.safe_dump({"volumes": {"repo": None}, "services": {
+            "ok": {"image": "a", "volumes": ["repo:/work"], "environment": ["GH_TOKEN"]},
+            "home": {"image": "a", "volumes": ["/home/me:/home/me"], "environment": ["GH_TOKEN"]},
+            "baked": {"image": "a", "volumes": ["repo:/work"], "environment": {"GH_TOKEN": "abc"}}}}), encoding="utf-8")
+        # 允許清單以暫存的規則表注入：不依賴 repo 的 config/g0/leg-cuts.yaml 有沒有 private_data
+        (root / "iso-table.yaml").write_text("version: 1\nlegs:\n  private_data:\n    container_isolation:\n"
+                                              "      env_allowlist: [GH_TOKEN]\n", encoding="utf-8")
+        def cut(svc: str, table: Path = root / "iso-table.yaml") -> list[dict]:
+            global LEG_CUT_CONFIG
+            saved_table, LEG_CUT_CONFIG = LEG_CUT_CONFIG, table
+            try:
+                return trifecta_findings(agent(mitigations=["read_only_data"], trifecta_leg_cut="private_data",
+                                               mitigation_evidence=iso(svc)), root, project=P)
+            finally:
+                LEG_CUT_CONFIG = saved_table
+        if cut("ok"):
+            fails.append(f"container_isolation：只有 named volume、環境變數在允許清單 → 切斷 private_data：{cut('ok')}")
+        for svc, why in (("home", "bind mount"), ("baked", "寫死")):
+            got = cut(svc)
+            if not got or why not in got[0]["reason"]:
+                fails.append(f"container_isolation：{svc} 應不採信（{why}）：{got}")
+        got = cut("ok", root / "no-such-table.yaml")
+        if not got or "允許清單" not in got[0]["reason"]:
+            fails.append(f"container_isolation：規則表讀不到 → 不採信（fail-closed）：{got}")
         # human_in_the_loop 仍採信 ask（ask 就是執行前問人）：只有 ask 的 HITL 證據通過驗證
         ok, msg = verify_mitigation(HITL, ev(["Bash(echo hi)"])[HITL], root)
         if not ok:

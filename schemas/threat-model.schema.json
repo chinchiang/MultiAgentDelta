@@ -416,6 +416,37 @@
                     "required": [
                       "kind",
                       "ref",
+                      "target"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "container_isolation",
+                        "description": "Docker Compose YAML：驗證指定 service 看不到主機的私有資料（無 bind mount、無主機權限、環境變數只能是 config/g0/leg-cuts.yaml 允許清單上的名稱且不寫死值），僅用於 read_only_data（#718）"
+                      },
+                      "ref": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "repo 內的 docker compose YAML 路徑"
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "docker compose 的 service 名稱"
+                      },
+                      "note": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "ref",
                       "field"
                     ],
                     "properties": {
