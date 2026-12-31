@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/high-risk-review.schema.json",
+  "title": "VibeSec High-Risk Non-G4 Multi-Model Review Record",
+  "description": "G4 以外閘門（G1/G2/G3/G5/G6）高風險發現的多模型審查紀錄（#467），提交於 reviews/high-risk/<commit>.yaml（外部專案 reviews/high-risk/external/<commit>.yaml）。外部意見沿用 #321 簽章呼叫紀錄與 #573 模型家族驗證。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["review_version", "commit", "data_class", "reviewed_at", "providers", "findings", "recorded_by"],
+  "properties": {
+    "review_version": { "const": 1 },
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "data_class": { "type": "string", "enum": ["public", "internal", "confidential", "pii"] },
+    "reviewed_at": { "type": "string", "format": "date-time" },
+    "providers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "family", "state"],
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"] },
+          "model": { "type": ["string", "null"] },
+          "state": { "type": "string", "enum": ["ran", "missing", "timeout", "error", "refused"] },
+          "raw_ref": { "type": ["string", "null"] },
+          "note": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "gate", "rule_id", "opinions"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^VS-[0-9]{8}-[0-9a-f]{8}$" },
+          "fingerprint": { "type": ["string", "null"], "pattern": "^fp:[0-9a-f]{16}$" },
+          "gate": { "type": "string", "enum": ["G1", "G2", "G3", "G5", "G6"] },
+          "rule_id": { "type": "string", "minLength": 1 },
+          "opinions": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "provider", "family", "round", "verdict"],
+              "properties": {
+                "role": { "type": "string", "enum": ["architecture", "appsec", "identity-authz", "supplychain-cicd"] },
+                "provider": { "type": "string", "minLength": 1 },
+                "family": { "type": "string", "enum": ["anthropic", "openai", "google", "glm", "deepseek", "nvidia", "fake"] },
+                "model": { "type": ["string", "null"] },
+                "round": { "type": "integer", "minimum": 1, "maximum": 3 },
+                "verdict": { "type": "string", "enum": ["confirm", "refute", "uncertain"] },
+                "rationale": { "type": ["string", "null"] },
+                "minority": { "type": "boolean", "default": false },
+                "raw_ref": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "recorded_by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["handle", "at"],
+      "properties": {
+        "handle": { "type": "string", "minLength": 2 },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

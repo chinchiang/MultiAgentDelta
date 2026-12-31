@@ -1083,6 +1083,14 @@ def build(inputs: dict, ctx: Context) -> dict:
     violations = family_violations(findings, ctx)
     for g, _fid, why in violations:
         add(g, why)
+    if inputs.get("high_risk_review") is not None:
+        import g4_review
+        import high_risk_review
+        hr_ev = high_risk_review.evaluate(inputs["high_risk_review"], g4_review.load_cfg(ROOT), min_families=ctx.min_families)
+        hr_viols = high_risk_review.apply_to_findings(findings, hr_ev, min_families=ctx.min_families, rule_controls=ctx.rule_controls)
+        for g, _fid, why in hr_viols:
+            add(g, why)
+        violations = violations + hr_viols
     provided = set(gates) | set(problems) | {e["gate"] for e in inputs.get("sarif") or []} | ({"G4"} if review else set()) | ({"G0"} if g0 else set())
     for g in ctx.enabled_gates:
         if g not in provided:
@@ -1132,6 +1140,7 @@ def _parse_args(argv):
     ap.add_argument("--threat-model")
     ap.add_argument("--enrichment", help="scripts/enrich_cve.py 寫出的 EPSS／KEV 富化 JSON（#348）")
     ap.add_argument("--previous-findings", help="前次執行的 findings.json，依 fingerprint 繼承 first_seen_at 計算 SLA due_date（#540）")
+    ap.add_argument("--high-risk-review", help="非 G4 高風險發現的多模型審查紀錄 YAML（reviews/high-risk/<commit>.yaml，#467）")
     ap.add_argument("--not-included-reason")
     ap.add_argument("--header-note", help="summary.md 開頭的補充說明（例如 nightly 涵蓋哪些閘門，#350）")
     ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff",
@@ -1230,6 +1239,8 @@ def read_inputs(gate_specs: dict, sarifs: list, review: str | None, a) -> dict:
         inputs["enrichment"], inputs["enrichment_problem"] = _read_json(a.enrichment)
     if a.previous_findings is not None:
         inputs["previous_findings"], _ = _read_json(a.previous_findings)
+    if a.high_risk_review is not None:
+        inputs["high_risk_review"], _ = _read_yaml(a.high_risk_review)
     inputs["gate_problems"] = problems
     return inputs
 
