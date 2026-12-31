@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chinchiang/MultiAgentDelta/schemas/cra-evidence.schema.json",
+  "title": "VibeSec EU CRA Release Evidence Manifest",
+  "description": "EU CRA（Regulation (EU) 2024/2847）發布時「無已知可利用漏洞證明」證據清單（#394）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "regulation",
+    "release_tag",
+    "commit",
+    "generated_at",
+    "verdict",
+    "verdict_reason",
+    "artifacts",
+    "gate_statuses",
+    "summary",
+    "blocking_findings",
+    "kev_findings",
+    "active_exceptions",
+    "tools",
+    "retention_note"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "regulation": { "type": "string", "minLength": 1 },
+    "release_tag": { "type": "string", "minLength": 1 },
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "verdict": { "type": "string", "enum": ["pass", "fail", "incomplete"] },
+    "verdict_reason": { "type": "string", "minLength": 1 },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sbom", "findings", "gates"],
+      "properties": {
+        "sbom": { "$ref": "#/$defs/artifact_ref" },
+        "findings": { "$ref": "#/$defs/artifact_ref" },
+        "gates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["G1", "G3", "G5"],
+          "properties": {
+            "G1": { "$ref": "#/$defs/artifact_ref" },
+            "G3": { "$ref": "#/$defs/artifact_ref" },
+            "G5": { "$ref": "#/$defs/artifact_ref" }
+          }
+        }
+      }
+    },
+    "gate_statuses": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["G1", "G3", "G5"],
+      "properties": {
+        "G1": { "type": ["string", "null"] },
+        "G3": { "type": ["string", "null"] },
+        "G5": { "type": ["string", "null"] }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blocking_unrebutted", "kev_unrebutted", "advisory_unrebutted", "active_exceptions"],
+      "properties": {
+        "blocking_unrebutted": { "type": "integer", "minimum": 0 },
+        "kev_unrebutted": { "type": "integer", "minimum": 0 },
+        "advisory_unrebutted": { "type": "integer", "minimum": 0 },
+        "active_exceptions": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "blocking_findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding_summary" }
+    },
+    "kev_findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding_summary" }
+    },
+    "active_exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "rule_id", "path_glob", "reason", "approved_by", "expires"],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "rule_id": { "type": "string" },
+          "path_glob": { "type": "string" },
+          "reason": { "type": "string" },
+          "approved_by": { "type": "string" },
+          "expires": { "type": "string" }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["gate", "name", "version"],
+        "properties": {
+          "gate": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "retention_note": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "present", "sha256"],
+      "properties": {
+        "path": { "type": ["string", "null"] },
+        "present": { "type": "boolean" },
+        "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "finding_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "gate", "rule_id", "cve", "cvss_version", "cvss_vector", "cvss_score", "epss", "epss_date", "kev", "kev_date", "validation_status", "policy_tier"],
+      "properties": {
+        "id": { "type": "string" },
+        "gate": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "cve": { "type": ["string", "null"] },
+        "cvss_version": { "type": ["string", "null"] },
+        "cvss_vector": { "type": ["string", "null"] },
+        "cvss_score": { "type": ["number", "null"] },
+        "epss": { "type": ["number", "null"] },
+        "epss_date": { "type": ["string", "null"] },
+        "kev": { "type": ["boolean", "null"] },
+        "kev_date": { "type": ["string", "null"] },
+        "validation_status": { "type": "string" },
+        "policy_tier": { "type": "string" }
+      }
+    }
+  }
+}

@@ -28,7 +28,7 @@
 | **OWASP LLM Top 10 2025** | G6 的五類測試對照 `config/catalogs/llm-top10-2025.yaml`。 |
 | **CSA MAESTRO** | Agentic AI 七層威脅模型，G0 盤點、對接各閘門（`config/catalogs/maestro-layers.yaml`）。 |
 | **NIST AI RMF 1.0** | 威脅建模為 Map 功能核心產物，文件化威脅行為者、攻擊向量與緩解措施。 |
-| **EU CRA（Cyber Resilience Act）** | Regulation (EU) 2024/2847 要求上市時無已知可利用漏洞（without known exploitable vulnerabilities），並將機器可讀 SBOM 納入技術文件；由 G1 產出 CycloneDX SBOM，G1/G3/G5 提供無已知可利用漏洞驗證證據；捷克廠區作為 EU 前線。 |
+| **EU CRA（Cyber Resilience Act）** | Regulation (EU) 2024/2847 要求上市時無已知可利用漏洞（without known exploitable vulnerabilities），並將機器可讀 SBOM 納入技術文件；由 G1 產出 CycloneDX SBOM，G1/G3/G5 提供驗證證據，發布時以 `.github/workflows/release-cra-evidence.yml` 呼叫 `scripts/cra_evidence.py` 綁定 `cra-evidence-manifest.json` 並簽發 Sigstore attestation（CI artifact 保存 90 天，EU CRA 要求之 10 年技術文件保存期須由企業另行歸檔，#394）；捷克廠區作為 EU 前線。 |
 | **ISO 27001:2022** | G0 產出的安全邊界與文件化決策。 |
 | **中國 CSL / DSL / PIPL** | 上海、重慶廠區工具鏈地端私有化部署，掃描資料不出境，僅跨境傳送去識別化統計指標。 |
 
