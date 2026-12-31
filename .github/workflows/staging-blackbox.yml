@@ -126,37 +126,42 @@ jobs:
             echo "使用外部已授權目標：$URL"
           fi
 
-      - name: 取得雙帳號 token（靶場登入 seeded users，否則取自 secrets）
+      - name: 取得雙帳號 token（依 target-profiles.yaml 動態登入，否則檢驗靜態 secrets）
         id: tokens
         if: steps.target.outputs.allowed == 'true'
         shell: bash
         env:
-          SECRET_TOKEN_A: ${{ secrets.VIBESEC_TOKEN_A }}
-          SECRET_TOKEN_B: ${{ secrets.VIBESEC_TOKEN_B }}
+          VIBESEC_USER_A: ${{ secrets.VIBESEC_USER_A }}
+          VIBESEC_PASS_A: ${{ secrets.VIBESEC_PASS_A }}
+          VIBESEC_USER_B: ${{ secrets.VIBESEC_USER_B }}
+          VIBESEC_PASS_B: ${{ secrets.VIBESEC_PASS_B }}
+          VIBESEC_CLIENT_ID_A: ${{ secrets.VIBESEC_CLIENT_ID_A }}
+          VIBESEC_CLIENT_SECRET_A: ${{ secrets.VIBESEC_CLIENT_SECRET_A }}
+          VIBESEC_CLIENT_ID_B: ${{ secrets.VIBESEC_CLIENT_ID_B }}
+          VIBESEC_CLIENT_SECRET_B: ${{ secrets.VIBESEC_CLIENT_SECRET_B }}
+          VIBESEC_TOKEN_A: ${{ secrets.VIBESEC_TOKEN_A }}
+          VIBESEC_TOKEN_B: ${{ secrets.VIBESEC_TOKEN_B }}
           TARGET_URL: ${{ steps.target.outputs.url }}
           IS_VULNAPP: ${{ steps.target.outputs.is_vulnapp }}
         run: |
-          URL="${TARGET_URL}"
-          extract() { python3 -I -c "import sys,json;
-          try:
-              d=json.load(sys.stdin)
-          except Exception:
-              print(''); sys.exit()
-          print(d.get('access_token') or d.get('token') or d.get('jwt') or '')"; }
-          if [ "${IS_VULNAPP}" = "true" ]; then
-            TA=$(curl -s -X POST "$URL/login" -H 'Content-Type: application/json' -d '{"username":"alice","password":"alice-pass"}' | extract)
-            TB=$(curl -s -X POST "$URL/login" -H 'Content-Type: application/json' -d '{"username":"bob","password":"bob-pass"}' | extract)
-          else
-            TA="$SECRET_TOKEN_A"; TB="$SECRET_TOKEN_B"
-          fi
-          # 不回顯 token 內容；僅標記是否取得
-          [ -n "$TA" ] && echo "has_a=true" >> "$GITHUB_OUTPUT" || echo "has_a=false" >> "$GITHUB_OUTPUT"
-          [ -n "$TB" ] && echo "has_b=true" >> "$GITHUB_OUTPUT" || echo "has_b=false" >> "$GITHUB_OUTPUT"
-          # token 只寫入 runner 暫存檔（0600），不進 GITHUB_ENV、不經 log
           umask 077
           TOKDIR="$RUNNER_TEMP/vibesec-tokens"; mkdir -p "$TOKDIR"
-          printf '%s' "$TA" > "$TOKDIR/a"; printf '%s' "$TB" > "$TOKDIR/b"
+          if [ "${IS_VULNAPP}" = "true" ]; then
+            export VIBESEC_USER_A="alice" VIBESEC_PASS_A="alice-pass"
+            export VIBESEC_USER_B="bob"   VIBESEC_PASS_B="bob-pass"
+          fi
+          OUT=$(python3 -I _trusted/scripts/g5_auth.py --root _trusted --target-url "$TARGET_URL" --out-dir "$TOKDIR")
+          # g5_auth.py 僅輸出 has_a/has_b/auth_source/auth_error 與 ::add-mask::，不輸出 token 明文
+          printf '%s\n' "$OUT" | grep '^::add-mask::' || true
+          HAS_A=$(printf '%s\n' "$OUT" | sed -n 's/^has_a=//p' | head -1)
+          HAS_B=$(printf '%s\n' "$OUT" | sed -n 's/^has_b=//p' | head -1)
+          AUTH_ERR=$(printf '%s\n' "$OUT" | sed -n 's/^auth_error=//p' | head -1)
+          echo "has_a=${HAS_A:-false}" >> "$GITHUB_OUTPUT"
+          echo "has_b=${HAS_B:-false}" >> "$GITHUB_OUTPUT"
           echo "token_dir=$TOKDIR" >> "$GITHUB_OUTPUT"
+          if [ -n "$AUTH_ERR" ]; then
+            echo "::warning::G5 雙帳號認證未完成：$AUTH_ERR"
+          fi
 
       # ---------- G5：ZAP ----------
       # 兩個 ZAP 掃描共用 config/zap/api-scan.conf（取自 default branch）。工具失敗不讓 job 停下：

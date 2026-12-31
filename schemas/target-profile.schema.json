@@ -37,6 +37,10 @@
           "type": "string",
           "enum": ["public", "internal", "confidential", "pii"]
         },
+        "auth": {
+          "description": "G5 雙帳號動態登入流程宣告（#545）：端點與欄位宣告於受信任樹，憑證一律由環境變數／secrets 提供，不得寫入 YAML。",
+          "$ref": "#/$defs/auth"
+        },
         "checks": {
           "type": "object",
           "additionalProperties": false,
@@ -540,6 +544,87 @@
           }
         }
       }
+    },
+    "auth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path",
+            "format",
+            "username_field",
+            "password_field",
+            "token_path"
+          ],
+          "properties": {
+            "kind": {
+              "const": "password_login"
+            },
+            "path": {
+              "$ref": "#/$defs/path"
+            },
+            "method": {
+              "type": "string",
+              "enum": ["POST", "PUT"],
+              "default": "POST"
+            },
+            "format": {
+              "type": "string",
+              "enum": ["json", "form"]
+            },
+            "username_field": {
+              "type": "string",
+              "pattern": "^\\S+$"
+            },
+            "password_field": {
+              "type": "string",
+              "pattern": "^\\S+$"
+            },
+            "token_path": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]+$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "anyOf": [
+            { "required": ["path"] },
+            { "required": ["token_url"] }
+          ],
+          "properties": {
+            "kind": {
+              "const": "oauth_client_credentials"
+            },
+            "path": {
+              "$ref": "#/$defs/path"
+            },
+            "token_url": {
+              "type": "string",
+              "pattern": "^https?://[^\\s]+$"
+            },
+            "scope": {
+              "type": "string",
+              "minLength": 1
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1
+            },
+            "token_path": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]+$",
+              "default": "access_token"
+            }
+          }
+        }
+      ]
     }
   }
 }

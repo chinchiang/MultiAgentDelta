@@ -13,6 +13,7 @@ import argparse, base64, collections, contextlib, dataclasses, datetime, email.u
 
 # 自身所在的 scripts/ 放到 path 最前，不論 cwd 或 python3 -I 都能 import 同層模組
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import g5_auth  # noqa: E402
 import gate_result  # noqa: E402
 from target_guard import (  # noqa: E402
     AuthorizedTarget,
@@ -136,12 +137,17 @@ _VALID_TIERS: typing.Final[frozenset[str]] = frozenset({"blocking", "advisory"})
 class ProbeTokens:
     token_a: str | None = None
     token_b: str | None = None
+    auth_error: str | None = None
+    auth_notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_a = self.token_a.strip() if isinstance(self.token_a, str) else ""
         norm_b = self.token_b.strip() if isinstance(self.token_b, str) else ""
+        norm_err = self.auth_error.strip() if isinstance(self.auth_error, str) else ""
         object.__setattr__(self, "token_a", norm_a or None)
         object.__setattr__(self, "token_b", norm_b or None)
+        object.__setattr__(self, "auth_error", norm_err or None)
+        object.__setattr__(self, "auth_notes", tuple(str(n).strip() for n in (self.auth_notes or ()) if str(n).strip()))
 
     @property
     def has_a(self) -> bool:
@@ -1067,6 +1073,8 @@ class _ProbeSession:
         run.count(blocking=blocking, advisory=advisory)
         for prob in _problems(incomplete_reason, self.tokens.has_a, self.tokens.has_b):
             run.problem(prob)
+        for note in self.tokens.auth_notes:
+            run.note(note)
         gate = run.result()
 
         findings = tuple(
@@ -1132,6 +1140,30 @@ def _execute_probes(
     if isinstance(profile, InvalidProfile):
         # 宣告檔讀不到、無法解析或不符 schema：無從得知哪些檢查該怎麼測 → 一個請求都不送（#319）
         return _not_probed(mode, started, f"受測服務宣告無效（{profile.reason}）"), {}
+
+    # 動態登入失敗或靜態 JWT 已過期（#545）：直接記 incomplete，不送任何探針
+    if request.tokens.auth_error:
+        return _not_probed(mode, started, request.tokens.auth_error), {}
+    now_ts = started.timestamp()
+    extra_notes = list(request.tokens.auth_notes)
+    for label, tok in (("A", request.tokens.token_a), ("B", request.tokens.token_b)):
+        if not tok:
+            continue
+        st, msg = g5_auth.check_jwt_expiry(tok, now=now_ts)
+        if st == "expired":
+            return _not_probed(mode, started, f"帳號 {label} {msg}"), {}
+        if st == "opaque" and msg and msg not in extra_notes:
+            extra_notes.append(msg)
+    if tuple(extra_notes) != request.tokens.auth_notes:
+        request = dataclasses.replace(
+            request,
+            tokens=ProbeTokens(
+                token_a=request.tokens.token_a,
+                token_b=request.tokens.token_b,
+                auth_error=request.tokens.auth_error,
+                auth_notes=tuple(extra_notes),
+            ),
+        )
 
     session = _ProbeSession(request, policy, base_url, profile, sleep=sleep, clock=clock)
     auth_or_denied = authorize_target(
@@ -1223,9 +1255,14 @@ def main(argv: typing.Sequence[str] = ()) -> int:
     policy_root = pathlib.Path(os.environ.get("VIBESEC_CONFIG", "vibesec.yaml")).resolve().parent
     target_url = os.environ.get("VIBESEC_TARGET_URL")
     token_dir = os.environ.get("VIBESEC_TOKEN_DIR", "")
+    auth_error = _read_token_file(token_dir, "auth-error")
+    raw_notes = _read_token_file(token_dir, "auth-notes")
+    auth_notes = tuple(ln.strip() for ln in (raw_notes or "").splitlines() if ln.strip())
     tokens = ProbeTokens(
         token_a=_read_token_file(token_dir, "a") if os.environ.get("HAS_A") == "true" else None,
         token_b=_read_token_file(token_dir, "b") if os.environ.get("HAS_B") == "true" else None,
+        auth_error=auth_error,
+        auth_notes=auth_notes,
     )
     zap_arg = _load_zap_file(reports / "g5-zap.json") if target_url else None
 
