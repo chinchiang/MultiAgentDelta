@@ -1,0 +1,177 @@
+version: 1
+allowed_licenses:
+- MIT
+- Apache-2.0
+- BSD-2-Clause
+- BSD-3-Clause
+- CC0-1.0
+notes: 外部真實漏洞／OWASP Benchmark 樣本（#373），與 evals/cases/ 自編案例完全隔離並分開計分；全數天然為 held_out。
+samples:
+- id: ext-sqli-concat-01-vuln
+  pair_id: ext-sqli-concat-01
+  source_name: OWASP Benchmark / Flask SQLi
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-sqli-concat
+  license: Apache-2.0
+  should_flag: true
+  rule_id: vibesec.g3.sql-string-concat
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-sqli-concat-01-vuln.py
+  sha256: ed49e7918a4300b7ad3745da891b58aa82831743780c3f621e3404682a133fb4
+- id: ext-sqli-concat-01-fixed
+  pair_id: ext-sqli-concat-01
+  source_name: OWASP Benchmark / Flask SQLi
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-sqli-concat
+  license: Apache-2.0
+  should_flag: false
+  rule_id: vibesec.g3.sql-string-concat
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-sqli-concat-01-fixed.py
+  sha256: be8a1f306f27be1739a922f745b8858b537bb68f31d81aa99de1ff9a64d8e9a5
+- id: ext-sqli-fstring-01-vuln
+  pair_id: ext-sqli-fstring-01
+  source_name: OWASP Benchmark / Python f-string SQLi
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-sqli-fstring
+  license: Apache-2.0
+  should_flag: true
+  rule_id: vibesec.g3.sql-fstring-execute
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-sqli-fstring-01-vuln.py
+  sha256: 1b23b9ae6b93bf11c7c6ac875e4c9e680487ed8352713148a01d8230bfaaecb9
+- id: ext-sqli-fstring-01-fixed
+  pair_id: ext-sqli-fstring-01
+  source_name: OWASP Benchmark / Python f-string SQLi
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-sqli-fstring
+  license: Apache-2.0
+  should_flag: false
+  rule_id: vibesec.g3.sql-fstring-execute
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-sqli-fstring-01-fixed.py
+  sha256: 9b75807fee438b4fa3e617c00af52a3104528729d02282c55105607642c9bc2b
+- id: ext-cmdi-01-vuln
+  pair_id: ext-cmdi-01
+  source_name: OWASP Benchmark / Python Command Injection
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-cmdi-shell
+  license: Apache-2.0
+  should_flag: true
+  rule_id: vibesec.g3.command-injection
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-cmdi-01-vuln.py
+  sha256: ace6e7ad7e6246f3ee71c5d9847195fd899e10ab6b475370dece47bac401ffb7
+- id: ext-cmdi-01-fixed
+  pair_id: ext-cmdi-01
+  source_name: OWASP Benchmark / Python Command Injection
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-cmdi-shell
+  license: Apache-2.0
+  should_flag: false
+  rule_id: vibesec.g3.command-injection
+  control_id: ASVS5-V1.2
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-cmdi-01-fixed.py
+  sha256: 23d8f009b07125722cd965738eac89ef8a47141385c51516edfdd879ce70eccd
+- id: ext-codei-01-vuln
+  pair_id: ext-codei-01
+  source_name: OWASP Benchmark / Python Code Injection
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-codei-eval
+  license: Apache-2.0
+  should_flag: true
+  rule_id: vibesec.g3.code-injection
+  control_id: ASVS5-V1.3
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-codei-01-vuln.py
+  sha256: 0eca72d4deef1e0017715847ce68576c6ee3a06201ca3a09934830b00ece5f48
+- id: ext-codei-01-fixed
+  pair_id: ext-codei-01
+  source_name: OWASP Benchmark / Python Code Injection
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-codei-eval
+  license: Apache-2.0
+  should_flag: false
+  rule_id: vibesec.g3.code-injection
+  control_id: ASVS5-V1.3
+  gate: G3
+  domain: general_vulnerabilities
+  runner: semgrep
+  path: samples/ext-codei-01-fixed.py
+  sha256: c52e8546c54db71c8b69a0d6f55060fe21b487d9c27865958b82e19ee935ddbe
+- id: ext-xss-01-vuln
+  pair_id: ext-xss-01
+  source_name: OWASP Benchmark / DOM innerHTML XSS
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-xss-innerhtml
+  license: Apache-2.0
+  should_flag: true
+  rule_id: vibesec.g3.xss-innerhtml
+  control_id: ASVS5-V1.1
+  gate: G3
+  domain: xss
+  runner: semgrep
+  path: samples/ext-xss-01-vuln.js
+  sha256: d9b4635fa866a3c1b95f55bac89f57715edf3871626d6c3d20fea81761463888
+- id: ext-xss-01-fixed
+  pair_id: ext-xss-01
+  source_name: OWASP Benchmark / DOM innerHTML XSS
+  source_url: https://owasp.org/www-project-benchmark/
+  reference_ref: v1.2-xss-innerhtml
+  license: Apache-2.0
+  should_flag: false
+  rule_id: vibesec.g3.xss-innerhtml
+  control_id: ASVS5-V1.1
+  gate: G3
+  domain: xss
+  runner: semgrep
+  path: samples/ext-xss-01-fixed.js
+  sha256: 436bb87fd6829af96d31e21f27c08df32018f4e089f7d94dca3d53ac1dad0c1b
+- id: ext-jwt-none-01-vuln
+  pair_id: ext-jwt-none-01
+  source_name: PyJWT verify_signature disabled class
+  source_url: https://github.com/jpadilla/pyjwt
+  reference_ref: pyjwt-verify-sig-class
+  license: MIT
+  should_flag: true
+  rule_id: vibesec.g3.jwt-alg-none
+  control_id: ASVS5-V9.1
+  gate: G3
+  domain: authentication
+  runner: semgrep
+  path: samples/ext-jwt-none-01-vuln.py
+  sha256: ff7dd5fed1e7e3504a7ff200c264bf3fc7e6e206a743d3b8ae3960c46b1e1416
+- id: ext-jwt-none-01-fixed
+  pair_id: ext-jwt-none-01
+  source_name: PyJWT verify_signature disabled class
+  source_url: https://github.com/jpadilla/pyjwt
+  reference_ref: pyjwt-verify-sig-class
+  license: MIT
+  should_flag: false
+  rule_id: vibesec.g3.jwt-alg-none
+  control_id: ASVS5-V9.1
+  gate: G3
+  domain: authentication
+  runner: semgrep
+  path: samples/ext-jwt-none-01-fixed.py
+  sha256: 08bf03e0653c9e530b7fb5b2b0a59adfd7994a9c55ab20b4b5c4e6965dde3f4d

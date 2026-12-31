@@ -42,6 +42,16 @@ notes: 靶場 examples/vulnapp 可重現。
 
 以 `evals/split.yaml` 的 held-in 子集調整 prompt，held-out 子集量測：召回率、精確率、共同漏報、每模型新增有效發現、人工確認時間、成本。三組為：工具+單模型、工具+同模型多代理、工具+不同模型多代理。盲測輸入以 `scripts/prepare_comparison.py` 產生、以 `scripts/compare_reviews.py` 評分，步驟見 `docs/12-pilot-and-evaluation.md` §三（尚未執行）。
 
+## 外部真實樣本（`evals/external/`，#373）
+
+為避免只憑自編 fixture 的 100% 召回率推論真實程式碼表現，`evals/external/` 另收錄寬鬆開源授權（MIT／Apache-2.0／BSD／CC0）的真實漏洞／OWASP Benchmark 修補前後樣本，**與 `evals/cases/` 完全隔離並分開計分**（天然皆為 `held_out`）：
+
+```bash
+python3 scripts/run_external_evals.py --json reports/external-evals.json
+```
+
+清單與每個檔案的 `sha256` 雜湊記錄於 `evals/external/manifest.yaml`，由 `scripts/validate.py` 檢查授權白名單、catalog ID 與雜湊一致性。
+
 ## 執行評測（`scripts/run_evals.py`）
 
 ```bash
