@@ -282,6 +282,12 @@ def _check_catalogs():
         for m in _llm_errs: err(m)
         if not _llm_errs: ok("llm-top10-2025.yaml 責任歸屬、g6_checks 與 g6_not_covered_reason 皆完整")
 
+        # 外部真實評測樣本清單（evals/external/manifest.yaml，#373）：授權白名單、catalog ID 與檔案 sha256
+        import run_external_evals
+        _ext_errs = run_external_evals.manifest_problems(ROOT, known_rules=known_rules, known_controls=known_controls)
+        for m in _ext_errs: err(m)
+        if not _ext_errs: ok("evals/external/manifest.yaml 授權、catalog ID 與樣本 sha256 皆完整")
+
         # 範例 finding 的 control_id/cwe 一致性
         ex = ROOT / "docs/templates/finding.example.json"
         if ex.exists() and known_controls:
