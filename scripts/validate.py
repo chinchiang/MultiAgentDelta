@@ -450,11 +450,12 @@ def _check_evals():
             lacking = sorted(d for d, s in polarity.items() if s != {True, False})
             if lacking:
                 warn(f"evals 領域缺正例或反例：{lacking}")
-            # 每個閘門與領域都要有 held-out 案例：沒有的話，該閘門／領域的泛化能力完全沒被量測
+            # 每個閘門與領域都要有 held-out 案例：確保 LLM 審查的三組比較（docs/12）在每個閘門與領域都有可量測的案例
+            # （確定性規則的評測是回歸測試，此檢查不是在量測規則的泛化能力，#322）
             for _k in ("gate", "domain"):
                 _no_ho = sorted({str(c.get(_k)) for c in cases.values()} - {str(cases[x].get(_k)) for x in ho if x in cases})
                 if _no_ho:
-                    err(f"evals 沒有 held-out 案例的 {_k}：{_no_ho}")
+                    err(f"evals 沒有 held-out 案例的 {_k}（LLM 審查比較需要各閘門與領域皆有可量測案例）：{_no_ho}")
             # 案例的 control_id 必須是該規則在 cwe-map 的 control_ids 之一（AGENTS.md 規則 3：ID 只能查目錄）；
             # 以前 13 案寫成相鄰但不對應的 ID（ASVS5-V8.1 對 missing-owner-filter），報表依控制彙整時就錯位
             _cm = (load_yaml(ROOT / "config/catalogs/cwe-map.yaml") or {}).get("rules") or {}

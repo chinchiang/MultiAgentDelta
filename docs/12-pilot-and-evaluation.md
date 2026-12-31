@@ -13,7 +13,8 @@
 ## 二、評測案例集（`evals/`）
 
 - 至少 **60 個**漏洞／控制測試案例，涵蓋 14 個審查領域與六道閘門；每個適用領域**至少一正例與一反例**（反例用於量測誤報）。
-- 至少 **1/3** 不參與提示（prompt）調整（`held_out: true`），領域與風險層級分布記錄於 `evals/split.yaml`。
+- 至少 **1/3** 標記為 `held_out: true`（清單與分布記錄於 `evals/split.yaml`）。`held_out` **只用於下方 §三的 LLM 審查三組比較**：`held_in` 用於調整提示（prompt），量測只用 `held_out`，避免調整與量測用同一批案例。
+- **確定性規則的評測是回歸測試**：semgrep 規則與 G0–G6 的靜態／探針檢查沒有 prompt 調整，規則與案例由同一方撰寫，且 nightly（`--baseline`）對所有案例的 FP／FN 都會失敗；因此 `held_out` 對確定性規則沒有隔離效果、也不量測泛化能力，自編案例的 100% 召回率與精確率只能解讀為「規則認得自己的案例」（baseline 擋的是「已知案例有沒有退步」）。規則的泛化能力另由非規則作者撰寫的外部真實樣本量測（見下方 `evals/external/`，#373）。
 - 案例格式見 `evals/README.md`。案例置於 `evals/cases/g0..g6/`，目前數量以 `evals/README.md` 為準（`validate.py` 核對）；試點期持續補齊尚無案例的規則。
 - 外部真實樣本另獨立置於 `evals/external/`（寬鬆開源授權之真實漏洞／OWASP Benchmark 修補前後配對，由 `scripts/run_external_evals.py` 獨立計分並附 Wilson 95% 區間，不與自編案例混算；`validate.py` 核對授權白名單與檔案 `sha256`，#373）。
 
@@ -51,7 +52,7 @@ python3 scripts/compare_reviews.py --dir reports/comparison/run-01 [--rulings ru
 
 `prepare_comparison.py` 的設計：
 
-- **只用 held-out**：`evals/split.yaml` 的 held_in 用於調整 prompt，量測只用 held_out，避免調整與量測用同一批案例。另排除 `gate_status` 狀態驗證案例、需要執行中靶場的 `target_app` 案例（去標籤後 vulnapp 與 vulnapp-patched 的輸入相同，靜態審查無從區分），以及去標籤後仍含案例 ID／rule_id、或輸入相同但答案不同的案例。可盲測與排除的確切數字會隨案例增減而變動，文件不寫死，以 `python3 scripts/prepare_comparison.py count` 的輸出為準（`prepare` 用的是同一份判斷，#370）。
+- **只用 held-out（專用於 LLM 審查比較）**：`evals/split.yaml` 的 `held_in` 用於調整 prompt，量測只用 `held_out`，避免調整與量測用同一批案例（此切分只隔離 LLM 提示調整，不構成確定性規則的泛化量測）。另排除 `gate_status` 狀態驗證案例、需要執行中靶場的 `target_app` 案例（去標籤後 vulnapp 與 vulnapp-patched 的輸入相同，靜態審查無從區分），以及去標籤後仍含案例 ID／rule_id、或輸入相同但答案不同的案例。可盲測與排除的確切數字會隨案例增減而變動，文件不寫死，以 `python3 scripts/prepare_comparison.py count` 的輸出為準（`prepare` 用的是同一份判斷，#370）。
 - **盲測**：審查包只含案例 `input`（遞迴去除 `title`、`notes`、`expected`、`target_app` 等欄位），`packet_id` 以 HMAC-SHA256（salt、案例 ID）產生，同一 salt 可重現；salt 與對照只寫在 `answer-key.json`，不得送給模型。審查包宣告 `data_class`，`review_provider.py` 取審查包與 `--data-class` 中較嚴格者。
 - **計畫驗證**（規則 6、7）：provider 須 `enabled`、`allowed_data_classes` 含審查包分級，confidential／pii 只能用 `sensitive_data_providers`；A 恰 1 個 agent，B ≥2 個 agent 且只有 1 個 family，C ≥2 個 agent 且 ≥2 個 family。不符就不產生任何檔案。
 - **角色**：`auto` 依案例 domain 取 docs/09 §8 的主責角色，三組同一規則；角色本身會透露領域，但每個領域都有正反例，不透露答案。預設 B 與 C 都是「同一角色、兩個獨立 agent」，兩組只差在 family，呼叫數相同（預算一致）；A1、B1、C1 是同一 provider:role 的獨立呼叫。
