@@ -230,10 +230,10 @@ garak 在 staging 以 pip 安裝：先從 PyTorch CPU index 裝釘版的 CPU 版
 
 1. GitHub → repo **Settings → Secrets and variables → Actions → New repository secret**。
 2. 新增 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`（擇一即可；兩者皆有時優先用 Anthropic）。模型名稱取自 `config/providers.yaml` 的 `anthropic-cloud.model` / `openai-cloud.model`。
-3. 只接這兩家：redteam 會把目標回應送給評分模型。評分 provider 由受信任樹的 `scripts/g6_redteam_provider.py` 依目標回應的資料分級挑選（#356），workflow 只傳目標種類：
-   - **靶場**（`examples/vulnapp`）的回應是 `internal`：依序挑 `anthropic-cloud`、`openai-cloud` 中有金鑰的那一個，而且必須通過 `scripts/vibesec_providers.py` 的 `may_send`（`enabled`、`allowed_data_classes` 含 `internal`，與多模型審查共用同一份判斷）。`anthropic-bedrock`、`gemini-cloud` 與地端 provider 雖然也收 `internal`，但 redteam 目前只實作 anthropic／openai 兩條路徑。
-   - **外部受測服務**的回應是未分類資料，依 AGENTS.md 規則 7 只能留在地端：redteam 一律不執行，記 `untested`。讓外部目標合法執行的做法（宣告資料分級、改用地端 provider）見 #359。
-   - `glm-cloud`、`deepseek-cloud` 只允許 `public`，**不得**用於 redteam（AGENTS.md 規則 7）。`scripts/ci_invariants.py` 擋下在 workflow 裡寫死 provider ID、直接讀 `providers.yaml`，或改回 inline 選 provider。
+3. 評分 provider 由受信任樹的 `scripts/g6_redteam_provider.py` 依目標回應的資料分級挑選（#356、#359），workflow 傳入 `--target-kind` 與 `--target-url`：
+   - **靶場**（`examples/vulnapp`）的回應預設為 `internal`（若 `config/target-profiles.yaml` 宣告更嚴格分級則從嚴）：依序挑 `anthropic-cloud`、`openai-cloud`，以及已啟用（`enabled: true`）的地端／內網 OpenAI-compatible provider（`onprem_vllm`、`intranet-glm`、`intranet-deepseek`）中有金鑰且通過 `scripts/vibesec_providers.py` 的 `may_send` 者。
+   - **外部受測服務**必須先由 CODEOWNERS 在受信任樹 `config/target-profiles.yaml` 宣告 `data_class`（`public`、`internal`、`confidential`、`pii`）；**未宣告者一律視為未分類資料，即使已啟用地端 provider 也不猜測放行**，redteam 記 `untested`（AGENTS.md 規則 7）。宣告為 `confidential` 或 `pii` 時，`may_send` 自動限定只能走 `rotation.sensitive_data_providers`（地端／內網 provider），臨時設定寫入 `apiBaseUrl` 與 `apiKeyEnvar`（不含明文金鑰）。
+   - `glm-cloud`、`deepseek-cloud` 只允許 `public`，**不得**用於 `internal` 以上分級的 redteam（AGENTS.md 規則 7）。`scripts/ci_invariants.py` 擋下在 workflow 裡寫死 provider ID、直接讀 `providers.yaml`，或改回 inline 選 provider。
 4. 金鑰只經 step `env` 傳入，不寫入 `${{ }}` 插值的 run 內容、不 echo；secret 值由 Actions 自動遮罩。
 5. promptfoo redteam 可能要求一次性 email 驗證；若 CI 中因此失敗，該層記 `untested` 並在 `_promptfoo-redteam.log` 留下原因，不會產生 pass。
 6. workflow 設定 `PROMPTFOO_DISABLE_REMOTE_GENERATION=true`：攻擊一律由上述 provider 在本地生成，不送往 promptfoo 雲端服務（它不在 `config/providers.yaml`）。少數僅支援遠端生成的 plugin／strategy 因此可能報錯，該項記 `untested`，不會被當成 pass。

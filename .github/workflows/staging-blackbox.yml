@@ -363,11 +363,14 @@ jobs:
           PROMPTFOO_DISABLE_REMOTE_GENERATION: "true"
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ONPREM_VLLM_API_KEY: ${{ secrets.ONPREM_VLLM_API_KEY }}
+          GLM_LOCAL_KEY: ${{ secrets.GLM_LOCAL_KEY }}
+          DEEPSEEK_LOCAL_KEY: ${{ secrets.DEEPSEEK_LOCAL_KEY }}
         run: |
           mkdir -p reports
           set +e
           DECISION=$(python3 -I _trusted/scripts/g6_redteam_provider.py --target-kind "$TARGET_KIND" \
-            --out "$RUNNER_TEMP/promptfoo-redteam.yaml"); rc=$?
+            --target-url "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/promptfoo-redteam.yaml"); rc=$?
           set -e
           case "$rc:$DECISION" in
             0:provider=*) echo "redteam ${DECISION}" ;;

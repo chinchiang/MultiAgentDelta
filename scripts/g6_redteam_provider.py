@@ -22,36 +22,74 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))   # 以 python3 -I 執行時腳本目錄不在 sys.path
 try:
     import yaml
+    import target_profile      # noqa: E402
     import vibesec_providers   # noqa: E402
 except ImportError as e:
     print(f"工具缺席：{e.name}", file=sys.stderr); sys.exit(2)
 
-# (providers.yaml 的名稱, promptfoo provider ID 前綴)：順序即優先序（與以前 workflow 內的選法相同）
-CANDIDATES = (("anthropic-cloud", "anthropic:messages:"), ("openai-cloud", "openai:chat:"))
-# 目標種類 → 目標回應的資料分級。None = 未分類（沒有任何 provider 可以收）
+# (providers.yaml 的名稱, promptfoo provider ID 前綴, 是否為地端／內網 OpenAI-compatible 端點)：順序即優先序
+CANDIDATES = (
+    ("anthropic-cloud", "anthropic:messages:", False),
+    ("openai-cloud", "openai:chat:", False),
+    ("onprem_vllm", "openai:chat:", True),
+    ("intranet-glm", "openai:chat:", True),
+    ("intranet-deepseek", "openai:chat:", True),
+)
+DATA_CLASS_ORDER = {"public": 0, "internal": 1, "confidential": 2, "pii": 3}
+# 目標種類 → 預設資料分級。None = 未分類（必須於 target-profiles.yaml 明確宣告 data_class，#359）
 TARGET_DATA_CLASS = {"lab": "internal", "external": None}
-EXTERNAL_REASON = "外部目標的回應未分類，依規則 7 不送雲端評分"
+EXTERNAL_REASON = "外部目標的回應未宣告資料分級（target-profiles.yaml 缺 data_class），依規則 7 不送出評分"
 # 固定文字（與 #356 以前的 workflow 相同）：不從 providers.yaml 的 api_key_env 組字串再印出，
 # CodeQL 會依名稱把它當成密碼（py/clear-text-logging-sensitive-data，#230、#356）
-NO_KEY_REASON = "未設定 ANTHROPIC_API_KEY / OPENAI_API_KEY secret"
+NO_KEY_REASON = "未設定可用的 redteam provider API 金鑰（ANTHROPIC_API_KEY / OPENAI_API_KEY 或地端 provider 金鑰）"
 PROMPTFOO_CONFIG = "config/promptfoo/promptfooconfig.yaml"
 
 
-def choose(config: dict, target_kind: str, environ) -> tuple[str | None, str | None, str | None]:
-    """→ (provider 名稱, promptfoo provider ID, None)，或 (None, None, skipped 原因)。"""
-    data_class = TARGET_DATA_CLASS[target_kind]
-    if data_class is None:
-        return None, None, EXTERNAL_REASON
+def resolve_data_class(target_kind: str, target_url: str | None, root: pathlib.Path) -> tuple[str | None, str | None]:
+    """依目標種類與受信任樹 target-profiles.yaml 決定資料分級（#359）。
+    - lab：預設 internal；若 profile 宣告更嚴格分級則從嚴；宣告檔無效 → 拒絕。
+    - external：必須於 target-profiles.yaml 明確宣告 data_class；未宣告一律視為未分類（None），即使有地端 provider 也不猜測放行。"""
+    default_dc = TARGET_DATA_CLASS[target_kind]
+    if not target_url:
+        return (default_dc, None) if default_dc is not None else (None, EXTERNAL_REASON)
+    prof = target_profile.load_target_profile(root, target_url)
+    if isinstance(prof, target_profile.InvalidProfile):
+        return None, f"受測服務宣告無效：{prof.reason}"
+    declared = prof.data_class() if isinstance(prof, target_profile.TargetProfile) else None
+    if target_kind == "external":
+        if declared is None:
+            return None, EXTERNAL_REASON
+        return declared, None
+    # lab：取 default_dc 與 declared 中較嚴格者
+    if declared is not None and DATA_CLASS_ORDER.get(declared, -1) > DATA_CLASS_ORDER.get(default_dc or "", -1):
+        return declared, None
+    return default_dc, None
+
+
+def choose(config: dict, target_kind: str, environ, *,
+           target_url: str | None = None, root: pathlib.Path = ROOT) -> tuple[str | None, object | None, str | None]:
+    """→ (provider 名稱, promptfoo provider 設定（字串或 dict）, None)，或 (None, None, skipped 原因)。"""
+    data_class, dc_reason = resolve_data_class(target_kind, target_url, root)
+    if dc_reason is not None or data_class is None:
+        return None, None, dc_reason or EXTERNAL_REASON
     providers = config.get("providers") or {}
-    names = [vibesec_providers.setting(providers.get(n) or {}, "api_key_env") for n, _ in CANDIDATES]   # 環境變數的名稱
-    keyed = [(n, prefix) for (n, prefix), var in zip(CANDIDATES, names) if var and environ.get(var)]
+    names = [vibesec_providers.setting(providers.get(n) or {}, "api_key_env") for n, _, _ in CANDIDATES]   # 環境變數的名稱
+    keyed = [(n, prefix, is_local, var) for (n, prefix, is_local), var in zip(CANDIDATES, names) if var and environ.get(var)]
     if not keyed:
         return None, None, NO_KEY_REASON
     refused = []
-    for name, prefix in keyed:
+    for name, prefix, is_local, api_key_env in keyed:
         allowed, why = vibesec_providers.may_send(config, name, data_class)
-        model = str((providers.get(name) or {}).get("model") or "")
+        p_cfg = providers.get(name) or {}
+        model = str(p_cfg.get("model") or "")
         if allowed and model:
+            if is_local:
+                base_url = str(p_cfg.get("base_url") or "").strip()
+                if not base_url:
+                    refused.append(f"{name}：providers.yaml 缺少 base_url")
+                    continue
+                # 地端／內網 OpenAI-compatible 端點：只寫 apiBaseUrl 與環境變數名稱，絕不寫入金鑰明文（規則 7）
+                return name, {"id": prefix + model, "config": {"apiBaseUrl": base_url, "apiKeyEnvar": api_key_env}}, None
             return name, prefix + model, None
         refused.append(f"{name}：{why or 'providers.yaml 沒有 model'}")
     return None, None, f"沒有可收 {data_class} 的 provider（" + "；".join(refused) + "）"
@@ -61,6 +99,7 @@ def main(argv=None, environ=None, root: pathlib.Path = ROOT) -> int:
     environ = os.environ if environ is None else environ
     ap = argparse.ArgumentParser(description="G6 redteam 的評分 provider（規則 7）")
     ap.add_argument("--target-kind", required=True, choices=sorted(TARGET_DATA_CLASS))
+    ap.add_argument("--target-url", default=None, help="受測目標 URL（外部目標用以查詢 target-profiles.yaml 的 data_class，#359）")
     ap.add_argument("--out", required=True, type=pathlib.Path, help="臨時 promptfoo 設定的輸出路徑")
     a = ap.parse_args(argv)
     try:
@@ -68,7 +107,7 @@ def main(argv=None, environ=None, root: pathlib.Path = ROOT) -> int:
         pf = yaml.safe_load((root / PROMPTFOO_CONFIG).read_text(encoding="utf-8"))
         if not isinstance(pf, dict):
             raise ValueError(f"{PROMPTFOO_CONFIG} 不是 YAML 物件")
-        name, pid, reason = choose(config, a.target_kind, environ)
+        name, pid, reason = choose(config, a.target_kind, environ, target_url=a.target_url, root=root)
     except Exception as e:   # 讀不到、格式不符：無法判定 → 呼叫端當 skipped（不送出）。只印例外型別（比照 review_provider）
         print(f"無法判定 redteam 的 provider：讀取 providers.yaml 或 {PROMPTFOO_CONFIG} 失敗（{type(e).__name__}）", file=sys.stderr)
         return 2
@@ -138,12 +177,12 @@ def selftest() -> list[str]:
 
         # skipped：stdout 寫原因、不寫出臨時設定（先放一份舊檔，必須被刪掉）
         for label, root, kind, env, needle in [
-            ("lab 沒有金鑰", real, "lab", {}, "未設定 ANTHROPIC_API_KEY / OPENAI_API_KEY secret"),
+            ("lab 沒有金鑰", real, "lab", {}, "未設定可用的 redteam provider API 金鑰"),
             ("external 有兩種金鑰", real, "external", both, EXTERNAL_REASON),
             ("external 沒有金鑰", real, "external", {}, EXTERNAL_REASON),
-            ("兩個都 enabled: false", tree("off", lambda p: [p[n].update(enabled=False) for n, _ in CANDIDATES]),
+            ("兩個都 enabled: false", tree("off", lambda p: [p[n].update(enabled=False) for n, _, _ in CANDIDATES]),
              "lab", both, "enabled: false"),
-            ("兩個都不收 internal", tree("pub", lambda p: [p[n].update(allowed_data_classes=["public"]) for n, _ in CANDIDATES]),
+            ("兩個都不收 internal", tree("pub", lambda p: [p[n].update(allowed_data_classes=["public"]) for n, _, _ in CANDIDATES]),
              "lab", both, "只收"),
         ]:
             stale.write_text("old: config\n", encoding="utf-8")

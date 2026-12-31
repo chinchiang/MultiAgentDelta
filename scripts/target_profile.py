@@ -208,6 +208,11 @@ class TargetProfile:
                        agency_canary=canary, rate_limit=rate_limit,
                        max_tool_calls_per_request=d.get("max_tool_calls_per_request"))
 
+    def data_class(self) -> str | None:
+        """目標回應的資料分級（#359）；未宣告 → None。"""
+        v = self.entry.get("data_class")
+        return str(v) if isinstance(v, str) and v else None
+
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)
         return f"未宣告：{self.origin} 的受測服務宣告沒有列 {where}（{PROFILE_REL}）"
@@ -223,6 +228,9 @@ class NoProfile:
         return None
 
     def llm(self) -> None:
+        return None
+
+    def data_class(self) -> None:
         return None
 
     def undeclared_reason(self, check: str) -> str:

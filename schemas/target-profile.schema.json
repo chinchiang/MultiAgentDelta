@@ -32,6 +32,11 @@
           "type": "string",
           "pattern": "\\S"
         },
+        "data_class": {
+          "description": "目標回應的資料分級（AGENTS.md 規則 7，#359）：受信任樹 CODEOWNERS 審查。未宣告時外部目標視為未分類，G6 redteam 不執行。",
+          "type": "string",
+          "enum": ["public", "internal", "confidential", "pii"]
+        },
         "checks": {
           "type": "object",
           "additionalProperties": false,
