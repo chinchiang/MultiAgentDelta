@@ -104,7 +104,7 @@
 
 - **`refuted` 放第一列**：已反駁的發現不論其他欄位都是 `null`（以前放在最後一列，被駁回的祕密會先命中 P0，#517）。
 - **第 2 列（已確認入侵跡象）**：人工裁決在 `rulings/<finding_id>.yaml` 設 `decision: confirm` 與 `incident_confirmed: true`（`refute`／`defer` 不允許設為 `true`），經 `ruling.py apply` 或 `g4_review.py` → `build_reports.py` 寫入發現的 `review.incident_confirmed: true`，查表直接升為**正式 P0**（0 天 SLA，只升不降；省略或 `false` 照常往下查表，#473）。
-- **第 3 列只限兩條祕密規則**：程式不知道金鑰是否有效、是否屬正式環境（`secret_live` 永遠未知），往嚴的方向一律 P0（候選）並寫明需人工確認。`.env` 的兩條規則（`vibesec.g2.env-committed`、`vibesec.g2.env-not-ignored`）不套用第 3 列，照一般查表。
+- **第 3 列只限兩條祕密規則（#544）**：gitleaks 不主動驗證金鑰（避免外傳，規則 7），未驗證前 `secret_live` 為 `null`（未知，不是 `false`），往嚴的方向先列為 P0（候選）並附 `SECRET_NOTE`；人工裁決在 `rulings/<finding_id>.yaml` 設 `decision: confirm` 與 `secret_live: true` 時升為**正式 P0**（E3），設 `secret_live: false`（已撤銷／無效）時**不列為 P0**、往下依 `severity`／`risk_class` 查表。`.env` 的兩條規則（`vibesec.g2.env-committed`、`vibesec.g2.env-not-ignored`）不套用第 3 列，照一般查表。
 - **授權類、發布信任類**：範圍以 `review_risk` 的分類為準（授權類＝ASVS V8 的控制與 agent 工具過度授權；發布信任類＝幻覺套件、冷卻期違規、postinstall 外連等，見該檔的 `RELEASE_TRUST_RULES`）。改變範圍等於改變需要兩個 family 審查的範圍（AGENTS.md 規則 6），須維護者另外決定。
 - **架構類靠順序避免壓成 P3**：`confirmed`、high 的架構類發現在第 5 列就是 P1，只有前面都不成立時才落到第 10 列。
 - **`exposure`**：沒有威脅模型、沒有 `system.exposure` 或值不合法 → 視為 `public`。只有第 4 列用到它，所以只在 `kev = true` 的發現的 `notes` 寫明。
@@ -121,7 +121,9 @@
 |---|---|
 | 候選（`pending` 且 `priority` 不是 `null`） | `priority 為候選優先序（validation_status: pending），確認或駁回後改成正式的優先序或 null` |
 | 第 2 列（已確認入侵） | `人工裁決已確認入侵／外洩跡象（incident_confirmed），直接升為正式 P0（#473）` |
-| 第 3 列（祕密） | `secret_live 未驗證，需人工確認是否為正式環境的有效高權限金鑰` |
+| 第 3 列（祕密：`secret_live` 未驗證） | `secret_live 未驗證，需人工確認是否為正式環境的有效高權限金鑰` |
+| 第 3 列（祕密：`secret_live: true`） | `人工裁決已確認金鑰仍有效（secret_live: true），列為正式 P0（#544）` |
+| 第 3 列（祕密：`secret_live: false`） | `人工裁決已確認金鑰無效或已撤銷（secret_live: false），不列為 P0（#544）` |
 | `kev = true` 且 `exposure` 未宣告 | `exposure 未宣告，視為 public` |
 | 第 11 列 | `priority：severity 未知，無法查表，填 null（不猜測，#347）` |
 | `priority_sla_days` 讀不到 | `priority：<原因>，不套用預設值，priority 與 due_date 填 null（#347）` |
