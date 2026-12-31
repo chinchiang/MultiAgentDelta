@@ -21,7 +21,8 @@ base_tier；所有發出 finding 的元件（workflow 內嵌探針、scripts/*.p
   pp.note / pp.ignored                          # 外部專案的說明（本 repo → None）／全部被忽略的例外說明
 
 exceptions：欄位（rule_id、path_glob、reason、approved_by、expires）缺一、expires 格式無效、已過期（expires < today；
-到期當日仍有效）→ 不套用並列入 ignored；path_glob 以 fnmatch.fnmatchcase 比對（單一 * 也會跨越 /）。
+到期當日仍有效）、path_glob 無法解析（例如 ** 不是獨立的一整段路徑元件、未閉合的 [）→ 不套用並列入 ignored；
+path_glob 以嚴格 glob 比對（*、?、[...] 不跨越 /，** 整段元件跨越零到多層目錄，大小寫敏感，#159）。
 例外不放行本次變更引入的發現（#163）：scope 為 diff 時 DIFF_UNEXEMPT_GATES（G1、G2）與分不出閘門（trivy:）的例外不套用；AGENT_SCOPED_RULES（G0）
 的例外要 agent 條目與政策所在樹（CI：_trusted/）同一路徑威脅模型的同一條目完全相同。兩者都維持原 tier，原因由 report 列出。
 p.is_this_repo(project)：None、root，或 project_root（存在的目錄）→ 本 repo；其他 → 外部專案，例外全部不套用
@@ -38,7 +39,7 @@ schema 取自本程式所在的樹（CI：_trusted/schemas/），和判定程式
 驗證只用標準函式庫（schema_problems），不依賴 jsonschema 套件。
 """
 from __future__ import annotations
-import contextlib, fnmatch, os, pathlib, sys
+import contextlib, functools, os, pathlib, re, sys
 from datetime import date
 
 import json
@@ -73,6 +74,100 @@ AGENT_SCOPED_RULES = frozenset({"vibesec.g0.lethal-trifecta-open"})
 # CI 的判定程式與 schema 同在受信任樹（_trusted/）
 POLICY_SCHEMA = DEFAULT_ROOT / "schemas/blocking-policy.schema.json"
 TOOL_GATE = {"gitleaks": "G2", "semgrep": "G3", "checkov": "G3", "zap": "G5", "promptfoo": "G6", "garak": "G6", "grype": "G1"}
+
+
+class InvalidPathGlobError(ValueError):
+    """blocking-policy 例外的 path_glob 無法解析（例如 ** 誤用或未閉合的字元類別）。"""
+
+
+def _segment_to_regex(seg: str) -> str:
+    """把單一路徑元件（不含 /）的 glob 轉成正規表示式；*、?、[...] 一律不比對 /。"""
+    if "**" in seg:
+        raise InvalidPathGlobError(f"不合法的 ** 用法：{seg!r}（** 必須獨立為一整段路徑元件）")
+    out: list[str] = []
+    i, n = 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and seg[j] in ("!", "^"):
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                raise InvalidPathGlobError(f"未閉合的字元類別：{seg[i:]!r}")
+            body = seg[i + 1 : j]
+            if not body or body in ("!", "^"):
+                raise InvalidPathGlobError(f"空的字元類別：{seg[i : j + 1]!r}")
+            neg = ""
+            if body[0] in ("!", "^"):
+                neg = "^"
+                body = body[1:]
+            body = body.replace("\\", r"\\")
+            body = re.sub(r"([&~|\[])", r"\\\1", body)
+            if body.startswith("^"):
+                body = "\\" + body
+            # 負向前瞻確保字元類別永不比對 /（包含區間如 [.-0] 或反向類別 [!a]）
+            out.append(f"(?!/)[{neg}{body}]")
+            i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=256)
+def compile_path_glob(pattern: str) -> re.Pattern[str]:
+    """將嚴格路徑 glob 編譯為大小寫敏感的正規表示式（#159）。
+
+    語意：
+      - *：比對同一層內任意個字元，不含 /；
+      - ?：比對一個不是 / 的字元；
+      - [...]：字元類別，不比對 /；
+      - **：獨立為一整段路徑元件時，比對零到多層目錄（a/**/b 命中 a/b、a/x/b、a/x/y/b；a/** 命中 a/ 底下任意深度）；
+      - ** 非獨立元件（如 a**b）、未閉合 [、無效區間或空樣式 → 拋出 InvalidPathGlobError。
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise InvalidPathGlobError("path_glob 必須為非空字串")
+    raw_segs = pattern.split("/")
+    # 合併相鄰的 **，避免多餘回溯
+    segs: list[str] = []
+    for s in raw_segs:
+        if s == "**" and segs and segs[-1] == "**":
+            continue
+        segs.append(s)
+    if segs == ["**"]:
+        return re.compile(r"\A.*\Z", re.DOTALL)
+    parts: list[str] = []
+    for i, seg in enumerate(segs):
+        if seg == "**":
+            if i == len(segs) - 1:
+                parts.append("/.*")
+            elif i == 0:
+                parts.append("(?:.+/)?")
+            else:
+                parts.append("/(?:.+/)?")
+        else:
+            if i > 0 and segs[i - 1] != "**":
+                parts.append("/")
+            parts.append(_segment_to_regex(seg))
+    try:
+        return re.compile(r"\A" + "".join(parts) + r"\Z", re.DOTALL)
+    except re.error as e:
+        raise InvalidPathGlobError(f"path_glob 語法無效：{e}") from e
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """以嚴格路徑 glob 比對受驗樹內以 / 分隔的相對路徑（大小寫敏感，#159）。樣式無法解析時拋出 InvalidPathGlobError。"""
+    return compile_path_glob(pattern).match(path) is not None
 
 
 def rule_gate(rule_id: str) -> str | None:
@@ -308,6 +403,11 @@ class Policy:
             if exp < today:
                 ignored.append((ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：已於 {exp} 過期"))
                 continue
+            try:
+                compile_path_glob(ex["path_glob"])
+            except InvalidPathGlobError as e:
+                ignored.append((ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：path_glob 無法解析（{e}）"))
+                continue
             valid.append(dict(ex, expires=str(exp)))
         return ProjectPolicy(self, valid, ignored, scope=scope)
 
@@ -340,7 +440,8 @@ class ProjectPolicy:
     def classify(self, rule_id: str, path: str | None, agent_id: str | None = None,
                  requested: str | None = None, agent: dict | None = None) -> dict:
         """發現的政策 tier 與例外紀錄：{"policy_tier", "exception"}。tier 為 Policy.cap(rule_id, requested)
-        （呼叫端只能先降級）；rule_id 相等且 fnmatchcase(path, path_glob) 的例外命中 → advisory，發現保留，
+        （呼叫端只能先降級）；rule_id 相等且 path_matches(path, path_glob)（嚴格 glob，*／?／[...] 不跨越 /，
+        ** 整段元件跨越零到多層目錄，#159）的例外命中 → advisory，發現保留，
         exception 為 finding.schema.json 的固定五欄；沒有命中 → None。AGENT_SCOPED_RULES 的例外另須 agent_id 相同。
         例外不放行本次變更引入的發現（#163），命中卻不套用時維持原 tier，原因由 report 列出：
           - diff 範圍的 DIFF_UNEXEMPT_GATES：只掃本次變更，每筆發現都是本次引入的；
@@ -348,7 +449,7 @@ class ProjectPolicy:
         tier = self._policy.cap(rule_id, requested)
         scoped = rule_id in AGENT_SCOPED_RULES
         ex = None if path is None else next(
-            (e for e in self._valid if e["rule_id"] == rule_id and fnmatch.fnmatchcase(path, e["path_glob"])
+            (e for e in self._valid if e["rule_id"] == rule_id and path_matches(path, e["path_glob"])
              and (not scoped or (agent_id is not None and e.get("agent_id") == agent_id))), None)
         if ex is None:
             return {"policy_tier": tier, "exception": None}
@@ -390,7 +491,7 @@ class ProjectPolicy:
         # 只列本閘門的規則；分不出閘門（缺 rule_id、trivy: 同時用於 G1／G3）→ 每個閘門都列，寧可重複不可漏看
         unapplied = [(ex["rule_id"], f"{ex['rule_id']} @ {ex['path_glob']}：{rule_gate(ex['rule_id'])} 例外缺 agent_id，未套用")
                      for ex in self._valid if ex["rule_id"] in AGENT_SCOPED_RULES and not ex.get("agent_id")
-                     and any(fnmatch.fnmatchcase(p, ex["path_glob"]) for p in paths)]
+                     and any(path_matches(p, ex["path_glob"]) for p in paths)]
         mine = [text for rid, text in self._ignored + unapplied if rid is None or rule_gate(rid) in (None, gate)]
         if mine:
             notes.append("忽略的例外：" + "；".join(mine))
@@ -592,7 +693,7 @@ def selftest() -> list[str]:
             Policy(root, risk_tier="L2"); fails.append("tier_overrides 有未知層級 L9 應拋出例外")
         except ValueError:
             pass
-        # for_project → ProjectPolicy.classify：rule_id 相等且 fnmatchcase(path, path_glob) → 命中，tier 降為 advisory、發現保留
+        # for_project → ProjectPolicy.classify：rule_id 相等且 path_matches(path, path_glob) → 命中，tier 降為 advisory、發現保留
         ok_ex = {"rule_id": "vibesec.g9.a", "path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01"}
         want = {"path_glob": "lab/**", "reason": "靶場", "approved_by": "@o", "expires": "2099-01-01", "agent_id": None}
         (root / "config/policy/blocking-policy.yaml").write_text(yaml.safe_dump(doc(blocking=[{"rule_id": "vibesec.g9.a", "why": "x"}])))
@@ -607,6 +708,17 @@ def selftest() -> list[str]:
         got = pp.classify("vibesec.g9.a", "lab/app/main.py")
         if got != {"policy_tier": "advisory", "exception": want}:
             fails.append(f"rule_id 與 path_glob 都符合 → advisory 並帶固定 5 欄的例外紀錄；得到 {got!r}")
+        # #159：嚴格 glob（*／?／[...] 不跨越 /，** 整段元件跨越零到多層，無法解析 → 忽略）
+        if not path_matches("app/a.py", "app/*.py") or path_matches("app/x/a.py", "app/*.py"):
+            fails.append("嚴格 glob：app/*.py 應命中 app/a.py、不命中 app/x/a.py")
+        if not path_matches("a/b", "a/**/b") or not path_matches("a/x/b", "a/**/b") or path_matches("a/b", "a?b"):
+            fails.append("嚴格 glob：a/**/b 應命中 a/b 與 a/x/b；? 不得比對 /")
+        if path_matches("App/a.py", "app/*.py"):
+            fails.append("嚴格 glob：應大小寫敏感")
+        pp_bad = pps([dict(ok_ex, path_glob="a**b"), dict(ok_ex, path_glob="app/[a-z")])
+        if pp_bad.classify("vibesec.g9.a", "a/x/b")["exception"] or len(pp_bad.ignored) != 2 \
+                or not all("path_glob 無法解析" in m for m in pp_bad.ignored):
+            fails.append(f"無法解析的 path_glob 應不套用並列入 ignored；得到 {pp_bad.ignored!r}")
         for rid, path in (("vibesec.g9.b", "lab/app/main.py"), ("vibesec.g9.a", "src/main.py"), ("vibesec.g9.a", None)):
             got = pp.classify(rid, path)
             if got != {"policy_tier": base_policy.tier(rid), "exception": None}:

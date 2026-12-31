@@ -373,12 +373,18 @@ def _check_rule_implementations():
         _blocking = {r.get("rule_id") for r in _pol.get("blocking") or [] if isinstance(r, dict)}
         for _t in (_pol.get("tier_overrides") or {}).values():
             _blocking |= set((_t or {}).get("promote_to_blocking") or [])
-        # exceptions 的 path_glob 以 fnmatch 比對：單一 * 也會跨越 /（app/*.py 命中 app/x/y.py），範圍可能比核准者預期大。
-        # 比對方式不改（是否改嚴格 glob 見 #159），只提醒
+        # exceptions 的 path_glob 以嚴格 glob 比對（*／?／[...] 不跨越 /，** 須獨立為整段元件，#159）：
+        # 無法解析的樣式在執行期會被 fail-closed 忽略，驗證階段直接記為錯誤
+        from vibesec_policy import InvalidPathGlobError, compile_path_glob
         for _ex in _pol.get("exceptions") or []:
-            _g = str((_ex or {}).get("path_glob") or "") if isinstance(_ex, dict) else ""
-            if re.search(r"(?<!\*)\*(?!\*)", _g):
-                warn(f"blocking-policy exceptions {_ex.get('rule_id')} @ {_g}：單一 * 以 fnmatch 比對會跨越 /，範圍可能比預期大")
+            if not isinstance(_ex, dict):
+                continue
+            _g = _ex.get("path_glob")
+            if isinstance(_g, str):
+                try:
+                    compile_path_glob(_g)
+                except InvalidPathGlobError as _e:
+                    err(f"blocking-policy exceptions {_ex.get('rule_id')} @ {_g}：path_glob 無法解析（{_e}）")
         _auto = {_VARIANT.sub("", r) for r in known_rules
                  if r in set(re.findall(r"vibesec\.g[0-6]\.[a-z0-9-]+", (ROOT / "config/semgrep/vibesec-rules.yaml").read_text(encoding="utf-8")))}
         for f in _emitters:
