@@ -78,6 +78,7 @@ python3 scripts/compare_reviews.py --dir reports/comparison/run-01 [--rulings ru
 
 - 保留集（held-out）**高風險召回率不低於最佳單模型**；整體召回率目標 **+10 個百分點**；最終發現**精確率 ≥ 80%**。附樣本數與不確定性，不宣稱小樣本能證明全面安全。
   - 與單模型的召回率比較以**裁決前**的數字為準（`compare_reviews.py` 的 `pre_ruling`、`vs_single`，#577）：人工裁決修正的是分歧，那是人的工作，不是第二個模型的增益。裁決後的數字與交人工的件數（人工成本）另外報告。
+  - 程式判定內建於 `scripts/compare_reviews.py` 的 `acceptance` 區塊（#371）：高風險案例沿用 `scripts/review_risk.py` 分類；精確率以 Wilson 95% 區間、整體與高風險召回率差以配對比例差（Agresti-Min 95% 區間）判定。區間跨過門檻、樣本數不足或報告非 `complete` 時一律記為 `inconclusive`（無法判定），不誤判為通過。
 - 每件正式發現都有可追溯證據；有 CVSS 的案件都有完整向量且計算可重現（由 `scripts/cvss.py` 確定性計分並經 `gate_result.py` 驗證一致，見 docs/10）。
 - **XSS 與 CSP 分別測試**；授權包含跨角色與跨租戶；供應鏈包含套件、建置與發布三層。
 - API 失敗、工具逾時、缺帳號／文件、環境無法啟動時標示 `incomplete`，**不產生「通過」**。
