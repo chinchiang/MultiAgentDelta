@@ -15,6 +15,8 @@
   ],
   "properties": {
     "id": { "type": "string", "pattern": "^VS-[0-9]{8}-[0-9a-f]{8}$", "description": "VS-YYYYMMDD-<8 hex>" },
+    "fingerprint": { "type": ["string", "null"], "pattern": "^fp:[0-9a-f]{16}$", "description": "跨 commit／日期穩定的發現指紋（#540）：程式類依正規化路徑與內容視窗計算，非程式類依穩定識別子計算，不含 commit 與日期" },
+    "first_seen_at": { "type": ["string", "null"], "format": "date-time", "description": "選填：同一 fingerprint 首次發現的 UTC 時間；跨次執行繼承後供 due_date（SLA）計算（#540）" },
     "gate": { "$ref": "#/$defs/gate" },
     "rule_id": { "type": "string", "description": "來源工具或 vibesec 規則 ID，例如 vibesec.g3.sql-string-concat 或 gitleaks:openai-api-key" },
     "title": { "type": "string", "minLength": 1 },

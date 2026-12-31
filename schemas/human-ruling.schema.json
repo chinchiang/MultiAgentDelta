@@ -9,6 +9,7 @@
   "properties": {
     "ruling_version": { "const": 1 },
     "finding_id": { "type": "string", "pattern": "^VS-[0-9]{8}-[0-9a-f]{8}$" },
+    "fingerprint": { "type": ["string", "null"], "pattern": "^fp:[0-9a-f]{16}$", "description": "選填：被裁決發現的穩定指紋（#540）。填寫後可跨 commit 沿用同一指紋的裁決，內容變更（指紋不符）或超過 30 天即 fail-closed 失效" },
     "rule_id": { "type": "string", "minLength": 1, "description": "被裁決發現的 rule_id。裁決只適用於同一條規則的發現：finding_id 相同但 rule_id 不同時，裁決不適用（#572）" },
     "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "裁決所依據的受審 commit（完整 40 碼），即審查紀錄的 commit。裁決不得沿用到另一個 commit 的審查紀錄（#572）" },
     "decided_by": {
