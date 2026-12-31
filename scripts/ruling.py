@@ -159,6 +159,8 @@ def ruling_errors(ruling: dict, now: datetime.datetime | None = None) -> list[st
         errs.append("next_review_by 只用於 defer")
     if ruling.get("incident_confirmed") is True and dec != "confirm":
         errs.append("incident_confirmed 只能在 decision 為 confirm 時設為 true（#473）")
+    if ruling.get("secret_live") is not None and dec != "confirm":
+        errs.append("secret_live 只能在 decision 為 confirm 時設為 true 或 false（#544）")
     return errs
 
 
@@ -341,6 +343,10 @@ def apply(ruling: dict, finding: dict, ruling_path: str) -> dict:
         review["incident_confirmed"] = True
     else:
         review.pop("incident_confirmed", None)
+    if dec == "confirm" and ruling.get("secret_live") is not None:
+        f["secret_live"] = ruling["secret_live"]
+    elif dec != "confirm":
+        f.pop("secret_live", None)
     have = {(e["kind"], e["ref"]) for e in f.get("evidence_refs", [])}
     for e in ruling.get("evidence_refs") or []:
         if (e["kind"], e["ref"]) not in have:

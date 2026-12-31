@@ -108,6 +108,8 @@ python3 scripts/g2_secrets.py --target ../MultiAgentBeta --out-dir reports/raw/G
 
 GitHub 原生 Secret Scanning + Push Protection 若可用，開啟後與 gitleaks 並行（互補：GitHub 有合作夥伴驗證金鑰是否有效）。
 
+**金鑰有效性（`secret_live`，#544）**：gitleaks 與 `scripts/g2_secrets.py` **不主動向外部服務發送驗證請求**（避免將疑似金鑰外傳，違反 AGENTS.md 規則 7）。未經人工驗證前，發現的 `secret_live` 一律為 `null`（未知，不是 `false`）；人工核對（可引用 GitHub Secret Scanning 合作夥伴驗證結果或內部撤銷紀錄作為 `advisory` 證據）後，於 `rulings/<finding_id>.yaml` 設 `decision: confirm` 與 `secret_live: true`（升為正式 P0、E3）或 `secret_live: false`（已撤銷／無效，不列為 P0），由 `scripts/ruling.py apply` 寫回發現。
+
 **支援範圍**：gitleaks 比對文字樣式，不分程式語言；`.env` 防護看檔名與 Git 追蹤狀態。
 
 ## 工具與設定檔

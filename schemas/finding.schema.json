@@ -115,6 +115,7 @@
     },
     "created_at": { "type": "string", "format": "date-time" },
     "notes": { "type": ["string", "null"] },
+    "secret_live": { "type": ["boolean", "null"], "description": "選填（預設 null，未驗證）：僅由人工裁決（rulings/*.yaml）寫入，true 表示經確認仍有效、false 表示已撤銷／無效；未驗證前一律為 null，不是 false（#544）" },
     "exception": {
       "description": "命中的 blocking-policy 例外（只把 blocking 降為 advisory，發現保留）；閘門以 vibesec_policy.Exceptions.record 產生，harness 原樣搬入。沒有命中 → 省略。",
       "type": "object",

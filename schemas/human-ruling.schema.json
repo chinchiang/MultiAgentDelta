@@ -34,6 +34,10 @@
       "default": false,
       "description": "選填（預設 false）：人工確認此發現已伴隨實際入侵或外洩跡象，僅允許搭配 decision: confirm。設為 true 時，優先序查表直接升為正式 P0（0 天 SLA，只升不降；#473）"
     },
+    "secret_live": {
+      "type": ["boolean", "null"],
+      "description": "選填（預設 null，未驗證）：人工確認外洩金鑰是否仍有效（true）或已撤銷／無效（false），僅允許搭配 decision: confirm 且附硬證據（#544）。gitleaks 不主動驗證，未驗證前維持 null"
+    },
     "basis": {
       "type": "string",
       "enum": ["reproduced", "manual_review", "scope_exclusion", "compensating_control", "insufficient_evidence"],
