@@ -16,6 +16,7 @@ targets:
   # 但以本筆宣告（LAB_ORIGIN）明確傳給探針。
   "http://127.0.0.1:8000":
     name: vulnapp
+    data_class: internal   # 靶場回應屬一般內部合成資料；外部受測服務須於此宣告 data_class（由 CODEOWNERS 審查）才允許執行 G6 redteam（#359）
     # 以下重現 #319 之前探針實際打的路徑（不存在的路徑回 404，也算有回應）。
     # api_paths：cors_reflect_origin 帶陌生 Origin 逐條 GET；debug_stacktrace 逐條 POST 型別混淆的 JSON（/chat 會洩漏 stack trace）
     api_paths: ["/me", "/users", "/admin/users", "/api/me", "/profile", "/users/me", "/account", "/openapi.json", "/",
