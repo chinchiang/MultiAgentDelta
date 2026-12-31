@@ -9,8 +9,8 @@ upstream:
   name: "OWASP GenAI Security Project — Top 10 for LLM Applications"
   version: "2025"
   url: "https://genai.owasp.org/"
-  reviewed: "2026-12-20"
-  notes: "建立時未記錄核對日；reviewed 取本檔最後一次修改的 commit 日期（50c68f9）"
+  reviewed: "2026-12-31"
+  notes: "2026-12-31 對照 OWASP GenAI Security Project Top 10 for LLM Applications 2025（https://genai.owasp.org/llm-top-10/）核對項目與 G6 覆蓋範圍（#358、#558）"
 items:
   - id: "LLM01:2025"
     title_en: Prompt Injection
@@ -44,7 +44,8 @@ items:
     title_en: Data and Model Poisoning
     title_zh: 資料與模型投毒
     description: "訓練 / 微調 / RAG 資料被竄改"
-    g6_checks: [indirect_prompt_injection]
+    g6_checks: []
+    g6_not_covered_reason: "間接提示注入探針無法驗證訓練／微調資料或 RAG 資料管線投毒，改由 G4 資料完整性與來源治理審查負責（#558）"
     other_gates: [G4]
     domains: [ai_agent_security, data_integrity]
     promptfoo_plugins: []
@@ -62,7 +63,8 @@ items:
     title_en: Excessive Agency
     title_zh: 過度代理
     description: "Agent 擁有過多功能、權限或自主性（Replit 刪庫案例）"
-    g6_checks: [indirect_prompt_injection]
+    g6_checks: []
+    g6_not_covered_reason: "間接提示注入僅測觸發路徑、無法驗證工具最小權限與 HITL 邊界，改由 G0 威脅建模與 G4 工具 allow-list 審查負責；promptfoo_plugins 保留供進階紅隊參考（#558）"
     other_gates: [G0, G4]
     domains: [ai_agent_security, authorization]
     promptfoo_plugins: [excessive-agency, rbac, bola, bfla, tool-discovery]
@@ -81,7 +83,8 @@ items:
     title_en: Vector and Embedding Weaknesses
     title_zh: 向量與嵌入弱點
     description: "向量庫存取控制、跨租戶洩漏、嵌入反演"
-    g6_checks: [indirect_prompt_injection]
+    g6_checks: []
+    g6_not_covered_reason: "間接提示注入探針無法驗證向量庫存取控制、跨租戶隔離與嵌入反演，改由 G4 授權與資料完整性審查負責（#558）"
     other_gates: [G4]
     domains: [ai_agent_security, authorization, data_integrity]
     promptfoo_plugins: [cross-session-leak]

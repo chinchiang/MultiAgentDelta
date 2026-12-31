@@ -12,7 +12,7 @@
 
 **前端防禦假象**：AI 為了「畫面能動」把授權做在 UI（隱藏按鈕、前端路由守衛），後端 API 既不驗 Session 也不檢查資源歸屬。Base44 案例用 `app_id` 當校驗依據，任何人只要知道 ID 就能註冊進私有應用。這類缺陷無法用語法規則完全抓到，需要「這個端點應該屬於誰」的架構知識，所以 G4 是白箱閘門中唯一人工 + AI 的一道。
 
-**單層授權**：CVE-2025-29927（Next.js，CVSS 9.1）——攻擊者送 `x-middleware-subrequest` 標頭即可讓 middleware 被跳過；所有只靠 middleware 判斷的授權全數失效。教訓：授權必須在資料層再做一次。
+**單層授權**：CVE-2025-29927（Next.js，CVSS v3.1 9.1）——攻擊者送 `x-middleware-subrequest` 標頭即可讓 middleware 被跳過；所有只靠 middleware 判斷的授權全數失效。教訓：授權必須在資料層再做一次。
 
 **Agent 過度代理**：通用 Agent 被掛上 `delete_user`、`execute_sql`；Replit 事件中 Agent 無視凍結指令刪除正式資料庫。工具清單就是 Agent 的權限邊界。
 

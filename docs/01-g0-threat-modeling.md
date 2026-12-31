@@ -183,7 +183,7 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 |---|---|---|---|
 | **L1** 純內部、不含 LLM、不處理個資 | 閘門不因 L1 跳過；G1、G2 以外閘門（含 G0）的規則降為 advisory、發現保留（`applies_only_to_gates`，見 docs/08 ApplyPolicy） | G1 冷卻期 + 黑名單；G2 全歷史 | 全開源：Semgrep CE + Trivy + Gitleaks |
 | **L2** 對外或處理業務資料 | G1–G6 全開 | G3 需跨檔污點（Semgrep Pro 或夜間 CodeQL）；G5 需雙帳號 BOLA；G6 五項檢查 | 建議組合（非本 repo 現況，現況為 Semgrep CE、CodeQL、Checkov、Trivy、ZAP、promptfoo、garak）：Semgrep Pro / CodeQL + Socket / DevSentinel + Trivy + Burp Suite Pro + PyRIT / promptfoo |
-| **L3** 對外 + 個資 / 商業機密 + 高權限 Agent | G1–G6 全開且深度加倍 | 正式威脅建模（ASVS 5.0 L3 明列）；委外滲透；商用 AI 紅隊平台；沙箱隔離 + HITL 為必要；`review.min_families_for_high_risk` 建議提高到 3 | 建議組合（規劃，非現況）：Checkmarx / Snyk + SonarQube AI Code Assurance + 商用 DAST + 委外滲透；對齊 EU CRA / ISO 27001 |
+| **L3** 對外 + 個資 / 商業機密 + 高權限 Agent | G1–G6 全開且深度加倍 | 正式威脅建模（VibeSec L3 要求；ASVS 5.0 已移除 4.0 獨立威脅建模章節、改分散於各章與 V15.1）；委外滲透；商用 AI 紅隊平台；沙箱隔離 + HITL 為必要；`review.min_families_for_high_risk` 建議提高到 3 | 建議組合（規劃，非現況）：Checkmarx / Snyk + SonarQube AI Code Assurance + 商用 DAST + 委外滲透；對齊 EU CRA / ISO 27001 |
 
 ## MAESTRO 七層對照表（CSA，2025 年 2 月）
 
@@ -194,8 +194,8 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 | `MAESTRO-L3` | Agent Frameworks | 工具缺 allow-list、System Prompt 寫死金鑰、MCP 工具描述投毒 | 通用 Agent 掛 `execute_sql`；金鑰寫在 prompt 模板；MCP 未用 RFC 8707 | G4、G2 |
 | `MAESTRO-L4` | Deployment & Infrastructure | Agent 對正式 DB 破壞性權限、IaC 未強制 IMDSv2、容器 root | Replit 刪庫；AI 生成 Terraform 省略 `metadata_options` | G3、G4 |
 | `MAESTRO-L5` | Evaluation & Observability | 缺稽核日誌、未設用量限制（Denial of Wallet） | 聊天端點無 Token 配額；工具呼叫未記錄 | G6、治理監控 |
-| `MAESTRO-L6` | Security & Compliance | 前端防禦假象、單層授權繞過、合規證據缺失 | Base44 以 app_id 當校驗；CVE-2025-29927 middleware 繞過 | G4、G5 |
-| `MAESTRO-L7` | Agent Ecosystem | 過度信任 AI、Rules File Backdoor、供應鏈蠕蟲濫用本機 AI CLI | Nx s1ngularity / Shai-Hulud；`.cursorrules` 零寬字元；Perry et al. 的 automation bias | G0、G1 |
+| `MAESTRO-L6` | Security & Compliance | 橫跨各層的縱向安全控制與合規缺口（前端防禦假象、單層授權繞過、合規證據缺失） | Base44 以 app_id 當校驗；CVE-2025-29927 middleware 繞過 | G4、G5 |
+| `MAESTRO-L7` | Agent Ecosystem | Agent 與人類／工具／其他 Agent 互動與生態系治理風險（過度信任 AI、Rules File Backdoor、本機 AI CLI 供應鏈濫用） | Nx s1ngularity / Shai-Hulud；`.cursorrules` 零寬字元；Perry et al. 的 automation bias | G0、G1 |
 
 機讀版：`config/catalogs/maestro-layers.yaml`。每個 `components[]` 可填 `maestro_layer`（1–7），標示元件所屬的 MAESTRO 層。目前沒有任何腳本讀取這個欄位，只供人工與 LLM 審查參考。
 
@@ -209,7 +209,7 @@ LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提�
 | CWE | `CWE-250`（過度權限）、`CWE-1427`（LLM prompt 輸入未中和） | G0 威脅條目常對到的根因 CWE，正式 CWE 由執行閘門填 |
 | LLM Top 10 2025 | `LLM06:2025` Excessive Agency、`LLM01:2025` Prompt Injection、`LLM03:2025` Supply Chain | Agent 能力盤點直接對應 |
 | MAESTRO | `MAESTRO-L1`–`MAESTRO-L7` | 見上表 |
-| 合規 | NIST AI RMF 1.0 Map；ASVS 5.0.0 L3 正式威脅建模；ISO 27001:2022 風險評鑑與處置紀錄 | 以 `decisions[]` 與 g0-report 為證據 |
+| 合規 | NIST AI RMF 1.0 Map；ASVS 5.0.0 文件化安全決策（V15.1）與 VibeSec L3 正式威脅建模；ISO 27001:2022 風險評鑑與處置紀錄 | 以 `decisions[]` 與 g0-report 為證據 |
 
 ASVS ID 為 vibesec 自編到節，非官方需求編號（見 `config/catalogs/asvs-5.0-controls.yaml` 免責）。
 
