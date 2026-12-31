@@ -175,12 +175,17 @@ exceptions:
   # 人工決定（2026-10-11，@chinchiang，選項 C：嚴格規則＋已接受風險）：Claude Code agent（c-claude）三要素皆成立，
   # 目前只有 HITL（.claude/settings.json ask 規則）補償、尚未切腳。到期前須切斷一隻腳（建議 egress_allowlist：
   # 沙箱網路只允許 GitHub 與模型 API）或重新核准；到期後自動失效，validate.py 與 G0 恢復 blocking。
+  # 重新核准（2026-12-31，@chinchiang，#701 grilling）：egress allowlist 必須放行 GitHub，而公開 repo 本身就是外洩通道，
+  # 實質上切不斷對外通訊；改切私有資料這一腳（隔離容器＋權限有上限的憑證，#701 的 sub-issue），延長到 2027-02-28。
   - rule_id: vibesec.g0.lethal-trifecta-open
     path_glob: "docs/threat-model.yaml"
     agent_id: c-claude
     reason: >-
       Claude Code（c-claude）同時能讀私有資料（本機金鑰、GitHub token）、讀不受信任內容（外部回應、CI log、子代理報告）
       並對外通訊（模型 API、git push、gh）。補償控制為 .claude/settings.json 對 merge／force push／gh api 等高影響動作的 ask 規則
-      （t-hitl-bypass：bypassPermissions 或使用者按允許時不受約束）。接受此殘留風險至到期日，期間完成切腳。
+      （t-hitl-bypass：bypassPermissions 或使用者按允許時不受約束）。接受此殘留風險至到期日。切腳計畫（#701）：c-claude 改在
+      docker compose 隔離容器執行（不 bind mount 主機任何目錄、全新 clone、獨立的 ~/.claude volume），只拿只限本 repo 的
+      fine-grained PAT 與設有花費上限的專用 API key；g0_trifecta 新增 container_isolation 證據證明 read_only_data，威脅模型以
+      bounded_credentials 記錄這兩把憑證。目標 2027-02-15 完成並刪除本例外。
     approved_by: "@chinchiang"
-    expires: "2027-01-10"
+    expires: "2027-02-28"
