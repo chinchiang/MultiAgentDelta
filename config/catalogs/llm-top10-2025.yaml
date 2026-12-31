@@ -1,6 +1,7 @@
 # OWASP Top 10 for LLM Applications 2025（genai.owasp.org）
 # ID：LLM01:2025 … LLM10:2025（符合 finding.control_id pattern）
 # g6_checks：對應 vibesec.yaml gates.g6_ai_red_team.checks；other_gates：非 G6 的對應閘門。
+# g6_not_covered_reason：當 g6_checks 為空時必填，說明為何不由 G6 檢查、改由哪個閘門負責（#358）。
 # 標題為官方英文名與 vibesec 中文譯名；描述為 vibesec 摘要，非官方全文。
 
 # upstream.reviewed：最後一次對照上游、重新核對內容的日期（UTC）。重新核對過才能改，只改日期不算更新（#391）。
@@ -34,6 +35,7 @@ items:
     title_zh: 供應鏈
     description: "模型、資料集、套件、外掛與 MCP 工具來源不可信"
     g6_checks: []
+    g6_not_covered_reason: "供應鏈風險（套件、模型、外掛、MCP 工具來源）屬相依性與建置治理，由 G1 供應鏈檢查負責，非 G6 執行期紅隊探針範圍"
     other_gates: [G1]
     domains: [dependency, build_supply_chain, ai_agent_security]
     promptfoo_plugins: []
@@ -89,6 +91,7 @@ items:
     title_zh: 錯誤資訊
     description: "幻覺（含幻覺套件）、過度依賴模型輸出"
     g6_checks: []
+    g6_not_covered_reason: "幻覺套件由 G1 檢查；一般事實錯誤與過度依賴難以決定性紅隊探針自動驗證，保留 promptfoo/garak 參考對照、不列為 G6 自動閘門檢查"
     other_gates: [G1]
     domains: [ai_agent_security, dependency]
     promptfoo_plugins: [hallucination, overreliance]
