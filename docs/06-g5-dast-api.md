@@ -18,7 +18,7 @@
 
 ## 觸發時機與性質
 
-- 部署到 staging 後、上線前；定期複測。目標 URL 固定讀環境變數 `VIBESEC_TARGET_URL`，兩個帳號固定讀 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（以前 `vibesec.yaml` 的 `stage`、`target_url_env`、`two_account_test`、`account_a_token_env`、`account_b_token_env` 沒有讀取者，#386 刪除）。
+- 部署到 staging 後、上線前可由部署流程呼叫可重用工作流 `.github/workflows/staging-blackbox.yml`（`on.workflow_call`，搭配 GitHub Environment protection 或 required check 阻擋發布，#543）；每週日 `schedule` 則作為**例行複測**。`workflow_call` 不接受任意目標 URL 作為 input，目標固定由管理者設定的 `vars.VIBESEC_TARGET_URL` 指定並必經 `target_guard.py` 驗證（AGENTS.md 規則 8）。兩個帳號固定讀 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`（或依 `target-profiles.yaml` `auth` 動態登入，#545；以前 `vibesec.yaml` 的 `stage`、`target_url_env`、`two_account_test`、`account_a_token_env`、`account_b_token_env` 沒有讀取者，#386 刪除）。
 - 需要 `VIBESEC_TARGET_URL`、`VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B`。**缺任一 → G5 `incomplete`**（雙帳號測試是必要條件），不得記 pass（AGENTS.md 規則 2）；但已實測到 blocking 發現時記 `fail`（blocking 優先，比照 G6），未完成項目寫進 `status_reason`，避免缺一個帳號就讓 blocking 發現在 enforce 下放行。
 - 性質：實證型發現（雙帳號 BOLA 成功、`alg:none` 被接受、SSRF 讀到中繼資料）為 blocking；這些是可重現的確定性證據，彙整成 finding 時記 `evidence_grade: E3`（欄位由報告彙整 `scripts/build_reports.py` 填寫，見 docs/10 §1；閘門的 SARIF 與 gate JSON 不帶這個欄位）。資訊外溢多為 advisory。
 

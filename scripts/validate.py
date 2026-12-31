@@ -1098,6 +1098,8 @@ def _check_ci_invariants():
             err(f".github/workflows/staging-blackbox.yml：{_m}（規則 8，#505）"); _n_ci += 1
         for _m in _ci.zap_auth_wiring(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
             err(f".github/workflows/staging-blackbox.yml：{_m}（規則 7，#354）"); _n_ci += 1
+        for _m in _ci.staging_workflow_call_wiring(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
+            err(f".github/workflows/staging-blackbox.yml：{_m}（規則 8，#543）"); _n_ci += 1
         for _m in _ci.blackbox_artifact_scope(yaml.safe_load(_wf["staging-blackbox.yml"]) or {}):
             err(f".github/workflows/staging-blackbox.yml：{_m}（規則 7，#510）"); _n_ci += 1
     # workflow 的 semgrep 經 semgrep_registry.py 取得 registry 規則集、帶 -j SEMGREP_MAX_JOBS（#374）。

@@ -634,6 +634,44 @@ def zap_auth_wiring(staging: dict) -> list[str]:
     return out
 
 
+_TARGET_INPUT_PAT = re.compile(r"(url|target|host|origin|endpoint)", re.I)
+
+
+def staging_workflow_call_wiring(staging: dict) -> list[str]:
+    """staging-blackbox.yml 的可重用 workflow_call 上線前閘門入口（AGENTS.md 規則 8，#543）：
+    - 必須定義 on.workflow_call 並輸出 g5_status／g6_status；
+    - workflow_call 與 workflow_dispatch 都不得接受可覆寫目標 URL 的 inputs（目標只能由 vars.VIBESEC_TARGET_URL
+      指定並經 _trusted/scripts/target_guard.py check 驗證允許清單）。"""
+    out: list[str] = []
+    triggers = staging.get("on")
+    if triggers is None:
+        triggers = staging.get(True)   # PyYAML 1.1 會將未引號的 `on:` 解析為 bool True
+    if not isinstance(triggers, dict) or "workflow_call" not in triggers:
+        return ["缺少 on.workflow_call 入口（部署流程無法呼叫上線前閘門，#543）"]
+    wc = triggers.get("workflow_call")
+    if not isinstance(wc, dict):
+        wc = {}
+    outputs = wc.get("outputs") if isinstance(wc.get("outputs"), dict) else {}
+    for key in ("g5_status", "g6_status"):
+        if key not in outputs:
+            out.append(f"workflow_call.outputs 缺少 {key}（呼叫端無法判斷閘門結果，#543）")
+    for trig in ("workflow_call", "workflow_dispatch"):
+        cfg = triggers.get(trig)
+        inputs = cfg.get("inputs") if isinstance(cfg, dict) and isinstance(cfg.get("inputs"), dict) else {}
+        bad_inputs = [k for k in inputs if _TARGET_INPUT_PAT.search(str(k))]
+        if bad_inputs:
+            out.append(f"on.{trig}.inputs 不得接受目標 URL 參數 {bad_inputs}（目標只能來自 vars.VIBESEC_TARGET_URL 與允許清單，規則 8，#543）")
+    # 確認目標步驟仍呼叫受信任樹的 target_guard.py check
+    guard_found = False
+    for job in (staging.get("jobs") or {}).values():
+        for st in (job or {}).get("steps") or []:
+            if "python3 _trusted/scripts/target_guard.py check" in _code_lines(st) or "python3 -I _trusted/scripts/target_guard.py check" in _code_lines(st):
+                guard_found = True
+    if not guard_found:
+        out.append("缺少受信任樹 _trusted/scripts/target_guard.py check 目標授權檢查（規則 8，#543）")
+    return out
+
+
 def blackbox_egress_wiring(staging: dict) -> list[str]:
     """第三方工具只能打授權目標（AGENTS.md 規則 8，#505）：
     - 不用 zaproxy/action-*（它們會另外上傳完整報告，#510）；ZAP API Scan 以 zap-api-scan.py 執行並帶 -O <值>
