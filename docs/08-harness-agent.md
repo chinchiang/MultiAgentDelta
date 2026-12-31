@@ -320,7 +320,10 @@ CLI 讀同一份 `vibesec.yaml`，實作同一個狀態機，透過 `config/prov
 
 ## 12. 資料駐留規則
 
-每個 provider 在 `config/providers.yaml` 宣告 `allowed_data_classes`（`public / internal / confidential / pii`）。harness 送審前要替每個發現決定資料分級：
+每個 provider 在 `config/providers.yaml` 宣告 `allowed_data_classes`（`public / internal / confidential / pii`）。規則 7 同樣約束**執行 `/vibesec-harness` 的主 agent（orchestrator）本身**（#542），不只約束 `review_provider.py`：
+
+- **步驟 0 主 agent 守衛（`scripts/harness_data_guard.py`，#542）**：主 agent 在讀取受驗樹原始碼或工具原始輸出之前，先依目標威脅模型的 `assets[].sensitivity` 最高等級判定專案資料分級（無威脅模型一律視為 `confidential`），並以 `vibesec_providers.may_send` 檢查主 agent 所用 provider（預設 `anthropic-cloud`，可由 `VIBESEC_ORCHESTRATOR_PROVIDER` 指定地端／內網 provider）。若不允許，主 agent 必須**拒跑**（退出碼 2）、將狀態記為 `incomplete`，並指引改走純 CLI／CI 路徑（§10(b)/(c)）或改用地端 orchestrator。
+- harness 送審前要替每個發現決定資料分級：
 
 - 取 `location.path` 對應元件在威脅模型 `assets[].sensitivity` 的最高等級；無威脅模型時一律視為 `confidential`。
 - 程式碼片段本身預設 `internal`；含祕密（即使已遮罩）、個資樣本、客戶資料 → `confidential` 或 `pii`。

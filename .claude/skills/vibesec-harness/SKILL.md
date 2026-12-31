@@ -25,6 +25,11 @@ description: 依 vibesec.yaml 執行 G0–G6 閘門、彙整發現、呼叫 revi
 
 ```bash
 TARGET="${TARGET:-.}"     # --target 的值；未給為本 repo
+# 規則 7（#542）：主 agent（orchestrator）本身亦受資料分級約束。讀取任何受驗樹原始碼或工具輸出前先執行守衛：
+# 無威脅模型一律視為 confidential；若主 agent 所用 provider（預設 anthropic-cloud，地端執行可設 VIBESEC_ORCHESTRATOR_PROVIDER）
+# 的 allowed_data_classes 不含該分級 → 立即停止、不得讀取受驗樹原文與工具輸出，寫 reports/summary.md 標記 incomplete
+# 並指引改走純 CLI／CI 路徑（docs/08 §10(c)）或改用地端 orchestrator。
+python3 scripts/harness_data_guard.py --target "$TARGET" --orchestrator-provider "${VIBESEC_ORCHESTRATOR_PROVIDER:-anthropic-cloud}"
 cat vibesec.yaml config/policy/blocking-policy.yaml config/providers.yaml
 ls config/catalogs/
 git -C "$TARGET" rev-parse HEAD; git -C "$TARGET" rev-parse --abbrev-ref HEAD

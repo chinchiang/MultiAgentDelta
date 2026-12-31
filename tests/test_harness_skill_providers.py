@@ -52,6 +52,16 @@ class Step0CoversConfidentialProviders(unittest.TestCase):
         missing = sorted(env for env in confidential_providers().values() if f"`{env}`" not in item)
         self.assertEqual(missing, [], "「family 門檻」那一段沒有列出能收 confidential 的 provider 的金鑰")
 
+    def test_step0_runs_orchestrator_data_guard(self):
+        """步驟 0 必須先執行 scripts/harness_data_guard.py 檢查主 agent 資料分級，不符時拒跑記 incomplete（#542）。"""
+        text = SKILL.read_text(encoding="utf-8")
+        step0 = text[text.find("## 步驟 0"):text.find("## 步驟 1")]
+        self.assertIn("scripts/harness_data_guard.py", step0)
+        self.assertIn("--orchestrator-provider", step0)
+        self.assertIn("incomplete", step0)
+        # 必須在 cat vibesec.yaml 之前執行（不先讀受驗樹）
+        self.assertLess(step0.find("scripts/harness_data_guard.py"), step0.find("cat vibesec.yaml"))
+
 
 if __name__ == "__main__":
     unittest.main()
