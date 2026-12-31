@@ -28,8 +28,19 @@
 from __future__ import annotations
 import argparse, hashlib, json, math, pathlib, sys, tempfile
 
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import review_risk  # noqa: E402
+
 STATES = ("ran", "missing", "timeout", "error", "refused")
 VERDICT = {"confirm": "flag", "refute": "clear", "uncertain": "uncertain"}
+ACCEPTANCE_THRESHOLDS = {
+    "precision_min": 0.80,
+    "recall_delta_min": 0.10,
+    "high_risk_recall_delta_min": 0.0,
+}
 
 
 def wilson(k: int, n: int):
@@ -37,6 +48,203 @@ def wilson(k: int, n: int):
     z = 1.96; p = k / n; d = 1 + z * z / n
     mid, half = (p + z * z / (2 * n)) / d, z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
     return [round(mid - half, 4), round(mid + half, 4)]
+
+
+def paired_diff_ci(n10: int, n01: int, n: int) -> list[float] | None:
+    """Agresti-Min (2005) '+2' 配對比例差 95% 信賴區間（對四格各加 0.5，避免小樣本零寬度區間誤判 pass）。"""
+    if n <= 0:
+        return None
+    z = 1.96
+    n_adj = n + 2.0
+    p10 = (n10 + 0.5) / n_adj
+    p01 = (n01 + 0.5) / n_adj
+    d_adj = p10 - p01
+    se = math.sqrt(max(0.0, (p10 + p01 - d_adj * d_adj) / n_adj))
+    return [round(max(-1.0, d_adj - z * se), 4), round(min(1.0, d_adj + z * se), 4)]
+
+
+def _judge_interval(ci: list[float] | None, threshold: float, n: int) -> str:
+    if ci is None or n <= 0:
+        return "inconclusive"
+    if ci[0] >= threshold:
+        return "pass"
+    if ci[1] < threshold:
+        return "fail"
+    return "inconclusive"
+
+
+def _blocking_rules(policy_path: pathlib.Path = REPO_ROOT / "config/policy/blocking-policy.yaml") -> set[str] | None:
+    try:
+        import yaml
+        pol = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
+    except (ImportError, OSError, Exception):
+        return None
+    out = {r.get("rule_id") for r in pol.get("blocking") or [] if isinstance(r, dict) and r.get("rule_id")}
+    for tier_cfg in (pol.get("tier_overrides") or {}).values():
+        out |= set((tier_cfg or {}).get("promote_to_blocking") or [])
+    return out
+
+
+def _classify_high_risk(case_meta: dict, controls_by_rule: dict[str, set[str]] | None,
+                        blocking_rules: set[str] | None) -> tuple[bool | None, str | None]:
+    """依 review_risk.py 唯一來源判斷評測案例是否為高風險（#371）。無法判斷回傳 (None, reason)。"""
+    if isinstance(case_meta.get("high_risk"), bool):
+        return case_meta["high_risk"], "explicit"
+    rid = case_meta.get("rule_id")
+    if not rid:
+        return None, "answer-key 缺 rule_id，無法判斷高風險案例"
+    tier = case_meta.get("policy_tier")
+    if tier is None:
+        if blocking_rules is None:
+            return None, "answer-key 缺 policy_tier 且無法讀取 blocking-policy.yaml"
+        tier = "blocking" if rid in blocking_rules else "advisory"
+    reason = review_risk.high_risk_reason(str(rid), str(tier), controls_by_rule)
+    return (reason is not None), reason
+
+
+def _pre_ruling_caught(entry: dict) -> bool:
+    """裁決前模型自己（一致且非人工裁決）判 flag。"""
+    return entry.get("outcome") == "decided" and entry.get("source") != "human" and entry.get("decision") == "flag"
+
+
+def evaluate_acceptance(status: str, arms: dict, per_case: dict, key_cases: dict,
+                        controls_by_rule: dict[str, set[str]] | None = None,
+                        blocking_rules: set[str] | None = None) -> dict:
+    """docs/12 §四 驗收門檻程式判定（#371）：一律採裁決前（pre_ruling）與 95% 信賴區間，樣本不足或跨門檻記 inconclusive。"""
+    if controls_by_rule is None:
+        controls_by_rule = review_risk.rule_controls()
+    if blocking_rules is None:
+        blocking_rules = _blocking_rules()
+    a_arm = arms.get("A")
+    base_reason = None
+    if status != "complete":
+        base_reason = f"報告狀態為 {status}（非 complete），無法判定驗收門檻"
+    elif a_arm is None:
+        base_reason = "計畫缺少 A 組（單模型），無法比較"
+    elif a_arm["outcomes"]["incomplete"]:
+        base_reason = "A 組有 incomplete 案例，無法比較"
+
+    pos_pids = sorted(pid for pid, meta in key_cases.items() if meta.get("should_flag") and pid in per_case)
+    hr_pids: list[str] = []
+    hr_unknown_reason: str | None = None
+    for pid in pos_pids:
+        is_hr, why = _classify_high_risk(key_cases[pid], controls_by_rule, blocking_rules)
+        if is_hr is None:
+            hr_unknown_reason = why
+            break
+        if is_hr:
+            hr_pids.append(pid)
+
+    arm_results = {}
+    for arm in sorted(arms):
+        if arm == "A":
+            continue
+        v = arms[arm]
+        arm_reason = base_reason
+        if arm_reason is None and v["outcomes"]["incomplete"]:
+            arm_reason = f"{arm} 組有 incomplete 案例，分母不同"
+        elif arm_reason is None and (a_arm["pre_ruling"]["recall_n"] != v["pre_ruling"]["recall_n"] or not v["pre_ruling"]["recall_n"]):
+            arm_reason = "與 A 組裁決前召回率分母不同或為 0"
+
+        if arm_reason is not None:
+            arm_results[arm] = {
+                "overall": "inconclusive",
+                "checks": {
+                    k: {"status": "inconclusive", "threshold": t, "value": None, "n": 0, "ci_95": None, "note": arm_reason}
+                    for k, t in (("precision", ACCEPTANCE_THRESHOLDS["precision_min"]),
+                                 ("overall_recall_delta", ACCEPTANCE_THRESHOLDS["recall_delta_min"]),
+                                 ("high_risk_recall_delta", ACCEPTANCE_THRESHOLDS["high_risk_recall_delta_min"]))
+                },
+            }
+            continue
+
+        # 1. 最終發現精確率 ≥ 80%（Wilson 95% CI）
+        pre = v["pre_ruling"]
+        p_n = pre["precision_n"]
+        p_ci = pre["precision_95_interval"]
+        p_st = _judge_interval(p_ci, ACCEPTANCE_THRESHOLDS["precision_min"], p_n)
+        precision_chk = {
+            "status": p_st,
+            "threshold": ACCEPTANCE_THRESHOLDS["precision_min"],
+            "value": pre["precision"],
+            "n": p_n,
+            "ci_95": p_ci,
+            "method": "wilson_95",
+            "note": "分母為 0，無法判定" if not p_n else ("區間跨過門檻，樣本不足以判定" if p_st == "inconclusive" else "以 Wilson 95% 區間判定"),
+        }
+
+        # 2. 整體召回率較單模型 +10pp（配對比例差 Agresti-Min 95% CI）
+        paired_pos = [pid for pid in pos_pids if "A" in per_case[pid] and arm in per_case[pid]]
+        n_pos = len(paired_pos)
+        n10 = sum(1 for pid in paired_pos if _pre_ruling_caught(per_case[pid][arm]) and not _pre_ruling_caught(per_case[pid]["A"]))
+        n01 = sum(1 for pid in paired_pos if _pre_ruling_caught(per_case[pid]["A"]) and not _pre_ruling_caught(per_case[pid][arm]))
+        r_val = round((n10 - n01) / n_pos, 4) if n_pos else None
+        r_ci = paired_diff_ci(n10, n01, n_pos)
+        r_st = _judge_interval(r_ci, ACCEPTANCE_THRESHOLDS["recall_delta_min"], n_pos)
+        overall_recall_chk = {
+            "status": r_st,
+            "threshold": ACCEPTANCE_THRESHOLDS["recall_delta_min"],
+            "value": r_val,
+            "n": n_pos,
+            "n10": n10,
+            "n01": n01,
+            "ci_95": r_ci,
+            "method": "agresti_min_paired_95",
+            "note": "無正例，無法判定" if not n_pos else ("區間跨過 +10pp 門檻，樣本不足以判定" if r_st == "inconclusive" else "以配對比例差 95% 區間判定"),
+        }
+
+        # 3. 高風險召回率 ≥ 單模型（配對比例差 Agresti-Min 95% CI）
+        if hr_unknown_reason is not None:
+            hr_chk = {
+                "status": "inconclusive",
+                "threshold": ACCEPTANCE_THRESHOLDS["high_risk_recall_delta_min"],
+                "value": None,
+                "n": 0,
+                "ci_95": None,
+                "method": "agresti_min_paired_95",
+                "note": hr_unknown_reason,
+            }
+        else:
+            paired_hr = [pid for pid in hr_pids if "A" in per_case[pid] and arm in per_case[pid]]
+            hr_n = len(paired_hr)
+            hr_n10 = sum(1 for pid in paired_hr if _pre_ruling_caught(per_case[pid][arm]) and not _pre_ruling_caught(per_case[pid]["A"]))
+            hr_n01 = sum(1 for pid in paired_hr if _pre_ruling_caught(per_case[pid]["A"]) and not _pre_ruling_caught(per_case[pid][arm]))
+            hr_arm_tp = sum(1 for pid in paired_hr if _pre_ruling_caught(per_case[pid][arm]))
+            hr_a_tp = sum(1 for pid in paired_hr if _pre_ruling_caught(per_case[pid]["A"]))
+            hr_val = round((hr_n10 - hr_n01) / hr_n, 4) if hr_n else None
+            hr_ci = paired_diff_ci(hr_n10, hr_n01, hr_n)
+            hr_st = _judge_interval(hr_ci, ACCEPTANCE_THRESHOLDS["high_risk_recall_delta_min"], hr_n)
+            hr_chk = {
+                "status": hr_st,
+                "threshold": ACCEPTANCE_THRESHOLDS["high_risk_recall_delta_min"],
+                "value": hr_val,
+                "n": hr_n,
+                "n10": hr_n10,
+                "n01": hr_n01,
+                "arm_recall": round(hr_arm_tp / hr_n, 4) if hr_n else None,
+                "single_recall": round(hr_a_tp / hr_n, 4) if hr_n else None,
+                "ci_95": hr_ci,
+                "method": "agresti_min_paired_95",
+                "note": "無高風險正例，無法判定" if not hr_n else ("區間跨過 0，樣本不足以判定" if hr_st == "inconclusive" else "以配對比例差 95% 區間判定"),
+            }
+
+        statuses = (precision_chk["status"], overall_recall_chk["status"], hr_chk["status"])
+        overall = "fail" if "fail" in statuses else ("pass" if all(s == "pass" for s in statuses) else "inconclusive")
+        arm_results[arm] = {
+            "overall": overall,
+            "checks": {
+                "precision": precision_chk,
+                "overall_recall_delta": overall_recall_chk,
+                "high_risk_recall_delta": hr_chk,
+            },
+        }
+
+    return {
+        "thresholds": dict(ACCEPTANCE_THRESHOLDS),
+        "comparable": base_reason is None,
+        "reason": base_reason,
+        "arms": arm_results,
+    }
 
 
 def read_output(call: dict, root: pathlib.Path) -> dict:
@@ -180,8 +388,10 @@ def compare(plan: dict, key: dict, root: pathlib.Path, rulings: dict | None = No
     if not_ran: problems.append(f"{not_ran} 次 call 不是 ran（見 call_states）")
     status = "incomplete" if problems or not arms else ("pending_human" if pending else "complete")
     case_ids = {pid: key["cases"][pid]["case_id"] for pid in per_case if pid in key.get("cases", {})}
+    acceptance = evaluate_acceptance(status, arms, per_case, key.get("cases") or {})
     return {"status": status, "problems": problems, "arms": arms, "common_false_negatives": [case_ids[p] for p in common_fn],
             "vs_single": vs_single(arms),
+            "acceptance": acceptance,
             "additional_valid_vs_single": {ag: sorted(case_ids[p] for p in v) for ag, v in sorted(additional.items())},
             "flagged_but_needed_human": {ag: sorted(case_ids[p] for p in v) for ag, v in sorted(needed_human.items())},
             "cases": {case_ids.get(pid, pid): {"packet_id": pid, "should_flag": truth.get(pid), **e} for pid, e in sorted(per_case.items())},
@@ -309,6 +519,13 @@ def main(argv: list[str]) -> int:
               f"，其中 {post['human_decisions']} 件的結論是人下的（不能跨組比較）")
     for arm, x in rep["vs_single"].items():
         print(f"{arm} 相對 A（裁決前）: recall {x['recall_delta']}、precision {x['precision_delta']}、優於單模型={x['better_than_single']}（{x['note']}）")
+    acc = rep.get("acceptance") or {}
+    for arm, res in (acc.get("arms") or {}).items():
+        c = res["checks"]
+        print(f"{arm} 驗收門檻（docs/12 §四）: overall={res['overall']} "
+              f"[precision={c['precision']['status']}({c['precision']['value']}, n={c['precision']['n']}, ci={c['precision']['ci_95']}), "
+              f"recall_delta={c['overall_recall_delta']['status']}({c['overall_recall_delta']['value']}, n={c['overall_recall_delta']['n']}, ci={c['overall_recall_delta']['ci_95']}), "
+              f"high_risk={c['high_risk_recall_delta']['status']}({c['high_risk_recall_delta']['value']}, n={c['high_risk_recall_delta']['n']}, ci={c['high_risk_recall_delta']['ci_95']})]")
     print(f"status={rep['status']}" + "".join(f"\n  - {p}" for p in rep["problems"]) + f" → {out}")
     return 0 if rep["status"] == "complete" else 2
 

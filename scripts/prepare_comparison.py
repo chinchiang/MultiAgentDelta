@@ -179,7 +179,8 @@ def build(cases: list[dict], split_cfg: dict, providers_cfg: dict, arms: dict, d
         packets[f"packets/{pid}.json"] = raw
         e = c["expected"]
         key_cases[pid] = {"case_id": c["id"], "should_flag": e["should_flag"], "rule_id": e.get("rule_id"), "control_id": e.get("control_id"),
-                          "gate": c.get("gate"), "domain": c.get("domain"), "packet_sha256": hashlib.sha256(raw.encode()).hexdigest()}
+                          "policy_tier": e.get("policy_tier"), "gate": c.get("gate"), "domain": c.get("domain"),
+                          "packet_sha256": hashlib.sha256(raw.encode()).hexdigest()}
         for arm in sorted(arms):
             for i, a in enumerate(arms[arm], 1):
                 role = DOMAIN_ROLE.get(c.get("domain"), "appsec") if a["role"] == "auto" else a["role"]
