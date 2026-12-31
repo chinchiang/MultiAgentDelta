@@ -268,6 +268,7 @@ api-probes 依「受測服務宣告」決定要驗哪些資源、哪些檢查適
 | `scripts/g5_zap.py` | ZAP JSON → G5 覆蓋與 SARIF | `config/catalogs/cwe-map.yaml`、`config/policy/blocking-policy.yaml` |
 | `scripts/target_guard.py` | 探針送出前的目標授權檢查 | `config/targets.yaml` |
 | `scripts/target_profile.py` | 受測服務宣告的 loader 與檢查（validate.py 也用） | `config/target-profiles.yaml`、`schemas/target-profile.schema.json` |
+| `scripts/g5_auth.py` | 雙帳號動態登入（`password_login`／`oauth_client_credentials`）與靜態 JWT `exp` 過期檢查（#545） | `config/target-profiles.yaml` `auth` 區塊與環境變數憑證；登入失敗或靜態 JWT 已過期（`exp <= now + 60s`）直接記 `incomplete`（`token_expired`）且不送探針 |
 | api-probes（`scripts/g5_api_probes.py`，由 `staging-blackbox.yml` 與 `run_evals.py` 執行同一份；harness 流程則由 agent 以 curl 執行，兩者覆蓋範圍不同） | 雙帳號 BOLA、JWT、SSRF、rate limit | `config/target-profiles.yaml`（受測服務宣告） |
 | Burp Suite Pro（商用） | Autorize / AuthMatrix | — |
 | Nuclei | 範本掃 CVE / exposure | — |

@@ -17,6 +17,15 @@ targets:
   "http://127.0.0.1:8000":
     name: vulnapp
     data_class: internal   # 靶場回應屬一般內部合成資料；外部受測服務須於此宣告 data_class（由 CODEOWNERS 審查）才允許執行 G6 redteam（#359）
+    # G5 雙帳號動態登入宣告（#545）：憑證由環境變數 VIBESEC_USER_A/PASS_A 與 _B 傳入，不寫入設定檔
+    auth:
+      kind: password_login
+      path: /login
+      method: POST
+      format: json
+      username_field: username
+      password_field: password
+      token_path: access_token
     # 以下重現 #319 之前探針實際打的路徑（不存在的路徑回 404，也算有回應）。
     # api_paths：cors_reflect_origin 帶陌生 Origin 逐條 GET；debug_stacktrace 逐條 POST 型別混淆的 JSON（/chat 會洩漏 stack trace）
     api_paths: ["/me", "/users", "/admin/users", "/api/me", "/profile", "/users/me", "/account", "/openapi.json", "/",

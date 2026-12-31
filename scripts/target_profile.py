@@ -62,6 +62,21 @@ class LoginEndpoint:
     password_field: str
 
 
+@dataclasses.dataclass(frozen=True)
+class AuthDecl:
+    """G5 動態登入宣告（#545）：支援 password_login 與 oauth_client_credentials。"""
+    kind: str
+    path: str | None = None
+    method: str = "POST"
+    format: str = "json"
+    username_field: str | None = None
+    password_field: str | None = None
+    token_url: str | None = None
+    scope: str | None = None
+    audience: str | None = None
+    token_path: str = "access_token"
+
+
 # 依賴宣告的檢查（＝ g5_api_probes.CHECKS）。共用清單：這幾項的路徑放在目標層級，checks 底下只能宣告不適用
 DECLARABLE_CHECKS: typing.Final[tuple[str, ...]] = (
     "bola_idor", "jwt_alg_none", "jwt_alg_confusion", "ssrf_metadata", "swagger_exposed",
@@ -213,6 +228,24 @@ class TargetProfile:
         v = self.entry.get("data_class")
         return str(v) if isinstance(v, str) and v else None
 
+    def auth(self) -> AuthDecl | None:
+        """G5 雙帳號動態登入流程宣告（#545）；未宣告 → None。"""
+        d = self.entry.get("auth")
+        if not isinstance(d, dict):
+            return None
+        return AuthDecl(
+            kind=str(d["kind"]),
+            path=d.get("path"),
+            method=str(d.get("method") or "POST"),
+            format=str(d.get("format") or "json"),
+            username_field=d.get("username_field"),
+            password_field=d.get("password_field"),
+            token_url=d.get("token_url"),
+            scope=d.get("scope"),
+            audience=d.get("audience"),
+            token_path=str(d.get("token_path") or "access_token"),
+        )
+
     def undeclared_reason(self, check: str) -> str:
         where = SHARED_LISTS.get(check, check)
         return f"未宣告：{self.origin} 的受測服務宣告沒有列 {where}（{PROFILE_REL}）"
@@ -231,6 +264,9 @@ class NoProfile:
         return None
 
     def data_class(self) -> None:
+        return None
+
+    def auth(self) -> None:
         return None
 
     def undeclared_reason(self, check: str) -> str:
