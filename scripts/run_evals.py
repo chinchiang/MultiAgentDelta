@@ -1865,7 +1865,8 @@ def to_markdown(summary: dict, rows: list[dict], split: str) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--cases", default=str(ROOT / "evals/cases/**/*.yaml"))
-    ap.add_argument("--split", choices=["all", "held_out", "held_in"], default="all")
+    ap.add_argument("--split", choices=["all", "held_out", "held_in"], default="all",
+                    help="篩選案例切分（held_out 只用於 LLM 審查比較；對確定性規則只看該子集的回歸結果，不是泛化量測）")
     ap.add_argument("--json")
     ap.add_argument("--md")
     ap.add_argument("--no-network", action="store_true")

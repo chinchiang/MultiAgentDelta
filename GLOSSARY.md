@@ -121,6 +121,10 @@ _避免_：staging 狀態
 對刻意有漏洞的靶場，G5、G6 必須判定 fail、有 blocking 發現，且必要工具都實際執行；否則代表偵測能力退步。
 _避免_：靶場測試、lab test
 
+**保留集（held-out）**：
+`evals/split.yaml` 中標記 `held_out: true` 的評測案例，**只用於 LLM 審查的三組比較**（`docs/12-pilot-and-evaluation.md` §三）：`held_in` 用於調整審查提示（prompt），量測只用 `held_out`，避免調整與量測使用同一批案例。對確定性規則沒有隔離效果，也不量測規則的泛化能力（規則與案例由同一方撰寫，nightly 對全部案例的 FP／FN 皆會失敗，確定性規則評測屬於回歸測試；規則泛化改由外部真實樣本 `evals/external/` 量測，#373）。
+_避免_：把 `evals/cases/` 的 held-out 當成確定性規則的防過擬合機制或泛化量測
+
 ## 供應鏈快篩
 
 **快篩（screen）**：
@@ -354,6 +358,10 @@ _Avoid_: staging status
 **Lab acceptance**:
 For the deliberately vulnerable lab, G5 and G6 must be judged fail with blocking findings, and every required tool must actually have run; otherwise detection has regressed.
 _Avoid_: lab test
+
+**Held-out set**:
+Eval cases marked `held_out: true` in `evals/split.yaml`, **used solely for the three-arm LLM review comparison** (`docs/12-pilot-and-evaluation.md` §三): `held_in` is used to tune review prompts, and measurement uses only `held_out` so prompt tuning and evaluation do not share the same cases. It provides no isolation for deterministic rules and does not measure rule generalization (rules and cases are authored by the same party, and nightly fails on any FP/FN across all cases, making deterministic rule evals regression tests; rule generalization is measured separately via external real-world samples in `evals/external/`, #373).
+_Avoid_: treating `evals/cases/` held-out as an overfitting guard or generalization benchmark for deterministic rules
 
 ## Supply-chain screening
 
