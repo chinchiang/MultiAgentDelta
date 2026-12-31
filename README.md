@@ -120,11 +120,25 @@ flowchart LR
 
 ## 快速上手
 
-1. 複製 `docs/templates/threat-model.yaml` 填寫 G0，決定 `risk_tier`（L1 / L2 / L3）並寫入 `vibesec.yaml`。
-2. 把 `.github/workflows/` 的六條工作流，連同它們依賴的 `.github/actions/`、`.github/scripts/`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`requirements-*.txt`（CI、評測、garak 的釘選相依）、`evals/`（nightly 評測）、`examples/vulnapp/`（未設定 `VIBESEC_TARGET_URL` 時 staging 啟動的靶場）、`vibesec.yaml`、`.pre-commit-config.yaml` 複製到目標專案；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/target-profiles.yaml` 新增該目標的受測服務宣告（沒有宣告時 G5 大多數檢查是 `untested`，docs/06），目標不是本機靶場時，另以獨立 PR 把它的網域加進 `config/targets.yaml`（預設只允許本機；沒加會被 `scripts/target_guard.py` 拒絕，G5／G6 記 `incomplete`，AGENTS.md 規則 8）；在 secrets 設定 `VIBESEC_TOKEN_A`、`VIBESEC_TOKEN_B` 與模型金鑰（見 `config/providers.yaml`）。
-3. 在 Claude Code 中執行 `/vibesec-harness`：步驟 0 會先執行 `scripts/harness_data_guard.py` 檢核專案資料分級與主 agent（orchestrator）是否符合規則 7（#542；`confidential`／`pii` 或無威脅模型之專案不得由雲端主 agent 執行，會記 `incomplete` 並指引改走 CI／純 CLI 或地端 orchestrator），通過後依 `vibesec.yaml` 執行閘門、呼叫四個 reviewer sub-agent，並把報告寫到 `reports/`。
-4. 試點期維持 `mode: shadow`（只報告）。改 `mode: enforce` 前要做到三件事：啟用 branch protection 的 required status checks（#315；沒有它，只改 `mode` 會讓 job 變紅，但不擋合併）、完成 docs/08 §5.1 的觀察期、以獨立 PR 由人切換。
-5. 要驗證黑箱閘門，先啟動靶場：`uv run --project examples/vulnapp uvicorn app.main:app --port 8000`。
+### 環境需求與本機工具（#559）
+
+- **作業系統**：支援 Linux 與 macOS；**Windows 僅支援 WSL 2（Ubuntu／Linux 環境）**，原生 Windows PowerShell／CMD 不在支援範圍（腳本與 hook 依賴 `python3` 與 POSIX bash 語法）。
+- **本機工具版本（與 CI workflow 釘選版本同源）**：`/vibesec-harness` 不會自動安裝工具，本機完整執行需預先安裝：
+  - 基礎：`python3`（3.11+）、`Node.js`（`24.24.0`）、`git`、`uv`、`docker`（ZAP 用）
+  - 掃描工具：`syft`、`grype`、`trivy`、`gitleaks`（`8.28.0`）、`semgrep`、`checkov`、OWASP ZAP（`ghcr.io/zaproxy/zaproxy:stable`）、`promptfoo`（`0.128.0`）、`garak`（`0.17.1` ＋ `torch` `2.14.0` CPU）
+- **地端敏感資料雙 family 前提**：若專案為 `confidential`／`pii`，在地端達成高風險雙 family 審查須部署**兩種不同 family 的地端／內網模型**（例如 `intranet-glm` ＋ `intranet-deepseek`），並於不入版控的 config/providers.local.yaml 啟用。
+
+### 導入步驟
+
+1. **執行自舉腳本（去專案化複製）**：使用 `scripts/bootstrap_project.py` 將工作流、`.github/actions/`、`.github/scripts/`、`.github/CODEOWNERS`、`scripts/`、`schemas/`、`config/`、`docs/templates/`、`tests/`、`requirements-*.txt`、`.semgrepignore`、`.pre-commit-config.yaml` 複製到目標專案，並自動將 `vibesec.yaml` 設為 `mode: shadow`、清空本 repo 專屬的 `blocking-policy.yaml` 例外、產生初始 `docs/threat-model.yaml`：
+   ```bash
+   python3 scripts/bootstrap_project.py --dest /path/to/your-repo --project-name your-app --owner appsec-team --risk-tier L2
+   ```
+2. **建立受信任樹基準（首次導入自舉，必做）**：因 `.github/actions/vibesec-trusted` 一律從 **default branch（`main`）** 取出 `_trusted/scripts/` 與設定，第一個引入工作流的 PR 時 `main` 尚未有這些檔案會直接失敗。**請先將步驟 1 的導入 commit 直接推送或合併至目標專案的 `main` 建立 `_trusted/` 基準**，後續 PR 的 `pr-gates.yml` 即可正常執行。單人維護專案可於 repo Actions variables 設定 `VIBESEC_SINGLE_MAINTAINER=true`（將「非 PR 作者核准」降為警告）。
+3. 填寫 `docs/threat-model.yaml`（G0）確認 `risk_tier`（L1 / L2 / L3）；在 repo 的 Actions variables 設定已授權測試目標 `VIBESEC_TARGET_URL`（未設定則只打內建靶場），並在 `config/target-profiles.yaml` 新增該目標的受測服務宣告（含 G6 `data_class` 與 G5 `auth`），目標不是本機靶場時另以獨立 PR 把網域加進 `config/targets.yaml`（AGENTS.md 規則 8）；在 secrets 設定登入憑證／token 與模型金鑰（見 `config/providers.yaml`）。
+4. 在 Claude Code 中執行 `/vibesec-harness`：步驟 0 會先執行 `scripts/harness_data_guard.py` 檢核專案資料分級與主 agent（orchestrator）是否符合規則 7（#542；`confidential`／`pii` 或無威脅模型之專案不得由雲端主 agent 執行，會記 `incomplete` 並指引改走 CI／純 CLI 或地端 orchestrator），通過後依 `vibesec.yaml` 執行閘門、呼叫四個 reviewer sub-agent，並把報告寫到 `reports/`。
+5. 試點期維持 `mode: shadow`（只報告）。改 `mode: enforce` 前要做到三件事：啟用 branch protection 的 required status checks（#315；沒有它，只改 `mode` 會讓 job 變紅，但不擋合併）、完成 docs/08 §5.1 的觀察期、以獨立 PR 由人切換。
+6. 要驗證黑箱閘門，先啟動靶場：`uv run --project examples/vulnapp uvicorn app.main:app --port 8000`。
 
 ## 目錄導覽
 
