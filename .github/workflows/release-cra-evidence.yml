@@ -1,0 +1,163 @@
+# VibeSec EU CRA 發布證據包（Regulation (EU) 2024/2847，#394）
+# 正式發布（release published）或手動觸發時，產出 CycloneDX SBOM 與 cra-evidence-manifest.json，
+# 並於權限隔離的 attest job 以 Sigstore 簽發 GitHub Artifact Attestation。
+# 任何必備產物缺席或閘門 incomplete 時，manifest verdict 為 incomplete（規則 2），絕不宣稱無已知漏洞。
+name: VibeSec EU CRA Release Evidence
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "發布標籤（未填則使用目前 ref 名稱）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  collect-evidence:
+    name: 產出 EU CRA 發布證據清單與 SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sbom_sha256: ${{ steps.evidence.outputs.sbom_sha256 }}
+      manifest_sha256: ${{ steps.evidence.outputs.manifest_sha256 }}
+      verdict: ${{ steps.evidence.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 Syft（官方 action，釘選 SHA）
+        continue-on-error: true
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+
+      - name: 產生 CycloneDX SBOM 與 EU CRA 證據清單
+        id: evidence
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p reports
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if command -v syft >/dev/null 2>&1; then
+            SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES=true syft dir:. -o cyclonedx-json=reports/sbom.cdx.json
+          fi
+          set +e
+          python3 -I scripts/cra_evidence.py \
+            --commit "$COMMIT_SHA" \
+            --release-tag "$TAG" \
+            --sbom reports/sbom.cdx.json \
+            --findings reports/findings.json \
+            --gate G1=reports/g1-gate.json \
+            --gate G3=reports/g3-gate.json \
+            --gate G5=reports/g5-gate.json \
+            --out reports/cra-evidence-manifest.json
+          rc=$?
+          set -e
+          if [ -f reports/sbom.cdx.json ]; then
+            echo "sbom_sha256=$(sha256sum reports/sbom.cdx.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f reports/cra-evidence-manifest.json ]; then
+            echo "manifest_sha256=$(sha256sum reports/cra-evidence-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+          case "$rc" in
+            0) echo "verdict=pass" >> "$GITHUB_OUTPUT" ;;
+            1) echo "verdict=fail" >> "$GITHUB_OUTPUT" ;;
+            *) echo "verdict=incomplete" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Upload EU CRA 證據包（artifact 保存 90 天；企業須另歸檔 10 年）
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vibesec-cra-evidence
+          retention-days: 90
+          path: |
+            reports/sbom.cdx.json
+            reports/cra-evidence-manifest.json
+          if-no-files-found: ignore
+
+  attest-evidence:
+    name: 簽發 EU CRA 證據包來源證明（Sigstore）
+    needs: collect-evidence
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+
+      - name: 清空 reports/（只採用本 run 下載的 artifact）
+        shell: bash
+        run: rm -rf reports
+
+      - name: 檢查 artifact 同名份數（scripts/artifact_guard.py）
+        id: artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 -I scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" --name vibesec-cra-evidence \
+            --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
+
+      - name: 下載 EU CRA 證據包
+        if: steps.artifacts.outputs.id_vibesec_cra_evidence != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.id_vibesec_cra_evidence }}
+          path: reports
+
+      - name: 簽章前核對 SBOM 與 manifest 雜湊
+        env:
+          EXPECTED_SBOM: ${{ needs.collect-evidence.outputs.sbom_sha256 }}
+          EXPECTED_MANIFEST: ${{ needs.collect-evidence.outputs.manifest_sha256 }}
+        run: |
+          if [ -f reports/sbom.cdx.json ]; then
+            ACTUAL=$(sha256sum reports/sbom.cdx.json | cut -d' ' -f1)
+            if [ -z "$EXPECTED_SBOM" ] || [ "$EXPECTED_SBOM" != "$ACTUAL" ]; then
+              echo "::error::SBOM 雜湊不符，不簽章"; rm -f reports/sbom.cdx.json
+            fi
+          fi
+          if [ -f reports/cra-evidence-manifest.json ]; then
+            ACTUAL=$(sha256sum reports/cra-evidence-manifest.json | cut -d' ' -f1)
+            if [ -z "$EXPECTED_MANIFEST" ] || [ "$EXPECTED_MANIFEST" != "$ACTUAL" ]; then
+              echo "::error::manifest 雜湊不符，不簽章"; rm -f reports/cra-evidence-manifest.json
+            fi
+          fi
+
+      - name: 簽發 SBOM Attestation
+        if: hashFiles('reports/sbom.cdx.json') != ''
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: reports/sbom.cdx.json
+
+      - name: 簽發 CRA 證據清單 Attestation
+        if: hashFiles('reports/cra-evidence-manifest.json') != ''
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: reports/cra-evidence-manifest.json
