@@ -8,8 +8,9 @@
 #   https://owasp.org/www-project-application-security-verification-standard/
 # 來源標記：
 #   source: asvs-5.0.0-mindmap   → 由使用者提供的 ASVS 5.0.0 心智圖（V1–V6）整理
-#   source: vibesec-extension    → vibesec 依 ASVS 5.0.0 官方章名補的占位章節（V7–V10、V13、V15、V16），
-#                                  topics 為 vibesec 摘要，非逐字引用；僅供閘門對照，引用前同樣要核對。
+#   source: vibesec-extension    → vibesec 依 ASVS 5.0.0 官方章名補的占位章節（V7–V16，含 V11/V12/V14），
+#                                  topics 為 vibesec 摘要，非逐字引用；僅供閘門對照，引用前同樣要核對（待 #393 補齊官方條文）。
+#                                  V17（WebRTC）非本框架預設範圍，暫不收錄（#558）。
 # level 欄位為「最佳努力」推估（1 = 最低防線、2 = 標準實務、3 = 高保證），非官方等級標註。
 # gates 欄位：哪些執行閘門（G1–G6）會驗證本節；G0 為設計期文件化，不列入自動驗證。
 # domains 欄位（#351）：對應 config/catalogs/review-domains.yaml 的 14 個審查領域；與 gates、level 一樣，是 vibesec 的推估，不是官方標註。
@@ -19,7 +20,8 @@ upstream:
   name: "OWASP Application Security Verification Standard (ASVS)"
   version: "5.0.0"
   url: "https://owasp.org/www-project-application-security-verification-standard/"
-  reviewed: "2026-10-03"
+  reviewed: "2026-12-31"
+  notes: "2026-12-31 對照 OWASP ASVS 5.0.0（2025-05-30 發布，共 17 章 V1–V17，https://github.com/OWASP/ASVS）核對章節清單與威脅建模說法（#558）；逐條官方三段編號對照由 #393 追蹤"
 
 id_scheme: "ASVS5-V<chapter>.<section>"
 official_numbering: false
@@ -29,7 +31,7 @@ principles:
   levels:
     L1: "第一層防禦的最低要求（約佔 20%）"
     L2: "標準安全實踐的全方位視角（約佔 50%）— vibesec 預設基線"
-    L3: "高級高保證需求與縱深防禦（約佔 30%）— 高價值系統；ASVS 5.0 於此層級明列正式威脅建模"
+    L3: "高級高保證需求與縱深防禦（約佔 30%）— 高價值系統；ASVS 5.0 已移除 4.0 獨立威脅建模章節、改分散於各章與 V15.1，VibeSec 於 L3 仍要求正式威脅建模（#558）"
   verification_semantics: "驗證結果必須為通過或失敗；vibesec 另加 pending / untested / not_applicable / incomplete，且 incomplete 永不等於 pass"
   documented_security_decisions: "規劃安全設計與實作機制；定義輸入驗證與權限規則文件（對應 ASVS5-V15.1 與各章 x.1 文件化節）"
 
@@ -314,6 +316,36 @@ chapters:
         gates: [G4]
         domains: [authentication, authorization, ai_agent_security]
 
+  - chapter: V11
+    title_zh: 密碼學
+    title_en: Cryptography
+    source: vibesec-extension
+    controls:
+      - id: ASVS5-V11.1
+        title_zh: 密碼學演算法與金鑰管理（占位）
+        level: 2
+        topics:
+          - "使用現代經驗證的加密演算法與安全亂數來源；停用弱雜湊與弱密碼模式"
+          - "金鑰產生、儲存、輪替與撤銷不硬編碼於原始碼"
+        gates: [G2, G3]
+        domains: [general_vulnerabilities, secret_exposure]
+        notes: "依 ASVS 5.0.0 官方章名 V11 Cryptography 補齊占位（#558）；官方三段需求編號待 #393 核對"
+
+  - chapter: V12
+    title_zh: 安全通訊
+    title_en: Secure Communication
+    source: vibesec-extension
+    controls:
+      - id: ASVS5-V12.1
+        title_zh: 傳輸加密與憑證驗證（占位）
+        level: 1
+        topics:
+          - "所有對外與服務間連線強制 TLS 並驗證伺服器憑證，停用不安全協定版本"
+          - "強制 HTTPS 與 HSTS，避免明文傳輸憑證與敏感資料"
+        gates: [G3, G5]
+        domains: [general_vulnerabilities, application_architecture]
+        notes: "依 ASVS 5.0.0 官方章名 V12 Secure Communication 補齊占位（#558）；官方三段需求編號待 #393 核對"
+
   - chapter: V13
     title_zh: 組態
     title_en: Configuration
@@ -352,6 +384,21 @@ chapters:
         gates: [G5]
         domains: [error_handling]
 
+  - chapter: V14
+    title_zh: 資料保護
+    title_en: Data Protection
+    source: vibesec-extension
+    controls:
+      - id: ASVS5-V14.1
+        title_zh: 敏感資料分類與保護（占位）
+        level: 2
+        topics:
+          - "辨識並分級敏感資料（個資、商業機密），定義靜態保護、留存與遮罩規則"
+          - "防止敏感資料未經授權外傳至外部模型或第三方服務（對應 AGENTS.md 規則 7）"
+        gates: [G2, G4]
+        domains: [data_integrity, secret_exposure, application_architecture]
+        notes: "依 ASVS 5.0.0 官方章名 V14 Data Protection 補齊占位（#558，L3 個資系統重點）；官方三段需求編號待 #393 核對"
+
   - chapter: V15
     title_zh: 安全編碼與架構
     title_en: Secure Coding and Architecture
@@ -361,7 +408,7 @@ chapters:
         title_zh: 安全編碼與架構文件（占位）
         level: 1
         topics:
-          - "威脅建模（L3 明列為必要）；文件化安全決策"
+          - "文件化安全決策、高風險元件與第三方修補時限（VibeSec 另於 G0 L3 要求正式威脅建模）"
           - "資料流圖、信任邊界、Agent 能力盤點"
         gates: []
         domains: [application_architecture, build_supply_chain, github_actions]

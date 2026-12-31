@@ -28,7 +28,7 @@
 | **OWASP LLM Top 10 2025** | G6 的五類測試對照 `config/catalogs/llm-top10-2025.yaml`。 |
 | **CSA MAESTRO** | Agentic AI 七層威脅模型，G0 盤點、對接各閘門（`config/catalogs/maestro-layers.yaml`）。 |
 | **NIST AI RMF 1.0** | 威脅建模為 Map 功能核心產物，文件化威脅行為者、攻擊向量與緩解措施。 |
-| **EU CRA（Cyber Resilience Act）** | 需 G1/G3/G5 產出 SBOM 與無已知漏洞證明；捷克廠區作為 EU 前線。 |
+| **EU CRA（Cyber Resilience Act）** | Regulation (EU) 2024/2847 要求上市時無已知可利用漏洞（without known exploitable vulnerabilities），並將機器可讀 SBOM 納入技術文件；由 G1 產出 CycloneDX SBOM，G1/G3/G5 提供無已知可利用漏洞驗證證據；捷克廠區作為 EU 前線。 |
 | **ISO 27001:2022** | G0 產出的安全邊界與文件化決策。 |
 | **中國 CSL / DSL / PIPL** | 上海、重慶廠區工具鏈地端私有化部署，掃描資料不出境，僅跨境傳送去識別化統計指標。 |
 
@@ -41,5 +41,5 @@
 | L3 Agent Frameworks | Tool/Function Calling 授權、MCP | 工具缺 Allow-list、System Prompt 寫死金鑰、MCP 工具描述投毒 | G4、G2 |
 | L4 Deployment & Infrastructure | 執行環境、網路出向、IaC | Agent 對正式 DB 破壞性權限、IaC 未強制 IMDSv2 | G3、G4 |
 | L5 Evaluation & Observability | 監控、日誌、異常偵測 | 缺稽核日誌、未設用量限制（Denial of Wallet） | G6、治理監控 |
-| L6 Security & Compliance | 貫穿各層的存取控制、身分驗證 | 前端防禦假象、單層授權繞過（CVE-2025-29927） | G4、G5 |
-| L7 Agent Ecosystem | 第三方 Agent、人機信任 | 過度信任 AI 產出、Rules File Backdoor | G0、G1 |
+| L6 Security & Compliance | 橫跨各層的縱向安全控制與合規（驗證、授權、加密、稽核、合規證據） | 前端防禦假象、單層授權繞過（CVE-2025-29927） | G4、G5 |
+| L7 Agent Ecosystem | Agent 與外部世界（人類、工具、其他 Agent、市集）互動與生態系治理 | 過度信任 AI 產出、Rules File Backdoor | G0、G1 |

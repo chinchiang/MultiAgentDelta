@@ -9,8 +9,8 @@ upstream:
   name: "CSA MAESTRO（Agentic AI Threat Modeling Framework）"
   version: null
   url: "https://cloudsecurityalliance.org/blog/2025/02/06/agentic-ai-threat-modeling-framework-maestro"
-  reviewed: "2026-10-03"
-  notes: "上游沒有版本號（2025 年 2 月發布）；建立時未記錄核對日；網址以 2026-12-24 的搜尋結果確認，未開啟頁面；reviewed 取本檔最後一次修改的 commit 日期（0352b14）"
+  reviewed: "2026-12-31"
+  notes: "上游沒有版本號（2025 年 2 月發布）；2026-12-31 對照 CSA MAESTRO 七層定義核對 L6（橫跨各層的縱向安全與合規層）與 L7（Agent 與外部人類／工具／其他 Agent 互動與生態系治理層）說明（#558）"
 framework: "CSA MAESTRO"
 published: "2025-02"
 layers:
@@ -85,7 +85,9 @@ layers:
     layer: 6
     name_en: Security & Compliance
     name_zh: 安全與合規
+    official_scope: "橫跨所有層級的縱向安全控制與合規層（含驗證、授權、API 安全、加密、速率限制、稽核、護欄與法規遵循）；VibeSec 於此收斂存取控制失效與合規證據缺口（#558）"
     threats:
+      - "跨層安全控制與政策執行缺口（驗證、授權、稽核、合規護欄）"
       - "前端防禦假象：授權只在 UI 層"
       - "單層授權繞過（middleware-only）"
       - "合規證據（SBOM、日誌）缺失"
@@ -98,7 +100,9 @@ layers:
     layer: 7
     name_en: Agent Ecosystem
     name_zh: Agent 生態系
+    official_scope: "Agent 與外部世界（人類使用者、其他 Agent、外部工具與市集）互動的頂層介面與生態系治理層（含冒充、不受信任 Agent、工具濫用與問責）；VibeSec 於此收斂人機過度信任、規則檔後門與本機 AI CLI 供應鏈濫用（#558）"
     threats:
+      - "Agent-to-X 生態系互動風險（不受信任外部工具／Agent、市集治理與問責缺失）"
       - "過度信任 AI 產出（automation bias）"
       - "Rules File Backdoor：規則檔隱形 Unicode 操控程式碼產生"
       - "供應鏈蠕蟲利用本機 AI CLI 刮憑證"
