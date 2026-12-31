@@ -29,8 +29,12 @@ _避免_：子閘門、sub-gate；不併入的檢查執行不叫子結果
 _避免_：告警、issue、漏洞（漏洞是發現的一種，不是同義詞）
 
 **發現 ID（finding ID）**：
-由規則、位置與 commit 決定的發現識別碼 `VS-YYYYMMDD-<8 hex>`（同一個 commit、同一天重跑得到同一個 ID）；雜湊規則與實作見 `scripts/gate_result.py`（`gate_result.py finding`）。
+由規則、位置與 commit 決定的單次出現稽核識別碼 `VS-YYYYMMDD-<8 hex>`（同一個 commit、同一天重跑得到同一個 ID）；雜湊規則與實作見 `scripts/gate_result.py`（`gate_result.py finding`）。
 _避免_：由模型產生或手拼的 ID
+
+**發現指紋（finding fingerprint）**：
+跨 commit 與日期的穩定識別碼 `fp:<16 hex>`（#540），不含 commit 與日期。程式位置類以規則 ID、正規化路徑與正規化內容視窗雜湊計算（行號移動但內容不變 → 指紋相同；內容改變 → 指紋不同；檔案不可讀時退回行號雜湊並註記）；非程式類以規則 ID、位置種類與穩定識別子計算。供跨 commit 裁決沿用（30 天內且指紋一致，內容改變即 fail-closed 失效）與 SLA 起算日（`first_seen_at`）繼承。
+_避免_：把含 commit／日期的 `finding_id` 當成跨版本追蹤鍵
 
 **候選優先序（candidate priority）**：
 尚未確認（`validation_status: pending`）的發現，依查表得到的優先序。它決定分流的先後，不代表已經確認要在該期限內修復；確認或駁回後改成正式的優先序或 `null`。查表與 `notes` 的固定字樣見 `docs/10-evidence-scoring-and-findings.md` §5，由 `scripts/priority.py` 產生。
@@ -259,8 +263,12 @@ A concrete problem record carrying a rule ID and a policy tier.
 _Avoid_: alert, issue, vulnerability (a vulnerability is one kind of finding, not a synonym)
 
 **Finding ID**:
-The finding identifier `VS-YYYYMMDD-<8 hex>`, determined by the rule, location, and commit (rerunning on the same commit on the same day yields the same ID); hash details and implementation live in `scripts/gate_result.py` (`gate_result.py finding`).
+The single-occurrence audit identifier `VS-YYYYMMDD-<8 hex>`, determined by the rule, location, and commit (rerunning on the same commit on the same day yields the same ID); hash details and implementation live in `scripts/gate_result.py` (`gate_result.py finding`).
 _Avoid_: IDs generated or assembled by a model
+
+**Finding fingerprint**:
+A stable cross-commit, date-independent identifier `fp:<16 hex>` (#540). For code/config locations, it hashes the rule ID, normalized path, and normalized content window (line shifts with unchanged content keep the same fingerprint; content changes produce a new fingerprint; unreadable files fall back to start-line hashing with a note). For non-code findings, it hashes the rule ID, location kind, and stable identifier. Used for cross-commit ruling reuse (valid up to 30 days when the fingerprint still matches; content changes fail closed) and SLA origin (`first_seen_at`) inheritance.
+_Avoid_: using the commit- and date-bound `finding_id` as a cross-commit tracking key
 
 **Candidate priority**:
 The priority that the lookup table gives a finding that is not yet confirmed (`validation_status: pending`). It sets the triage order; it does not mean the fix is confirmed to be due by that date. Once the finding is confirmed or refuted, it becomes a regular priority or `null`. The table and the fixed `notes` wording are in `docs/10-evidence-scoring-and-findings.md` §5, produced by `scripts/priority.py`.

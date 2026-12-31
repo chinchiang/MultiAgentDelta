@@ -52,5 +52,6 @@
     "queried_at": "2026-10-03T12:00:00Z"
   },
   "created_at": "2026-10-03T12:00:05Z",
-  "notes": "靶場 examples/vulnapp 的已知弱點；用於驗證 G5 雙帳號 BOLA 測試。"
+  "notes": "靶場 examples/vulnapp 的已知弱點；用於驗證 G5 雙帳號 BOLA 測試。",
+  "fingerprint": "fp:3a4b5c6d7e8f9012"
 }

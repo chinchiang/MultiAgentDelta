@@ -56,7 +56,11 @@ def load_ruling(path: pathlib.Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def find_finding(doc: dict, fid: str) -> dict | None:
+def find_finding(doc: dict, fid: str, fingerprint: str | None = None) -> dict | None:
+    if fingerprint:
+        by_fp = next((f for f in doc.get("findings", []) if f.get("fingerprint") == fingerprint), None)
+        if by_fp is not None:
+            return by_fp
     return next((f for f in doc.get("findings", []) if f.get("id") == fid), None)
 
 
@@ -158,6 +162,24 @@ def ruling_errors(ruling: dict, now: datetime.datetime | None = None) -> list[st
     return errs
 
 
+RULING_TTL_DAYS = 30
+
+
+def ruling_expired(ruling: dict, now: datetime.datetime | None = None) -> str | None:
+    """跨 commit 指紋裁決的有效期檢查（docs/09 §7 30 天沿用期限，#540）；defer 仍以 defer_expired 為準。"""
+    if ruling.get("decision") == "defer":
+        return defer_expired(ruling, now)
+    if not ruling.get("fingerprint"):
+        return None
+    decided = _instant(ruling.get("decided_at"))
+    current = now or _utcnow()
+    if decided is None:
+        return f"decided_at（{ruling.get('decided_at')!r}）無法解析為時間，視為已過期"
+    if current - decided > datetime.timedelta(days=RULING_TTL_DAYS):
+        return f"裁決已超過 {RULING_TTL_DAYS} 天沿用期限（decided_at {ruling['decided_at']}）：需重新裁決（#540）"
+    return None
+
+
 def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = None) -> list[str]:
     """回傳違反規則的清單；空 = 通過。裁決本身的規則見 ruling_errors；這裡再核對它與 findings.json 中發現的對應。
     defer 是否過期不在這裡（它不是裁決寫錯，而是時間到了）：見 defer_expired，check／apply 子指令兩者都檢查。"""
@@ -166,14 +188,23 @@ def check(ruling: dict, finding: dict | None, now: datetime.datetime | None = No
         return errs
     dec = ruling["decision"]
     if finding is None:
-        errs.append(f"findings.json 找不到 {ruling['finding_id']}")
+        errs.append(f"findings.json 找不到 {ruling.get('fingerprint') or ruling['finding_id']}")
         return errs
     # 裁決綁定規則（#572）：只比 finding_id 時，另一筆發現沿用同一個 ID 就能套用這份裁決
     if finding.get("rule_id") != ruling["rule_id"]:
         errs.append(f"裁決的 rule_id 是 {ruling['rule_id']}，發現的是 {finding.get('rule_id')}：裁決不得沿用到另一筆發現")
-    seen_at = (finding.get("location") or {}).get("commit")   # 發現有記錄它所在的 commit 時，裁決必須是同一個
-    if seen_at and seen_at != ruling["commit"]:
-        errs.append(f"裁決的 commit 是 {ruling['commit'][:12]}，發現的是 {str(seen_at)[:12]}：裁決不得沿用到另一個 commit 的發現")
+    r_fp = ruling.get("fingerprint")
+    if r_fp:
+        # 帶指紋的裁決可跨 commit 沿用（#540），但內容變更（指紋不符）或超過 30 天即 fail-closed 拒絕
+        if finding.get("fingerprint") != r_fp:
+            errs.append(f"裁決的 fingerprint 是 {r_fp}，發現的是 {finding.get('fingerprint')!r}：內容已變更或非同一發現，不得沿用（#540）")
+        exp_why = ruling_expired(ruling, now)
+        if exp_why and dec != "defer":
+            errs.append(exp_why)
+    else:
+        seen_at = (finding.get("location") or {}).get("commit")   # 發現有記錄它所在的 commit 時，裁決必須是同一個
+        if seen_at and seen_at != ruling["commit"]:
+            errs.append(f"裁決的 commit 是 {ruling['commit'][:12]}，發現的是 {str(seen_at)[:12]}：裁決不得沿用到另一個 commit 的發現")
     if not (finding.get("review") or {}).get("requires_human"):
         errs.append("此 finding 的 review.requires_human 不是 true，無需（也不得）裁決")
     need = set(dissent_of(finding, dec))
@@ -577,7 +608,7 @@ def main(argv=None) -> int:
         print(request_comment(f)); return 0
     rp = pathlib.Path(a.target)
     ruling = load_ruling(rp)
-    finding = find_finding(doc, ruling.get("finding_id", ""))
+    finding = find_finding(doc, ruling.get("finding_id", ""), fingerprint=ruling.get("fingerprint"))
     errs = check(ruling, finding)
     expired = defer_expired(ruling) if not errs else None   # 過期的 defer 不寫回 findings.json：發現維持待人工裁決
     if expired:

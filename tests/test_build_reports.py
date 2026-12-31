@@ -85,6 +85,7 @@ class BuildFindingsTest(ReportsTestCase):
             "created_at": FINISHED,
             "notes": "severity：SARIF 沒有文字型的嚴重度，填 null（數值型 security-severity 與 level 不換算，AGENTS.md 規則 4）"
                      "；priority：severity 未知，無法查表，填 null（不猜測，#347）",   # severity 未知 → 查表第 10 列
+            "fingerprint": "fp:ce77685950559cc6",
         })
 
         validator = gate_result._finding_validator()
@@ -743,6 +744,7 @@ class ReviewFindingsTest(ReportsTestCase):
             "retest_result": None, "sources": {"tool": "vibesec-g4-review", "tool_version": None},
             "created_at": FINISHED, "notes": "control_ids：ASVS5-V8.2、MAESTRO-L6；待 harness 補：description（攻擊情境、影響、缺失控制）；"
                                           + priority.CANDIDATE_NOTE,
+            "fingerprint": "fp:14a98c9e1c3e7460",
         }])
         validator = gate_result._finding_validator()
         self.assertEqual([e.message for e in validator.iter_errors(findings[0])], [])
@@ -872,7 +874,8 @@ class G0FindingsTest(ReportsTestCase):
             "evidence_refs": [{"kind": "tool_output", "ref": "docs/threat-model.yaml"}],
             "review": None, "retest_result": None, "sources": {"tool": "vibesec-g0", "tool_version": None},
             "created_at": FINISHED, "notes": "agent：a；agent 'a' 三要素皆成立；待 harness 補：description（攻擊情境、影響、缺失控制）；"
-                                          + priority.CANDIDATE_NOTE, "exception": EXC_A,
+                                          + priority.CANDIDATE_NOTE,
+            "fingerprint": "fp:841a0d9fae4765ee", "exception": EXC_A,
         })
         validator = gate_result._finding_validator()
         for f in findings:

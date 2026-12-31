@@ -430,6 +430,76 @@ def _finding_id(rule_id, path, start_line, commit, created_at) -> str:
     return f"VS-{_utc_date(created_at)}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
 
 
+def _norm_path(path: str | None) -> str:
+    if not path:
+        return ""
+    p = path.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _norm_content(text: str) -> str:
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _read_content_window(content_root: pathlib.Path, norm_path: str, start_line: int | None, end_line: int | None) -> str | None:
+    """讀取 content_root 下受限路徑的 start_line..end_line 正規化內容；越界／symlink 逃逸／讀不到回 None。"""
+    try:
+        base = content_root.resolve()
+        target = (base / norm_path).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            return None
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    if start_line is None:
+        window = "\n".join(lines[:200])
+    else:
+        lo = max(1, start_line)
+        hi = max(lo, end_line or lo)
+        if lo > len(lines):
+            return None
+        window = "\n".join(lines[lo - 1:hi])
+    norm = _norm_content(window)
+    return norm or None
+
+
+def compute_fingerprint(rule_id: str, location: dict | None, *, title: str | None = None,
+                        content_root: pathlib.Path | None = None, snippet: str | None = None) -> tuple[str, str | None]:
+    """跨 commit／日期穩定的發現指紋 fp:<16 hex>（#540），不含 commit 與 created_at。
+    - 程式／設定類（kind 為 code/config 或未標且有 path）：優先以 rule_id + 正規化路徑 + 正規化內容視窗計算，
+      行號移動但內容不變 → 指紋相同；內容改變 → 指紋不同。讀不到檔案時退回行號雜湊並回傳退化說明。
+    - 非程式類（dependency/http/prompt/architecture）：以 rule_id + kind + 穩定識別子計算。"""
+    loc = location or {}
+    kind = loc.get("kind")
+    path = _norm_path(loc.get("path"))
+    start_line = loc.get("start_line")
+    end_line = loc.get("end_line")
+    if path and kind in (None, "code", "config"):
+        norm = _norm_content(snippet) if isinstance(snippet, str) and snippet.strip() else None
+        fallback_note = None
+        if norm is None and content_root is not None:
+            norm = _read_content_window(pathlib.Path(content_root), path, start_line, end_line)
+            if norm is None:
+                fallback_note = "fingerprint 無法讀取程式內容，退回行號雜湊（行號移動時指紋將變動，#540）"
+        if norm is not None:
+            key = f"{rule_id}\0{path}\0{norm}"
+        else:
+            key = f"{rule_id}\0{path}\0{'' if start_line is None else start_line}"
+        return f"fp:{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}", fallback_note
+    if kind == "dependency":
+        ident = str(loc.get("package") or path or title or "")
+    elif kind == "http":
+        ident = str(path or loc.get("url") or title or "")
+    else:
+        ident = str(path or loc.get("url") or loc.get("package") or title or "")
+    key = f"{rule_id}\0{kind or 'unknown'}\0{ident}"
+    return f"fp:{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}", None
+
+
 # CVSS 向量的 metric 與允許值（依各版本規格）。v4.0：FIRST CVSS v4.0 Specification §7（Base、Threat、Environmental、
 # Supplemental，向量依此順序）；v3.1：FIRST CVSS v3.1 Specification §6（Base 依序在前；Temporal、Environmental 選填）
 _HLN, _XHLN = ("H", "L", "N"), ("X", "H", "L", "N")
@@ -539,7 +609,7 @@ def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, locat
             description=None, control_id=None, cwe=None, cve=None, severity=None, cvss_version=None, cvss_vector=None,
             cvss_score=None, epss=None, epss_date=None, kev=None, kev_date=None, validation_status="pending",
             priority=None, owner=None, due_date=None, evidence_refs=None, review=None, retest_result=None, notes=None,
-            exception=None) -> dict:
+            exception=None, fingerprint=None, first_seen_at=None, content_root=None, snippet=None) -> dict:
     """組出完整的發現（schemas/finding.schema.json），ID 由程式決定（GLOSSARY.md「發現 ID」）。
     evidence_grade、policy_tier 必填、沒有預設（規則 4、5；tier 由閘門或 ApplyPolicy 決定）；validation_status 預設 pending；
     其他沒給的欄位為 null 或 []，description、exception 省略。ID 的 commit 只取 commit 參數，location 照原樣放入（#185 決定）。
@@ -573,6 +643,8 @@ def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, locat
     if evidence_refs is not None and not isinstance(evidence_refs, list):
         raise ValueError(f"evidence_refs 必須是清單（得到 {evidence_refs!r}）")
     created_at = now() if created_at is None else created_at   # 空字串不當成「沒給」，交給 _utc_date 拒絕
+    if fingerprint is None:
+        fingerprint, _ = compute_fingerprint(rule_id, location, title=title, content_root=content_root, snippet=snippet)
     f = {"id": _finding_id(rule_id, path, line, commit, created_at), "gate": gate, "rule_id": rule_id, "title": title}
     if description is not None:
         f["description"] = description
@@ -581,7 +653,10 @@ def finding(*, gate, rule_id, title, evidence_grade, policy_tier, sources, locat
               "kev_date": kev_date, "evidence_grade": evidence_grade, "validation_status": validation_status,
               "policy_tier": policy_tier, "priority": priority, "owner": owner, "due_date": due_date,
               "location": location, "evidence_refs": list(evidence_refs or []), "review": review,
-              "retest_result": retest_result, "sources": sources, "created_at": created_at, "notes": notes})
+              "retest_result": retest_result, "sources": sources, "created_at": created_at, "notes": notes,
+              "fingerprint": fingerprint})
+    if first_seen_at is not None:
+        f["first_seen_at"] = first_seen_at
     if exception is not None:
         f["exception"] = exception
     errs = consistency_errors(f)
@@ -977,7 +1052,7 @@ def selftest() -> list[str]:
         if list(f) != ["id", "gate", "rule_id", "title", "control_id", "cwe", "cve", "severity", "cvss_version",
                        "cvss_vector", "cvss_score", "epss", "epss_date", "kev", "kev_date", "evidence_grade",
                        "validation_status", "policy_tier", "priority", "owner", "due_date", "location", "evidence_refs",
-                       "review", "retest_result", "sources", "created_at", "notes"]:
+                       "review", "retest_result", "sources", "created_at", "notes", "fingerprint"]:
             return f"欄位順序應同 docs/templates/finding.example.json，沒給的 description、exception 省略（得到 {list(f)}）"
         if f["validation_status"] != "pending" or f["evidence_refs"] != [] or f["control_id"] is not None \
                 or f["review"] is not None or f["notes"] is not None:

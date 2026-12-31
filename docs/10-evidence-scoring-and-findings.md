@@ -113,7 +113,7 @@
 
 查表不含 `evidence_grade`：E1 的 critical 仍是 P1 候選（進快速分流），這就是「低可信度不自動降級」的落實。
 
-**`due_date`** ＝ `created_at` 的 UTC 日期 ＋ `vibesec.yaml` `scoring.priority_sla_days[priority]`；`priority` 是 `null` 時 `due_date` 也是 `null`。候選和已確認用同一個公式；分流 SLA（「1 工作日內分流」）只寫在文件，不寫進欄位、不計算工作日。`created_at` 取 gate JSON 的 `finished_at`，同一組輸入的輸出逐位元組相同。`priority_sla_days` 讀不到或不合法（P0–P3 都要是非負整數、不得有其他鍵）→ 不套用預設值：所有發現的 `priority`、`due_date` 都是 `null`，`notes` 與 summary.md 第 4 節寫明原因（AGENTS.md 規則 2）。
+**`due_date`** ＝ `first_seen_at`（若無則取 `created_at`）的 UTC 日期 ＋ `vibesec.yaml` `scoring.priority_sla_days[priority]`；`priority` 是 `null` 時 `due_date` 也是 `null`。跨 commit 執行時，`scripts/build_reports.py --previous-findings <前次 findings.json>` 依穩定指紋 **`fingerprint`**（`fp:<16 hex>`，#540）繼承 `first_seen_at`，使同一發現的 SLA 不會每次重算。`fingerprint` 對程式／設定類以規則 ID＋正規化路徑＋正規化內容視窗計算（行號移動且內容不變 → 指紋相同；內容改變 → 指紋不同；檔案讀不到時退回行號雜湊並於 `notes` 註記），非程式類以穩定識別子計算，均不含 `commit` 與日期；既有 `id`（`VS-YYYYMMDD-<8 hex>`）保留作為單次出現的稽核 ID。候選和已確認用同一個公式；分流 SLA（「1 工作日內分流」）只寫在文件，不寫進欄位、不計算工作日。`created_at` 取 gate JSON 的 `finished_at`，同一組輸入的輸出逐位元組相同。`priority_sla_days` 讀不到或不合法（P0–P3 都要是非負整數、不得有其他鍵）→ 不套用預設值：所有發現的 `priority`、`due_date` 都是 `null`，`notes` 與 summary.md 第 4 節寫明原因（AGENTS.md 規則 2）。
 
 **`notes` 的固定字樣**（`scripts/priority.py` 的常數；以「；」接在既有 `notes` 之後）：
 

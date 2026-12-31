@@ -82,6 +82,7 @@ class Context:
     review_domains: tuple = ()        # config/catalogs/review-domains.yaml 的 14 個審查領域（#351）
     control_domains: dict = dataclasses.field(default_factory=dict)   # {control_id: [domain_id, ...]}
     domain_exempt_reasons: dict = dataclasses.field(default_factory=dict)   # {exempt_control_id: reason}
+    project_root: pathlib.Path | None = None   # 受驗樹根目錄（供計算程式內容指紋，#540）
 
 
 def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
@@ -100,7 +101,8 @@ def context(policy, *, project_root: pathlib.Path, scope: str) -> Context:
                    enabled_gates=tuple(enabled_gates(cfg)), rule_controls=review_risk.rule_controls(),
                    min_families=int(((cfg or {}).get("review") or {}).get("min_families_for_high_risk") or 2),
                    sla_days=sla, sla_problem=sla_problem,
-                   review_domains=doms, control_domains=cdoms, domain_exempt_reasons=cexempt)
+                   review_domains=doms, control_domains=cdoms, domain_exempt_reasons=cexempt,
+                   project_root=project_root)
 
 
 def enabled_gates(cfg: dict) -> list[str]:
@@ -501,7 +503,7 @@ def _sarif_findings(entry: dict, gate: dict, ctx: Context, reject, gates: dict) 
                 commit=gate.get("commit"), created_at=gate["finished_at"], cwe=cwe, severity=severity,
                 control_id=control_id,
                 evidence_refs=[{"kind": "tool_output", "ref": entry["path"]}], notes="；".join(notes) or None,
-                exception=exception, **extra))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
+                exception=exception, content_root=ctx.project_root, **extra))   # 命中的政策例外（只把 blocking 降為 advisory，發現保留）原樣帶入
     return [f for f in out if f is not None]
 
 
@@ -1003,6 +1005,27 @@ def apply_enrichment(findings: list[dict], enrichment: dict | None,
     return note_for_summary
 
 
+def inherit_first_seen(findings: list[dict], previous_findings: dict | None) -> None:
+    """依穩定指紋（fingerprint）從前次 findings.json 繼承首次發現時間 first_seen_at（#540），避免 SLA 每次重算。"""
+    if not isinstance(previous_findings, dict):
+        return
+    prev_map: dict[str, str] = {}
+    for pf in previous_findings.get("findings") or []:
+        if not isinstance(pf, dict):
+            continue
+        fp = pf.get("fingerprint")
+        ts = pf.get("first_seen_at") or pf.get("created_at")
+        if isinstance(fp, str) and fp and isinstance(ts, str) and ts:
+            if fp not in prev_map or ts < prev_map[fp]:
+                prev_map[fp] = ts
+    for f in findings:
+        fp = f.get("fingerprint")
+        if fp and fp in prev_map:
+            f["first_seen_at"] = prev_map[fp]
+        elif not f.get("first_seen_at"):
+            f["first_seen_at"] = f["created_at"]
+
+
 def assign_priority(findings: list[dict], threat_model, ctx: Context) -> None:
     """docs/10 §5 的查表（scripts/priority.py）：填 priority、due_date，固定字樣附在 notes（#347）。
     exposure 取受驗樹的威脅模型（--threat-model）；授權類與發布信任類用 review_risk 的分類，不另寫清單。
@@ -1016,7 +1039,7 @@ def assign_priority(findings: list[dict], threat_model, ctx: Context) -> None:
         p, notes = priority.priority_for(f, exposure, review_risk.risk_class(f["rule_id"], ctx.rule_controls))
         if f.get("kev") is True and exposure_note:   # exposure 只在 KEV 那一列被查
             notes = [exposure_note, *notes]
-        f["priority"], f["due_date"] = p, priority.due_date(f["created_at"], p, ctx.sla_days)
+        f["priority"], f["due_date"] = p, priority.due_date(f.get("first_seen_at") or f["created_at"], p, ctx.sla_days)
         f["notes"] = _append_notes(f.get("notes"), *notes)
 
 
@@ -1077,6 +1100,7 @@ def build(inputs: dict, ctx: Context) -> dict:
     enrichment_note = apply_enrichment(unique, inputs.get("enrichment"), inputs.get("enrichment_problem"))
     if enrichment_note:
         inputs = {**inputs, "enrichment_note": enrichment_note}
+    inherit_first_seen(unique, inputs.get("previous_findings"))
     assign_priority(unique, inputs.get("threat_model"), ctx)
     for g, why in count_mismatches(unique, gates, merged).items():
         add(g, why)
@@ -1107,6 +1131,7 @@ def _parse_args(argv):
     ap.add_argument("--verdict", help="gate_verdict enforce --json-out 的輸出")
     ap.add_argument("--threat-model")
     ap.add_argument("--enrichment", help="scripts/enrich_cve.py 寫出的 EPSS／KEV 富化 JSON（#348）")
+    ap.add_argument("--previous-findings", help="前次執行的 findings.json，依 fingerprint 繼承 first_seen_at 計算 SLA due_date（#540）")
     ap.add_argument("--not-included-reason")
     ap.add_argument("--header-note", help="summary.md 開頭的補充說明（例如 nightly 涵蓋哪些閘門，#350）")
     ap.add_argument("--scope", choices=sarif_gate.SCOPES, default="diff",
@@ -1203,6 +1228,8 @@ def read_inputs(gate_specs: dict, sarifs: list, review: str | None, a) -> dict:
         inputs["verdict"], inputs["verdict_problem"] = _read_json(a.verdict)
     if a.enrichment is not None:
         inputs["enrichment"], inputs["enrichment_problem"] = _read_json(a.enrichment)
+    if a.previous_findings is not None:
+        inputs["previous_findings"], _ = _read_json(a.previous_findings)
     inputs["gate_problems"] = problems
     return inputs
 
