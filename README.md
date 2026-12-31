@@ -61,7 +61,7 @@ flowchart TB
     RRT["review-record-trust.yml<br/>外部 G4 紀錄與人工裁決不得自證"]
     G4R["g4-review-rerun.yml（pull_request_review）<br/>approve／dismiss 後重判 G4 審查紀錄（#363）"]
     NF["nightly-full.yml（每日）<br/>Semgrep 全量 · G2 全 Git 歷史（gitleaks）<br/>G1 全量：SBOM/Grype/Trivy/KEV/維護度/provenance<br/>G3 IaC 全量與 G3 全量判定 · G4 靜態檢查全量<br/>enrich_cve + build_reports 夜間報告彙整 · evals（vs baseline）"]
-    SB["staging-blackbox.yml（每週）<br/>G5：ZAP（replacer 認證）+ api-probes（BOLA、JWT、SSRF、SPA catch-all、rate_limit_llm…）<br/>G6：promptfoo eval/redteam + garak + 成本／迴圈探針 + 觀測層／副作用實證 → g6_gate"]
+    SB["staging-blackbox.yml（部署後 workflow_call 閘門／每週例行複測）<br/>G5：ZAP（replacer 認證）+ api-probes（BOLA、JWT、SSRF、SPA catch-all、rate_limit_llm…）<br/>G6：promptfoo eval/redteam + garak + 成本／迴圈探針 + 觀測層／副作用實證 → g6_gate"]
   end
 
   PBC["pr-base-changed.yml（不讀 repo）<br/>PR 的目標分支改變 → pr-gates 結果作廢、須重跑"]
@@ -184,7 +184,7 @@ MultiAgentDelta/
 │   └── workflows/
 │       ├── pr-gates.yml           # PR：G1 → G2 → G3（SAST ∥ IaC）；G4 接 SAST 後；repo-validate（含受信任版）、summary
 │       ├── nightly-full.yml       # 每日：Semgrep 全量、G1 全量／attest、G2 全歷史、G3 IaC 全量與 G3 全量判定、G4 靜態全量、evals、notify
-│       ├── staging-blackbox.yml   # 每週：G5 DAST/API + G6 AI 紅隊、notify
+│       ├── staging-blackbox.yml   # 上線前 workflow_call 閘門／每週例行複測：G5 DAST/API + G6 AI 紅隊、notify
 │       ├── pr-base-changed.yml    # PR 的目標分支改變時標示 pr-gates 結果作廢、須重跑（#368）
 │       ├── g4-review-rerun.yml    # PR review approve／dismiss 後重判 G4 審查紀錄（#363）
 │       └── review-record-trust.yml# 外部 G4 紀錄須由非作者 approve
