@@ -273,6 +273,15 @@ def _check_catalogs():
         for m in _w: warn(m)
         if not _e: ok("catalogs 皆有 upstream 與合法的 reviewed 日期")
 
+        # OWASP LLM Top 10 2025 責任歸屬與 g6_checks 對照（#358）
+        import llm_top10_catalog
+        _llm_p = ROOT / "config/catalogs/llm-top10-2025.yaml"
+        _vs_cfg = load_yaml(ROOT / "vibesec.yaml") or {}
+        _g6_checks = set(((_vs_cfg.get("gates") or {}).get("g6_ai_red_team") or {}).get("checks") or [])
+        _llm_errs = llm_top10_catalog.catalog_problems(load_yaml(_llm_p) if _llm_p.exists() else None, _g6_checks)
+        for m in _llm_errs: err(m)
+        if not _llm_errs: ok("llm-top10-2025.yaml 責任歸屬、g6_checks 與 g6_not_covered_reason 皆完整")
+
         # 範例 finding 的 control_id/cwe 一致性
         ex = ROOT / "docs/templates/finding.example.json"
         if ex.exists() and known_controls:
