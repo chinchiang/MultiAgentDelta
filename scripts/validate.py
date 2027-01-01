@@ -69,6 +69,11 @@ def _included(path):
     return _GIT_INPUTS is None or pathlib.Path(path) in _GIT_INPUTS
 
 
+_CASE_FILES = sorted(f for f in glob.glob(str(ROOT / "evals/cases/**/*.yaml"), recursive=True) if _included(f))
+_WORKFLOW_FILES = sorted(str(f) for f in (ROOT / ".github/workflows").glob("*")
+                         if f.suffix in (".yml", ".yaml") and _included(f))
+
+
 def yaml_files(root: pathlib.Path) -> list[pathlib.Path]:
     """列出受驗樹中所有 *.yaml／*.yml，含隱藏目錄與隱藏檔。
     glob("**") 預設略過以 . 開頭的路徑，以前 .github/workflows、.github/dependabot.yml、
@@ -219,7 +224,7 @@ def _check_catalogs():
                 if re.fullmatch(r"vibesec\.g[0-6]\.[a-z0-9-]+", s): known_rules.add(s)
 
         # 檢查 eval 案例引用的 control_id / rule_id 是否在目錄中
-        for f in glob.glob(str(ROOT / "evals/cases/**/*.yaml"), recursive=True):
+        for f in _CASE_FILES:
             rel = pathlib.Path(f).relative_to(ROOT)
             c = load_yaml(pathlib.Path(f)) or {}
             exp = (c.get("expected") or {})
@@ -329,7 +334,7 @@ def _check_emitted_ids():
     global _VARIANT, _emitters
     if yaml is not None and known_rules:
         _VARIANT = re.compile(r"-(supabase-)?js$")
-        _emitters = sorted(glob.glob(str(ROOT / ".github/workflows/*.yml"))) + \
+        _emitters = _WORKFLOW_FILES + \
                     sorted(f for f in glob.glob(str(ROOT / "scripts/*.py")) if not f.endswith("validate.py"))
         for f in _emitters:
             rel = pathlib.Path(f).relative_to(ROOT); txt = pathlib.Path(f).read_text(encoding="utf-8")
@@ -420,7 +425,7 @@ def _check_rule_implementations():
             # 字面值可能在 shell echo 內被跳脫（\"vibesec…\"），結尾容許反斜線
             _auto |= {_VARIANT.sub("", r) for r in re.findall(r'"(vibesec\.g[0-6]\.[a-z0-9-]+)\\?"', pathlib.Path(f).read_text(encoding="utf-8"))}
         # promptfoo 決定性測試以 metadata.vibesec_rule_id 發出（scripts/g6_gate.py 讀取）
-        for f in glob.glob(str(ROOT / "config/promptfoo/*.yaml")):
+        for f in filter(_included, glob.glob(str(ROOT / "config/promptfoo/*.yaml"))):
             _auto |= set(re.findall(r"vibesec_rule_id:\s*(vibesec\.g[0-6]\.[a-z0-9-]+)", pathlib.Path(f).read_text(encoding="utf-8")))
         _todo = []
         for rid, meta in _rules.items():
@@ -448,7 +453,7 @@ _check_rule_implementations()
 # --- evals 結構：id／檔名、split 一致、held_out ≥ 1/3、每領域正反例 ---
 def _check_evals():
     if yaml is not None:
-        case_files = sorted(glob.glob(str(ROOT / "evals/cases/**/*.yaml"), recursive=True))
+        case_files = sorted(_CASE_FILES)
         cases = {}
         for f in case_files:
             p = pathlib.Path(f); rel = p.relative_to(ROOT)
@@ -602,7 +607,7 @@ def _check_rulings_and_selftests():
             # （規則與 provider／family 一致性、檔名 = commit；對 PR head 是否過期由 CI 的 G4 job 判斷，外部紀錄由 g4_access.py 對目標 HEAD 判斷）
             # 審查領域目錄（config/catalogs/review-domains.yaml，#351）：評測 domain、docs/09 §8 表格、控制目錄 domains 一致性
             import review_domains as _rd
-            _rd_errs = _rd.validate_domains(ROOT)
+            _rd_errs = _rd.validate_domains(ROOT, case_files=_CASE_FILES)
             for _re in _rd_errs:
                 err(f"審查領域目錄：{_re}")
             if not _rd_errs:
@@ -865,7 +870,7 @@ def _check_tier_consistency():
                 if (_r.get("severity") == "ERROR") != (_want == "blocking"):
                     err(f"semgrep {_id}: severity 應為 {'ERROR' if _want == 'blocking' else 'WARNING'}（政策 {_want}）")
             ok("semgrep metadata.policy_tier／severity 與政策一致")
-            for _f in sorted(glob.glob(str(ROOT / "evals/cases/**/*.yaml"), recursive=True)):
+            for _f in sorted(_CASE_FILES):
                 _e = (load_yaml(pathlib.Path(_f)) or {}).get("expected") or {}
                 if _e.get("rule_id") and _e.get("policy_tier") and _e["policy_tier"] != _P.base_tier(_e["rule_id"]):
                     err(f"{pathlib.Path(_f).relative_to(ROOT)}: expected.policy_tier {_e['policy_tier']} ≠ 政策基礎 tier {_P.base_tier(_e['rule_id'])}")
@@ -920,7 +925,7 @@ _check_tier_consistency()
 def _check_pip_locks():
     _PIP_RE = re.compile(r"\bpip3?\s+install\b|\bpython3?\s+-m\s+pip\s+install\b")
     _PIP_ALLOW = "vibesec: allow-unlocked-pip"
-    _ci_files = sorted(glob.glob(str(ROOT / ".github/workflows/*.yml"))) + \
+    _ci_files = _WORKFLOW_FILES + \
                 sorted(glob.glob(str(ROOT / ".github/actions/**/action.yml"), recursive=True))
     _pip_sites = 0
     for _f in _ci_files:
@@ -1055,7 +1060,7 @@ _check_rule_refs()
 # --- CI 設定的不變式（判定在 scripts/ci_invariants.py，有 selftest）：防止已修過的弱點被改回去 ---
 def _check_ci_invariants():
     import ci_invariants as _ci
-    _wf = {pathlib.Path(_f).name: pathlib.Path(_f).read_text(encoding="utf-8") for _f in sorted(glob.glob(str(ROOT / ".github/workflows/*.yml")))}
+    _wf = {pathlib.Path(_f).name: pathlib.Path(_f).read_text(encoding="utf-8") for _f in _WORKFLOW_FILES}
     _n_ci = 0
     _release = yaml.safe_load(_wf.get("release-cra-evidence.yml", "")) or {}
     for _s in _ci.release_evidence_wiring(_release) + _ci.artifact_download_wiring(_release, _ci.ARTIFACT_GUARD_TRUSTED):

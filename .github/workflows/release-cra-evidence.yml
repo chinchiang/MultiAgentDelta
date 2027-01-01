@@ -100,7 +100,7 @@ jobs:
           set -e
           python3 -I - <<'PYTHON'
           import json, jsonschema
-          with open("_trusted/schemas/cra-evidence.schema.json") as schema, open("reports/cra-evidence-manifest.json") as manifest:
+          with open("_trusted/schemas/cra-evidence.schema.json", encoding="utf-8") as schema, open("reports/cra-evidence-manifest.json", encoding="utf-8") as manifest:
               jsonschema.validate(json.load(manifest), json.load(schema))
           PYTHON
           if [ -f reports/sbom.cdx.json ]; then

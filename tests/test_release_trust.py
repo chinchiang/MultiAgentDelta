@@ -16,7 +16,7 @@ import cra_evidence
 
 class ReleaseTrust(unittest.TestCase):
     def setUp(self):
-        self.doc = yaml.safe_load((ROOT / ".github/workflows/release-cra-evidence.yml").read_text())
+        self.doc = yaml.safe_load((ROOT / ".github/workflows/release-cra-evidence.yml").read_text(encoding="utf-8"))
         self.steps = self.doc["jobs"]["collect-evidence"]["steps"]
 
     def test_checkout_reports_cannot_supply_gate_results(self):
@@ -24,18 +24,20 @@ class ReleaseTrust(unittest.TestCase):
             reports = Path(d) / "reports"
             reports.mkdir()
             findings = reports / "findings.json"
-            findings.write_text('{"findings":[]}')
+            findings.write_text('{"findings":[]}', encoding="utf-8")
             gates = {}
             for g in cra_evidence.REQUIRED_GATES:
                 gates[g] = reports / f"{g.lower()}-gate.json"
-                gates[g].write_text(json.dumps({"gate": g, "status": "pass"}))
+                gates[g].write_text(json.dumps({"gate": g, "status": "pass"}), encoding="utf-8")
             for step in self.steps:
                 if step.get("id") == "evidence":
                     break
                 if step.get("id") == "clean":
-                    subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=d, check=True)
+                    cleanup = "rm -rf -- reports _trusted\nmkdir reports"
+                    self.assertEqual(step["run"].strip(), cleanup)
+                    subprocess.run(["bash", "-eo", "pipefail", "-c", cleanup], cwd=d, check=True, env={"PATH": "/usr/bin:/bin"})
             sbom = reports / "sbom.cdx.json"
-            sbom.write_text('{"bomFormat":"CycloneDX","specVersion":"1.5"}')
+            sbom.write_text('{"bomFormat":"CycloneDX","specVersion":"1.5"}', encoding="utf-8")
             result = cra_evidence.build_manifest(commit="a"*40, release_tag="v1.0", sbom_path=sbom,
                                                  findings_path=findings, gate_paths=gates)
             self.assertEqual(result["verdict"], "incomplete")
