@@ -10,7 +10,7 @@
 #     --exclude-newer <UTC 時間，今天減 14 天以上，例如 2026-09-27T00:00:00Z> -o requirements-garak.txt
 # --python-version 寫 3.11.5，不寫 3.11：uv 把 3.11 當成 3.11.0，會排除要求 >=3.11.5 的版本（#704）。
 # （PyTorch index 不提供上傳時間，uv 會對它的檔案發出 missing upload date 警告；torch 版本的發布日須人工確認。）
-# G1 冷卻期檢查只查 PyPI，查不到 torch==2.14.0+cpu 的發布時間 → 碰到本檔的 PR，G1 會記 incomplete（不是 pass）。
+# G1 冷卻期檢查只查 PyPI，查不到 torch==2.14.0+cpu 的發布時間 → 完整掃描或新增、改版該套件的 PR，G1 會記 incomplete（不是 pass）。
 # 冷卻期對齊 vibesec.yaml cooldown_days（14）：pr-gates 的 G1 會對本鎖定檔做冷卻期檢查。--exclude-newer 請用帶 Z 的
 # UTC 時間（只寫日期時 uv 依本機時區解讀，可能多放進半天內發布的版本）。
 # 重新產生前先刪掉舊的 requirements-garak.txt：uv 會沿用舊檔的釘版，而 PyTorch index 的檔案沒有發布時間，會解不出來。

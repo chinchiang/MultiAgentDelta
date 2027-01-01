@@ -978,7 +978,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # 與鎖定檔的 Python 版本一致：鎖定檔以 --python-version 3.11.x 解析環境標記（3.11 或 3.11.5，見各 .in 檔頭），
+      # 與鎖定檔的 Python 版本一致：鎖定檔以 --python-version 3.11.5 解析環境標記（見各 .in 檔頭），
       # setup-python "3.11" 裝的是最新的 3.11.x
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
