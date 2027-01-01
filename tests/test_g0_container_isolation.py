@@ -144,6 +144,11 @@ class ContainerIsolationTest(unittest.TestCase):
                 self.assert_refused(rel, "override")
                 (self.root / "sandbox" / override).unlink()
 
+    def test_build_context_requires_existing_directory(self):
+        for ctx in ("not-created", "compose.yaml"):
+            with self.subTest(context=ctx):
+                self.assert_refused(self.compose({**GOOD_SERVICE, "build": ctx}), "build.context")
+
     def test_build_context_must_be_a_subdirectory(self):
         for build, why in [({"context": ".."}, "build.context"), ({"context": "../.."}, "build.context"),
                            ("..", "build.context"), ({"context": "/"}, "build.context"),

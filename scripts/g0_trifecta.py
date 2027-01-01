@@ -315,8 +315,13 @@ def _build_problem(build, compose_dir: Path, root: Path) -> str | None:
     if "\\" in ctx or "://" in ctx:
         return f"的 build.context {ctx!r} 無法驗證"
     try:
-        rel = (compose_dir / ctx).resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
+        directory = (compose_dir / ctx).resolve(strict=True)
+        rel = directory.relative_to(root.resolve())
+        if not directory.is_dir():
+            return f"的 build.context {ctx!r} 不是目錄"
+    except (OSError, RuntimeError):
+        return f"的 build.context {ctx!r} 不存在或無法解析"
+    except ValueError:
         return f"的 build.context {ctx!r} 跳出 repo"
     if rel == Path("."):
         return f"的 build.context {ctx!r} 是 repo 根目錄（會送進未進版控的檔案）"
