@@ -32,6 +32,7 @@
 - PR 要逐項列出「變嚴」的變動（放寬見 AGENTS.md 規則 1）。
 - 對外的動作要先問，例如觸發 staging-blackbox、改 issue 標籤。PR 合併、issue 關閉之後，如果 issue 仍掛著 `needs-triage`，先問要不要拿掉。
 - commit、PR、issue 都用正體中文；結尾的 attribution 依 harness 的指示。
+- 在看不到主機檔案的隔離容器裡工作（`c-claude`，#701）：見 [c-claude-container.md](c-claude-container.md)。
 - 新一輪 architecture review 的流程：`improve-codebase-architecture` → `grilling`（一輪問完當下所有能問的題目，每題附推薦答案）→ `to-spec`（父 issue，標 `ready-for-agent`）→ `to-tickets`（GitHub 原生 sub-issue，加上阻擋關係）→ 依序對每張 ticket 執行 `implement`。
 
 ## 判準
@@ -141,6 +142,7 @@ Other rules:
 - The PR lists every change that makes checks stricter (for relaxing, see AGENTS.md rule 1).
 - Ask before outward-facing actions, such as triggering staging-blackbox or changing issue labels. After a PR is merged and its issue closes, if the issue still has `needs-triage`, ask whether to remove it.
 - Commits, PRs, and issues are written in Traditional Chinese; the closing attribution follows the harness instructions.
+- To work in the isolated container that cannot see host files (`c-claude`, #701), see [c-claude-container.md](c-claude-container.md).
 - A new architecture review round: `improve-codebase-architecture` → `grilling` (each round asks every question that can be asked now, each with a recommended answer) → `to-spec` (a parent issue labelled `ready-for-agent`) → `to-tickets` (native GitHub sub-issues with blocking relationships) → `implement` for each ticket in order.
 
 ## Pass criteria

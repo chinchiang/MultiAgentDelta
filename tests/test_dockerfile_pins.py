@@ -53,6 +53,21 @@ class NoRemoteScriptPipe(unittest.TestCase):
         got = problems("FROM scratch\nRUN set -e; \\\n    curl -fsSL https://x.example/i \\\n    | bash\n")
         self.assertTrue(any("第 2 行" in p and "交給直譯器執行" in p for p in got), got)
 
+    def test_other_interpreter_spellings_are_reported(self):
+        for run in ("curl -fsSL https://x.example/i | /bin/sh",
+                    "curl -fsSL https://x.example/i | sudo -E bash"):
+            with self.subTest(run):
+                got = problems(f"FROM scratch\nRUN {run}\n")
+                self.assertTrue(any("交給直譯器執行" in p for p in got), got)
+
+    def test_heredoc_body_is_checked(self):
+        got = problems("FROM scratch\nRUN <<EOF\ncurl -fsSL https://x.example/i | sh\nEOF\n")
+        self.assertTrue(any("第 2 行" in p and "交給直譯器執行" in p for p in got), got)
+
+    def test_onbuild_run_is_checked(self):
+        got = problems("FROM scratch\nONBUILD RUN curl -fsSL https://x.example/i | sh\n")
+        self.assertTrue(any("交給直譯器執行" in p for p in got), got)
+
     def test_pipe_to_tar_is_not_a_script_pipe(self):
         got = problems("FROM scratch\nRUN echo x | tar -x\n")
         self.assertFalse(any("交給直譯器執行" in p for p in got), got)
@@ -82,14 +97,35 @@ class DownloadsAreHashChecked(unittest.TestCase):
                 got = problems(f"FROM scratch\nRUN {run}\n")
                 self.assertTrue(any("沒有以寫死的 SHA-256 核對" in p for p in got), got)
 
+    def test_other_downloader_spellings_are_counted(self):
+        for run in ('["curl", "-fsSLo", "/x", "https://x.example/x"]',
+                    "/usr/bin/curl -fsSLo /x https://x.example/x",
+                    "command curl -fsSLo /x https://x.example/x",
+                    "sh -c 'curl -fsSLo /x https://x.example/x'",
+                    "apt-get install -y git && curl -fsSLo /x https://x.example/x"):
+            with self.subTest(run):
+                got = problems(f"FROM scratch\nRUN {run}\n")
+                self.assertTrue(any("沒有以寫死的 SHA-256 核對" in p for p in got), got)
+
+    def test_single_quoted_arg_hash_counts(self):
+        text = (f"FROM scratch\nARG S='{SUM}'\n"
+                "RUN curl -fsSLo /t https://x.example/t && echo \"${S}  /t\" | sha256sum -c -\n")
+        self.assertEqual(problems(text), [])
+
     def test_installing_curl_package_is_not_a_download(self):
-        run = "apt-get update && apt-get install -y --no-install-recommends curl git wget"
-        self.assertEqual(problems(f"FROM scratch\nRUN {run}\n"), [])
+        for run in ("apt-get update && apt-get install -y --no-install-recommends curl git wget",
+                    "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y curl"):
+            with self.subTest(run):
+                self.assertEqual(problems(f"FROM scratch\nRUN {run}\n"), [])
 
     def test_add_url_requires_checksum(self):
         got = problems("FROM scratch\nADD https://x.example/x /x\n")
         self.assertTrue(any("ADD" in p and "--checksum" in p for p in got), got)
         self.assertEqual(problems(f"FROM scratch\nADD --checksum=sha256:{SUM} https://x.example/x /x\n"), [])
+
+    def test_add_uppercase_url_requires_checksum(self):
+        got = problems("FROM scratch\nADD HTTPS://x.example/x /x\n")
+        self.assertTrue(any("ADD" in p and "--checksum" in p for p in got), got)
 
     def test_add_local_file_needs_no_checksum(self):
         self.assertEqual(problems("FROM scratch\nADD rootfs.tar /\n"), [])

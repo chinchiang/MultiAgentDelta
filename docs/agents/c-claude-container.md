@@ -21,7 +21,7 @@ Claude Code（威脅模型的 `c-claude`）在這個 docker compose 環境裡處
 | `scratch` | `/work/scratch` | 交接檔與暫存檔；以 symlink 接到 `/work/repo/scratch`，已寫進 `.git/info/exclude` |
 | `claude-home` | `/home/agent/.claude` | Claude Code 的設定、登入狀態、memory（`CLAUDE_CONFIG_DIR`，`.claude.json` 也在這裡） |
 
-gitleaks 不裝進映像：在容器內執行 `python3 -I scripts/fetch_gitleaks.py`，它依 nightly 的釘選版本下載並核對雜湊，快取在 `work` volume。
+gitleaks 與 Python 套件不裝進映像，版本只有 repo 裡的一份釘選：進入點每次啟動時執行 `python3 -I scripts/fetch_gitleaks.py`，依 nightly 的釘選版本下載並核對雜湊（快取在 `work` volume，第二次起不再下載），路徑設進 `VIBESEC_GITLEAKS`；Python 套件從 `requirements-ci.txt` 安裝到 `/work/venv`。
 
 ## 需求
 
@@ -68,6 +68,8 @@ docker compose exec -T c-claude mkdir -p /home/agent/.claude/projects/-work-repo
 tar -C ~/.claude/projects/<主機的專案目錄>/memory -cf - <要複製的檔案…> \
   | docker compose exec -T c-claude tar -C /home/agent/.claude/projects/-work-repo/memory -xf -
 ```
+
+第三方 skills（`skills-lock.json` 列的那些）不裝進映像。要用時，以同樣的 tar 方式複製到 `/home/agent/.claude/skills/`，複製前一樣先檢查內容。
 
 交接檔改經由 GitHub（issue 或 PR 留言），或手動複製。從容器取出 `scratch/` 的檔案：
 
@@ -117,7 +119,7 @@ Claude Code (`c-claude` in the threat model) works on this repo inside this dock
 | `scratch` | `/work/scratch` | Handoffs and scratch files; symlinked to `/work/repo/scratch` and listed in `.git/info/exclude` |
 | `claude-home` | `/home/agent/.claude` | Claude Code settings, login state, and memory (`CLAUDE_CONFIG_DIR`; `.claude.json` lives here too) |
 
-gitleaks is not baked into the image: inside the container, run `python3 -I scripts/fetch_gitleaks.py`, which downloads the version pinned in nightly, checks its hash, and caches it in the `work` volume.
+gitleaks and the Python packages are not baked into the image, so their versions are pinned only once, in the repo: on every start the entry point runs `python3 -I scripts/fetch_gitleaks.py`, which downloads the version pinned in nightly and checks its hash (cached in the `work` volume, so later starts skip the download), and sets its path in `VIBESEC_GITLEAKS`; the Python packages are installed from `requirements-ci.txt` into `/work/venv`.
 
 ## Requirements
 
@@ -164,6 +166,8 @@ docker compose exec -T c-claude mkdir -p /home/agent/.claude/projects/-work-repo
 tar -C ~/.claude/projects/<host project dir>/memory -cf - <files to copy…> \
   | docker compose exec -T c-claude tar -C /home/agent/.claude/projects/-work-repo/memory -xf -
 ```
+
+Third-party skills (the ones listed in `skills-lock.json`) are not baked into the image. To use them, copy them the same tar way into `/home/agent/.claude/skills/`, reviewing the contents first as well.
 
 Handoffs go through GitHub (issue or PR comments) or are copied by hand. To take a file out of `scratch/`:
 
