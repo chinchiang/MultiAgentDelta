@@ -523,7 +523,7 @@ jobs:
         uses: docker://ghcr.io/bridgecrewio/checkov:3.4.11@sha256:68da9ede242807850ab346b533dc1e4d2b00e15a9e6b4b595654d39c7f2e2566
         with:
           entrypoint: checkov
-          args: --config-file config/checkov/.checkov.yaml --skip-path _trusted --output sarif --output-file-path reports/
+          args: --config-file config/checkov/.checkov.yaml --skip-path (^|/)_trusted(/|$) --output sarif --output-file-path reports/
 
       - name: Upload Checkov SARIF
         if: always()

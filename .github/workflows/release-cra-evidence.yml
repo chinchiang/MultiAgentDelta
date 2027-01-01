@@ -47,11 +47,13 @@ jobs:
 
       - name: 安裝 Syft（官方 action，釘選 SHA）
         continue-on-error: true
+        id: syft
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
 
       - name: 產生 CycloneDX SBOM 與 EU CRA 證據清單
         id: evidence
         env:
+          VIBESEC_SYFT: ${{ steps.syft.outputs.cmd }}
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
@@ -101,6 +103,8 @@ jobs:
           path: |
             reports/sbom.cdx.json
             reports/cra-evidence-manifest.json
+            reports/g1-sbom.json
+            reports/g1-sbom.sarif
           if-no-files-found: ignore
 
       - name: 核對失敗時保留診斷並回報未完成
