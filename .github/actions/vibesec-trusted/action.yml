@@ -5,9 +5,7 @@
 # 這樣 PR 不能改寫決定自己結果的腳本、規則、忽略清單或模式（第四次審視 CI-1／2／4／5）。
 # 以前取自 PR 的 base 分支：base 由 PR 作者決定，可先指向舊分支拿綠燈再改回 main。
 #
-# 已接受的殘留：workflow 檔與本 action 本身仍取自 PR head，由 CODEOWNERS（/.github/）加 branch protection
-# 的 code owner review 把關（docs/threat-model.yaml t-gate-script-tamper）。
-#
+# PR 的 workflow 仍受 PR 內容影響，需獨立審核；本 action 從 _trusted/ 執行（#711）。
 # 注意：_trusted/ 位於 workspace 內，掃整個目錄的工具（semgrep、checkov、trivy、G4 靜態檢查 scripts/g4_static.py、syft）都要排除它。
 name: vibesec-trusted
 description: 取出 default branch 的判定程式與設定到 _trusted/，讀取 mode／risk_tier，套用受信任的忽略清單，清掉可能被提交的工具輸出

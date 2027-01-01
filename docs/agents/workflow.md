@@ -87,6 +87,7 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 
 ## 容易踩的坑
 
+- 核准或撤回 review 後，G4 重判只更新留言。如需更新必要檢查 VibeSec Summary，請重跑該 PR 的完整 pr-gates 工作流程。
 - 升級映像時，從官方 registry 核對 manifest 的 SHA-256，更新 workflow 的 digest。Checkov 與 `requirements-evals.in` 同版，ZAP 同步更新 `scripts/run_evals.py`。重跑 `tests/test_supply_workflows.py` 與逐案比對。
 
 - **版本錯開**：PR CI 用的是 PR head 的 workflow 和 action，呼叫的卻是 `_trusted/`（main）的腳本。action 或 workflow 會用到的新 module 或函式，要先用 prefactor PR 合進 main（#207）。validate 層面的版本錯開（受信任樹的檢查不認得 PR 的新檔案），第 5 步的 `ci_validate.py` 在本機就會抓到（#235、#238）。
@@ -199,6 +200,8 @@ Reference values (2026-10-17): 15 pass / 5 skipping; since #368 the "目標分�
 | G4 | `incomplete` | 0/0 | CI does not run the LLM review; it does not block in enforce either, see #215 |
 
 ## Gotchas
+
+- After approval or dismissal, the G4 rerun only updates the comment. Rerun the entire PR gates workflow for that PR to refresh the required VibeSec Summary check.
 
 - **Version skew**: PR CI runs the PR head's workflows and actions but calls the scripts in `_trusted/` (main). A new module or function that an action or workflow needs must land in main first through a prefactor PR (#207). Version skew at the validate level (the trusted tree's checks do not recognize the PR's new files) is caught locally by `ci_validate.py` in step 5 (#235, #238).
 - **CodeQL naming**: CodeQL treats return values of functions whose names contain `trusted`, `secret`, or `key` as sensitive data (#208). When this happens, rename the function.

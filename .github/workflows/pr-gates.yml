@@ -44,9 +44,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -56,7 +73,7 @@ jobs:
       # 從雜湊鎖定檔安裝（default branch 的 requirements-ci.txt），見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML（供 blacklist/allowlist 解析，best-effort；雜湊鎖定）
         continue-on-error: true
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
@@ -262,9 +279,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       # 以前用 gitleaks-action：它無法帶旗標，會採信受測方的 `# gitleaks:allow`、被 .gitattributes 的 binary／-diff
       # 蒙蔽（git log -p 只印 Binary files differ），且以 --no-merges --first-parent 掃描，漏掉經 merge 帶進來的 commit
@@ -383,9 +417,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       - name: Semgrep（vibesec 規則 + OWASP Top Ten + security-audit，diff-aware）
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
@@ -475,9 +526,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       # Checkov action 在 Docker 容器內以 root 執行；若由它建立 reports/，目錄屬 root，之後以 runner 身分跑的
       # Trivy 會 permission denied、寫不出 SARIF（G3 因此 incomplete）。先以 runner 身分建立目錄。
@@ -567,11 +635,12 @@ jobs:
     permissions:
       contents: read
       security-events: write   # upload-sarif
-      pull-requests: write     # 唯一在 PR 留言的步驟（G4 LLM 審查提醒）
+      pull-requests: read
     needs: g3-sast-iac
     if: always()
     runs-on: ubuntu-latest
     outputs:   # summary 核對 artifact 用（#579，說明見 g1-supply-chain）
+      comment: ${{ steps.message.outputs.comment }}
       reports_digest: ${{ steps.upload-reports.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -581,9 +650,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       # vibesec-pip-install 以 python3 -I -m pip 安裝：-I 停用使用者 site-packages，runner 系統的 python3 又不能寫入
       # 系統 site-packages，所以要先 setup-python（#533；ci_invariants pip_install_without_setup_python）。
@@ -596,7 +682,7 @@ jobs:
           python-version: "3.11"
 
       - name: 安裝 PyYAML / jsonschema（G4 靜態檢查與審查紀錄驗證；雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
@@ -703,25 +789,42 @@ jobs:
           path: reports/
           if-no-files-found: ignore
 
-      - name: PR 留言：G4 LLM 審查需人工／harness 執行
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: 匯出本次 G4 摘要
+        id: message
+        if: always() && steps.trusted.outcome == 'success'
+        shell: bash
+        run: |
+          if [[ -f reports/g4-comment.md && ! -L reports/g4-comment.md ]]; then
+            echo "comment=$(base64 -w0 reports/g4-comment.md)" >> "$GITHUB_OUTPUT"
+          fi
+
+  g4-comment:
+    name: 更新 G4 審查留言
+    needs: g4-access-control
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 僅以資料讀取摘要，不 checkout 受驗樹
         continue-on-error: true
+        env:
+          REPORT: ${{ needs.g4-access-control.outputs.comment }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const fs = require('fs');
             const marker = '<!-- vibesec-g4-llm-review -->';
             // 留言內容由 scripts/g4_review.py gate 產生（含審查紀錄與發現表）；檔案缺席時退回固定提醒
-            let body;
-            try { body = fs.readFileSync('reports/g4-comment.md', 'utf8'); } catch (e) {
-              body = `${marker}\n### VibeSec G4 — 存取控制\n\nG4 靜態檢查已完成（隱形 Unicode / RLS / Agent tool allow-list / HITL / 單層 middleware / MCP resource indicator）。\n\n**G4 狀態：\`incomplete\`**——LLM 審查（VS-G4-LLM-REVIEW）尚未執行，需由 \`/vibesec-harness\` 完成並提交 \`reviews/g4/<commit>.yaml\`（跨檔授權推理、BOLA/IDOR 綁定、跨檔的 HITL 確認無法由靜態規則涵蓋）。目前政策下 G4 incomplete 不擋 merge。`;
-            }
+            let body = Buffer.from(process.env.REPORT, 'base64').toString('utf8');
+            if (!body.trim()) body = '### VibeSec G4 — incomplete（本次未取得審查摘要）';
+            body += "\n\n[執行紀錄](" + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID + ")";
             if (!body.includes(marker)) body = `${marker}\n${body}`;
             const {owner, repo} = context.repo;
             const issue_number = context.issue.number;
             // 分頁取全部留言：listComments 預設只回第一頁 30 則，PR 留言超過 30 則就找不到舊留言、每次重發一則新的
             const comments = await github.paginate(github.rest.issues.listComments, {owner, repo, issue_number, per_page: 100});
-            const existing = comments.find(c => c.body && c.body.includes(marker));
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body && c.body.includes(marker));
             if (existing) {
               await github.rest.issues.updateComment({owner, repo, comment_id: existing.id, body});
             } else {
@@ -758,6 +861,7 @@ jobs:
           # index 已經有這個檔案時再設定，git 會拒絕把檔案路徑當成 cone 目錄。
           sparse-checkout: |
             scripts
+            .github/actions
             .github/scripts
             .github/workflows
             config
@@ -793,7 +897,7 @@ jobs:
       # 缺 PyYAML／jsonschema 時 validate.py 只會警告並略過檢查，等於沒驗證（incomplete ≠ pass），所以必須安裝成功。
       # 鎖定檔取自上面的 _trusted/（sparse checkout 的 cone mode 一律包含根目錄檔案），見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
@@ -1038,9 +1142,26 @@ jobs:
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），PR head 只當被掃描的資料；
       # 細節見 .github/actions/vibesec-trusted/action.yml。放在下載之前：artifact 的同名份數檢查用受信任的腳本（#478）。
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       # 與其他 job 相同用 Python 3.11：鎖定檔以 --python-version 3.11.x 解析環境標記（見各 .in 檔頭）
       - name: Setup Python
@@ -1169,7 +1290,7 @@ jobs:
 
       # 放在取出 _trusted/ 之後：鎖定檔優先用 default branch 的版本，見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
