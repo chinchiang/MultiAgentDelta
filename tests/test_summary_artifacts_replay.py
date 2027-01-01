@@ -96,7 +96,6 @@ class Replay:
             ws, temp, bin_dir = pathlib.Path(d, "ws"), pathlib.Path(d, "runner-temp"), pathlib.Path(d, "bin")
             for p in (ws, temp, bin_dir):
                 p.mkdir()
-            shutil.copytree(tree, ws / "_trusted")
             python_shim(bin_dir)
             for rel, body in self.committed.items():
                 path = ws / rel
@@ -109,7 +108,11 @@ class Replay:
             rc = None
             for st in summary_steps():
                 uses = str(st.get("uses") or "")
-                if uses.startswith(DOWNLOAD_ACTION):
+                if uses.startswith("actions/checkout@") and st.get("with", {}).get("path") == "_trusted":
+                    # 依 workflow 的順序，清掉受驗樹同名路徑後才取出受信任樹。
+                    self.tc.assertFalse((ws / "_trusted").exists(), "受驗樹同名路徑未清除")
+                    shutil.copytree(tree, ws / "_trusted")
+                elif uses.startswith(DOWNLOAD_ACTION):
                     self._download(st, ws, outputs, outcomes)
                 elif st.get("id") == "artifacts":
                     outputs["artifacts"] = self._plan(st, temp)
@@ -177,6 +180,10 @@ class Replay:
 
 
 class CommittedArtifactsAreNotEvidence(unittest.TestCase):
+    def test_checkout_replaces_committed_directory(self):
+        gates = Replay(self, committed={"_trusted/placeholder": "受驗樹"}, artifacts={}).run()
+        self.assertEqual(gates["G1"]["status"], "incomplete", gates["G1"])
+
     def test_a_committed_g1_gate_file_is_ignored_when_the_run_has_no_g1_artifact(self):
         gates = Replay(self, committed={"_artifacts/vibesec-g1-reports/g1-gate.json": g1_gate()}, artifacts={}).run()
         self.assertEqual(gates["G1"]["status"], "incomplete", gates["G1"])
