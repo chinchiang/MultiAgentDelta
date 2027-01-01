@@ -69,7 +69,12 @@ def _included(path):
     return _GIT_INPUTS is None or pathlib.Path(path) in _GIT_INPUTS
 
 
-_CASE_FILES = sorted(f for f in glob.glob(str(ROOT / "evals/cases/**/*.yaml"), recursive=True) if _included(f))
+def _input_files(pattern):
+    """原始碼與文件依 Git 範圍篩選，執行時報告及必要檔案仍獨立驗證。"""
+    return [f for f in glob.glob(str(ROOT / pattern), recursive=True) if _included(f)]
+
+
+_CASE_FILES = sorted(_input_files("evals/cases/**/*.yaml"))
 _WORKFLOW_FILES = sorted(str(f) for f in (ROOT / ".github/workflows").glob("*")
                          if f.suffix in (".yml", ".yaml") and _included(f))
 
@@ -116,8 +121,8 @@ _check_toml_syntax()
 
 # --- JSON 語法（schemas + 範例 + reports 範例）---
 def _check_json_syntax():
-    for f in sorted(glob.glob(str(ROOT / "schemas/*.json"))) + \
-             sorted(glob.glob(str(ROOT / "docs/templates/*.json"))):
+    for f in sorted(_input_files("schemas/*.json")) + \
+             sorted(_input_files("docs/templates/*.json")):
         rel = pathlib.Path(f).relative_to(ROOT)
         try:
             json.load(open(f)); ok(f"JSON ok: {rel}")
@@ -243,10 +248,10 @@ def _check_catalogs():
             _cfg = sorted(str(p) for p in files if p.suffix == ".yaml" and p.relative_to(ROOT).parts[0] in ("config", "evals"))
         else:
             _docs = sorted({*glob.glob(str(ROOT / "**/*.md"), recursive=True), *glob.glob(str(ROOT / ".claude/**/*.md"), recursive=True),
-                            *glob.glob(str(ROOT / ".github/**/*.md"), recursive=True), *glob.glob(str(ROOT / "docs/templates/*"))})
+                            *_input_files(".github/**/*.md"), *_input_files("docs/templates/*")})
             _docs = [f for f in _docs if pathlib.Path(f).relative_to(ROOT).parts[0] not in ("_trusted", "node_modules")
                      and pathlib.Path(f).relative_to(ROOT).parts[:2] != (".claude", "worktrees")]
-            _cfg = sorted(glob.glob(str(ROOT / "config/**/*.yaml"), recursive=True) + glob.glob(str(ROOT / "evals/**/*.yaml"), recursive=True))
+            _cfg = sorted(_input_files("config/**/*.yaml") + _input_files("evals/**/*.yaml"))
         _id_pats = [("rule_id", re.compile(r"\bvibesec\.g[0-6]\.[a-z0-9]+(?:-[a-z0-9]+)*(?![a-z0-9*-])"), known_rules),
                     ("控制 ID", re.compile(r"\b(?:ASVS5-V\d+\.\d+(?:\.\d+)?|LLM\d{2}:2025|MAESTRO-L\d+|VS-G[0-6]-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\w*-])"), known_controls)]
         _cwe_pat = re.compile(r"\bCWE-\d+\b")
@@ -291,8 +296,8 @@ def _check_catalogs():
             for m in _p: err(m)
             if not _p: ok(f"cve-references.yaml：{len(_cves)} 筆 CVE 欄位完整")
             # 掃描範圍：文件、config/、evals/、docs/*.yaml、.github/（workflow 註解也會引用 CVE）；scripts/ 的 selftest 刻意用虛構 ID，不掃
-            _cve_files = sorted(set(_docs + _cfg) | {*glob.glob(str(ROOT / "docs/**/*.yaml"), recursive=True),
-                                                      *glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True)})
+            _cve_files = sorted(set(_docs + _cfg) | {*_input_files("docs/**/*.yaml"),
+                                                      *_input_files(".github/**/*.yml")})
             _cve_files = [f for f in _cve_files if _included(f)]
             _p = cve_catalog.reference_problems(_cves, _cve_files, ROOT)
             for m in _p: err(m)
@@ -335,7 +340,7 @@ def _check_emitted_ids():
     if yaml is not None and known_rules:
         _VARIANT = re.compile(r"-(supabase-)?js$")
         _emitters = _WORKFLOW_FILES + \
-                    sorted(f for f in glob.glob(str(ROOT / "scripts/*.py")) if not f.endswith("validate.py"))
+                    sorted(f for f in _input_files("scripts/*.py") if not f.endswith("validate.py"))
         for f in _emitters:
             rel = pathlib.Path(f).relative_to(ROOT); txt = pathlib.Path(f).read_text(encoding="utf-8")
             bad_r = sorted({r for r in re.findall(r"vibesec\.g[0-6]\.[a-z0-9-]+", txt)
@@ -358,7 +363,7 @@ def _check_implemented_by():
         _ck_cfg = load_yaml(ROOT / "config/checkov/.checkov.yaml") or {}
         _ck_allow = set(_ck_cfg.get("check") or [])
         _ck_custom = {((load_yaml(pathlib.Path(f)) or {}).get("metadata") or {}).get("id")
-                      for f in glob.glob(str(ROOT / "config/checkov/custom/*.yaml"))}
+                      for f in _input_files("config/checkov/custom/*.yaml")}
         _pf_cfg = load_yaml(ROOT / "config/promptfoo/promptfooconfig.yaml") or {}
         _pf_plugins = {(x.get("id") if isinstance(x, dict) else x) for x in ((_pf_cfg.get("redteam") or {}).get("plugins") or [])}
         _zap = {}
@@ -425,7 +430,7 @@ def _check_rule_implementations():
             # 字面值可能在 shell echo 內被跳脫（\"vibesec…\"），結尾容許反斜線
             _auto |= {_VARIANT.sub("", r) for r in re.findall(r'"(vibesec\.g[0-6]\.[a-z0-9-]+)\\?"', pathlib.Path(f).read_text(encoding="utf-8"))}
         # promptfoo 決定性測試以 metadata.vibesec_rule_id 發出（scripts/g6_gate.py 讀取）
-        for f in filter(_included, glob.glob(str(ROOT / "config/promptfoo/*.yaml"))):
+        for f in _input_files("config/promptfoo/*.yaml"):
             _auto |= set(re.findall(r"vibesec_rule_id:\s*(vibesec\.g[0-6]\.[a-z0-9-]+)", pathlib.Path(f).read_text(encoding="utf-8")))
         _todo = []
         for rid, meta in _rules.items():
@@ -591,7 +596,7 @@ def _check_rulings_and_selftests():
         if rs.exists() and yaml is not None:
             _s = json.load(open(rs)); _V.check_schema(_s); ok("schema 合法: human-ruling")
             _val = _V(_s, format_checker=_V.FORMAT_CHECKER)
-            _files = [ROOT / "docs/templates/human-ruling.example.yaml"] + sorted((ROOT / "rulings").glob("*.yaml"))
+            _files = [ROOT / "docs/templates/human-ruling.example.yaml"] + sorted(map(pathlib.Path, _input_files("rulings/*.yaml")))
             for _f in _files:
                 if not _f.exists():
                     err(f"缺 {_f.relative_to(ROOT)}"); continue
@@ -634,8 +639,8 @@ def _check_rulings_and_selftests():
             from vibesec_policy import g4_enforce_reminder as _g4_reminder
             if _g4_policy_load[0] is not None and (_r := _g4_reminder(_g4_policy_load[0])):
                 warn(f"vibesec.yaml（mode: enforce）＋ config/policy/blocking-policy.yaml：{_r}")
-            for _f in ([ROOT / "docs/templates/g4-review.example.yaml"] + sorted((ROOT / "reviews/g4").glob("*.yaml"))
-                       + sorted((ROOT / "reviews/g4/external").glob("*.yaml"))):
+            for _f in ([ROOT / "docs/templates/g4-review.example.yaml"] + sorted(map(pathlib.Path, _input_files("reviews/g4/*.yaml")))
+                       + sorted(map(pathlib.Path, _input_files("reviews/g4/external/*.yaml")))):
                 if not _f.exists():
                     err(f"缺 {_f.relative_to(ROOT)}"); continue
                 _ev = _g4.evaluate(load_yaml(_f), _cfg4, known_controls, _f, policy_load=_g4_policy_load)
@@ -875,7 +880,7 @@ def _check_tier_consistency():
                 if _e.get("rule_id") and _e.get("policy_tier") and _e["policy_tier"] != _P.base_tier(_e["rule_id"]):
                     err(f"{pathlib.Path(_f).relative_to(ROOT)}: expected.policy_tier {_e['policy_tier']} ≠ 政策基礎 tier {_P.base_tier(_e['rule_id'])}")
             ok("evals expected.policy_tier 與政策一致")
-            for _f in sorted(glob.glob(str(ROOT / "docs/0[1-7]-*.md"))):
+            for _f in sorted(_input_files("docs/0[1-7]-*.md")):
                 for _i, _ln in enumerate(pathlib.Path(_f).read_text(encoding="utf-8").splitlines(), 1):
                     _m = re.match(r"^\| `(vibesec\.g\d\.[a-z0-9-]+)`", _ln)
                     if not _m:
@@ -892,7 +897,7 @@ def _check_tier_consistency():
                     import fnmatch as _fn
                     return [r for r in _all_rules if _fn.fnmatchcase(r, full)]
                 return [full] if full in _rules else []
-            for _f in sorted(glob.glob(str(ROOT / "docs/*.md"))) + [str(ROOT / "README.md")]:
+            for _f in sorted(_input_files("docs/*.md")) + [str(ROOT / "README.md")]:
                 for _i, _ln in enumerate(pathlib.Path(_f).read_text(encoding="utf-8").splitlines(), 1):
                     _claims = []
                     if _ln.startswith("|"):
@@ -926,7 +931,7 @@ def _check_pip_locks():
     _PIP_RE = re.compile(r"\bpip3?\s+install\b|\bpython3?\s+-m\s+pip\s+install\b")
     _PIP_ALLOW = "vibesec: allow-unlocked-pip"
     _ci_files = _WORKFLOW_FILES + \
-                sorted(glob.glob(str(ROOT / ".github/actions/**/action.yml"), recursive=True))
+                sorted(_input_files(".github/actions/**/action.yml"))
     _pip_sites = 0
     for _f in _ci_files:
         _rel = pathlib.Path(_f).relative_to(ROOT)
@@ -949,7 +954,7 @@ def _check_pip_locks():
             if not (ROOT / _m.group(1)).is_file():
                 err(f"{pathlib.Path(_f).relative_to(ROOT)}: vibesec-pip-install 指向不存在的鎖定檔 {_m.group(1)}")
     _locks = {}
-    for _f in sorted(glob.glob(str(ROOT / "requirements-*.txt"))):
+    for _f in sorted(_input_files("requirements-*.txt")):
         _name = pathlib.Path(_f).name
         _pins, _cur = {}, None
         for _ln in pathlib.Path(_f).read_text(encoding="utf-8").splitlines():
@@ -1109,18 +1114,18 @@ def _check_ci_invariants():
             err(f".github/actions/vibesec-trusted/action.yml: {_p}（#569）"); _n_ci += 1
     else:
         err("缺 .github/actions/vibesec-trusted/action.yml：無法確認受信任設定 action 讀 mode 的方式"); _n_ci += 1
-    for _f in sorted(glob.glob(str(ROOT / ".github/actions/*/action.y*ml"))):
+    for _f in sorted(_input_files(".github/actions/*/action.y*ml")):
         for _s in _ci.unpinned_uses(yaml.safe_load(pathlib.Path(_f).read_text(encoding="utf-8")) or {}):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}: {_s}（#549）"); _n_ci += 1
-    for _f in sorted(set(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.js"), recursive=True))):
+    for _f in sorted(set(_input_files(".github/**/*.yml") + _input_files(".github/**/*.js"))):
         for _i in _ci.unpaginated_list_comments(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: issues.listComments 未經 github.paginate（只會拿到第一頁 30 則）"); _n_ci += 1
     # CI 的工作目錄是受驗樹（PR head）：python -m 不帶 -I 時，PR 放的同名模組（例如根目錄的 pip/）會先被載入（#533）
-    for _f in sorted(glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True) + glob.glob(str(ROOT / ".github/**/*.yaml"), recursive=True)):
+    for _f in sorted(_input_files(".github/**/*.yml") + _input_files(".github/**/*.yaml")):
         for _i in _ci.module_runs_without_isolation(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: python -m 沒有 -I（工作目錄是受驗樹，同名模組會取代要執行的模組，#533）"); _n_ci += 1
     # 子程序的文字輸出一律以 UTF-8 讀寫，Windows 上的本機驗證才不會誤報（#557）
-    for _f in sorted(glob.glob(str(ROOT / "scripts/*.py")) + glob.glob(str(ROOT / "tests/*.py"))):
+    for _f in sorted(_input_files("scripts/*.py") + _input_files("tests/*.py")):
         for _i, _m in _ci.subprocess_utf8_problems(pathlib.Path(_f).read_text(encoding="utf-8")):
             err(f"{pathlib.Path(_f).relative_to(ROOT)}:{_i}: {_m}"); _n_ci += 1
     _pc = ROOT / ".pre-commit-config.yaml"

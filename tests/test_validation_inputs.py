@@ -1,7 +1,6 @@
 """驗證輸入邊界與 library 命令列（#714）。"""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,12 +24,27 @@ class ValidationInputs(unittest.TestCase):
             env = dict(os.environ, HOME=d, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                        VIBESEC_PROJECT_ROOT=str(tree), VIBESEC_VALIDATE_NO_TARGET_CODE="1")
             tree.mkdir()
-            for name in ("config", "schemas"):
-                shutil.copytree(ROOT / name, tree / name)
-            for name in ("vibesec.yaml", "AGENTS.md", "README.md"):
-                shutil.copyfile(ROOT / name, tree / name)
+            # 受驗樹只提供進入檔案收集流程需要的固定輸入，故意保留其他缺件。
+            for name, data in {
+                "vibesec.yaml": "mode: shadow\nrisk_tier: L2",
+                "README.md": "",
+                "config/catalogs/cwe-map.yaml": "rules: {vibesec.g4.sample: {}}",
+                "config/checkov/.checkov.yaml": "{}",
+                "config/promptfoo/promptfooconfig.yaml": "{}",
+                "config/semgrep/vibesec-rules.yaml": "rules: []",
+                "config/policy/blocking-policy.yaml": (
+                    "default_tier: advisory\nincomplete_gate_is_blocking_in_enforce: [G1]\nblocking: []"),
+                "docs/01-ignored.md": "| `vibesec.g4.sample` | blocking |",
+                "docs/01-visible.md": "| `vibesec.g4.sample` | blocking |",
+                "docs/templates/ignored.json": "invalid",
+                "schemas/ignored.json": "invalid",
+                "config/checkov/custom/ignored.yaml": "invalid: [",
+                "docs/templates/new.json": "invalid",
+            }.items():
+                (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                (tree / name).write_text(data, encoding="utf-8")
             subprocess.run(["git", "init", "-q"], cwd=tree, env=env, check=True)
-            (tree / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+            (tree / ".gitignore").write_text("scratch/\nignored.*\n01-ignored.md\n", encoding="utf-8")
             (tree / "scratch").mkdir()
             cases = tree / "evals/cases/scratch"
             cases.mkdir(parents=True)
@@ -46,6 +60,10 @@ class ValidationInputs(unittest.TestCase):
                                     env=env,
                                     capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(result.returncode, 1)
+            self.assertNotIn("01-ignored.md", result.stdout)
+            self.assertIn("01-visible.md:1:", result.stdout)
+            self.assertNotIn("ignored.json", result.stdout)
+            self.assertIn("docs/templates/new.json", result.stdout, result.stderr)
             self.assertIn("new.md", result.stdout, result.stderr)
             self.assertIn("scratch/tracked.md", result.stdout)
             self.assertNotIn("scratch/ignored.md", result.stdout)
