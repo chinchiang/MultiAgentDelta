@@ -5,14 +5,17 @@
 # 這樣 PR 不能改寫決定自己結果的腳本、規則、忽略清單或模式（第四次審視 CI-1／2／4／5）。
 # 以前取自 PR 的 base 分支：base 由 PR 作者決定，可先指向舊分支拿綠燈再改回 main。
 #
-# 已接受的殘留：workflow 檔與本 action 本身仍取自 PR head，由 CODEOWNERS（/.github/）加 branch protection
-# 的 code owner review 把關（docs/threat-model.yaml t-gate-script-tamper）。
-#
+# PR 的 workflow 仍受 PR 內容影響，需獨立審核；本 action 從 _trusted/ 執行（#711）。
 # 注意：_trusted/ 位於 workspace 內，掃整個目錄的工具（semgrep、checkov、trivy、G4 靜態檢查 scripts/g4_static.py、syft）都要排除它。
 name: vibesec-trusted
 description: 取出 default branch 的判定程式與設定到 _trusted/，讀取 mode／risk_tier，套用受信任的忽略清單，清掉可能被提交的工具輸出
 # 不輸出 mode：阻擋判定（gate_verdict）自己讀受信任樹。ci_invariants 兩邊把關：action 不得輸出 mode
 # （action_mode_reader_problems，#220），workflow 步驟不得讀 mode（step_mode_decisions，#209）
+inputs:
+  checked-out:
+    description: 呼叫端已從 default branch 取出 _trusted（#711）
+    default: "false"
+    required: false
 outputs:
   shadow:
     description: mode 是否為 shadow（"true"／"false"）
@@ -24,6 +27,7 @@ runs:
   using: composite
   steps:
     - name: 取出 default branch 的判定程式與設定（_trusted/）
+      if: inputs.checked-out != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         # schedule 事件的 payload 沒有 repository 欄位：排程只會在 default branch 執行，此時以 github.ref 為準。

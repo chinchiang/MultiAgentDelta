@@ -6,8 +6,7 @@
 #
 # 鎖定檔本身決定「要執行哪些程式碼」，所以和判定程式一樣優先取 default branch 的版本（_trusted/，由
 # .github/actions/vibesec-trusted 或 job 自己的 sparse checkout 取出；根目錄檔案在 cone mode 下一律包含）。
-# source: trusted 時 _trusted/ 沒有這個檔（只會發生在「引入鎖定檔的 PR 合併前」）→ 警告並退回 PR 的版本：
-# 仍強制雜湊，只是雜湊清單由 PR 決定，靠 CODEOWNERS（/requirements-*.txt）把關。
+# source: trusted 缺檔時停止，禁止退回受驗樹。
 # PR 改了鎖定檔時，PR 版能不能以 --require-hashes 裝起來，由 pr-gates.yml 的 lockfile-check job 另外檢查（#578；
 # 無權限的 job、暫存 venv，scripts/lockfile_check.py）：閘門 job 仍然只安裝 default branch 的版本。
 # source: workspace 用於沒有 _trusted/ 的 job（nightly 排程只在 default branch 執行，工作區就是 default branch）。
@@ -20,7 +19,7 @@ inputs:
     description: 鎖定檔路徑（相對 repo 根目錄），例如 requirements-ci.txt
     required: true
   source:
-    description: trusted（優先 _trusted/，缺席時警告並退回工作區）或 workspace（只用工作區）
+    description: trusted（只用 _trusted/）或 workspace（只用工作區）
     required: false
     default: trusted
 runs:
@@ -33,12 +32,7 @@ runs:
         SOURCE: ${{ inputs.source }}
       run: |
         case "$SOURCE" in
-          trusted)
-            if [ -f "_trusted/$REQ" ]; then FILE="_trusted/$REQ"
-            else
-              echo "::warning::default branch（_trusted/）沒有 $REQ，改用 PR 的版本（仍強制 SHA-256；引入鎖定檔的 PR 合併後即不再發生）"
-              FILE="$REQ"
-            fi ;;
+          trusted) FILE="_trusted/$REQ" ;;
           workspace) FILE="$REQ" ;;
           *) echo "::error::source 只能是 trusted 或 workspace：$SOURCE"; exit 2 ;;
         esac

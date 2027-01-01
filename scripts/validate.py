@@ -912,7 +912,7 @@ def _check_pip_locks():
             elif not (re.search(r"--require-hashes\b", _full) and re.search(r"(?:^|\s)-r\s", _full)):
                 err(f"{_rel}:{_i + 1}: pip install 未使用 --require-hashes -r <鎖定檔>（改用 .github/actions/vibesec-pip-install）")
     for _f in _ci_files:
-        for _m in re.finditer(r"uses:\s*\./\.github/actions/vibesec-pip-install\s*\n\s*with:\s*\n\s*requirements:\s*(\S+)",
+        for _m in re.finditer(r"uses:\s*\./(?:_trusted/)?\.github/actions/vibesec-pip-install\s*\n\s*with:\s*\n\s*requirements:\s*(\S+)",
                               pathlib.Path(_f).read_text(encoding="utf-8")):
             if not (ROOT / _m.group(1)).is_file():
                 err(f"{pathlib.Path(_f).relative_to(ROOT)}: vibesec-pip-install 指向不存在的鎖定檔 {_m.group(1)}")

@@ -25,8 +25,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      pull-requests: write   # 讀取 review 清單與更新 PR 留言（fork PR 自動降為唯讀）
+      pull-requests: read
     runs-on: ubuntu-latest
+    outputs:
+      comment: ${{ steps.message.outputs.comment }}
     steps:
       - name: Checkout PR head（只當資料）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,9 +38,26 @@ jobs:
           persist-credentials: false
 
       # 判定程式、規則、設定與 mode 一律取自 default branch（_trusted/），不執行 PR head 程式（ADR 0002）
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       - name: 設定 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -46,7 +65,7 @@ jobs:
           python-version: "3.11"
 
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
@@ -113,23 +132,40 @@ jobs:
             --out reports/g4-gate.json --comment reports/g4-comment.md \
             --findings-out reports/g4-llm-findings.json
 
-      - name: 更新 PR 留言：G4 LLM 審查狀態
-        if: always()
+      - name: 匯出本次 G4 摘要
+        id: message
+        if: always() && steps.trusted.outcome == 'success'
+        shell: bash
+        run: |
+          if [[ -f reports/g4-comment.md && ! -L reports/g4-comment.md ]]; then
+            echo "comment=$(base64 -w0 reports/g4-comment.md)" >> "$GITHUB_OUTPUT"
+          fi
+
+  g4-comment:
+    name: 更新 G4 審查留言
+    needs: g4-review-rerun
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 僅以資料讀取摘要，不 checkout 受驗樹
         continue-on-error: true
+        env:
+          REPORT: ${{ needs.g4-review-rerun.outputs.comment }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const fs = require('fs');
             const marker = '<!-- vibesec-g4-llm-review -->';
-            let body;
-            try { body = fs.readFileSync('reports/g4-comment.md', 'utf8'); } catch (e) {
-              body = `${marker}\n### VibeSec G4 — 存取控制\n\nG4 靜態檢查已完成，LLM 審查紀錄重新判定未產出摘要，維持 \`incomplete\`。`;
-            }
+            let body = Buffer.from(process.env.REPORT, 'base64').toString('utf8');
+            if (!body.trim()) body = '### VibeSec G4 — incomplete（本次未取得審查摘要）';
+            body += "\n\n[執行紀錄](" + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID + ")";
             if (!body.includes(marker)) body = `${marker}\n${body}`;
             const {owner, repo} = context.repo;
             const issue_number = context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, {owner, repo, issue_number, per_page: 100});
-            const existing = comments.find(c => c.body && c.body.includes(marker));
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body && c.body.includes(marker));
             if (existing) {
               await github.rest.issues.updateComment({owner, repo, comment_id: existing.id, body});
             } else {
