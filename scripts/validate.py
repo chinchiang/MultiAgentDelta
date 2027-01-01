@@ -50,10 +50,31 @@ def load_yaml(p: pathlib.Path):
 _YAML_SKIP_DIRS = {".git", "node_modules", ".venv"}
 _YAML_SKIP_PREFIXES = (("_trusted",), (".claude", "worktrees"))
 
+def _git_inputs():
+    """只在 git 工作樹以追蹤檔及未忽略的新檔限制掃描範圍（#714）。"""
+    if not (ROOT / ".git").exists():
+        return None
+    import rule_refs
+    try:
+        return {ROOT / name for name in rule_refs.tracked_files(ROOT, exclude_dirs=())}
+    except RuntimeError as exc:
+        err(f"無法確認驗證範圍：{exc}")
+        return None
+
+
+_GIT_INPUTS = _git_inputs()
+
+
+def _included(path):
+    return _GIT_INPUTS is None or pathlib.Path(path) in _GIT_INPUTS
+
+
 def yaml_files(root: pathlib.Path) -> list[pathlib.Path]:
     """列出受驗樹中所有 *.yaml／*.yml，含隱藏目錄與隱藏檔。
     glob("**") 預設略過以 . 開頭的路徑，以前 .github/workflows、.github/dependabot.yml、
     .pre-commit-config.yaml、.claude/** 都沒做語法檢查；改用 os.walk 一併納入。"""
+    if root == ROOT and _GIT_INPUTS is not None:
+        return sorted(p for p in _GIT_INPUTS if p.suffix in (".yaml", ".yml") and p.is_file())
     out = []
     for d, dirs, files in os.walk(root):
         rel_d = pathlib.Path(d).relative_to(root)
@@ -211,11 +232,16 @@ def _check_catalogs():
         # 文件與設定內出現的 ID 也只能來自目錄（AGENTS.md 規則 3）：以前只查 eval 案例，
         # 文件寫錯的 rule_id／控制 ID（例如不存在的 vibesec.g5.bola-idor）一路沒被發現（第一輪審查 D）。
         # 結尾接 -* 或 * 的是萬用寫法（vibesec.g3.sql-*），不是 ID；scripts/ 的 selftest 會故意用目錄外的 ID，不掃。
-        _docs = sorted({*glob.glob(str(ROOT / "**/*.md"), recursive=True), *glob.glob(str(ROOT / ".claude/**/*.md"), recursive=True),
-                        *glob.glob(str(ROOT / ".github/**/*.md"), recursive=True), *glob.glob(str(ROOT / "docs/templates/*"))})
-        _docs = [f for f in _docs if pathlib.Path(f).relative_to(ROOT).parts[0] not in ("_trusted", "node_modules")
-                 and pathlib.Path(f).relative_to(ROOT).parts[:2] != (".claude", "worktrees")]
-        _cfg = sorted(glob.glob(str(ROOT / "config/**/*.yaml"), recursive=True) + glob.glob(str(ROOT / "evals/**/*.yaml"), recursive=True))
+        if _GIT_INPUTS is not None:
+            files = [p for p in _GIT_INPUTS if p.is_file()]
+            _docs = sorted(str(p) for p in files if p.suffix == ".md" or p.parent == ROOT / "docs/templates")
+            _cfg = sorted(str(p) for p in files if p.suffix == ".yaml" and p.relative_to(ROOT).parts[0] in ("config", "evals"))
+        else:
+            _docs = sorted({*glob.glob(str(ROOT / "**/*.md"), recursive=True), *glob.glob(str(ROOT / ".claude/**/*.md"), recursive=True),
+                            *glob.glob(str(ROOT / ".github/**/*.md"), recursive=True), *glob.glob(str(ROOT / "docs/templates/*"))})
+            _docs = [f for f in _docs if pathlib.Path(f).relative_to(ROOT).parts[0] not in ("_trusted", "node_modules")
+                     and pathlib.Path(f).relative_to(ROOT).parts[:2] != (".claude", "worktrees")]
+            _cfg = sorted(glob.glob(str(ROOT / "config/**/*.yaml"), recursive=True) + glob.glob(str(ROOT / "evals/**/*.yaml"), recursive=True))
         _id_pats = [("rule_id", re.compile(r"\bvibesec\.g[0-6]\.[a-z0-9]+(?:-[a-z0-9]+)*(?![a-z0-9*-])"), known_rules),
                     ("控制 ID", re.compile(r"\b(?:ASVS5-V\d+\.\d+(?:\.\d+)?|LLM\d{2}:2025|MAESTRO-L\d+|VS-G[0-6]-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\w*-])"), known_controls)]
         _cwe_pat = re.compile(r"\bCWE-\d+\b")
@@ -262,6 +288,7 @@ def _check_catalogs():
             # 掃描範圍：文件、config/、evals/、docs/*.yaml、.github/（workflow 註解也會引用 CVE）；scripts/ 的 selftest 刻意用虛構 ID，不掃
             _cve_files = sorted(set(_docs + _cfg) | {*glob.glob(str(ROOT / "docs/**/*.yaml"), recursive=True),
                                                       *glob.glob(str(ROOT / ".github/**/*.yml"), recursive=True)})
+            _cve_files = [f for f in _cve_files if _included(f)]
             _p = cve_catalog.reference_problems(_cves, _cve_files, ROOT)
             for m in _p: err(m)
             if not _p: ok(f"文件／設定／workflow 引用的 CVE 皆在 cve-references.yaml（{len(_cve_files)} 檔）")
@@ -1030,6 +1057,9 @@ def _check_ci_invariants():
     import ci_invariants as _ci
     _wf = {pathlib.Path(_f).name: pathlib.Path(_f).read_text(encoding="utf-8") for _f in sorted(glob.glob(str(ROOT / ".github/workflows/*.yml")))}
     _n_ci = 0
+    _release = yaml.safe_load(_wf.get("release-cra-evidence.yml", "")) or {}
+    for _s in _ci.release_evidence_wiring(_release) + _ci.artifact_download_wiring(_release, _ci.ARTIFACT_GUARD_TRUSTED):
+        err(f"release-cra-evidence.yml: {_s}（#702）"); _n_ci += 1
     # workflow 層級只給唯讀、寫入權限按 job 宣告
     for _name, _t in _wf.items():
         # VIBESEC_VALIDATE_NO_TARGET_CODE 只給 pr-gates 的 repo-validate-trusted（#508；pr-gates 內由 trusted_validate_wiring 檢查）
@@ -1037,6 +1067,8 @@ def _check_ci_invariants():
             err(f".github/workflows/{_name}: 設定了 {_ci.NO_TARGET_CODE_ENV}（只有 pr-gates 的 repo-validate-trusted 可以，#508）"); _n_ci += 1
         for _p in _ci.workflow_write_permissions(_t):
             err(f".github/workflows/{_name}: workflow 層級 permissions {_p}（寫入權限須在 job 層級宣告，#549）"); _n_ci += 1
+        for _s in _ci.attestation_ref_problems(yaml.safe_load(_t) or {}):
+            err(f".github/workflows/{_name}: {_s}（#702）"); _n_ci += 1
         for _s in _ci.unpinned_uses(yaml.safe_load(_t) or {}):
             err(f".github/workflows/{_name}: {_s}（#549）"); _n_ci += 1
         # PR 觸發的 workflow：只有 PR_CODE_JOBS 執行本分支的 scripts/（#549；以前只檢查 staging-blackbox.yml）
