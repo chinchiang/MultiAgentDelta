@@ -46,7 +46,10 @@ def declared_class(target):
 
 def inspect(root, target, reference):
     order = guard.DATA_CLASS_ORDER
-    declared = declared_class(target)
+    try:
+        declared = declared_class(target)
+    except (TextUnreadable, ValueError, KeyError, TypeError, OSError, RuntimeError, yaml.YAMLError):
+        declared = None
     rules = read((root / ".claude/settings.json").read_bytes())["permissions"]["allow"]
     require(isinstance(rules, list) and all(isinstance(r, str) for r in rules), "權限格式錯誤")
     original = yaml.load(read_text(root / "config/providers.yaml"), Loader=_UniqueKeyLoader)
@@ -63,13 +66,25 @@ def inspect(root, target, reference):
             endpoints.append(name)
     scripts = [i for i, r in enumerate(rules, 1) if re.search(r"(?:^|[\s(])(?:\./)?scripts/", r)]
     temporary = [i for i, r in enumerate(rules, 1) if "/tmp/" in r]
-    lower = order[declared] < order[reference]
-    return dict(project_class=declared, below_reference=lower, changed_endpoints=len(endpoints),
+    lower = order[declared] < order[reference] if declared is not None else None
+    result = dict(project_class=declared, below_reference=lower, changed_endpoints=len(endpoints),
                 relative_scripts=scripts, temporary_paths=temporary, allow_count=len(rules),
-                review_needed=bool(lower or endpoints or scripts or temporary))
+                review_needed=bool(declared is None or lower or endpoints or scripts or temporary))
+    if declared is None:
+        result.update(status="incomplete", status_reason="缺少可核對的資產分級，未套用任何分級映射")
+    return result
+
+
+def selftest():
+    row = dict(provider="sample", counted=True, finding_id="fixture", raw_ref="fixture")
+    return opinion_gaps([row, row]) == dict(exempt=0, rejected=0, repeated=1, distinct=1)
 
 
 def main():
+    if sys.argv[1:] == ["selftest"]:
+        ok = selftest()
+        print(json.dumps({"selftest": "ok" if ok else "FAIL"}))
+        return 0 if ok else 1
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trusted", type=Path)
     p.add_argument("target", type=Path)
@@ -81,7 +96,7 @@ def main():
         print(json.dumps(dict(status="incomplete", status_reason="無法核對設定"), ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False))
-    return int(result["review_needed"])
+    return 2 if result.get("status") == "incomplete" else int(result["review_needed"])
 
 
 if __name__ == "__main__":

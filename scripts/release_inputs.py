@@ -91,7 +91,19 @@ def check(expected, index, directory, at):
     return dict(checked=len(ids), gate_states=states, status="consistent")
 
 
+def selftest():
+    try:
+        read(b'{"commit":1,"commit":2}')
+    except EvidenceError:
+        return timestamp("2027-01-01T00:00:00Z") == timestamp("2027-01-01T08:00:00+08:00")
+    return False
+
+
 def main():
+    if sys.argv[1:] == ["selftest"]:
+        ok = selftest()
+        print(json.dumps({"selftest": "ok" if ok else "FAIL"}))
+        return 0 if ok else 1
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("expected", "index", "directory"):
         p.add_argument(field, type=Path)

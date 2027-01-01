@@ -6,7 +6,7 @@
 
     python3 -I scripts/review_boundaries.py TRUSTED TARGET --reference-class confidential
 
-第一個目錄提供 .claude/settings.json、config/providers.yaml 及選用的本機覆寫。第二個目錄只提供 docs/threat-model.yaml。參考分級由呼叫者明確指定。輸出為宣告的最高分級、敏感接收者的 kind 或 base_url 變動數，以及相對 scripts 路徑和 /tmp/ 規則在 allow 清單中的序號，從 1 起算。只要宣告較低、端點設定有變動或有上述命令就回傳 1，無差異回傳 0。工具只做文字盤點，無法推斷權限比對順序、實際目的地或資料可見範圍。
+第一個目錄提供 .claude/settings.json、config/providers.yaml 及選用的本機覆寫。第二個目錄只提供 docs/threat-model.yaml。參考分級由呼叫者明確指定。輸出為宣告的最高分級、敏感接收者的 kind 或 base_url 變動數，以及相對 scripts 路徑和 /tmp/ 規則在 allow 清單中的序號，從 1 起算。只要宣告較低、端點設定有變動或有上述命令就回傳 1，無差異回傳 0。若資產分級缺件、重複或不在 harness 的分級表內，保留命令位置但回傳 2，不能直接解讀為較低分級。工具只做文字盤點，無法推斷權限比對順序、實際目的地或資料可見範圍。
 
 同一模組的 opinion_gaps 只接收 g4_review.count_opinions 已核對的結果。它依發現與呼叫參照去重，另計現行豁免與未採計筆數。呼叫參照數不能當成獨立模型家族數。簽章及第一輪獨立性使用原有驗證器，測試見 tests/test_g4_review_call_records.py。審查包內容的測試只驗證打包範圍，不代表子代理的檔案系統已隔離。
 

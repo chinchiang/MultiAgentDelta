@@ -63,13 +63,13 @@ class Checks(unittest.TestCase):
                 changed = [dict(rows[0], **{key: value}), *rows[1:]]
                 self.assertEqual(self.release(changed)["status"], "incomplete")
         self.release(rows[:-1])
-        self.release(rows + [rows[0]])
+        self.release(rows + [dict(rows[0], artifact_id=99)])
 
     def test_gate_inputs(self):
         rows = self.evidence()
         path = self.base / "files/G1.json"
         gate = json.loads(path.read_text(encoding="utf-8"))
-        for edits in [dict(commit="c"*40), dict(gate="G3"), dict(status="pending"),
+        for edits in [dict(commit="c"*40), dict(gate="G5"), dict(status="pending"),
                       dict(status="incomplete", status_reason="缺件"), dict(mode="unknown"), dict(tools=[]),
                       dict(findings_count=dict(blocking=1, advisory=0)),
                       dict(finished_at="2025-01-01T00:00:00Z")]:
@@ -231,3 +231,15 @@ class Checks(unittest.TestCase):
                                                                encoding="utf-8")
         delta = compare(self.base / "old", self.base / "new", None, False)
         self.assertEqual(delta.get("hash_changes", {}).get("ci/sample"), dict(added=["b"*64], removed=["a"*64]))
+
+    def test_unmapped_asset_keeps_command_inventory(self):
+        self.put(".claude/settings.json", {"permissions": {"allow": ["Bash(python3 scripts/tool.py)"]}})
+        self.put("config/providers.yaml", {"providers": {}})
+        self.put("docs/threat-model.yaml", {"assets": [{"sensitivity": "secret"}]})
+        r = self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=2)
+        self.assertEqual(r.get("relative_scripts"), [1])
+        self.assertIsNone(r.get("project_class"))
+
+    def test_selftests(self):
+        for script in ["review_boundaries", "release_inputs", "supply_changes"]:
+            self.assertEqual(self.run_report(script, "selftest").get("selftest"), "ok")

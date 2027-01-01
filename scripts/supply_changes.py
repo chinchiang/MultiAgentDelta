@@ -90,7 +90,22 @@ def compare(before, after, sbom, npm_only):
     return dict(out, different=any(out.values()))
 
 
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            npm(root)
+        except manifests.TextUnreadable:
+            return True
+    return False
+
+
 def main():
+    if sys.argv[1:] == ["selftest"]:
+        ok = selftest()
+        print(json.dumps({"selftest": "ok" if ok else "FAIL"}))
+        return 0 if ok else 1
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("before", type=Path)
     p.add_argument("after", type=Path)
