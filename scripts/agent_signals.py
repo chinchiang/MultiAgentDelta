@@ -168,6 +168,8 @@ def _tool_dicts(body: str, blank: str) -> list[tuple[str, int]]:
 _GO_LITERAL = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
 _GO_CALL = r"\b(?:mcp\.NewTool|RegisterTool)\s*\("
 _GO_REGISTRATION = re.compile(_GO_CALL + r"\s*\Z")
+# Go 的同名函式與方法宣告本身並未向 Agent 註冊工具。
+_GO_DECLARATION = re.compile(r"\bfunc\s*(?:\([^()]*\)\s*)?(RegisterTool)\s*\(")
 _GO_CALLS = re.compile(_GO_CALL + r'\s*(?:"([\w-]+)"\s*(?=[,)]))?')
 
 
@@ -195,7 +197,9 @@ def go_code(body: str, *, keep_names: bool = True) -> str:
 def go_registrations(body: str) -> list[tuple[str | None, int]]:
     """每次呼叫獨立判定。名稱必須是完整的第一個引數，不能把串接運算式的前綴當作名稱。"""
     code = go_code(body)
-    return [(m[1], _line(code, m.start(1) if m[1] else m.start())) for m in _GO_CALLS.finditer(code)]
+    declarations = {m.start(1) for m in _GO_DECLARATION.finditer(code)}
+    return [(m[1], _line(code, m.start(1) if m[1] else m.start()))
+            for m in _GO_CALLS.finditer(code) if m.start() not in declarations]
 
 
 def tool_names(body: str) -> list[tuple[str, int]]:

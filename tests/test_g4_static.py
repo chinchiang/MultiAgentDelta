@@ -329,6 +329,13 @@ class NothingToAnalyseIsNotApplicable(unittest.TestCase):
                     self.assertEqual(cov[ctl]["state"], "untested")
                     self.assertIn(".go", cov[ctl]["reason"])
 
+    def test_go_declaration_alone_is_not_registration(self):
+        for prefix in ("func ", "func (s *Server) "):
+            declaration = prefix + "Register" + "Tool(name string, handler Handler) {}"
+            _, cov = scan({"main.go": declaration})
+            for ctl in (TOOLS_CTL, HITL_CTL):
+                self.assertEqual(cov[ctl]["state"], "not_applicable")
+
     def test_go_only_tree(self):
         _, cov = scan({"main.go": "package main\n\nfunc main() {}\n", "go.mod": "module x\n"})
         for ctl in self.CONTROLS:
