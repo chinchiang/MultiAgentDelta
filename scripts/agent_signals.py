@@ -15,7 +15,7 @@ import pathlib, re, sys
 # Agent 工具註冊脈絡（自 g4_static.scan() 原樣搬出，#379）：@tool／@mcp.tool、register_tool、tools=[…]／tools: …、.tool(、tool({
 # #575 補上：@function_tool（OpenAI Agents SDK）、registerTool（MCP TypeScript SDK）、
 # 工具定義 dict 的 "input_schema"／"inputSchema" 鍵（Anthropic、MCP）與 "type": "function"（OpenAI function calling）
-TOOL_CTX = re.compile(r'@(?:\w+\.)?(?:function_)?tool\b|register_?tool|\btools\s*[=:]|\.tool\(|\btool\(\s*\{|'
+TOOL_CTX = re.compile(r'@(?:\w+\.)?(?:function_)?tool\b|register_?tool|\bmcp\.NewTool\s*\(|\btools\s*[=:]|\.tool\(|\btool\(\s*\{|'
                       r'["\']input_?schema["\']\s*:|["\']type["\']\s*:\s*["\']function["\']', re.I)
 
 # MCP 程式碼或設定的判定範圍與樣式（自 g4_mcp.py 原樣搬出，#379）：mcp SDK 的 import 行、@modelcontextprotocol/ 套件、
@@ -23,7 +23,7 @@ TOOL_CTX = re.compile(r'@(?:\w+\.)?(?:function_)?tool\b|register_?tool|\btools\s
 MCP_EXTS = (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml")
 # 註冊 Agent 工具的程式碼（g4_static 的 allow-list 與 HITL 檢查）：至少涵蓋 MCP_EXTS 的程式碼副檔名（#602）。
 # 以前只掃 .py／.ts／.js：在 agent.mjs、agent.tsx 註冊的高危工具沒有發現也沒有 agent 訊號，控制記 pass。
-AGENT_CODE_EXTS = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+AGENT_CODE_EXTS = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go")
 MCP_SKIP = (".git/", "node_modules/", ".github/", "evals/cases/", "_trusted/", "reports/")
 MCP_CTX = re.compile(r'^[ \t]*(?:from|import)\s+(?:fast)?mcp\b|["\']@modelcontextprotocol/|["\']mcpServers["\']\s*:|^[ \t]*mcpServers\s*:', re.M)
 TRUSTED_DIR = "_trusted"
@@ -191,7 +191,7 @@ def tool_names(body: str) -> list[tuple[str, int]]:
                 if not m: break
                 out.append((m.group(1), j + 1))
     # 第一個引數可以換行：server.registerTool(\n  "x", …)
-    for m in re.finditer(r'(?:register_tool|registerTool|\.tool)\(\s*["\']([\w-]+)', body):
+    for m in re.finditer(r'(?:register_tool|registerTool|\bRegisterTool|\bmcp\.NewTool|\.tool)\s*\(\s*["\']([\w-]+)', body):
         out.append((m.group(1), _line(body, m.start(1))))
     blank = _blank_strings(body)
     out += _multiline_lists(body, blank) + _tool_dicts(body, blank)
@@ -205,6 +205,9 @@ def selftest() -> list[str]:
     # G4 會掃本 repo，本檔的原文不得讓本 repo 命中自己（同 g4_mcp.py 的做法）
     fails, servers, sdk = [], "mcp" + "Servers", "@" + "modelcontextprotocol/"
     cases = [
+        ("Go 巢狀註冊", 'srv.AddTool(mcp.NewTool(\n "lookup_order", opts), handler)', [("lookup_order", 2)]),
+        ("Go 直接註冊", 'srv.RegisterTool("search_docs", handler)', [("search_docs", 1)]),
+        ("不把其他工廠當成註冊", 'factory.NewTool("paint")', []),
         ("@tool 下一個 def", "from x import tool\n@tool\ndef search_docs(query):\n    pass\n", [("search_docs", 3)]),
         ("@mcp.tool() 與 async def", "@mcp.tool()\nasync def get_weather(city):\n    ...\n", [("get_weather", 2)]),
         ("tools=[…] 清單", "agent = Agent(tools=[search, summarize])\n", [("search", 1), ("summarize", 1)]),
@@ -242,6 +245,7 @@ def selftest() -> list[str]:
         if got != want:
             fails.append(f"tool_names「{label}」應得 {want}，得到 {got}")
     for label, body, want in [
+            ("Go MCP", 'mcp.NewTool("lookup")', True),
             ("@tool", "@tool\ndef f(): pass\n", True), ("@mcp.tool", "@mcp.tool()\ndef f(): pass\n", True),
             ("register_tool", "register_tool('x')\n", True), ("tools=", "Agent(tools=[a])\n", True),
             ("tools:", "tools:\n  - a\n", True), (".tool(", "server.tool('x', f)\n", True),

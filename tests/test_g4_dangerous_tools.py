@@ -31,6 +31,16 @@ def _scan_dir(proj: pathlib.Path, out: pathlib.Path) -> tuple[dict, dict]:
 
 
 class G4DangerousToolsTest(unittest.TestCase):
+    def test_go_tool_registration(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for name, expected in (("run_raw_sql", True), ("exec_shell", True), ("lookup_order", False)):
+                with self.subTest(name=name):
+                    (root / "main.go").write_text(f's.AddTool(mcp.NewTool("{name}", opts), handler)', encoding="utf-8")
+                    _, sarif = _scan_dir(root, root / "reports")
+                    hits = [r for r in sarif["runs"][0]["results"] if r["ruleId"] == "vibesec.g4.agent-tool-overexposure"]
+                    self.assertEqual(bool(hits), expected)
+
     def test_load_dangerous_tools_accepts_repo_config_and_rejects_broken(self):
         pat, err = g4_static.load_dangerous_tools(ROOT)
         self.assertIsNone(err)
