@@ -1134,7 +1134,7 @@ class ZapRunner(Runner):
     設定檔同為 config/zap/api-scan.conf），再以 scripts/g5_zap.py（staging 同一支）把警示對回 vibesec 規則。
     只掃本機 stub（AGENTS.md #8）。本機沒有 docker 或 daemon 無法連線 → untested。"""
     name = "zap"
-    IMAGE = os.environ.get("VIBESEC_ZAP_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")   # = staging-blackbox.yml 的 ZAP_IMAGE
+    IMAGE = os.environ.get("VIBESEC_ZAP_IMAGE", "ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8")   # = staging-blackbox.yml 的 ZAP_IMAGE
 
     def __init__(self):
         self.docker = shutil.which("docker")

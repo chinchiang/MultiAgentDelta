@@ -88,6 +88,7 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 ## 容易踩的坑
 
 - 核准或撤回 review 後，G4 重判只更新留言。如需更新必要檢查 VibeSec Summary，請重跑該 PR 的完整 pr-gates 工作流程。
+- 升級映像時，從官方 registry 核對 manifest 的 SHA-256，更新 workflow 的 digest。Checkov 與 `requirements-evals.in` 同版，ZAP 同步更新 `scripts/run_evals.py`。重跑 `tests/test_supply_workflows.py` 與逐案比對。
 
 - **版本錯開**：PR CI 用的是 PR head 的 workflow 和 action，呼叫的卻是 `_trusted/`（main）的腳本。action 或 workflow 會用到的新 module 或函式，要先用 prefactor PR 合進 main（#207）。validate 層面的版本錯開（受信任樹的檢查不認得 PR 的新檔案），第 5 步的 `ci_validate.py` 在本機就會抓到（#235、#238）。
 - **CodeQL 名稱規則**：CodeQL 會把名稱含 `trusted`、`secret`、`key` 的函式回傳值當成敏感資料（#208）。遇到時，把函式改名。
@@ -118,6 +119,8 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 Follow this file whenever you implement a ticket (`/mattpocock-skills:implement`). `AGENTS.md` holds the rules; this file covers only the process, the pass criteria, and the gotchas.
 
 ## Steps for every ticket
+
+- For image updates, verify the manifest SHA-256 against the official registry and pin the digest in workflows. Match Checkov to `requirements-evals.in` and update ZAP in `scripts/run_evals.py` too. Rerun `tests/test_supply_workflows.py` and compare evaluations case by case.
 
 0. **Prepare a main worktree**: `git fetch -q origin && git worktree add /tmp/wt-main origin/main`. Steps 3, 4, 5, and 7 all use this `origin/main`; remove it after the merge in step 9 (`git worktree remove /tmp/wt-main`).
 1. **TDD**: write the test first and confirm it is **red**. Red means it reports FAIL rather than crashing. For test injection, see "Gotchas" below.

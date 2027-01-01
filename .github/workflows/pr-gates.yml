@@ -588,12 +588,10 @@ jobs:
 
       - name: Checkov（IaC → SARIF）
         continue-on-error: true
-        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
+        uses: docker://ghcr.io/bridgecrewio/checkov:3.4.11@sha256:68da9ede242807850ab346b533dc1e4d2b00e15a9e6b4b595654d39c7f2e2566
         with:
-          config_file: config/checkov/.checkov.yaml
-          skip_path: _trusted
-          output_format: sarif
-          output_file_path: reports/
+          entrypoint: checkov
+          args: --config-file config/checkov/.checkov.yaml --skip-path (^|/)_trusted(/|$) --output sarif --output-file-path reports/
 
       - name: Upload Checkov SARIF
         if: always()
@@ -865,6 +863,7 @@ jobs:
             scripts
             .github/actions
             .github/scripts
+            .github/workflows
             config
             schemas
             tests
@@ -904,6 +903,12 @@ jobs:
 
       # PR 版本跑得到本 PR 新增的檢查，也執行受驗樹的 selftest 與 tests/。default branch 版本在下面的 repo-validate-trusted
       # job（#508），兩個都要過。PR 刻意修改既有驗證規則時，受信任版本會以舊規則失敗，須由 owner 審核後合併（CODEOWNERS /scripts/）。
+      - name: 實測審查包多行祕密遮罩（#703）
+        run: |
+          gitleaks="$(python3 -I _trusted/scripts/fetch_gitleaks.py)"
+          test -x "$gitleaks"
+          VIBESEC_GITLEAKS="$gitleaks" python3 scripts/review_packet.py selftest
+
       - name: 執行 validate.py（PR 版本）
         run: python3 scripts/validate.py
 
@@ -1082,7 +1087,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # 與鎖定檔產生時的 --python-version 3.11 一致（環境標記依此解析）
+      # 與鎖定檔的 Python 版本一致：鎖定檔以 --python-version 3.11.5 解析環境標記（見各 .in 檔頭），
+      # setup-python "3.11" 裝的是最新的 3.11.x
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1157,7 +1163,7 @@ jobs:
         with:
           checked-out: "true"
 
-      # 與其他 job 相同用 Python 3.11：鎖定檔以 --python-version 3.11 產生（環境標記依此解析）
+      # 與其他 job 相同用 Python 3.11：鎖定檔以 --python-version 3.11.x 解析環境標記（見各 .in 檔頭）
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
