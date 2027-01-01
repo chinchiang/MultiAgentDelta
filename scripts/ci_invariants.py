@@ -1140,7 +1140,7 @@ def artifact_digest_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
-SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@")   # nightly 裡 continue-on-error 的第三方掃描
+SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@", "docker://ghcr.io/bridgecrewio/checkov:")   # nightly 裡 continue-on-error 的第三方掃描
 REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
 NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
 NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
@@ -2112,6 +2112,16 @@ def unpinned_containers(doc: dict) -> list[str]:
             imgs.append(("container", c.get("image") if isinstance(c, dict) else c))
         for sid, svc in (job.get("services") or {}).items() if isinstance(job.get("services"), dict) else []:
             imgs.append((f"services.{sid}", svc.get("image") if isinstance(svc, dict) else svc))
+        # 只接受目前 workflow 用到的 docker run 旗標；新寫法需明確指定映像的位置。
+        for step in job.get("steps") or []:
+            for line in _code_lines(step).splitlines():
+                if not re.search(r"\bdocker\s+run\b", line):
+                    continue
+                match = re.match(r'\s*docker\s+run\s+(?:(?:--rm|--network=\S+|-v\s+"[^"]+")\s+)*(\S+)', line)
+                image = match[1].strip('"') if match else ""
+                if image == "$ZAP_IMAGE":
+                    image = (step.get("env") or {}).get("ZAP_IMAGE")
+                imgs.append(("docker run", image))
         for where, img in imgs:
             if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", str(img or "")):
                 out.append(f"job {jid} 的 {where} 映像 {img!r} 沒有釘 sha256 digest")
@@ -3267,6 +3277,7 @@ def _issue362_330_selftest() -> list[str]:
         ("只釘 tag", {"jobs": {"j": {"container": {"image": "semgrep/semgrep:1.187.0"}}}}, "沒有釘 sha256 digest"),
         ("字串寫法只釘 tag", {"jobs": {"j": {"container": "semgrep/semgrep:1.187.0"}}}, "沒有釘 sha256 digest"),
         ("digest 長度不對", {"jobs": {"j": {"container": {"image": "x@sha256:abc"}}}}, "沒有釘 sha256 digest"),
+        ("docker run 只釘 tag", {"jobs": {"j": {"steps": [{"run": "docker run --rm example:stable"}]}}}, "docker run"),
         ("services 只釘 tag", {"jobs": {"j": {"services": {"db": {"image": "postgres:17"}}}}}, "services.db"),
         ("container 沒有 image", {"jobs": {"j": {"container": {"options": "--user root"}}}}, "沒有釘 sha256 digest"),
     ])

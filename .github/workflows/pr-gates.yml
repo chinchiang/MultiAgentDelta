@@ -520,12 +520,10 @@ jobs:
 
       - name: Checkov（IaC → SARIF）
         continue-on-error: true
-        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
+        uses: docker://ghcr.io/bridgecrewio/checkov:3.4.11@sha256:68da9ede242807850ab346b533dc1e4d2b00e15a9e6b4b595654d39c7f2e2566
         with:
-          config_file: config/checkov/.checkov.yaml
-          skip_path: _trusted
-          output_format: sarif
-          output_file_path: reports/
+          entrypoint: checkov
+          args: --config-file config/checkov/.checkov.yaml --skip-path (^|/)_trusted(/|$) --output sarif --output-file-path reports/
 
       - name: Upload Checkov SARIF
         if: always()

@@ -39,21 +39,35 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: 安裝 SBOM 核對相依
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+          source: workspace
+
       - name: 安裝 Syft（官方 action，釘選 SHA）
         continue-on-error: true
+        id: syft
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
 
       - name: 產生 CycloneDX SBOM 與 EU CRA 證據清單
         id: evidence
         env:
+          VIBESEC_SYFT: ${{ steps.syft.outputs.cmd }}
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           mkdir -p reports
           TAG="${INPUT_TAG:-$REF_NAME}"
-          if command -v syft >/dev/null 2>&1; then
-            SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES=true syft dir:. -o cyclonedx-json=reports/sbom.cdx.json
+          # 只讓完整且可重現的本次 SBOM 進入後續比對與簽章。
+          rm -f reports/sbom.cdx.json
+          if python3 -I scripts/g1_sbom.py --target . --commit "$GITHUB_SHA" \
+              --sbom "$RUNNER_TEMP/checked.cdx.json" --json reports/g1-sbom.json --sarif reports/g1-sbom.sarif &&
+              python3 -I -c 'import json,sys; sys.exit(json.load(open("reports/g1-sbom.json"))["status"] != "pass")'; then
+            mv "$RUNNER_TEMP/checked.cdx.json" reports/sbom.cdx.json
+          else
+            echo "::error::SBOM 未通過完整性與可重現性核對，不採用"
           fi
           set +e
           python3 -I scripts/cra_evidence.py \
@@ -73,6 +87,7 @@ jobs:
           if [ -f reports/cra-evidence-manifest.json ]; then
             echo "manifest_sha256=$(sha256sum reports/cra-evidence-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           fi
+          test -s reports/sbom.cdx.json || rc=2
           case "$rc" in
             0) echo "verdict=pass" >> "$GITHUB_OUTPUT" ;;
             1) echo "verdict=fail" >> "$GITHUB_OUTPUT" ;;
@@ -88,7 +103,13 @@ jobs:
           path: |
             reports/sbom.cdx.json
             reports/cra-evidence-manifest.json
+            reports/g1-sbom.json
+            reports/g1-sbom.sarif
           if-no-files-found: ignore
+
+      - name: 核對失敗時保留診斷並回報未完成
+        if: always()
+        run: test -s reports/sbom.cdx.json
 
   attest-evidence:
     name: 簽發 EU CRA 證據包來源證明（Sigstore）

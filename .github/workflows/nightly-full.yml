@@ -148,6 +148,17 @@ jobs:
           restore-keys: |
             vibesec-enrich-
 
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 SBOM 核對相依
+        uses: ./.github/actions/vibesec-pip-install
+        with:
+          requirements: requirements-ci.txt
+          source: workspace
+
       - name: 安裝 Syft（官方 action，釘選 SHA）
         id: syft
         continue-on-error: true
@@ -171,13 +182,16 @@ jobs:
       - name: Syft SBOM（全庫）+ Grype（SARIF + JSON）
         id: sbom
         continue-on-error: true
-        # 與 PR 的 scripts/g1_sbom.py 相同：npm devDependencies 也列入（建置工具屬供應鏈範圍）
-        env:
-          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
         run: |
           mkdir -p reports
-          if command -v syft >/dev/null 2>&1; then
-            syft dir:. -o cyclonedx-json=reports/sbom.cdx.json
+          # 只讓完整且可重現的本次 SBOM 進入後續比對與簽章。
+          rm -f reports/sbom.cdx.json
+          if python3 -I scripts/g1_sbom.py --target . --commit "$GITHUB_SHA" \
+              --sbom "$RUNNER_TEMP/checked.cdx.json" --json reports/g1-sbom.json --sarif reports/g1-sbom.sarif &&
+              python3 -I -c 'import json,sys; sys.exit(json.load(open("reports/g1-sbom.json"))["status"] != "pass")'; then
+            mv "$RUNNER_TEMP/checked.cdx.json" reports/sbom.cdx.json
+          else
+            echo "::error::SBOM 未通過完整性與可重現性核對，不採用"
           fi
           # 立刻記下雜湊（在 grype 與其他第三方 action 執行之前）
           if [ -f reports/sbom.cdx.json ]; then
@@ -253,6 +267,12 @@ jobs:
           TRIVY_OUTCOME: ${{ steps.trivy-full.outcome }}
         run: |
           python3 -I scripts/sarif_notifications.py require --tool trivy=reports/trivy-full.sarif --outcome "trivy=$TRIVY_OUTCOME"
+
+      - name: 確認本次 SBOM 核對已完成
+        if: always()
+        env:
+          VERIFIED: ${{ steps.sbom.outputs.sbom_sha256 }}
+        run: test -n "$VERIFIED"
 
       - name: Upload 維護狀態 SARIF
         if: always() && hashFiles('reports/g1-maintenance.sarif') != ''
@@ -532,11 +552,10 @@ jobs:
       - name: Checkov（IaC → SARIF）
         id: checkov
         continue-on-error: true
-        uses: bridgecrewio/checkov-action@b17b606d6ec72bb8ba5721ad5b7e340b80a9fc39 # v12.3142.0
+        uses: docker://ghcr.io/bridgecrewio/checkov:3.4.11@sha256:68da9ede242807850ab346b533dc1e4d2b00e15a9e6b4b595654d39c7f2e2566
         with:
-          config_file: config/checkov/.checkov.yaml
-          output_format: sarif
-          output_file_path: reports/
+          entrypoint: checkov
+          args: --config-file config/checkov/.checkov.yaml --output sarif --output-file-path reports/
 
       - name: Upload Checkov SARIF
         if: always()
