@@ -76,7 +76,7 @@ G6 的 garak：`config/garak/vibesec.probes.yaml` 的 uri 是佔位（`localhost
 - `exception`：閘門 finding 帶 `exception`（命中 blocking-policy 例外；固定五欄 `path_glob`、`reason`、`approved_by`、`expires`、`agent_id`，由 `vibesec_policy.ProjectPolicy.classify` 產生）→ 原樣搬進 Finding；沒有命中 → 省略（選填欄位，不填 `null`）。
 - `priority`、`due_date`：由 `build_reports.py` 依 docs/10 §5 查表產生，不得改寫；程式給 `null` 的也不補。不經 `build_reports.py` 的發現（`reports/raw/extra-findings.json`，#467）兩者填 `null`。pending 者是候選優先序，`notes` 的固定字樣見 docs/10 §5。
 - `location.kind`：architecture / prompt 進 risk register。`vibesec.sarif` 不依 kind 挑選：它是各工具 SARIF 的 `runs[]` 原樣串接（docs/10 §7），沒有工具 SARIF 的發現（G0、G4 審查）只在 findings.json。
-- 祕密：`title`、`description`、`evidence_refs[].note` 只留遮罩（至少遮住 8 個字元：16 字元以上留前 4 後 4，較短的少留或全遮）與 sha256 指紋。
+- 祕密：`title`、`description`、`evidence_refs[].note` 只留遮罩（至少遮住 8 個字元：16 字元以上留前 4 後 4，較短的少留或全遮）與 HMAC-SHA256 指紋（`[masked hmac-sha256:<12 hex>]`）。
 - 所有 `required` 欄位必須存在；用 `null` 不用省略。
 
 ## 6. 呼叫 reviewer 角色
