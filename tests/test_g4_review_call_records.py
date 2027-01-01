@@ -116,6 +116,17 @@ class CountOpinionsTests(unittest.TestCase):
         self.assertEqual([r["counted"] for r in res], [True, True])
         self.assertEqual([r["reason"] for r in res], [None, None])
 
+    def test_review_diagnostics_distinguish_call_evidence(self):
+        from review_boundaries import opinion_gaps
+        rec, ref, payload = self._base_record_and_call()
+        calls = {ref: _signed_call_record(payload, self.key_ok)}
+        verified = g4_review.count_opinions(rec, calls, self.verify_fn)
+        self.assertEqual(opinion_gaps(verified), dict(exempt=1, rejected=0, repeated=0, distinct=1))
+        first = dict(payload, peer_opinions_included=True)
+        calls[ref] = _signed_call_record(first, self.key_ok)
+        mixed = g4_review.count_opinions(rec, calls, self.verify_fn)
+        self.assertEqual(opinion_gaps(mixed), dict(exempt=1, rejected=1, repeated=0, distinct=0))
+
     def test_each_failure_rule_has_distinct_reason(self):
         reasons: dict[str, str] = {}
 

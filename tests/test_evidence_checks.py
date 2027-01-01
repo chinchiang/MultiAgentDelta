@@ -1,0 +1,192 @@
+"""發布證據、審查邊界及供應鏈的本機對照。"""
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA = "a" * 40
+NOW = "2027-01-02T01:00:00Z"
+STAMP = "2027-01-02T00:00:00Z"
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+
+    def run_report(self, script, *args, code=0):
+        proc = subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts" / (script + ".py")), *args],
+                              cwd=self.base, capture_output=True, encoding="utf-8", timeout=30)
+        self.assertTrue(proc.stdout, proc.stderr)
+        self.assertEqual(proc.returncode, code, proc.stdout)
+        return json.loads(proc.stdout)
+
+    def put(self, path, data):
+        p = self.base / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+
+    def evidence(self):
+        rows = []
+        for i, gate in enumerate(["G1", "G3", "G5", "sbom", "findings"]):
+            data = dict(gate=gate, status="pass", mode="enforce", scope="full", commit=SHA,
+                        started_at=STAMP, finished_at=STAMP, tools=[dict(name="sample", state="ran")],
+                        findings_count=dict(blocking=0, advisory=0), coverage=[])
+            if gate == "sbom":
+                data = dict(bomFormat="CycloneDX", specVersion="1.5", components=[dict(name="sample", purl="pkg:pypi/sample@1")])
+            if gate == "findings":
+                data = dict(findings=[])
+            path = self.put("files/" + gate + ".json", data)
+            rows.append(dict(kind=gate, workflow="sample", commit=SHA, created=STAMP, artifact_id=i+1,
+                             sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        return rows
+
+    def release(self, rows, code=2):
+        trusted = self.put("expected", dict(commit=SHA, max_age_seconds=3600,
+                                            workflows=dict.fromkeys(["G1", "G3", "G5", "sbom", "findings"], "sample")))
+        return self.run_report("release_inputs", trusted, self.put("index", rows), self.base / "files",
+                               "--at", NOW, code=code)
+
+    def test_binding(self):
+        rows = self.evidence()
+        self.assertEqual(self.release(rows, 0)["checked"], 5)
+        for key, value in [("commit", "b"*40), ("workflow", "other"), ("created", "2026-01-01T00:00:00Z"),
+                           ("created", "2027-01-03T00:00:00Z"), ("sha256", "0"*64), ("artifact_id", 2)]:
+            with self.subTest(key=key, value=value):
+                changed = [dict(rows[0], **{key: value}), *rows[1:]]
+                self.assertEqual(self.release(changed)["status"], "incomplete")
+        self.release(rows[:-1])
+        self.release(rows + [rows[0]])
+
+    def test_gate_inputs(self):
+        rows = self.evidence()
+        path = self.base / "files/G1.json"
+        gate = json.loads(path.read_text(encoding="utf-8"))
+        for edits in [dict(commit="c"*40), dict(gate="G3"), dict(status="pending"),
+                      dict(status="incomplete", status_reason="缺件"), dict(mode="unknown"), dict(tools=[]),
+                      dict(findings_count=dict(blocking=1, advisory=0)),
+                      dict(finished_at="2025-01-01T00:00:00Z")]:
+            self.put("files/G1.json", dict(gate, **edits))
+            rows[0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.release(rows)
+
+    def test_auth_boundary(self):
+        self.put(".claude/settings.json", {"permissions": {"allow": ["Bash(python3 scripts/sample.py)",
+                      "Bash(python3 /tmp/sample.py)", "Bash(gh run watch *)"], "ask": []}})
+        self.put("docs/threat-model.yaml", {"assets": [{"sensitivity": "public"}]})
+        cfg = dict(providers={"local": dict(base_url="http://127.0.0.1:8000", enabled=True,
+                   allowed_data_classes=["internal", "confidential"])},
+                   rotation=dict(sensitive_data_providers=["local"]))
+        self.put("config/providers.yaml", cfg)
+        self.put("config/providers.local.yaml", {"providers": {"local": {"base_url": "https://127.0.0.1:8888/v1"}}})
+        result = self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=1)
+        self.assertTrue(result["below_reference"])
+        self.assertEqual(result["changed_endpoints"], 1)
+        self.assertEqual(result["relative_scripts"], [1])
+        self.assertEqual(result["temporary_paths"], [2])
+        self.assertNotIn("127.0.0.1:8888", json.dumps(result))
+        self.put("docs/threat-model.yaml", {"assets": [{"sensitivity": "pii"}]})
+        self.put("config/providers.local.yaml", {"providers": {"local": {"base_url": "https://192.0.2.1"}}})
+        self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=2)
+
+    def test_no_transfer(self):
+        from unittest.mock import patch
+        import review_provider
+        import vibesec_provenance as provenance
+        provider = dict(base_url="http://127.0.0.1:8000", enabled=True, family="sample", model="sample",
+                        kind="openai_compatible", api_key_env="K", allowed_data_classes=["public"])
+        self.put("config/providers.yaml", dict(providers=dict(sample=provider)))
+        role = self.base / "config/harness/roles/test.md"
+        role.parent.mkdir(parents=True)
+        role.write_text("---\nprompt_version: test@2026-01-01.1\n---\n角色\n", encoding="utf-8")
+        key = "unit-test-synthetic-pepper-value-123456"
+        env = {provenance.PEPPER_ENV: key, "K": "fixture", "HOME": str(self.base)}
+        with patch.object(review_provider, "_post") as send:
+            for declared, requested in [("pii", "public"), ("public", "confidential")]:
+                packet = provenance.seal(dict(data_class=declared, round=1), "review-packet", key.encode())
+                result = review_provider.call("sample", "test", requested, packet, self.base, env)
+                self.assertEqual(result["state"], "refused")
+                self.assertIn("allowed", result["note"])
+                send.assert_not_called()
+
+    def test_supply(self):
+        lock = "config/promptfoo/package-lock.json"
+        def npm(entries):
+            return dict(packages={"": dict(dependencies={"one": "1.0.0"}), **entries})
+        one = {"node_modules/one": dict(version="1.0.0")}
+        self.put("base/" + lock, npm({**one, "node_modules/two": dict(version="2.0.0")}))
+        self.put("head/" + lock, npm(one))
+        def bom(version):
+            return dict(bomFormat="CycloneDX", components=[dict(name="same", version=version, type="library")])
+        old, new = self.put("old", bom("1")), self.put("new", bom("2"))
+        args = [self.base / "base", self.base / "head", "--sbom", old, new, "--npm-only"]
+        result = self.run_report("supply_changes", *args, code=1)
+        self.assertEqual(result["npm_removed"], ["node_modules/two"])
+        self.assertEqual(len(result["sbom_added"]), 1)
+        self.assertEqual(len(result["sbom_removed"]), 1)
+        self.put("head/" + lock, dict(packages=one))
+        self.run_report("supply_changes", *args, code=2)
+
+    def test_subagent_scope(self):
+        import review_packet
+        repo = self.base
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid", *args],
+                           cwd=repo, check=True, timeout=15, capture_output=True)
+        self.put("app/source.py", "visible")
+        self.put("unrelated.txt", "unrelated-fixture")
+        self.put("docs/threat-model.yaml", dict(reference="app/source.py:1"))
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-qm", "fixture")
+        self.put("app/source.py", "uncommitted-fixture")
+        packet = review_packet.build(dict(data_class="internal"), repo, scan=lambda _: [], pepper=bytes(32))
+        rendered = json.dumps(packet)
+        self.assertIn("visible", rendered)
+        self.assertNotIn("unrelated-fixture", rendered)
+        self.assertNotIn("uncommitted-fixture", rendered)
+
+    def test_review_evidence(self):
+        import review_boundaries
+        opinion_gaps = review_boundaries.opinion_gaps
+        row = dict(finding_id="example", provider="model", counted=True, raw_ref="one", round=1)
+        local = dict(row, provider="claude-code-subagent", raw_ref=None)
+        gaps = opinion_gaps([row, row, local, dict(row, counted=False), dict(row, finding_id="other")])
+        self.assertEqual(gaps, dict(exempt=1, rejected=1, repeated=1, distinct=2))
+
+    def test_python_hashes(self):
+        from supply_changes import python_locks
+        for group in ("ci", "evals", "garak"):
+            for suffix, text in [("in", "sample==1\n"), ("txt", "sample==1 --hash=sha256:" + "a"*64 + "\n")]:
+                (self.base / f"requirements-{group}.{suffix}").write_text(text, encoding="utf-8")
+        self.assertEqual(len(python_locks(self.base)), 3)
+        (self.base / "requirements-ci.txt").write_text("sample==1\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            python_locks(self.base)
+
+    def test_missing_classification(self):
+        self.put(".claude/settings.json", {"permissions": {"allow": []}})
+        self.put("config/providers.yaml", {"providers": {}})
+        self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=2)
+
+    def test_failure_is_not_success(self):
+        rows = self.evidence()
+        path = self.base / "files/G3.json"
+        gate = json.loads(path.read_text(encoding="utf-8"))
+        self.put("files/G3.json", dict(gate, status="fail"))
+        rows[1]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(self.release(rows, 1)["gate_states"]["G3"], "fail")
+        path.unlink()
+        path.symlink_to(self.base / "files/G1.json")
+        self.release(rows)
+
+    def test_duplicate_keys(self):
+        from release_inputs import read
+        with self.assertRaises(ValueError):
+            read(b'{"id":1,"id":2}')

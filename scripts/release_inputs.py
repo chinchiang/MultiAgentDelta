@@ -1,0 +1,111 @@
+"""核對已驗證來源的發布檔案與獨立索引。只診斷輸入，不授權發布。"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from jsonschema import Draft202012Validator
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cra_evidence import REQUIRED_GATES, COMMIT_RE
+from g1_sbom import component_keys, SbomError
+
+KINDS = (*REQUIRED_GATES, "sbom", "findings")
+
+
+def require(condition, reason):
+    if not condition:
+        raise EvidenceError(reason)
+
+
+class EvidenceError(ValueError):
+    """對外僅回報固定錯誤名稱。"""
+
+
+def unique(pairs):
+    require(len(dict(pairs)) == len(pairs), "JSON 欄位重複")
+    return dict(pairs)
+
+
+def read(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+
+
+def reject_constant(_):
+    raise EvidenceError("無效的 JSON 數字")
+
+
+def timestamp(value):
+    when = datetime.fromisoformat(value)
+    require(when.tzinfo is not None, "時間缺時區")
+    return when.astimezone(timezone.utc)
+
+
+def check(expected, index, directory, at):
+    commit = expected["commit"]
+    limit = expected["max_age_seconds"]
+    require(COMMIT_RE.fullmatch(commit) and type(limit) is int and limit > 0, "需完整提交及有效時限")
+    require(isinstance(index, list) and len(index) == len(KINDS)
+            and {r["kind"] for r in index} == set(KINDS), "產物缺件、重複或類型不符")
+    require(directory.is_dir() and not directory.is_symlink(), "證據目錄無效")
+    schema = Path(__file__).resolve().parents[1] / "schemas/gate-result.schema.json"
+    validator = Draft202012Validator(read(schema.read_bytes()), format_checker=Draft202012Validator.FORMAT_CHECKER)
+    now = timestamp(at)
+    ids = set()
+    states = {}
+    for row in index:
+        kind = row["kind"]
+        workflow = expected["workflows"][kind]
+        require(isinstance(workflow, str) and workflow.strip() and row["workflow"] == workflow, "工作流程不符")
+        require(row["commit"] == commit, "產物提交不符")
+        aid = row["artifact_id"]
+        require(type(aid) is int and aid > 0 and aid not in ids, "產物識別碼重複或無效")
+        ids.add(aid)
+        created = timestamp(row["created"])
+        require(0 <= (now - created).total_seconds() <= limit, "產物超出時間範圍")
+        path = directory / (kind + ".json")
+        require(path.is_file() and not path.is_symlink(), "檔案缺席或為連結")
+        raw = path.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == row["sha256"], "檔案摘要不符")
+        data = read(raw)
+        if kind in REQUIRED_GATES:
+            require(validator.is_valid(data), "閘門結構不符")
+            require(data["gate"] == kind and data.get("commit") == commit, "閘門或提交不符")
+            start, finish = timestamp(data["started_at"]), timestamp(data["finished_at"])
+            require(start <= finish <= created and (now - finish).total_seconds() <= limit, "閘門時間不符")
+            state = data["status"]
+            require(state in {"pass", "fail"} or (kind == "G5" and state == "not_applicable"), "閘門未完成")
+            if state == "pass":
+                require(data["tools"] and all(t["state"] == "ran" for t in data["tools"]), "工具未完成")
+                require(not data["findings_count"]["blocking"], "閘門判定矛盾")
+            states[kind] = state
+        elif kind == "sbom":
+            require(component_keys(data), "缺少可核對的 SBOM 元件")
+        else:
+            require(isinstance(data["findings"], list) and all(isinstance(f, dict) for f in data["findings"]),
+                    "缺少發現清單")
+    return dict(checked=len(ids), gate_states=states, status="consistent")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for field in ("expected", "index", "directory"):
+        p.add_argument(field, type=Path)
+    p.add_argument("--at", default=datetime.now(timezone.utc).isoformat())
+    args = p.parse_args()
+    try:
+        result = check(read(args.expected.read_bytes()), read(args.index.read_bytes()), args.directory, args.at)
+    except EvidenceError as e:
+        result = dict(status="incomplete", status_reason=str(e))
+    except (SbomError, OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError):
+        result = dict(status="incomplete", status_reason="輸入缺件或格式不符")
+    print(json.dumps(result, ensure_ascii=False))
+    if result["status"] == "incomplete":
+        return 2
+    return int("fail" in result["gate_states"].values())
+
+
+if __name__ == "__main__":
+    sys.exit(main())
