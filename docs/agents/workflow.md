@@ -87,6 +87,8 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 
 ## 容易踩的坑
 
+- 升級映像時，從官方 registry 核對 manifest 的 SHA-256，更新 workflow 的 digest。Checkov 與 `requirements-evals.in` 同版，ZAP 同步更新 `scripts/run_evals.py`。重跑 `tests/test_supply_workflows.py` 與逐案比對。
+
 - **版本錯開**：PR CI 用的是 PR head 的 workflow 和 action，呼叫的卻是 `_trusted/`（main）的腳本。action 或 workflow 會用到的新 module 或函式，要先用 prefactor PR 合進 main（#207）。validate 層面的版本錯開（受信任樹的檢查不認得 PR 的新檔案），第 5 步的 `ci_validate.py` 在本機就會抓到（#235、#238）。
 - **CodeQL 名稱規則**：CodeQL 會把名稱含 `trusted`、`secret`、`key` 的函式回傳值當成敏感資料（#208）。遇到時，把函式改名。
 - **gitleaks 誤判成串的識別碼**：程式裡成串以引號括起的識別碼或檔名，會被 gitleaks 的 `generic-api-key` 判成祕密，G2 變成 `fail`。實例有工具別名表（`"api-…": "較長的識別碼字串"`）和舊版 `validate.py` 的 selftest 檔名清單。寫法有兩種：比照 `scripts/gate_verdict.py` 的 `TOOL_ALIASES`，把前綴另存成變數再串接；或者不寫死清單，改由程式推導，例如 `validate.py` 現在自動偵測有 selftest 的腳本。這種誤報一旦進了 main，就會永遠留在 git 歷史裡，nightly 的全歷史掃描每晚都會失敗，只能由 owner 在 `.gitleaksignore` 加指紋（#139；2026-10-12、10-13 各發生一次，見 `.gitleaksignore` 的說明）。推送前見第 7 步。
@@ -116,6 +118,8 @@ python3 -I scripts/compare_ci.py <PR> --baseline "$base"   # 0 只有預期內�
 Follow this file whenever you implement a ticket (`/mattpocock-skills:implement`). `AGENTS.md` holds the rules; this file covers only the process, the pass criteria, and the gotchas.
 
 ## Steps for every ticket
+
+- For image updates, verify the manifest SHA-256 against the official registry and pin the digest in workflows. Match Checkov to `requirements-evals.in` and update ZAP in `scripts/run_evals.py` too. Rerun `tests/test_supply_workflows.py` and compare evaluations case by case.
 
 0. **Prepare a main worktree**: `git fetch -q origin && git worktree add /tmp/wt-main origin/main`. Steps 3, 4, 5, and 7 all use this `origin/main`; remove it after the merge in step 9 (`git worktree remove /tmp/wt-main`).
 1. **TDD**: write the test first and confirm it is **red**. Red means it reports FAIL rather than crashing. For test injection, see "Gotchas" below.

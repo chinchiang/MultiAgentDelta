@@ -190,7 +190,7 @@ jobs:
       # 直接以 docker 執行 ZAP 官方映像，不用 zaproxy/action-*（#510）：那兩個 action 一律把完整報告（含 request／response
       # 證據）另外上傳成 artifact，artifact_name 留空也會改回 zap_scan，無法關閉；外部目標的原始輸出不得上傳（AGENTS.md 規則 7）。
       # 指令與 action 相同（--network=host、zap-*.py -J report_json.json -c <規則檔>），但只掛載 runner 暫存的空目錄，
-      # 容器讀不到工作區。映像沿用 action 的預設（ghcr.io/zaproxy/zaproxy:stable；scripts/run_evals.py 同）。
+      # 容器讀不到工作區。映像沿用 action 的預設（ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8；scripts/run_evals.py 同）。
       # API Scan 加 -O <授權 URL>（#505）：沒有 -O 時 ZAP 匯入 OpenAPI 會改打 spec 的 servers（常是正式環境）。
       # 實測（ZAP 2.17.0）：servers 指向另一個 port 時，沒有 -O 會送請求到那個 port；加 -O 後 0 個。
       - name: ZAP API Scan（OpenAPI；-O 限定授權目標）
@@ -201,7 +201,7 @@ jobs:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
           HAS_A: ${{ steps.tokens.outputs.has_a }}
           VIBESEC_TOKEN_DIR: ${{ steps.tokens.outputs.token_dir }}
-          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8
         run: |
           mkdir -p reports
           W="$RUNNER_TEMP/zap-api"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"   # 映像以 zap（uid 1000）寫報告
@@ -231,7 +231,7 @@ jobs:
           VIBESEC_TARGET_URL: ${{ steps.target.outputs.url }}
           HAS_A: ${{ steps.tokens.outputs.has_a }}
           VIBESEC_TOKEN_DIR: ${{ steps.tokens.outputs.token_dir }}
-          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8
         run: |
           mkdir -p reports
           W="$RUNNER_TEMP/zap-baseline"; rm -rf "$W"; mkdir -p "$W"; chmod 777 "$W"

@@ -140,7 +140,7 @@ PR 與本機的 SBOM 由 `scripts/g1_sbom.py` 產生並驗證（控制 `VS-G1-SB
 
 缺 syft、syft 失敗、格式不符、兩次產出不同，或受驗樹含尚無解析器的鎖定檔（`pnpm-lock.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`Pipfile.lock`、`pdm.lock`、`pylock*.toml`），或含不支援的生態系的清單檔（與快篩同一份 `UNSUPPORTED_ECOSYSTEMS`，例如 `Cargo.lock`、`go.sum`、`go.mod`、`pom.xml`，#398）→ `incomplete`（exit 2），`VS-G1-SBOM` 記 untested，`status_reason` 例如「不支援的生態系（rust：Cargo.lock），無法核對 SBOM 是否完整」。npm／PyPI 的鎖定檔照常核對，缺漏照常回報。
 
-**nightly 的 SBOM 沒有經過這些驗證**：`nightly-full.yml` 的 g1-full job 直接執行 `syft dir:.`（掃 checkout 出來的工作目錄，不經 `git archive`，只產生一次），不呼叫 `g1_sbom.py`，所以沒有可重現與完整性核對。這份 SBOM 是 nightly 的 grype 與 KEV 比對、`scripts/g1_maintenance.py`、SBOM provenance 簽發與 `scripts/g1_provenance.py` 驗證的輸入；它漏列的套件，這些檢查也看不到。
+**nightly 與發布時的 SBOM** 也透過 `scripts/g1_sbom.py` 核對當次 commit。只有完整且可重現的結果能供後續比對與簽章使用。
 
 ```bash
 python3 scripts/g1_sbom.py --target . --sbom reports/sbom.cdx.json \
@@ -265,6 +265,6 @@ python3 scripts/g1_slopcheck.py --target ../MultiAgentBeta \
    - allowlist 放行沒有評測案例，由 `tests/test_g1_screen.py` 測試。
 2. **安裝鉤子**：`g1-postinstall-pos-01` 的 `package.json` postinstall 是 `curl … | sh` → `vibesec.g1.postinstall-egress`（blocking）；`g1-postinstall-neg-01` 只做本地編譯，不判。
 3. **Registry 失敗模擬**：封鎖 `registry.npmjs.org` → G1 `incomplete`，summary 顯示紅字而非綠勾。設定檔缺席或壞掉的各種情況（含對照組）在 `python3 scripts/g1_slopcheck.py selftest` 逐一驗證為 `incomplete`。
-4. **SBOM 可重現且完整**：同一 commit 兩次產出的 CycloneDX `components[]` 集合相同（忽略 timestamp / serialNumber），且鎖定檔釘選的套件都在 SBOM。PR 與本機每次執行 `scripts/g1_sbom.py` 都檢查，nightly 的 SBOM 沒有（見「通過後：SBOM 與漏洞加值」）。`python3 scripts/g1_sbom.py selftest` 涵蓋可重現、格式、缺漏、只讀 commit 與無解析器鎖定檔等案例。
+4. **SBOM 可重現且完整**：同一 commit 兩次產出的 CycloneDX `components[]` 集合相同（忽略 timestamp / serialNumber），且鎖定檔釘選的套件都在 SBOM。PR、本機、nightly 與發布流程均以 `scripts/g1_sbom.py` 核對（見「通過後：SBOM 與漏洞加值」）。`python3 scripts/g1_sbom.py selftest` 涵蓋可重現、格式、缺漏、只讀 commit 與無解析器鎖定檔等案例。
 5. **分欄不混算**：抽查 finding：`cvss_score` 與 `epss` 各自存在，`priority` 由政策表決定而非乘積。
 6. **時效**：PR 階段 G1 wall-clock < 3 分鐘（快取命中時 < 60 秒）。

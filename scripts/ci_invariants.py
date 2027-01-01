@@ -1140,7 +1140,7 @@ def artifact_digest_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
-SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@")   # nightly 裡 continue-on-error 的第三方掃描
+SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@", "docker://ghcr.io/bridgecrewio/checkov:")   # nightly 裡 continue-on-error 的第三方掃描
 REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
 NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
 NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
