@@ -14,7 +14,7 @@
     python3 -I scripts/security_delta.py before.json after.json
     python3 -I scripts/cooldown_report.py versions.json --at 2027-01-02T00:00:00+08:00
 
-清單涵蓋三份 Python requirements 鎖檔、靶場 uv.lock 及 promptfoo 的 package-lock.json，亦可在根目錄參數後列出其中幾份相對路徑。依 G1 解析器去重，直接相依依序取自對應 .in、project.dependencies 和 npm 鎖檔根宣告。不含靶場的建置工具。清單無法證明套件已安裝、可達或無漏洞。
+清單涵蓋三份 Python requirements 鎖檔、靶場 uv.lock 及 promptfoo 的 package-lock.json，亦可在根目錄參數後列出其中幾份相對路徑。依 G1 解析器去重，直接相依依序取自對應 .in、project.dependencies 和 npm 鎖檔根宣告。不含靶場的建置工具。目前只支援此專案的 npm 精確版本及靶場的名稱、extras 或精確版本。清單無法證明套件已安裝、可達或無漏洞。
 
 警報輸入是同一 repo 兩次完整分頁取回的開啟中警報 JSON 陣列。每筆只使用 manifest、name、advisory、severity 和選填的 fixed。前面三欄合併為唯一鍵。請先確認 API 成功、篩選範圍一致及總數正確，工具無法辨識截斷或錯誤篩選的快照。消失的警報仍須核實關閉原因。
 

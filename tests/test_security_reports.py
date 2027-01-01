@@ -48,6 +48,7 @@ class Reports(unittest.TestCase):
         old = self.put("old", [one, two])
         new = self.put("new", [dict(two, severity="critical")])
         r = self.report("security_delta", old, new, rc=1)
+        self.assertEqual(len(r["removed"]), 1)
         self.assertEqual(r["removed"][0]["manifest"], "a.txt")
         self.assertEqual(len(r["changed"]), 1)
         self.assertFalse(r["added"])
@@ -97,7 +98,7 @@ class Reports(unittest.TestCase):
         main = self.put("main", {"cases": [case, dict(case, id="b")]})
         reduced = self.put("branch", {"cases": [case, dict(case, id="new")]})
         result = compare(main, reduced, trusted)
-        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result.get("status"), "incomplete")
         self.assertEqual(result["unverified_additions"], 1)
         with self.assertRaises(InvalidReport):
             compare(main, self.put("dup", {"cases": [case, case]}), trusted)
@@ -110,3 +111,23 @@ class Reports(unittest.TestCase):
         path = "examples/vulnapp/uv.lock"
         self.put(path, '[[package]]\nname="other"\nversion="1"\nsource={registry="https://pypi.org/simple"}\n')
         self.report("dependency_inventory", self.root, path, rc=2)
+
+    def test_uv_version(self):
+        self.put("examples/vulnapp/pyproject.toml", '[project]\ndependencies = ["sample==2"]\n')
+        path = "examples/vulnapp/uv.lock"
+        self.put(path, '[[package]]\nname="sample"\nversion="1"\nsource={registry="https://pypi.org/simple"}\n')
+        self.report("dependency_inventory", self.root, path, rc=2)
+
+    def test_npm(self):
+        path = "config/promptfoo/package-lock.json"
+        root = {"dependencies": {"sample": "1.0.0"}}
+        other = {"node_modules/other": {"version": "2.0.0"}}
+        def check(entries, rc):
+            self.put(path, {"lockfileVersion": 3, "packages": entries})
+            return self.report("dependency_inventory", self.root, path, rc=rc)
+        check(other, 2)
+        check(dict(other, **{"": root}), 2)
+        entries = {"": root, "node_modules/sample": {"version": "2.0.0"}}
+        check(entries, 2)
+        entries["node_modules/sample"]["version"] = "1.0.0"
+        self.assertTrue(check(entries, 0)["items"][0]["direct"])

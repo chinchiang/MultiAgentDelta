@@ -1,5 +1,6 @@
 """從專案鎖檔及其直接宣告產生版本清單，不安裝套件。"""
 import argparse
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -43,10 +44,26 @@ def inventory(root, locks):
             direct = {normalize(n) for n, _, _ in deps}
         elif path.name == "uv.lock":
             project = tomllib.loads(check(path.with_name("pyproject.toml")).read_text(encoding="utf-8"))
-            direct = {normalize(manifests.pep508(req)[0]) for req in project["project"]["dependencies"]}
-            require(direct, "缺少執行期直接宣告")
-            require(direct <= {normalize(e.name) for e in entries}, "直接宣告未鎖定")
+            deps = project["project"]["dependencies"]
+            require(isinstance(deps, list) and deps, "缺少執行期直接宣告")
+            direct = set()
+            for req in deps:
+                require(re.fullmatch(r"[a-zA-Z0-9_.-]+(?:\[[a-zA-Z0-9_,.-]+\])?(?:==[0-9][a-zA-Z0-9.+_-]*)?", req),
+                        "靶場只支援套件名稱、extras 和精確版本")
+                name, version = manifests.pep508(req)
+                direct.add(normalize(name))
+                require(any(normalize(e.name) == normalize(name) and (version is None or version == e.version)
+                            for e in entries), "靶場直接宣告與鎖定版本不符")
         else:
+            packages = json.loads(path.read_text(encoding="utf-8"))["packages"]
+            root_pkg = packages[""]
+            declared = [section for section in manifests.DEP_SECTIONS if section in root_pkg]
+            require(declared and any(root_pkg[k] for k in declared), "缺少 npm 根宣告")
+            for section in declared:
+                for name, version in root_pkg[section].items():
+                    package = packages.get("node_modules/" + name)
+                    require(package and package.get("version") == version and not package.get("link")
+                            and package.get("name", name) == name, "npm 直接宣告缺件或非精確版本")
             direct = None
         for e in entries:
             flag = e.direct if direct is None else normalize(e.name) in direct
