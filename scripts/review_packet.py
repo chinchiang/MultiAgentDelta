@@ -177,23 +177,21 @@ def fingerprint_pepper(environ=None, home: pathlib.Path | None = None) -> bytes:
         raise PacketError(f"{e}：不產生審查包") from None
 
 
-def residual_hits(value, hits: list[str]) -> list[str]:
-    """value（巢狀 dict／list／str，含 dict 的鍵）裡仍殘留原文的命中字串。在序列化前比對：
-    序列化會把 " 與 \\ 跳脫，含這些字元的祕密在 JSON 文字裡比對不到。"""
-    found: set[str] = set()
+def packet_strings(value):
+    """逐一讀取原始字串，含巢狀鍵，掃描和殘留檢查使用相同內容。"""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from packet_strings(key)
+            yield from packet_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from packet_strings(item)
 
-    def walk(v):
-        if isinstance(v, str):
-            found.update(h for h in hits if h in v)
-        elif isinstance(v, dict):
-            for k, x in v.items():
-                walk(k)
-                walk(x)
-        elif isinstance(v, list):
-            for x in v:
-                walk(x)
-    walk(value)
-    return sorted(found)
+
+def residual_hits(value, hits: list[str]) -> list[str]:
+    return sorted({h for text in packet_strings(value) for h in hits if h in text})
 
 
 def mask(text: str, hits: list[str], pepper: bytes) -> str:
@@ -317,9 +315,14 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
     skipped = sorted(name for name, text in raw.items() if text is None)   # 二進位檔：模型讀不了，照實列出
     raw = {name: text for name, text in raw.items() if text is not None}
     # --base 與交叉輪 peer_opinions 也要掃：發現摘要與其他模型的 rationale 可能直接引用含祕密的程式行（規則 7、#468）
-    to_scan = {threat_model: tm, BASE_SCAN_NAME: json.dumps(base, ensure_ascii=False, indent=1), **raw}
-    if anon_peers:
-        to_scan[PEER_SCAN_NAME] = json.dumps(anon_peers, ensure_ascii=False, indent=1)
+    # 保留鍵值上下文供指派式規則判讀，另掃描每個解碼後的字串（#703）。
+    # NUL 不可能出現在 Git 路徑。掃描器只使用虛擬檔名的副檔名。
+    to_scan = {threat_model: tm, **raw}
+    for name, value in ((BASE_SCAN_NAME, base), (PEER_SCAN_NAME, anon_peers)):
+        if value:
+            to_scan["\0" + name] = json.dumps(value, ensure_ascii=False, indent=1)
+            for i, text in enumerate(packet_strings(value)):
+                to_scan[f"\0{name}-{i}.txt"] = text
     hits = scan(to_scan)
     # 檔名也遮罩（#230 Q5）：祕密同時出現在內容與檔名時，鍵與略過清單不得留原文。只出現在檔名的祕密 gitleaks 掃不到（已知限制）
     files = {mask(name, hits, pepper): numbered(mask(text, hits, pepper), ranges.get(name)) for name, text in raw.items()}
@@ -546,6 +549,25 @@ def selftest() -> list[str]:
                         return f"錯誤訊息要寫明鍵名 {key}"
             peer1 = {"provider": "openai-cloud", "family": "openai", "model": "gpt-5.4", "role": "architecture",
                      "round": 1, "state": "ran", "opinion": {"verdict": "confirm", "rationale": f"見 {planted}", "cited_evidence": ["app/util.py:1"]}}
+            # 掃描器必須看見解碼後的原文，不能只收到 JSON 跳脫後的字串。
+            pem = "-----BEGIN " + "PRIVATE KEY-----\n" + "aBcD" * 32 + "\n-----END " + "PRIVATE KEY-----"
+            nested = {**base, "finding": [{TRICKY: [pem]}]}
+            peer = {**peer1, "opinion": {**peer1["opinion"], "rationale": f"證據 {pem}"}}
+            for body, peers, secrets in ((nested, [peer1], [pem, TRICKY]), (base, [peer], [pem])):
+                def detect(texts):
+                    return [h for h in secrets if any(h in t for t in texts.values())]
+                secured = build(body, repo, scan=detect, pepper=K, round_no=2, peer_opinions=peers)
+                if residual_hits(secured, secrets) or secured["data_class"] != "confidential":
+                    return "巢狀鍵、值與交叉輪意見的多行祕密必須遮罩並升級分級"
+            masked_key, items = next(iter(build(nested, repo, scan=lambda texts: [
+                h for h in (TRICKY, pem) if h in texts.values()
+            ], pepper=K)["finding"][0].items()))
+            if "[masked " not in masked_key or "[masked " not in items[0]:
+                return "掃描器必須收到獨立的原始字串，巢狀鍵和值都要遮罩"
+            if os.environ.get("VIBESEC_GITLEAKS") or shutil.which("gitleaks"):
+                secured = build(base, repo, scan=gitleaks_scan, pepper=K, round_no=2, peer_opinions=[peer])
+                if residual_hits(secured, [pem]) or "[masked " not in secured["peer_opinions"][0]["rationale"]:
+                    return "gitleaks 應遮罩交叉輪意見中的多行祕密"
             later = build(base, repo, scan=fake, pepper=K, round_no=2, peer_opinions=[peer1])
             if later["round"] != 2 or build(base, repo, scan=fake, pepper=K)["round"] != 1:
                 return "輪次要寫進審查包"

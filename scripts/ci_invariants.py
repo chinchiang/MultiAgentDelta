@@ -288,7 +288,7 @@ def pip_install_without_setup_python(wf: dict) -> list[str]:
                     ready["always"] = True
                 elif "if" not in st:
                     ready["none"] = True
-            elif uses == PIP_INSTALL_ACTION:
+            elif uses in (PIP_INSTALL_ACTION, TRUSTED_PIP_INSTALL_ACTION):
                 ok = ready["always"] or (ready["none"] and "if" not in st)
                 if not ok:
                     out.append(f"{name}「{st.get('name', '?')}」")
@@ -304,7 +304,7 @@ def g4_static_before_locked_install(wf: dict) -> list[str]:
     for name, job in (wf.get("jobs") or {}).items():
         installed = False
         for st in (job or {}).get("steps") or []:
-            if str(st.get("uses") or "") == PIP_INSTALL_ACTION and ("if" not in st or always(st)):
+            if str(st.get("uses") or "") in (PIP_INSTALL_ACTION, TRUSTED_PIP_INSTALL_ACTION) and ("if" not in st or always(st)):
                 installed = True
                 continue
             code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
@@ -1140,7 +1140,7 @@ def artifact_digest_wiring(pr_gates: dict) -> list[str]:
     return out
 
 
-SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@")   # nightly 裡 continue-on-error 的第三方掃描
+SCAN_ACTIONS = ("aquasecurity/trivy-action@", "bridgecrewio/checkov-action@", "docker://ghcr.io/bridgecrewio/checkov:")   # nightly 裡 continue-on-error 的第三方掃描
 REQUIRE_CALL = "python3 -I scripts/sarif_notifications.py require"
 NIGHTLY_VERDICT_CALL = "python3 scripts/gate_verdict.py enforce"
 NIGHTLY_GATES = {"G3": "python3 scripts/sarif_gate.py --gate G3", "G4": "python3 -I scripts/g4_static.py"}
@@ -1284,7 +1284,7 @@ GATE_JOBS = {
                      "g4-access-control": ("G4",)},
     "staging-blackbox.yml": {"blackbox": ("G5", "G6")},
 }
-TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "evals", "summary"), "staging-blackbox.yml": ("notify",)}
+TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "evals", "summary", "g4-comment"), "staging-blackbox.yml": ("notify",)}
 # nightly 是全量掃描，範圍與 PR 不同：timeout_seconds（PR 與本機範圍的上限）不適用，只要求每個 job 都設 timeout-minutes
 TIMEOUT_ANY_JOBS = ("nightly-full.yml",)
 
@@ -2020,7 +2020,7 @@ G4_RERUN_GATE_FLAGS = ("--static", "--head", "--base", "--pr-author", "--approve
 
 def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
     """PR review 後重判 G4（#363）：g4-review-rerun.yml 監聽 pull_request_review（submitted 與 dismissed），
-    不得使用 pull_request_target；以受信任樹（./.github/actions/vibesec-trusted）執行 python3 -I _trusted/scripts/g4_static.py
+    不得使用 pull_request_target；以受信任樹（./_trusted/.github/actions/vibesec-trusted）執行 python3 -I _trusted/scripts/g4_static.py
     與 python3 -I _trusted/scripts/g4_review.py gate（帶齊 --static／--head／--base／--pr-author／--approvers／--commits）。"""
     if rerun_wf is None:
         return ["g4-review-rerun.yml 不存在：approve／dismiss 後 G4 不會重新判定（#363）"]
@@ -2038,8 +2038,8 @@ def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
             out.append(f"g4-review-rerun.yml 的 pull_request_review.types 少了 {'、'.join(missing)}")
     jobs = (rerun_wf or {}).get("jobs") or {}
     steps = [st for job in jobs.values() for st in ((job or {}).get("steps") or []) if isinstance(st, dict)]
-    if not any(str(st.get("uses") or "").strip() == "./.github/actions/vibesec-trusted" for st in steps):
-        out.append("g4-review-rerun.yml 缺少 ./.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
+    if not any(str(st.get("uses") or "").strip() == "./_trusted/.github/actions/vibesec-trusted" for st in steps):
+        out.append("g4-review-rerun.yml 缺少 ./_trusted/.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
     if not any(G4_RERUN_STATIC_CALL.search(_code_lines(st)) for st in steps):
         out.append("g4-review-rerun.yml 缺少以 python3 -I _trusted/scripts/g4_static.py 執行 G4 靜態檢查的步驟")
     gate_steps = [st for st in steps if G4_RERUN_GATE_CALL.search(_code_lines(st))]
@@ -2112,6 +2112,16 @@ def unpinned_containers(doc: dict) -> list[str]:
             imgs.append(("container", c.get("image") if isinstance(c, dict) else c))
         for sid, svc in (job.get("services") or {}).items() if isinstance(job.get("services"), dict) else []:
             imgs.append((f"services.{sid}", svc.get("image") if isinstance(svc, dict) else svc))
+        # 只接受目前 workflow 用到的 docker run 旗標；新寫法需明確指定映像的位置。
+        for step in job.get("steps") or []:
+            for line in _code_lines(step).splitlines():
+                if not re.search(r"\bdocker\s+run\b", line):
+                    continue
+                match = re.match(r'\s*docker\s+run\s+(?:(?:--rm|--network=\S+|-v\s+"[^"]+")\s+)*(\S+)', line)
+                image = match[1].strip('"') if match else ""
+                if image == "$ZAP_IMAGE":
+                    image = (step.get("env") or {}).get("ZAP_IMAGE")
+                imgs.append(("docker run", image))
         for where, img in imgs:
             if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", str(img or "")):
                 out.append(f"job {jid} 的 {where} 映像 {img!r} 沒有釘 sha256 digest")
@@ -3224,7 +3234,7 @@ def _issue362_330_selftest() -> list[str]:
             extra_on=None):
         steps = []
         if trusted:
-            steps.append({"uses": "./.github/actions/vibesec-trusted"})
+            steps.append({"uses": "./_trusted/.github/actions/vibesec-trusted"})
         if static_cmd:
             steps.append({"run": static_cmd})
         if gate_cmd:
@@ -3267,6 +3277,7 @@ def _issue362_330_selftest() -> list[str]:
         ("只釘 tag", {"jobs": {"j": {"container": {"image": "semgrep/semgrep:1.187.0"}}}}, "沒有釘 sha256 digest"),
         ("字串寫法只釘 tag", {"jobs": {"j": {"container": "semgrep/semgrep:1.187.0"}}}, "沒有釘 sha256 digest"),
         ("digest 長度不對", {"jobs": {"j": {"container": {"image": "x@sha256:abc"}}}}, "沒有釘 sha256 digest"),
+        ("docker run 只釘 tag", {"jobs": {"j": {"steps": [{"run": "docker run --rm example:stable"}]}}}, "docker run"),
         ("services 只釘 tag", {"jobs": {"j": {"services": {"db": {"image": "postgres:17"}}}}}, "services.db"),
         ("container 沒有 image", {"jobs": {"j": {"container": {"options": "--user root"}}}}, "沒有釘 sha256 digest"),
     ])
@@ -3549,7 +3560,7 @@ def _split_validate_selftest() -> list[str]:
         ("VIBESEC_VALIDATE_NO_TARGET_CODE 不是 1", wf(lambda d, j: step(j, 4).update(env={NO_TARGET_CODE_ENV: "0"})),
          NO_TARGET_CODE_ENV),
         ("沒有執行受信任的 validate", wf(lambda d, j: j["steps"].pop(4)), "沒有以 python3 -I 執行"),
-        ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./.github/actions/vibesec-trusted"})),
+        ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./_trusted/.github/actions/vibesec-trusted"})),
          "使用工作區的 action"),
         ("用 PR head 的 vibesec-pip-install", wf(lambda d, j: step(j, 3).update(uses=PIP_INSTALL_ACTION)), "使用工作區的 action"),
         ("_trusted 取 PR 的 base", wf(lambda d, j: step(j, 1)["with"].update(ref="${{ github.base_ref }}")),

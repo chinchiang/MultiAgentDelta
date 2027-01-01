@@ -39,9 +39,26 @@ jobs:
           persist-credentials: false
 
       # 判定程式取自 default branch（不是 base：base 由 PR 作者決定），見 .github/actions/vibesec-trusted
-      - name: 取出受信任的判定程式與設定（default branch → _trusted/）
+      - name: 清除受驗樹的保留路徑
+        if: always()
+        run: rm -rf -- _trusted
+      - name: 從 default branch 取出判定程式、設定與本機 action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+            docs/templates
+      - name: 套用受信任的設定
         id: trusted
-        uses: ./.github/actions/vibesec-trusted
+        uses: ./_trusted/.github/actions/vibesec-trusted
+        with:
+          checked-out: "true"
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -51,7 +68,7 @@ jobs:
       # 缺 PyYAML／jsonschema 時 g4_review.py 以 exit 2 結束（工具缺席 ≠ 通過）
       # 從雜湊鎖定檔安裝（default branch 的 requirements-ci.txt），見 .github/actions/vibesec-pip-install
       - name: 安裝 PyYAML / jsonschema（雜湊鎖定）
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
 
