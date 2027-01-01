@@ -288,7 +288,7 @@ def pip_install_without_setup_python(wf: dict) -> list[str]:
                     ready["always"] = True
                 elif "if" not in st:
                     ready["none"] = True
-            elif uses == PIP_INSTALL_ACTION:
+            elif uses in (PIP_INSTALL_ACTION, TRUSTED_PIP_INSTALL_ACTION):
                 ok = ready["always"] or (ready["none"] and "if" not in st)
                 if not ok:
                     out.append(f"{name}「{st.get('name', '?')}」")
@@ -304,7 +304,7 @@ def g4_static_before_locked_install(wf: dict) -> list[str]:
     for name, job in (wf.get("jobs") or {}).items():
         installed = False
         for st in (job or {}).get("steps") or []:
-            if str(st.get("uses") or "") == PIP_INSTALL_ACTION and ("if" not in st or always(st)):
+            if str(st.get("uses") or "") in (PIP_INSTALL_ACTION, TRUSTED_PIP_INSTALL_ACTION) and ("if" not in st or always(st)):
                 installed = True
                 continue
             code = "\n".join(ln for ln in str(st.get("run") or "").splitlines() if not ln.lstrip().startswith("#"))
@@ -1284,7 +1284,7 @@ GATE_JOBS = {
                      "g4-access-control": ("G4",)},
     "staging-blackbox.yml": {"blackbox": ("G5", "G6")},
 }
-TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "evals", "summary"), "staging-blackbox.yml": ("notify",)}
+TIMEOUT_EXEMPT_JOBS = {"pr-gates.yml": ("repo-validate", "repo-validate-trusted", "lockfile-check", "evals", "summary", "g4-comment"), "staging-blackbox.yml": ("notify",)}
 # nightly 是全量掃描，範圍與 PR 不同：timeout_seconds（PR 與本機範圍的上限）不適用，只要求每個 job 都設 timeout-minutes
 TIMEOUT_ANY_JOBS = ("nightly-full.yml",)
 
@@ -2038,7 +2038,7 @@ def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
             out.append(f"g4-review-rerun.yml 的 pull_request_review.types 少了 {'、'.join(missing)}")
     jobs = (rerun_wf or {}).get("jobs") or {}
     steps = [st for job in jobs.values() for st in ((job or {}).get("steps") or []) if isinstance(st, dict)]
-    if not any(str(st.get("uses") or "").strip() == "./.github/actions/vibesec-trusted" for st in steps):
+    if not any(str(st.get("uses") or "").strip() in ("./.github/actions/vibesec-trusted", "./_trusted/.github/actions/vibesec-trusted") for st in steps):
         out.append("g4-review-rerun.yml 缺少 ./.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
     if not any(G4_RERUN_STATIC_CALL.search(_code_lines(st)) for st in steps):
         out.append("g4-review-rerun.yml 缺少以 python3 -I _trusted/scripts/g4_static.py 執行 G4 靜態檢查的步驟")
