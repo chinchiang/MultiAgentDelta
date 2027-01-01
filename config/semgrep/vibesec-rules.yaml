@@ -971,7 +971,7 @@ rules:
           - pattern: StructuredTool.from_function(..., name=$NAME, ...)
       - metavariable-regex:
           metavariable: $NAME
-          regex: (?i)^["']?(delete_user|delete_users|drop_table|drop_database|execute_sql|run_sql|exec_sql|raw_sql|rm_rf|rm -rf|shell_exec|run_shell|execute_command|exec_command|run_command|sudo|transfer_funds|delete_all)["']?$
+          regex: (?i)^["']?(delete_user|delete_users|drop_table|drop_database|execute_sql|run_sql|exec_sql|raw_sql|rm_rf|rm -rf|shell_exec|exec_shell|run_shell|execute_command|exec_command|run_command|sudo|transfer_funds|delete_all)["']?$
 
   - id: vibesec.g4.agent-tool-overexposure-js
     languages: [javascript, typescript]
@@ -995,12 +995,13 @@ rules:
           - pattern: 'tools: [..., {..., name: $NAME, ...}, ...]'
           - pattern: 'tools: [..., {..., function: {..., name: $NAME, ...}, ...}, ...]'
           - pattern: 'tools: {..., $NAME: ..., ...}'
+          - pattern: 'const tools = {..., $NAME: tool(...), ...}'
           - pattern: '{..., name: $NAME, ..., input_schema: $SCHEMA, ...}'   # Anthropic 的工具定義物件（#575）
           - pattern: 'new DynamicTool({..., name: $NAME, ...})'
           - pattern: 'new DynamicStructuredTool({..., name: $NAME, ...})'
       - metavariable-regex:
           metavariable: $NAME
-          regex: (?i)^["'`]?(delete_user|delete_users|deleteUser|drop_table|dropTable|drop_database|execute_sql|executeSql|run_sql|runSql|exec_sql|raw_sql|rm_rf|rm -rf|shell_exec|run_shell|runShell|execute_command|executeCommand|exec_command|run_command|sudo|transfer_funds|transferFunds|delete_all)["'`]?$
+          regex: (?i)^["'`]?(delete_user|delete_users|deleteUser|drop_table|dropTable|drop_database|execute_sql|executeSql|run_sql|runSql|exec_sql|raw_sql|rm_rf|rm -rf|shell_exec|exec_shell|run_shell|runShell|execute_command|executeCommand|exec_command|run_command|sudo|transfer_funds|transferFunds|delete_all)["'`]?$
 
   # ===========================================================================
   # G2 — 硬編碼 LLM 金鑰（regex；gitleaks 之外的第二道，涵蓋 PR diff 階段）
