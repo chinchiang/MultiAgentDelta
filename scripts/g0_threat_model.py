@@ -36,7 +36,7 @@ from g0_trifecta import leg_cut_config_problem, policy_notes, trifecta_findings 
 from vibesec_policy import load_policy  # noqa: E402  tier 的唯一來源
 from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#181）
-from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
+from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, go_code, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
 from g1_manifests import classify, parse_manifest  # noqa: E402  G1 的清單判定與解析（只認 npm／PyPI）
 
 CONTROLS = ["VS-G0-LETHAL-TRIFECTA", "VS-G0-RISK-TIER"]
@@ -165,6 +165,8 @@ def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[st
         except OSError as e:
             problems.append(f"{rel}（{type(e).__name__}）")
             continue
+        if want_tool and rel.endswith(".go"):
+            body = go_code(body)
         if want_tool and TOOL_CTX.search(body):
             names = tool_names(body)
             if names:

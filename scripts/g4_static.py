@@ -498,6 +498,9 @@ def _strip_yaml(body: str) -> str:
 def hitl_code(path: str, body: str) -> str:
     """missing-hitl 比對核准訊號用的內容：依副檔名去掉註解與純文件字串，程式碼識別字、呼叫與設定鍵值原樣保留（#313）。
     以前整個檔案原文比對：註解或 docstring 寫了 confirm／approval 就讓高影響工具不報。"""
+    if path.endswith(".go"):
+        from agent_signals import go_code
+        return go_code(body, keep_names=False)
     if path.endswith(".py"):
         return _strip_py(body)
     if path.endswith((".yml", ".yaml")):
@@ -701,7 +704,7 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"{p}：資料表 {sql_table_label(key)} 建立後（同檔或同一個 migrations 目錄中之後的檔案）未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, tool_names as _tool_names
+    from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, go_code, tool_names as _tool_names
     # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
     # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
     # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
@@ -709,6 +712,12 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     NAMES = {"VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0}
     def _registered(p, body, ctl):
         """body 註冊的工具名稱；順便記下這個檔案的 agent 訊號與抽到的名稱數。沒有工具註冊脈絡 → None。"""
+        if p.endswith(".go"):
+            body = go_code(body)
+            # Go 的適用範圍是有工具註冊訊號的檔案（#327、#346）；動態名稱仍記未實測。
+            if not TOOL_CTX.search(body):
+                return None
+        EXAMINED[ctl] += 1
         ctx = TOOL_CTX.search(body)
         if ctx or (MCP_CTX.search(body) and not p.startswith(G4_SKIP)):
             SIGNALS[ctl].append(p)
@@ -727,7 +736,6 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     EXAMINED = {"VS-G4-RULES-FILE-UNICODE": len(set(rule_files)), "VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0, "ASVS5-V8.3": 0}
     for p in (_files(*AGENT_CODE_EXTS) if DANGEROUS is not None else []):
         if _skip(p): continue
-        EXAMINED["VS-G4-AGENT-TOOL-ALLOWLIST"] += 1
         body = _read(p, "VS-G4-AGENT-TOOL-ALLOWLIST")
         names = _registered(p, body, "VS-G4-AGENT-TOOL-ALLOWLIST") if body is not None else None
         if names is None: continue
@@ -756,7 +764,6 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
     HITL_FILES = [f for f in HITL_FILES if not f.startswith("evals/cases/")]   # 評測 fixture（同 .semgrepignore 的 evals/）
     for p in HITL_FILES if HI_TOOL is not None else []:
         if _skip(p): continue
-        EXAMINED["ASVS5-V2.3"] += 1
         body = _read(p, "ASVS5-V2.3")
         if body is None: continue
         names = _registered(p, body, "ASVS5-V2.3")
@@ -906,8 +913,8 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                                             "prompts/ 下的 .txt）：隱形 Unicode 檢查無對象",
                 "ASVS5-V8.3": "沒有 Next.js middleware.ts／middleware.js／proxy.ts、Express 程式，也沒有 import fastapi／starlette 的 Python 檔："
                               "單層 middleware 授權檢查無對象",
-                "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
-                "ASVS5-V2.3": f"沒有程式碼檔（{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："
+                "VS-G4-AGENT-TOOL-ALLOWLIST": f"沒有適用的程式碼檔（Go 需有工具註冊訊號；{'、'.join(AGENT_CODE_EXTS)}）：Agent 工具 allow-list 檢查無對象",
+                "ASVS5-V2.3": f"沒有適用的程式碼檔（Go 需有工具註冊訊號；{'、'.join(AGENT_CODE_EXTS)}）或 .github/ 與 evals/cases/ 以外的 .yml／.yaml／.json："
                               "高影響工具 HITL 檢查無對象"}
     def _entry(ctl, *rule_ids):
         state = _state(*rule_ids, ctl=ctl)

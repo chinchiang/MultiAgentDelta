@@ -13,14 +13,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import g4_static  # noqa: E402
+from vibesec_policy import temp_policy_root
 
 
-def _scan_dir(proj: pathlib.Path, out: pathlib.Path) -> tuple[dict, dict]:
+def _scan_dir(proj: pathlib.Path, out: pathlib.Path, policy=ROOT) -> tuple[dict, dict]:
     old = os.getcwd()
     try:
         os.chdir(proj)
         try:
-            g4_static.scan(None, out, ROOT)
+            g4_static.scan(None, out, policy)
         except SystemExit:
             pass
     finally:
@@ -32,12 +33,14 @@ def _scan_dir(proj: pathlib.Path, out: pathlib.Path) -> tuple[dict, dict]:
 
 class G4DangerousToolsTest(unittest.TestCase):
     def test_go_tool_registration(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, temp_policy_root() as policy:
             root = pathlib.Path(d)
+            (policy / g4_static.DANGEROUS_TOOLS_REL).write_text(json.dumps({
+                "version": 1, "categories": {"test": ["run_raw_sql", "exec_shell"]}}), encoding="utf-8")
             for name, expected in (("run_raw_sql", True), ("exec_shell", True), ("lookup_order", False)):
                 with self.subTest(name=name):
                     (root / "main.go").write_text(f's.AddTool(mcp.NewTool("{name}", opts), handler)', encoding="utf-8")
-                    _, sarif = _scan_dir(root, root / "reports")
+                    _, sarif = _scan_dir(root, root / "reports", policy)
                     hits = [r for r in sarif["runs"][0]["results"] if r["ruleId"] == "vibesec.g4.agent-tool-overexposure"]
                     self.assertEqual(bool(hits), expected)
 

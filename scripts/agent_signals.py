@@ -165,6 +165,26 @@ def _tool_dicts(body: str, blank: str) -> list[tuple[str, int]]:
     return out
 
 
+_GO_LITERAL = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
+_GO_REGISTRATION = re.compile(r'\b(?:mcp\.NewTool|RegisterTool)\s*\(\s*\Z')
+
+
+def go_code(body: str, *, keep_names: bool = True) -> str:
+    """註解與字串不算工具註冊或人工核准；只在註冊呼叫保留名稱，行號不變。"""
+    parts = []
+    end = 0
+    for token in _GO_LITERAL.finditer(body):
+        code = body[end:token.start()]
+        parts.append(code)
+        text = token.group()
+        if keep_names and re.fullmatch(r'["`][\w-]+["`]', text) and _GO_REGISTRATION.search(code):
+            parts.append('"' + text[1:-1] + '"')
+        else:
+            parts.append(re.sub(r"[^\n]", " ", text))
+        end = token.end()
+    return "".join(parts) + body[end:]
+
+
 def tool_names(body: str) -> list[tuple[str, int]]:
     """(名稱, 行號)：@tool／@mcp.tool／@function_tool 下一個 def、tools=[…]／tools: […] 清單（單行或跨行）、YAML tools: 區塊條目、
     register_tool("x")／server.tool("x")／server.registerTool("x")、tool({name: "x"})、tools: { x: tool({…}) }（Vercel AI SDK）、

@@ -305,6 +305,15 @@ class NothingToAnalyseIsNotApplicable(unittest.TestCase):
 
     CONTROLS = (UNICODE_CTL, MW_CTL, TOOLS_CTL, HITL_CTL)
 
+    def test_go_comments_and_strings_are_not_registrations_or_approval(self):
+        tool = 'mcp.' + 'NewTool("delete_user", opts)'
+        for line in ("// " + tool, "/* " + tool + " */", "s := " + chr(96) + tool + chr(96)):
+            hits, cov = scan({"main.go": line})
+            self.assertEqual(cov[TOOLS_CTL]["state"], "not_applicable")
+        for line in ("// confirm", "/* approval */", 'desc := "confirm"'):
+            _, cov = scan({"main.go": tool + "\n" + line})
+            self.assertEqual(cov[HITL_CTL]["state"], "fail")
+
     def test_go_only_tree(self):
         _, cov = scan({"main.go": "package main\n\nfunc main() {}\n", "go.mod": "module x\n"})
         for ctl in self.CONTROLS:
