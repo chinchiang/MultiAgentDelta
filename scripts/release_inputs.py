@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cra_evidence import REQUIRED_GATES, COMMIT_RE
+from gate_verdict import finalize
 from g1_sbom import component_keys, SbomError
 
 KINDS = (*REQUIRED_GATES, "sbom", "findings")
@@ -76,14 +77,15 @@ def check(expected, index, directory, at):
             start, finish = timestamp(data["started_at"]), timestamp(data["finished_at"])
             require(start <= finish <= created and (now - finish).total_seconds() <= limit, "閘門時間不符")
             state = data["status"]
+            require(finalize(data)["status"] == state, "閘門與最終判定不符")
             require(state in {"pass", "fail"} or (kind == "G5" and state == "not_applicable"), "閘門未完成")
             if state == "pass":
-                require(data["tools"] and all(t["state"] == "ran" for t in data["tools"]), "工具未完成")
-                require(not data["findings_count"]["blocking"], "閘門判定矛盾")
+                require(data["tools"], "缺少工具紀錄")
             states[kind] = state
         elif kind == "sbom":
             require(component_keys(data), "缺少可核對的 SBOM 元件")
         else:
+            require(data["commit"] == commit, "發現清單提交不符")
             require(isinstance(data["findings"], list) and all(isinstance(f, dict) for f in data["findings"]),
                     "缺少發現清單")
     return dict(checked=len(ids), gate_states=states, status="consistent")

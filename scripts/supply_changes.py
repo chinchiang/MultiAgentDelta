@@ -15,7 +15,7 @@ from g1_sbom import norm
 
 def npm(root):
     path = root / "config/promptfoo/package-lock.json"
-    packages = read(path.read_bytes())["packages"]
+    packages = read(manifests.read_text(path).encode("utf-8"))["packages"]
     deps = packages[""]["dependencies"]
     require(isinstance(deps, dict) and deps, "缺少根宣告")
     entries = {}
@@ -76,6 +76,13 @@ def compare(before, after, sbom, npm_only):
         out[label + "_direct_changed"] = sorted(
             k for k in old.keys() & new.keys()
             if old[k]["direct"] != new[k]["direct"])
+        if label == "python":
+            changes = {}
+            for key in out["python_changed"]:
+                previous, current = set(old[key]["hashes"]), set(new[key]["hashes"])
+                if previous != current:
+                    changes[key] = dict(added=sorted(current - previous), removed=sorted(previous - current))
+            out["hash_changes"] = changes
     if sbom:
         old, new = map(components, sbom)
         out["sbom_removed"] = sorted((old - new).elements())
@@ -92,7 +99,7 @@ def main():
     args = p.parse_args()
     try:
         result = compare(args.before, args.after, args.sbom, args.npm_only)
-    except (ValueError, TypeError, KeyError, OSError, AttributeError, RuntimeError, OverflowError):
+    except (manifests.TextUnreadable, ValueError, TypeError, KeyError, OSError, AttributeError, RuntimeError, OverflowError):
         print(json.dumps(dict(status="incomplete", status_reason="缺件、格式錯誤或鎖定資料不足"), ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))

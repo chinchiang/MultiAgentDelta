@@ -8,6 +8,8 @@ import sys
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from target_profile import _UniqueKeyLoader
+from g1_manifests import read_text, TextUnreadable
 import g4_review
 import harness_data_guard as guard
 import vibesec_providers
@@ -37,7 +39,7 @@ def declared_class(target):
     # 與 harness 使用相同排序。對照報告需要實際宣告，無法以預設的 confidential 取代。
     path = (target / "docs/threat-model.yaml").resolve()
     require(path.is_relative_to(target.resolve()) and path.is_file(), "威脅模型缺件")
-    assets = yaml.safe_load(path.read_text(encoding="utf-8"))["assets"]
+    assets = yaml.load(read_text(path), Loader=_UniqueKeyLoader)["assets"]
     require(isinstance(assets, list) and assets, "缺少資產")
     return max((asset["sensitivity"] for asset in assets), key=guard.DATA_CLASS_ORDER.__getitem__)
 
@@ -47,8 +49,11 @@ def inspect(root, target, reference):
     declared = declared_class(target)
     rules = read((root / ".claude/settings.json").read_bytes())["permissions"]["allow"]
     require(isinstance(rules, list) and all(isinstance(r, str) for r in rules), "權限格式錯誤")
+    original = yaml.load(read_text(root / "config/providers.yaml"), Loader=_UniqueKeyLoader)
+    override = root / "config/providers.local.yaml"
+    if override.exists() or override.is_symlink():
+        yaml.load(read_text(override), Loader=_UniqueKeyLoader)
     current = vibesec_providers.load_config(root)
-    original = yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8"))
     sensitive = current.get("rotation", {}).get("sensitive_data_providers", [])
     require(isinstance(sensitive, list), "敏感接收者格式錯誤")
     endpoints = []
@@ -72,7 +77,7 @@ def main():
     args = p.parse_args()
     try:
         result = inspect(args.trusted, args.target, args.reference_class)
-    except (ValueError, TypeError, OSError, AttributeError, KeyError, RuntimeError, yaml.YAMLError):
+    except (TextUnreadable, ValueError, TypeError, OSError, AttributeError, KeyError, RuntimeError, yaml.YAMLError):
         print(json.dumps(dict(status="incomplete", status_reason="無法核對設定"), ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False))

@@ -33,15 +33,16 @@ class Checks(unittest.TestCase):
         return p
 
     def evidence(self):
+        from gate_verdict import REQUIRED_CONTROLS
         rows = []
         for i, gate in enumerate(["G1", "G3", "G5", "sbom", "findings"]):
             data = dict(gate=gate, status="pass", mode="enforce", scope="full", commit=SHA,
                         started_at=STAMP, finished_at=STAMP, tools=[dict(name="sample", state="ran")],
-                        findings_count=dict(blocking=0, advisory=0), coverage=[])
+                        findings_count=dict(blocking=0, advisory=0), coverage=[dict(control_id=c, state="pass") for c in REQUIRED_CONTROLS.get(gate, [])])
             if gate == "sbom":
                 data = dict(bomFormat="CycloneDX", specVersion="1.5", components=[dict(name="sample", purl="pkg:pypi/sample@1")])
             if gate == "findings":
-                data = dict(findings=[])
+                data = dict(findings=[], commit=SHA)
             path = self.put("files/" + gate + ".json", data)
             rows.append(dict(kind=gate, workflow="sample", commit=SHA, created=STAMP, artifact_id=i+1,
                              sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -190,3 +191,43 @@ class Checks(unittest.TestCase):
         from release_inputs import read
         with self.assertRaises(ValueError):
             read(b'{"id":1,"id":2}')
+
+    def test_contradictions(self):
+        for kind, edits in [
+                ("G1", dict(coverage=[])),
+                ("G3", dict(coverage=[dict(control_id="test", state="pending")])),
+                ("G5", dict(status="not_applicable", status_reason="測試", tools=[dict(name="x", state="timeout")])),
+                ("G5", dict(status="not_applicable", status_reason="測試", findings_count=dict(blocking=1, advisory=0))),
+                ("findings", dict(commit="b"*40)), ("findings", dict(commit=None))]:
+            with self.subTest(kind=kind, fields=list(edits)):
+                rows = self.evidence()
+                path = self.base / f"files/{kind}.json"
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                self.put(f"files/{kind}.json", dict(doc, **edits))
+                row = next(r for r in rows if r["kind"] == kind)
+                row["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.release(rows)
+
+    def test_ambiguous_class(self):
+        self.put(".claude/settings.json", {"permissions": {"allow": []}})
+        self.put("config/providers.yaml", {"providers": {}})
+        path = self.put("docs/threat-model.yaml", {})
+        path.write_text("assets:\n  - sensitivity: confidential\n    sensitivity: public\n", encoding="utf-8")
+        self.run_report("review_boundaries", self.base, self.base, "--reference-class", "public", code=2)
+
+    def test_bom_and_hash_change(self):
+        lock = self.put("config/promptfoo/package-lock.json", dict(packages={
+            "": dict(dependencies=dict(one="1.0.0")), "node_modules/one": dict(version="1.0.0")}))
+        lock.write_text(lock.read_text(encoding="utf-8"), encoding="utf-16")
+        self.run_report("supply_changes", self.base, self.base, "--npm-only")
+        from supply_changes import compare
+        for folder, char in [("old", "a"), ("new", "b")]:
+            dest = self.base / folder
+            dest.mkdir()
+            self.put(folder + "/config/promptfoo/package-lock.json", json.loads(lock.read_text(encoding="utf-16")))
+            for group in ("ci", "evals", "garak"):
+                (dest / f"requirements-{group}.in").write_text("sample==1\n", encoding="utf-8")
+                (dest / f"requirements-{group}.txt").write_text("sample==1 --hash=sha256:" + char*64 + "\n",
+                                                               encoding="utf-8")
+        delta = compare(self.base / "old", self.base / "new", None, False)
+        self.assertEqual(delta.get("hash_changes", {}).get("ci/sample"), dict(added=["b"*64], removed=["a"*64]))
