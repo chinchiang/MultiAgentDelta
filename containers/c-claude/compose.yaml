@@ -1,0 +1,31 @@
+# c-claude 隔離環境（#719）：用法見 docs/agents/c-claude-container.md。
+# 這份檔案是威脅模型 c-claude 的 read_only_data 證據（g0_trifecta 的 container_isolation，#718）：
+#   - 不 bind mount 任何主機目錄，只用下面宣告的 named volume；
+#   - 環境變數只從主機傳入允許清單上的名稱（config/g0/leg-cuts.yaml），值不寫在這裡；
+#   - 不設 privileged、不放寬 seccomp、不加 capability。
+# 不要在旁邊放 .env 或 compose.override.yaml：docker compose 會自動合併它們，g0_trifecta 也會因此不採信。
+name: c-claude
+
+services:
+  c-claude:
+    build:
+      context: .
+    environment:
+      GH_TOKEN:
+      ANTHROPIC_API_KEY:
+    volumes:
+      - work:/work
+      - scratch:/work/scratch
+      - claude-home:/home/agent/.claude
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    stdin_open: true
+    tty: true
+
+volumes:
+  work:
+  scratch:
+  claude-home:

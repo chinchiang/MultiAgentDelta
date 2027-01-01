@@ -39,6 +39,7 @@
   g4_review_rerun_wiring(rerun_wf)        PR approve／dismiss 後經 g4-review-rerun.yml 以受信任樹重跑 G4 審查紀錄判定（#363）
   inline_ruling_checks(wf)                workflow 不得 inline 判定 decided_by，也不得執行受驗樹或不帶 -I 的 ruling.py trust（#362）
   unpinned_containers(doc)                job 的 container／services 映像釘 sha256 digest（tag 可以被移動，#330）
+  dockerfile_pin_problems(text)           Dockerfile 的 FROM／COPY --from 釘 digest、下載以寫死的 SHA-256 核對、不以 pipe 執行網路腳本（#719）
 
   python3 scripts/ci_invariants.py selftest
 """
@@ -2118,6 +2119,79 @@ def unpinned_containers(doc: dict) -> list[str]:
     return out
 
 
+_DIGEST_REF = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
+_INTERPRETER = r"(?:sudo\s+)?(?:env\s+)?(?:ba|da|z|k)?sh|python[0-9.]*|node|perl|ruby"
+_SCRIPT_PIPE = re.compile(rf"\|\s*(?:{_INTERPRETER})(?![\w.-])"          # … | sh、| sudo bash、| python3
+                          rf"|\$\(\s*(?:curl|wget)\b"                   # sh -c "$(curl …)"
+                          rf"|<\(\s*(?:curl|wget)\b")                   # bash <(curl …)
+# 指令位置的 curl／wget（開頭，或接在 && || ; | ( $( 之後，可有 sudo／env 前綴）；apt-get install curl 的套件名不算
+_DOWNLOADER = re.compile(r"(?:^|[;&|(]|\$\()\s*(?:sudo\s+|env\s+)*(?:curl|wget)(?![\w.-])")
+_SHA256_CHECK = re.compile(r"\bsha256sum\s+(?:[^|;&]*\s)?(?:-c|--check)\b")
+_HEX64 = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+_HASH_VAR = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\"?([0-9a-f]{64})\"?$")
+
+
+def _dockerfile_instructions(text: str) -> list[tuple[int, str, str]]:
+    """Dockerfile 的指令：(起始行號, 大寫指令名, 引數)。以 \\ 結尾的行接到下一行；註解行與空行略過（接續中的註解行也略過）。"""
+    out, buf, start = [], "", 0
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not buf and (not s or s.startswith("#")):
+            continue
+        if buf and s.startswith("#"):
+            continue
+        if not buf:
+            start = n
+        cont = s.endswith("\\")
+        buf += (s[:-1] if cont else s) + " "
+        if not cont:
+            name, _, args = buf.strip().partition(" ")
+            out.append((start, name.upper(), args.strip()))
+            buf = ""
+    if buf:
+        name, _, args = buf.strip().partition(" ")
+        out.append((start, name.upper(), args.strip()))
+    return out
+
+
+def dockerfile_pin_problems(text: str) -> list[str]:
+    """Dockerfile 的供應鏈釘選問題（#719）：tag 可以被移動，映像一律以 sha256 digest 指定。
+    FROM 可以接先前以 AS 命名的 stage 或 scratch。
+    RUN 以 curl／wget 下載時，同一個 RUN 要有 sha256sum -c，而且寫死的雜湊（64 hex 字面值，或值為 64 hex 的 ARG／ENV）
+    不少於下載次數：從同一個來源一起下載的 checksum 檔不算，攻擊者換掉檔案時可以一起換掉它。"""
+    out, stages, hash_vars = [], {"scratch"}, set()
+    for n, name, args in _dockerfile_instructions(text):
+        if name in ("ARG", "ENV"):
+            for word in args.split():
+                m = _HASH_VAR.match(word)
+                if m:
+                    hash_vars.add(m.group(1))
+        elif name == "ADD" and re.search(r"(?<!\S)https?://", args) and not re.search(
+                r"(?<!\S)--checksum=sha256:[0-9a-f]{64}(?!\S)", args):
+            out.append(f"第 {n} 行 ADD 下載網址沒有帶 --checksum=sha256:<64 hex>")
+        elif name == "COPY":
+            m = re.search(r"(?<!\S)--from=(\S+)", args)
+            if m and m.group(1).lower() not in stages and not m.group(1).isdigit() and not _DIGEST_REF.fullmatch(m.group(1)):
+                out.append(f"第 {n} 行 COPY --from={m.group(1)!r} 沒有釘 sha256 digest")
+        elif name == "RUN":
+            downloads = len(_DOWNLOADER.findall(args))
+            pinned = len(_HEX64.findall(args)) + sum(
+                len(re.findall(rf"\$\{{?{v}\b", args)) for v in hash_vars)
+            if downloads and (not _SHA256_CHECK.search(args) or pinned < downloads):
+                out.append(f"第 {n} 行 RUN 下載了 {downloads} 個檔案，沒有以寫死的 SHA-256 核對每一個"
+                           f"（sha256sum -c 搭配 64 hex 或 ARG 中的雜湊）")
+        if name == "FROM":
+            words = [w for w in args.split() if not w.startswith("--")]
+            ref = words[0] if words else ""
+            if ref.lower() not in stages and not _DIGEST_REF.fullmatch(ref):
+                out.append(f"第 {n} 行 FROM {ref!r} 沒有釘 sha256 digest")
+            if len(words) >= 3 and words[1].lower() == "as":
+                stages.add(words[2].lower())
+        elif name == "RUN" and _SCRIPT_PIPE.search(args):
+            out.append(f"第 {n} 行 RUN 把網路下載的內容交給直譯器執行（沒有核對雜湊）：先下載成檔案、sha256sum -c 核對後再執行")
+    return out
+
+
 def base_change_wiring(pr_gates: dict, base_changed: dict | None) -> list[str]:
     """改 PR 內文不得觸發 pr-gates；目標分支改變由 pr-base-changed.yml 以 fail 的 check 提醒（#368）。
     pr-gates 監聽 edited → 改標題或內文就整套重跑；而在 job 層略過又會產生同名的 skipped check，蓋掉真正的結果。
@@ -3269,6 +3343,24 @@ def _issue362_330_selftest() -> list[str]:
         ("digest 長度不對", {"jobs": {"j": {"container": {"image": "x@sha256:abc"}}}}, "沒有釘 sha256 digest"),
         ("services 只釘 tag", {"jobs": {"j": {"services": {"db": {"image": "postgres:17"}}}}}, "services.db"),
         ("container 沒有 image", {"jobs": {"j": {"container": {"options": "--user root"}}}}, "沒有釘 sha256 digest"),
+    ])
+    h = "c" * 64
+    fails += _wiring_cases("dockerfile_pin_problems", dockerfile_pin_problems, [
+        ("FROM 釘 digest", f"FROM debian:bookworm-slim@{digest}\n", False),
+        ("FROM 只釘 tag", "FROM debian:bookworm-slim\n", "沒有釘 sha256 digest"),
+        ("FROM 先前的 stage", f"FROM debian@{digest} AS b\nFROM b\n", False),
+        ("COPY --from 外部映像只釘 tag", f"FROM debian@{digest}\nCOPY --from=ghcr.io/x/uv:1 /uv /uv\n", "COPY --from"),
+        ("curl | sh", "FROM scratch\nRUN curl -fsSL https://x.example/i | sh\n", "交給直譯器執行"),
+        ("sh -c $(curl)", 'FROM scratch\nRUN sh -c "$(curl -fsSL https://x.example/i)"\n', "交給直譯器執行"),
+        ("下載後以 ARG 的雜湊核對", f"FROM scratch\nARG S={h}\nRUN curl -fsSLo /t https://x.example/t \\\n"
+                                    " && echo \"${S}  /t\" | sha256sum -c -\n", False),
+        ("下載後沒有核對", "FROM scratch\nRUN curl -fsSLo /t https://x.example/t && tar -xf /t\n", "沒有以寫死的 SHA-256 核對"),
+        ("寫了雜湊但沒有 sha256sum -c", f"FROM scratch\nRUN curl -fsSLo /t https://x.example/t && echo '{h}  /t'\n",
+         "沒有以寫死的 SHA-256 核對"),
+        ("兩次下載只核對一個", f"FROM scratch\nRUN curl -o /a https://x.example/a && curl -o /b https://x.example/b"
+                              f" && echo '{h}  /a' | sha256sum -c -\n", "沒有以寫死的 SHA-256 核對"),
+        ("apt 安裝 curl 套件不算下載", "FROM scratch\nRUN apt-get install -y curl wget\n", False),
+        ("ADD 網址沒有 checksum", "FROM scratch\nADD https://x.example/x /x\n", "--checksum"),
     ])
     return fails
 
