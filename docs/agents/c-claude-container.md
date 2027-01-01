@@ -21,7 +21,7 @@ Claude Code（威脅模型的 `c-claude`）在這個 docker compose 環境裡處
 | `scratch` | `/work/scratch` | 交接檔與暫存檔；以 symlink 接到 `/work/repo/scratch`，已寫進 `.git/info/exclude` |
 | `claude-home` | `/home/agent/.claude` | Claude Code 的設定、登入狀態、memory（`CLAUDE_CONFIG_DIR`，`.claude.json` 也在這裡） |
 
-gitleaks 與 Python 套件不裝進映像，版本只有 repo 裡的一份釘選：進入點每次啟動時執行 `python3 -I scripts/fetch_gitleaks.py`，依 nightly 的釘選版本下載並核對雜湊（快取在 `work` volume，第二次起不再下載），路徑設進 `VIBESEC_GITLEAKS`；Python 套件從 `requirements-ci.txt` 安裝到 `/work/venv`。
+每次啟動需連網，進入點會另行淺層複製固定 GitHub 來源的 main，從同一提交取得鎖定檔、nightly 設定與下載腳本。取得失敗就停止，保留的工作樹即使停在 PR 分支也不會用來安裝或下載。進入點執行 `python3 -I scripts/fetch_gitleaks.py`，依 nightly 的釘選版本下載並核對雜湊（快取在 `work` volume，第二次起不再下載），路徑設進 `VIBESEC_GITLEAKS`；Python 套件從 `requirements-ci.txt` 安裝到 `/work/venv`。
 
 ## 需求
 
@@ -46,7 +46,7 @@ claude                                                 # 在容器內啟動 Clau
 - 第一次啟動會 clone repo、建立 Python 環境，需要幾分鐘；之後 volume 保留，不再重做。
 - `run --rm` 每次都建立新的容器，volume 保留。要同時開好幾個 shell，改用 `docker compose up -d`，再以 `docker compose exec -w /work/repo c-claude bash` 進入（`exec` 不經過進入點，要自己指定目錄），用完 `docker compose down`（不加 `-v`）。
 - 互動模式下第一次使用 `ANTHROPIC_API_KEY` 時，Claude Code 會詢問是否採用這把 key；選擇記錄在 `claude-home` volume。
-- 在容器內執行 `python3 scripts/validate.py`，結果應與 CI 的 repo-validate 相同（2027-01-01 實測：通過 609、警告 3、錯誤 0）。
+- 在容器內執行 `python3 -I scripts/validate.py`，結果應與 CI 的 repo-validate 相同（2027-01-01 實測：通過 609、警告 3、錯誤 0）。
 
 ## Claude Code 的沙箱
 
@@ -55,7 +55,7 @@ claude                                                 # 在容器內啟動 Clau
 ## 更新
 
 - **映像**：版本與雜湊寫在 `Dockerfile` 的 `ARG`，更新時兩者一起改，雜湊取自上游 release 的 checksum 檔或 manifest（Claude Code 是 `https://downloads.claude.ai/claude-code-releases/<版本>/manifest.json` 的 `platforms.linux-x64.checksum`），經 PR 合併。主機上以 `docker compose build --no-cache` 重建，apt 套件的安全更新也會一起進來。Claude Code 的自動更新已關閉（`DISABLE_UPDATES`）。
-- **repo**：在容器內照常 `git pull`／開分支。`requirements-ci.txt` 改變時，下次啟動會自動重建 Python 環境。
+- **repo**：在容器內照常 `git pull`／開分支。main 的 `requirements-ci.txt` 改變時，下次啟動會自動重建 Python 環境。
 - **重來**：`docker compose down -v` 會刪掉三個 volume，包含 Claude Code 的登入狀態與 memory，以及還沒推送的分支，執行前先確認。
 
 ## memory 與交接檔
@@ -119,7 +119,7 @@ Claude Code (`c-claude` in the threat model) works on this repo inside this dock
 | `scratch` | `/work/scratch` | Handoffs and scratch files; symlinked to `/work/repo/scratch` and listed in `.git/info/exclude` |
 | `claude-home` | `/home/agent/.claude` | Claude Code settings, login state, and memory (`CLAUDE_CONFIG_DIR`; `.claude.json` lives here too) |
 
-gitleaks and the Python packages are not baked into the image, so their versions are pinned only once, in the repo: on every start the entry point runs `python3 -I scripts/fetch_gitleaks.py`, which downloads the version pinned in nightly and checks its hash (cached in the `work` volume, so later starts skip the download), and sets its path in `VIBESEC_GITLEAKS`; the Python packages are installed from `requirements-ci.txt` into `/work/venv`.
+Every start requires network access. The entry point uses a separate shallow clone of main from the fixed GitHub URL. It reads the lockfile, nightly workflow and download script from the same commit, even when the persistent checkout is on a PR branch. Startup stops if retrieval fails. The entry point runs `python3 -I scripts/fetch_gitleaks.py`, which downloads the version pinned in nightly and checks its hash (cached in the `work` volume, so later starts skip the download), and sets its path in `VIBESEC_GITLEAKS`; the Python packages are installed from `requirements-ci.txt` into `/work/venv`.
 
 ## Requirements
 
@@ -144,7 +144,7 @@ claude                                                 # start Claude Code insid
 - The first start clones the repo and builds the Python environment, which takes a few minutes; the volumes persist, so later starts skip this.
 - `run --rm` creates a new container each time; the volumes persist. To open several shells at once, use `docker compose up -d`, enter with `docker compose exec -w /work/repo c-claude bash` (`exec` skips the entry point, so give the directory yourself), and finish with `docker compose down` (without `-v`).
 - In interactive mode, the first time `ANTHROPIC_API_KEY` is used, Claude Code asks whether to use the key; the choice is stored in the `claude-home` volume.
-- Inside the container, `python3 scripts/validate.py` should match CI's repo-validate (measured 2027-01-01: 609 passed, 3 warnings, 0 errors).
+- Inside the container, `python3 -I scripts/validate.py` should match CI's repo-validate (measured 2027-01-01: 609 passed, 3 warnings, 0 errors).
 
 ## Claude Code sandbox
 
@@ -153,7 +153,7 @@ The managed settings enable the Bash sandbox with `failIfUnavailable: false`. Do
 ## Updating
 
 - **Image**: versions and hashes are `ARG`s in the `Dockerfile`; change both together, taking the hash from the upstream release's checksum file or manifest (for Claude Code, `platforms.linux-x64.checksum` in `https://downloads.claude.ai/claude-code-releases/<version>/manifest.json`), and merge through a PR. On the host, rebuild with `docker compose build --no-cache`, which also picks up apt security updates. Claude Code auto-updates are disabled (`DISABLE_UPDATES`).
-- **Repo**: `git pull` and branch inside the container as usual. When `requirements-ci.txt` changes, the next start rebuilds the Python environment automatically.
+- **Repo**: `git pull` and branch inside the container as usual. When `requirements-ci.txt` changes on main, the next start rebuilds the Python environment automatically.
 - **Starting over**: `docker compose down -v` deletes all three volumes, including Claude Code's login state and memory and any unpushed branches; check before running it.
 
 ## Memory and handoffs
