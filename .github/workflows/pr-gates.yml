@@ -761,6 +761,7 @@ jobs:
           sparse-checkout: |
             scripts
             .github/scripts
+            .github/workflows
             config
             schemas
             tests
@@ -800,6 +801,12 @@ jobs:
 
       # PR 版本跑得到本 PR 新增的檢查，也執行受驗樹的 selftest 與 tests/。default branch 版本在下面的 repo-validate-trusted
       # job（#508），兩個都要過。PR 刻意修改既有驗證規則時，受信任版本會以舊規則失敗，須由 owner 審核後合併（CODEOWNERS /scripts/）。
+      - name: 實測審查包多行祕密遮罩（#703）
+        run: |
+          gitleaks="$(python3 -I _trusted/scripts/fetch_gitleaks.py)"
+          test -x "$gitleaks"
+          VIBESEC_GITLEAKS="$gitleaks" python3 scripts/review_packet.py selftest
+
       - name: 執行 validate.py（PR 版本）
         run: python3 scripts/validate.py
 
