@@ -803,7 +803,7 @@ jobs:
   g4-comment:
     name: 更新 G4 審查留言
     needs: g4-access-control
-    if: always() && needs.g4-access-control.outputs.comment != ''
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -819,6 +819,8 @@ jobs:
             const marker = '<!-- vibesec-g4-llm-review -->';
             // 留言內容由 scripts/g4_review.py gate 產生（含審查紀錄與發現表）；檔案缺席時退回固定提醒
             let body = Buffer.from(process.env.REPORT, 'base64').toString('utf8');
+            if (!body.trim()) body = '### VibeSec G4 — incomplete（本次未取得審查摘要）';
+            body += "\n\n[執行紀錄](" + process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + process.env.GITHUB_RUN_ID + ")";
             if (!body.includes(marker)) body = `${marker}\n${body}`;
             const {owner, repo} = context.repo;
             const issue_number = context.issue.number;
