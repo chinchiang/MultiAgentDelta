@@ -69,13 +69,18 @@ class StrictPathGlobTests(unittest.TestCase):
         self.assertFalse(path_matches("axb", "a[!x]b"))
         self.assertFalse(path_matches("a/b", "a[!x]b"))
 
+    def test_noncanonical_paths_never_match(self):
+        for path in ("examples/vulnapp/../../app/x.py", "a/x/../b", "a//b", "./x", "a/./b", "/x", r"a\b", "C:/x"):
+            with self.subTest(path=path):
+                self.assertFalse(path_matches(path, "**"))
+
     def test_case_sensitive(self):
         self.assertTrue(path_matches("app/a.py", "app/*.py"))
         self.assertFalse(path_matches("App/a.py", "app/*.py"))
         self.assertFalse(path_matches("app/A.PY", "app/*.py"))
 
     def test_invalid_globs_raise_error(self):
-        for bad in ("a**b", "foo**/bar", "a/**bar", "a/***/b", "app/[a-z", "app/[]", "app/[!]", "app/[z-a]", ""):
+        for bad in ("/examples/**", "./x/**", "a/../b", "a**b", "foo**/bar", "a/**bar", "a/***/b", "app/[a-z", "app/[]", "app/[!]", "app/[z-a]", ""):
             with self.subTest(pattern=bad):
                 with self.assertRaises(InvalidPathGlobError):
                     compile_path_glob(bad)
@@ -95,10 +100,12 @@ class StrictPathGlobTests(unittest.TestCase):
             # 嚴格單一 * 只命中同層，不跨子目錄
             self.assertIsNotNone(pp.classify(rule, "app/a.py")["exception"])
             self.assertIsNone(pp.classify(rule, "app/sub/a.py")["exception"])
+            self.assertIsNone(pp.classify(rule, "app/../a.py")["exception"])
+            self.assertTrue(any("非正規" in msg for msg in pp.ignored))
             # 無法解析的樣式不套用且列入 ignored
             self.assertIsNone(pp.classify(rule, "a/x/b")["exception"])
             self.assertIsNone(pp.classify(rule, "axb")["exception"])
-            self.assertEqual(len(pp.ignored), 2, pp.ignored)
+            self.assertEqual(len(pp.ignored), 3, pp.ignored)
             self.assertTrue(any("a**b" in m and "path_glob 無法解析" in m for m in pp.ignored), pp.ignored)
             self.assertTrue(any("app/[a-z" in m and "path_glob 無法解析" in m for m in pp.ignored), pp.ignored)
 
@@ -142,7 +149,7 @@ class ValidatePathGlobTests(unittest.TestCase):
         self.assertNotIn("path_glob 無法解析", proc.stdout)
 
     def test_validate_errors_on_invalid_path_glob(self):
-        for bad in ("a**b", "app/[a-z"):
+        for bad in ("/examples/**", "./x/**", "a/../b", "a**b", "app/[a-z"):
             with self.subTest(pattern=bad):
                 proc = self._run_validate_with_exception(bad)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
