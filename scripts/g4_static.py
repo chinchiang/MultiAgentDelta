@@ -704,19 +704,24 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
                     f"{p}：資料表 {sql_table_label(key)} 建立後（同檔或同一個 migrations 目錄中之後的檔案）未見 enable row level security", p, 1)
 
     # Agent 工具註冊脈絡與工具名稱（3) allow-list lint 與 3b) HITL 共用）：樣式在 scripts/agent_signals.py（#379）
-    from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, go_code, tool_names as _tool_names
+    from agent_signals import AGENT_CODE_EXTS, G4_SKIP, MCP_CTX, TOOL_CTX, go_registrations, tool_names as _tool_names
     # 認不得任何工具註冊、樹中卻有 agent 訊號 → 控制 untested，不記 pass（#575，AGENTS.md 規則 2）：
     # 沒有抽到任何工具名稱時，「沒有高危工具」只代表沒看懂註冊寫法，不是已確認。
     # 訊號＝掃描範圍內的檔案有工具註冊脈絡（TOOL_CTX）或 MCP 程式碼／設定（MCP_CTX）；NAMES 是抽到的工具名稱數
     SIGNALS = {"VS-G4-AGENT-TOOL-ALLOWLIST": [], "ASVS5-V2.3": []}
     NAMES = {"VS-G4-AGENT-TOOL-ALLOWLIST": 0, "ASVS5-V2.3": 0}
+    unresolved_go = {}
     def _registered(p, body, ctl):
-        """body 註冊的工具名稱；順便記下這個檔案的 agent 訊號與抽到的名稱數。沒有工具註冊脈絡 → None。"""
+        """逐筆保留 Go 註冊的未實測原因，即使同檔或其他檔案已有可辨識的名稱。"""
         if p.endswith(".go"):
-            body = go_code(body)
-            # Go 的適用範圍是有工具註冊訊號的檔案（#327、#346）；動態名稱仍記未實測。
-            if not TOOL_CTX.search(body):
+            calls = go_registrations(body)
+            if not calls:
                 return None
+            EXAMINED[ctl] += 1
+            for name, line in calls:
+                if name is None:
+                    unresolved_go.setdefault(ctl, f"{p}:{line} 的 Go 工具名稱無法靜態辨識")
+            return [(name, line) for name, line in calls if name is not None]
         EXAMINED[ctl] += 1
         ctx = TOOL_CTX.search(body)
         if ctx or (MCP_CTX.search(body) and not p.startswith(G4_SKIP)):
@@ -925,6 +930,8 @@ def scan(COMMIT: str | None, REPORTS: pathlib.Path, policy_root: pathlib.Path = 
         state = _state(rule_id, ctl=ctl)
         if state == "pass" and not EXAMINED[ctl]:
             return _entry(ctl, rule_id)
+        if state == "pass" and ctl in unresolved_go:
+            return {"control_id": ctl, "state": "untested", "reason": unresolved_go[ctl]}
         if state == "pass" and SIGNALS[ctl] and not NAMES[ctl]:
             shown = "、".join(SIGNALS[ctl][:3]) + (f" 等 {len(SIGNALS[ctl])} 個檔案" if len(SIGNALS[ctl]) > 3 else "")
             return {"control_id": ctl, "state": "untested",

@@ -314,6 +314,21 @@ class NothingToAnalyseIsNotApplicable(unittest.TestCase):
             _, cov = scan({"main.go": tool + "\n" + line})
             self.assertEqual(cov[HITL_CTL]["state"], "fail")
 
+    def test_go_registration_with_comment_before_name(self):
+        _, cov = scan({"main.go": 'mcp.' + 'NewTool( /* name */ \n "delete_user", opts)'})
+        for ctl in (TOOLS_CTL, HITL_CTL):
+            self.assertEqual(cov[ctl]["state"], "fail")
+
+    def test_go_unresolved_registration_stays_untested_alongside_known_name(self):
+        known = 'srv.' + 'RegisterTool("search_docs", handler)'
+        for expr in ('name', '"search_" + suffix'):
+            unknown = 'mcp.' + 'NewTool(' + expr + ', opts)'
+            for files in ({"main.go": known + "\n" + unknown}, {"main.go": known, "more.go": unknown}):
+                _, cov = scan(files)
+                for ctl in (TOOLS_CTL, HITL_CTL):
+                    self.assertEqual(cov[ctl]["state"], "untested")
+                    self.assertIn(".go", cov[ctl]["reason"])
+
     def test_go_only_tree(self):
         _, cov = scan({"main.go": "package main\n\nfunc main() {}\n", "go.mod": "module x\n"})
         for ctl in self.CONTROLS:

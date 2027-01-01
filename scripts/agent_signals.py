@@ -166,23 +166,36 @@ def _tool_dicts(body: str, blank: str) -> list[tuple[str, int]]:
 
 
 _GO_LITERAL = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
-_GO_REGISTRATION = re.compile(r'\b(?:mcp\.NewTool|RegisterTool)\s*\(\s*\Z')
+_GO_CALL = r"\b(?:mcp\.NewTool|RegisterTool)\s*\("
+_GO_REGISTRATION = re.compile(_GO_CALL + r"\s*\Z")
+_GO_CALLS = re.compile(_GO_CALL + r'\s*(?:"([\w-]+)"\s*(?=[,)]))?')
 
 
 def go_code(body: str, *, keep_names: bool = True) -> str:
     """註解與字串不算工具註冊或人工核准；只在註冊呼叫保留名稱，行號不變。"""
     parts = []
     end = 0
+    awaiting_name = False
     for token in _GO_LITERAL.finditer(body):
         code = body[end:token.start()]
         parts.append(code)
         text = token.group()
-        if keep_names and re.fullmatch(r'["`][\w-]+["`]', text) and _GO_REGISTRATION.search(code):
+        if code.strip():
+            awaiting_name = bool(_GO_REGISTRATION.search(code))
+        if keep_names and awaiting_name and re.fullmatch(r'["`][\w-]+["`]', text):
             parts.append('"' + text[1:-1] + '"')
         else:
             parts.append(re.sub(r"[^\n]", " ", text))
+        if not text.startswith("/"):
+            awaiting_name = False
         end = token.end()
     return "".join(parts) + body[end:]
+
+
+def go_registrations(body: str) -> list[tuple[str | None, int]]:
+    """每次呼叫獨立判定。名稱必須是完整的第一個引數，不能把串接運算式的前綴當作名稱。"""
+    code = go_code(body)
+    return [(m[1], _line(code, m.start(1) if m[1] else m.start())) for m in _GO_CALLS.finditer(code)]
 
 
 def tool_names(body: str) -> list[tuple[str, int]]:
