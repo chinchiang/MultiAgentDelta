@@ -2020,7 +2020,7 @@ G4_RERUN_GATE_FLAGS = ("--static", "--head", "--base", "--pr-author", "--approve
 
 def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
     """PR review 後重判 G4（#363）：g4-review-rerun.yml 監聽 pull_request_review（submitted 與 dismissed），
-    不得使用 pull_request_target；以受信任樹（./.github/actions/vibesec-trusted）執行 python3 -I _trusted/scripts/g4_static.py
+    不得使用 pull_request_target；以受信任樹（./_trusted/.github/actions/vibesec-trusted）執行 python3 -I _trusted/scripts/g4_static.py
     與 python3 -I _trusted/scripts/g4_review.py gate（帶齊 --static／--head／--base／--pr-author／--approvers／--commits）。"""
     if rerun_wf is None:
         return ["g4-review-rerun.yml 不存在：approve／dismiss 後 G4 不會重新判定（#363）"]
@@ -2038,8 +2038,8 @@ def g4_review_rerun_wiring(rerun_wf: dict | None) -> list[str]:
             out.append(f"g4-review-rerun.yml 的 pull_request_review.types 少了 {'、'.join(missing)}")
     jobs = (rerun_wf or {}).get("jobs") or {}
     steps = [st for job in jobs.values() for st in ((job or {}).get("steps") or []) if isinstance(st, dict)]
-    if not any(str(st.get("uses") or "").strip() in ("./.github/actions/vibesec-trusted", "./_trusted/.github/actions/vibesec-trusted") for st in steps):
-        out.append("g4-review-rerun.yml 缺少 ./.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
+    if not any(str(st.get("uses") or "").strip() == "./_trusted/.github/actions/vibesec-trusted" for st in steps):
+        out.append("g4-review-rerun.yml 缺少 ./_trusted/.github/actions/vibesec-trusted（判定程式須取自 default branch，ADR 0002）")
     if not any(G4_RERUN_STATIC_CALL.search(_code_lines(st)) for st in steps):
         out.append("g4-review-rerun.yml 缺少以 python3 -I _trusted/scripts/g4_static.py 執行 G4 靜態檢查的步驟")
     gate_steps = [st for st in steps if G4_RERUN_GATE_CALL.search(_code_lines(st))]
@@ -3224,7 +3224,7 @@ def _issue362_330_selftest() -> list[str]:
             extra_on=None):
         steps = []
         if trusted:
-            steps.append({"uses": "./.github/actions/vibesec-trusted"})
+            steps.append({"uses": "./_trusted/.github/actions/vibesec-trusted"})
         if static_cmd:
             steps.append({"run": static_cmd})
         if gate_cmd:
@@ -3549,7 +3549,7 @@ def _split_validate_selftest() -> list[str]:
         ("VIBESEC_VALIDATE_NO_TARGET_CODE 不是 1", wf(lambda d, j: step(j, 4).update(env={NO_TARGET_CODE_ENV: "0"})),
          NO_TARGET_CODE_ENV),
         ("沒有執行受信任的 validate", wf(lambda d, j: j["steps"].pop(4)), "沒有以 python3 -I 執行"),
-        ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./.github/actions/vibesec-trusted"})),
+        ("用工作區的其他 action", wf(lambda d, j: j["steps"].insert(3, {"uses": "./_trusted/.github/actions/vibesec-trusted"})),
          "使用工作區的 action"),
         ("用 PR head 的 vibesec-pip-install", wf(lambda d, j: step(j, 3).update(uses=PIP_INSTALL_ACTION)), "使用工作區的 action"),
         ("_trusted 取 PR 的 base", wf(lambda d, j: step(j, 1)["with"].update(ref="${{ github.base_ref }}")),
