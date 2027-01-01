@@ -19,7 +19,7 @@ repos:
 
   # G3 SAST：Semgrep 以 vibesec 自訂規則 + OWASP Top Ten 快掃變更檔
   - repo: https://github.com/semgrep/semgrep
-    rev: 082ca45478ee4dcc4275d805c0325a7fcd509990   # v1.187.0；與 CI（pr-gates、nightly 的 semgrep/semgrep:1.187.0、evals 的 semgrep==1.187.0）同版
+    rev: 59a2f3607a3f960ceec6f7e7f1d2b48292d15e68   # v1.190.0；與 CI（pr-gates、nightly 的 semgrep/semgrep:1.190.0、evals 的 semgrep==1.190.0）同版
     hooks:
       - id: semgrep
         name: "G3 semgrep（vibesec 規則，SAST 快篩）"
