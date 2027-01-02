@@ -305,6 +305,37 @@ class NothingToAnalyseIsNotApplicable(unittest.TestCase):
 
     CONTROLS = (UNICODE_CTL, MW_CTL, TOOLS_CTL, HITL_CTL)
 
+    def test_go_comments_and_strings_are_not_registrations_or_approval(self):
+        tool = 'mcp.' + 'NewTool("delete_user", opts)'
+        for line in ("// " + tool, "/* " + tool + " */", "s := " + chr(96) + tool + chr(96)):
+            hits, cov = scan({"main.go": line})
+            self.assertEqual(cov[TOOLS_CTL]["state"], "not_applicable")
+        for line in ("// confirm", "/* approval */", 'desc := "confirm"'):
+            _, cov = scan({"main.go": tool + "\n" + line})
+            self.assertEqual(cov[HITL_CTL]["state"], "fail")
+
+    def test_go_registration_with_comment_before_name(self):
+        _, cov = scan({"main.go": 'mcp.' + 'NewTool( /* name */ \n "delete_user", opts)'})
+        for ctl in (TOOLS_CTL, HITL_CTL):
+            self.assertEqual(cov[ctl]["state"], "fail")
+
+    def test_go_unresolved_registration_stays_untested_alongside_known_name(self):
+        known = 'srv.' + 'RegisterTool("search_docs", handler)'
+        for expr in ('name', '"search_" + suffix'):
+            unknown = 'mcp.' + 'NewTool(' + expr + ', opts)'
+            for files in ({"main.go": known + "\n" + unknown}, {"main.go": known, "more.go": unknown}):
+                _, cov = scan(files)
+                for ctl in (TOOLS_CTL, HITL_CTL):
+                    self.assertEqual(cov[ctl]["state"], "untested")
+                    self.assertIn(".go", cov[ctl]["reason"])
+
+    def test_go_declaration_alone_is_not_registration(self):
+        for prefix in ("func ", "func (s *Server) "):
+            declaration = prefix + "Register" + "Tool(name string, handler Handler) {}"
+            _, cov = scan({"main.go": declaration})
+            for ctl in (TOOLS_CTL, HITL_CTL):
+                self.assertEqual(cov[ctl]["state"], "not_applicable")
+
     def test_go_only_tree(self):
         _, cov = scan({"main.go": "package main\n\nfunc main() {}\n", "go.mod": "module x\n"})
         for ctl in self.CONTROLS:

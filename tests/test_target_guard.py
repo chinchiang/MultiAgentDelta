@@ -558,6 +558,8 @@ class DnsGuardTests(unittest.TestCase):
         cases = (
             ("169.254.169.254", "metadata"),
             ("fd00:ec2::254", "metadata"),
+            ("64:ff9b::a9fe:a9fe", "metadata"),
+            ("2002:a9fe:a9fe::1", "metadata"),
             ("::ffff:169.254.169.254", "metadata"),
             ("fe80::1", "link-local"),
             ("127.0.0.1", "loopback"),
@@ -576,6 +578,23 @@ class DnsGuardTests(unittest.TestCase):
                 self.assertIn("DNS 解析位址被拒", res.reason)
                 self.assertIn(keyword, res.reason)
                 mock_opener.assert_not_called()
+
+    def test_tls_pins_address_but_keeps_hostname(self):
+        host = "staging.example.com"
+        resolver = mock.Mock(side_effect=[self._make_resolver([ip])(host, 443)
+                                          for ip in ("93.184.216.34", "169.254.169.254")])
+        req = tg.TransportRequest("GET", f"https://{host}/", {}, None, 2.0, 1024)
+        tls = tg.https_only.tls_context()
+        self.assertTrue(tls.check_hostname)
+        self.assertEqual(tls.verify_mode, tg.ssl.CERT_REQUIRED)
+        with mock.patch.object(socket, "getaddrinfo", resolver), mock.patch.object(socket, "socket") as sock, \
+                mock.patch.object(tg.https_only, "tls_context", return_value=tls), \
+                mock.patch.object(tls, "wrap_socket", side_effect=OSError) as wrap:
+            result = tg.UrllibTransport(resolver=resolver).send(req)
+        self.assertIsInstance(result, tg.TransportError)
+        self.assertEqual(resolver.call_count, 1)
+        sock.return_value.connect.assert_called_once_with(("93.184.216.34", 443))
+        self.assertEqual(wrap.call_args.kwargs["server_hostname"], host)
 
     def test_rejects_when_any_resolved_address_is_disallowed(self) -> None:
         transport = tg.UrllibTransport(resolver=self._make_resolver(["93.184.216.34", "169.254.169.254"]))

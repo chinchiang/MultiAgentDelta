@@ -1073,10 +1073,10 @@ rules:
       technology: [github-actions]
     paths:
       include:
-        - ".github/workflows/*.yml"
-        - ".github/workflows/*.yaml"
-        - ".github/actions/**/action.yml"
-        - ".github/actions/**/action.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+        - "**/.github/actions/**/action.yml"
+        - "**/.github/actions/**/action.yaml"
       exclude:
         - "docs/**"
         - "**/*.md"

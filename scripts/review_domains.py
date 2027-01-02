@@ -125,7 +125,7 @@ def parse_docs09_table(text: str) -> list[dict]:
     return rows
 
 
-def validate_domains(root: pathlib.Path = ROOT) -> list[str]:
+def validate_domains(root: pathlib.Path = ROOT, *, case_files=None) -> list[str]:
     """檢查領域目錄、評測案例、docs/09 §8 表格、各控制目錄的 domains 與 domains_exempt_reason 一致性。"""
     errs: list[str] = []
     dp = root / DOMAINS_REL
@@ -161,7 +161,11 @@ def validate_domains(root: pathlib.Path = ROOT) -> list[str]:
     # 1. 評測案例的 domain 都在領域目錄裡
     cases_dir = root / "evals/cases"
     if cases_dir.is_dir():
-        for p in sorted(cases_dir.rglob("*.yaml")):
+        if case_files is None and (root / ".git").exists():
+            import rule_refs
+            tracked = set(rule_refs.tracked_files(root))
+            case_files = [p for p in cases_dir.rglob("*.yaml") if p.relative_to(root).as_posix() in tracked]
+        for p in sorted(cases_dir.rglob("*.yaml") if case_files is None else map(pathlib.Path, case_files)):
             try:
                 c = _load_yaml(p)
             except Exception:
