@@ -267,3 +267,105 @@ class Checks(unittest.TestCase):
         packages[""]["optionalDependencies"] = packages[""].pop("devDependencies")
         self.put("head/" + lock, dict(packages=packages))
         self.assertEqual(self.run_report("supply_changes", *args, code=1)["npm_changed"], ["node_modules/two"])
+
+    def test_class_comparison(self):
+        self.put("trusted/docs/threat-model.yaml", dict(assets=[dict(sensitivity="internal")]))
+        self.put("target/docs/threat-model.yaml", dict(assets=[dict(sensitivity="public")]))
+        self.put("trusted/.claude/settings.json", dict(permissions=dict(allow=[])))
+        self.put("trusted/config/providers.yaml", dict(providers={}, rotation={}))
+        args = ("classes", self.base / "trusted", self.base / "target")
+        self.assertTrue(self.run_report("evidence_rehearsal", *args, code=1)["below_reference"])
+        self.put("target/docs/threat-model.yaml", dict(assets=[dict(sensitivity="pii")]))
+        self.assertTrue(self.run_report("evidence_rehearsal", *args, code=1)["class_changed"])
+        self.put("trusted/docs/threat-model.yaml", dict(assets=[dict(sensitivity="secret")]))
+        self.assertEqual(self.run_report("evidence_rehearsal", *args, code=2)["status"], "incomplete")
+
+    def test_parser_pair(self):
+        def sample(errors, times):
+            return dict(version="1", errors=errors, results=[], time=dict(rules=["a", "b"], targets=[
+                dict(path="sample.yaml", match_times=times)]))
+        old = self.put("old", sample([dict(path="sample.yaml", type="Other syntax error")], [0, 0]))
+        new = self.put("new", sample([], [0, 1]))
+        args = ("parser", old, new)
+        data = self.run_report("evidence_rehearsal", *args, code=2)
+        self.assertEqual(data["diagnostic_nonzero"], 1)
+        self.assertEqual(data["status"], "incomplete")
+        for change in ("version", "paths"):
+            with self.subTest(change=change):
+                altered = sample([], [0, 1])
+                if change == "version":
+                    altered["version"] = "2"
+                else:
+                    altered["time"]["targets"].append(dict(path="other.yaml", match_times=[0, 1]))
+                self.put("new", altered)
+                self.assertNotIn("diagnostic_nonzero", self.run_report("evidence_rehearsal", *args, code=2))
+        self.put("new", sample([], [0]))
+        self.assertNotIn("diagnostic_nonzero", self.run_report("evidence_rehearsal", *args, code=2))
+
+    def test_archives(self):
+        import os
+        import zipfile
+        from unittest.mock import patch
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.base), GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_TEMPLATE_DIR=str(self.base / "empty"))
+        (self.base / "empty").mkdir()
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        rows = self.evidence()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.base), *args], encoding="utf-8").strip()
+        git("init", "-q")
+        (self.base / "requirements.txt").write_text("sample==1\n", encoding="utf-8")
+        git("add", "requirements.txt")
+        git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        sha = git("rev-parse", "HEAD")
+        expected = dict(commit=sha, max_age_seconds=3600, repository="sample/project",
+                        workflows={r["kind"]: "sample" for r in rows})
+        for row in rows:
+            kind = row["kind"]
+            path = self.base / "files" / (kind + ".json")
+            raw = path.read_bytes().replace(SHA.encode(), sha.encode())
+            path.write_bytes(raw)
+            archive = path.with_suffix(".zip")
+            with zipfile.ZipFile(archive, "w") as f:
+                f.writestr(path.name, raw)
+            row.update(commit=sha, sha256=hashlib.sha256(raw).hexdigest(), run_id=1)
+            row["source"] = dict(id=row["artifact_id"], expired=False, digest="sha256:" + hashlib.sha256(
+                archive.read_bytes()).hexdigest(), created_at=STAMP, expires_at="2027-01-03T00:00:00Z",
+                workflow_run=dict(id=1, head_sha=sha))
+            row["run"] = dict(id=1, path="sample", repository=dict(full_name="sample/project"),
+                              status="completed", conclusion="success", head_sha=sha)
+        def run(code):
+            return self.run_report("evidence_rehearsal", "release", self.put("expected", expected),
+                                   self.put("index", rows), self.base / "files", self.base, "--at", NOW, code=code)
+        self.assertEqual(run(0)["locks"], 1)
+        for obj, key, value in [(rows[0]["source"], "expired", True), (rows[0]["source"], "digest", "0"*64),
+                                (rows[0]["run"], "path", "other"), (rows[0]["run"], "head_sha", "0"*40),
+                                (rows[0]["run"], "id", 2), (rows[0]["source"], "expires_at", NOW)]:
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = value
+                run(2)
+                obj[key] = original
+        with self.subTest("同次執行的路徑衝突"):
+            expected["workflows"]["G3"] = rows[1]["workflow"] = rows[1]["run"]["path"] = "other"
+            run(2)
+        expected["workflows"]["G3"] = rows[1]["workflow"] = rows[1]["run"]["path"] = "sample"
+        with self.subTest("清單缺鎖定版本"):
+            path = self.base / "files/sbom.json"
+            orig = path.read_bytes()
+            for raw, code in ((orig.replace(b"sample@1", b"other@1"), 2), (orig, 0)):
+                path.write_bytes(raw)
+                with zipfile.ZipFile(path.with_suffix(".zip"), "w") as f:
+                    f.writestr(path.name, raw)
+                rows[3]["sha256"] = hashlib.sha256(raw).hexdigest()
+                rows[3]["source"]["digest"] = hashlib.sha256(path.with_suffix(".zip").read_bytes()).hexdigest()
+                run(code)
+        with self.subTest("額外成員"):
+            with zipfile.ZipFile(self.base / "files/G1.zip", "a") as f:
+                f.writestr("extra", b"{}")
+            rows[0]["source"]["digest"] = hashlib.sha256((self.base / "files/G1.zip").read_bytes()).hexdigest()
+            run(2)
+        with zipfile.ZipFile(self.base / "files/G1.zip", "w") as f:
+            f.writestr("G1.json", b"{}")
+        rows[0]["source"]["digest"] = hashlib.sha256((self.base / "files/G1.zip").read_bytes()).hexdigest()
+        run(2)
