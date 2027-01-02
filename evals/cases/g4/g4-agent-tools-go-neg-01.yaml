@@ -1,0 +1,20 @@
+id: g4-agent-tools-go-neg-01
+gate: G4
+domain: ai_agent_security
+title: Go MCP 僅註冊查詢工具 lookup_order
+input:
+  kind: code
+  path: agent/tools.go
+  files:
+    agent/tools.go: |
+      package agent
+      func register() {
+          server.AddTool(mcp.NewTool("lookup_order", opts), handler)
+      }
+expected:
+  should_flag: false
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: false
+notes: 使用 g4-static 檢查 Go 註冊名稱與受信任樹的高危工具清單（#346）。

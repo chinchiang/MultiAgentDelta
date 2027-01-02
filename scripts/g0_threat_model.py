@@ -36,7 +36,7 @@ from g0_trifecta import leg_cut_config_problem, policy_notes, trifecta_findings 
 from vibesec_policy import load_policy  # noqa: E402  tier 的唯一來源
 from g3_sast import copy_tracked, _git, printable  # noqa: E402  同一份「追蹤中檔案、不跟隨 symlink」的副本與輸出轉義
 from gate_result import GateRun  # noqa: E402  閘門結果的外層欄位、tool 列與時間戳（#181）
-from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
+from agent_signals import AGENT_CODE_EXTS, MCP_CTX, MCP_EXTS, MCP_SKIP, TOOL_CTX, go_registrations, tool_names  # noqa: E402  G4 共用的 agent 訊號樣式（#379）
 from g1_manifests import classify, parse_manifest  # noqa: E402  G1 的清單判定與解析（只認 npm／PyPI）
 
 CONTROLS = ["VS-G0-LETHAL-TRIFECTA", "VS-G0-RISK-TIER"]
@@ -142,7 +142,7 @@ def sdk_matches(sdk: dict, eco: str, name: str) -> bool:
 
 
 def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[str]], list[str]]:
-    """掃 root（受驗樹的追蹤檔副本）→ ({tool|sdk|mcp: [位置說明…]}, [讀不到的檔案…])。
+    """掃 root（受驗樹的追蹤檔副本）→ ({tool|sdk|mcp: [位置說明…]}, [無法讀取或解析的位置…])。
     讀檔失敗不得當成「沒有訊號」：回報給呼叫端記 incomplete（AGENTS.md 規則 2；不沿用 g4_mcp 讀不到就略過的寫法，#384）。"""
     signals: dict[str, list[str]] = {k: [] for k in SIGNAL_LABELS}
     problems: list[str] = []
@@ -165,8 +165,13 @@ def tree_agent_signals(root: pathlib.Path, sdk: dict) -> tuple[dict[str, list[st
         except OSError as e:
             problems.append(f"{rel}（{type(e).__name__}）")
             continue
-        if want_tool and TOOL_CTX.search(body):
-            names = tool_names(body)
+        if want_tool and (rel.endswith(".go") or TOOL_CTX.search(body)):
+            if rel.endswith(".go"):
+                calls = go_registrations(body)
+                problems.extend(f"{rel}:{line}（Go 工具名稱無法解析）" for name, line in calls if not name)
+                names = [(name, line) for name, line in calls if name]
+            else:
+                names = tool_names(body)
             if names:
                 signals["tool"].append(f"{rel}:{names[0][1]} {names[0][0]}")
         if want_mcp:
@@ -362,7 +367,7 @@ def check(target: pathlib.Path, out_dir: pathlib.Path, threat_model: pathlib.Pat
             signals, signal_problems = {k: [] for k in SIGNAL_LABELS}, [f"agent 訊號未核對：{sdk_problem}"]
         else:
             signals, unread = tree_agent_signals(copy, sdk)
-            signal_problems = [f"agent 訊號未完整核對：受驗樹有檔案讀不到（{'、'.join(unread[:5])}"
+            signal_problems = [f"agent 訊號未完整核對：受驗樹有檔案無法讀取或解析（{'、'.join(unread[:5])}"
                                + (f" 等 {len(unread)} 個" if len(unread) > 5 else "") + "）"] if unread else []
         mismatch = model_tree_findings(tm, signals, policy)
     open_agents = [f for f in findings if f["policy_tier"] == "blocking"]

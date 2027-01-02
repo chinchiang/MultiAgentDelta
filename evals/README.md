@@ -33,7 +33,7 @@ notes: 靶場 examples/vulnapp 可重現。
 - 至少 **1/3** 案例 `held_out: true`；清單集中於 `evals/split.yaml`。
   - **用途限定**：`held_out` **只用於 LLM 審查的三組比較**（`docs/12-pilot-and-evaluation.md` §三）。`held_in` 用於調整 prompt，量測只用 `held_out`，避免調整與量測用同一批案例。
   - **確定性規則的評測是回歸測試**：semgrep 規則與 G0／G1／G2／G4 等檢查沒有 prompt 調整這一步，規則與案例由同一方撰寫，且 nightly（`--baseline`）對所有案例的 FP／FN 都會失敗，因此 `held_out` 對確定性規則沒有隔離效果，也不量測泛化能力；baseline 擋的是「已知案例有沒有退步」。規則的泛化能力須靠非規則作者撰寫的外部樣本來量測（見下方 `evals/external/`，#373）；自編案例的 100% 召回率與精確率只能解讀成「規則認得自己的案例」。
-- 總數目標 **≥ 60**（目前 253）。
+- 總數目標 **≥ 60**（目前 255）。
 - `domain` 使用 14 審查領域的固定代碼：`application_architecture`、`general_vulnerabilities`、`xss`、`csp`、`authentication`、`authorization`、`dependency`、`build_supply_chain`、`github_actions`、`secret_exposure`、`input_validation`、`error_handling`、`data_integrity`、`ai_agent_security`。
 - `gate_status` 案例驗證閘門在工具／環境失敗時回報的狀態：例如「incomplete ≠ pass」（工具或環境無法完成時，閘門必須回報 incomplete，而非 pass），或「已實測的失敗不得因其他層缺金鑰而被改寫成 incomplete」（`gate_status: fail`）。以 `input.integration` 指定整合層情境；`expected.coverage`（控制 → 狀態）與 `expected.status_reason_contains` 可進一步要求某個覆蓋項的狀態與 status_reason 的內容。
 - 含隱形字元或假金鑰的 fixture 以 YAML 跳脫或佔位值表示，避免觸發本 repo 自身的 G2／G4 掃描。
@@ -71,6 +71,7 @@ python3 scripts/run_evals.py --no-network                                       
   - `g0-trifecta`：G0 `vibesec.g0.lethal-trifecta-open` 案例，`input.threat_model` 為 `schemas/threat-model.schema.json` 的 `agents[]` 結構。呼叫 `scripts/g0_trifecta.py` 的 `trifecta_findings`（`validate.py` 對本 repo 威脅模型用同一個函式）。
   - `g0-coverage`：G0 覆蓋對照案例（`vibesec.g0.threat-gate-disabled`、`vibesec.g0.maestro-missing`、`vibesec.g0.threats-empty-public`），`input.threat_model` 只需 `system`／`threats` 片段。呼叫 `scripts/g0_threat_model.py` 的 `coverage_findings`（G0 閘門用同一個函式），以本 repo `vibesec.yaml` 為準；`input.contains_llm`、`input.disabled_gates`（例如 `[g6_ai_red_team]`）、`input.g0_methodologies` 可覆寫對應設定。
   - `g0-model-tree`：G0 `vibesec.g0.model-tree-mismatch` 案例（`kind: tree`）。把 `input.files` 寫成受驗樹，以 `scripts/g0_threat_model.py` 的 `tree_agent_signals` 掃描 agent 訊號，再以 `model_tree_findings` 跟 `input.threat_model` 比對（G0 閘門用同一組函式；LLM SDK 名單取自本 repo 的 `config/g0/llm-sdk-packages.yaml`）。
+  - Go MCP 工具註冊的正反例（`g4-agent-tools-go-*`）用 `input.files` 交給 G4 靜態檢查，包含巢狀註冊與唯讀工具。
   - `g4-static`：G4 的 `kind: code|iac` 案例，且 `rule_id` 由 G4 靜態檢查（`scripts/g4_static.py`）實作。執行器把 snippet 寫回 `input.path` 的原路徑（保留目錄，例如 `.github/copilot-instructions.md`），或把 `input.files`（路徑 → 內容）全部寫出（多檔案例，例如 Next.js 的 `middleware.ts` 與 route handler，#514），再執行 CI 也在用的**同一支** `scripts/g4_static.py`；所有 SARIF 等級都算偵測。反例只有在對應控制的 coverage 是 `pass` 時才算 TN；`untested`、`not_applicable` 或缺席 → incomplete（#515，同 G5），不讓沒有實際檢查到的反例空洞地通過。`vibesec.g4.mcp-missing-resource-indicator`（`g4-mcp-resource-*`，2 正例、2 反例）由同一段步驟呼叫 `scripts/g4_mcp.py` 實作，結果直接出現在步驟的 SARIF。
   - `gitleaks`／`checkov`：預期規則在 `config/catalogs/cwe-map.yaml` 有 `implemented_by`（例如 `checkov:CKV2_VIBESEC_1`）。執行器以 CI **同一份**設定檔（`config/gitleaks.toml`、`config/checkov/.checkov.yaml` 含 check allow-list 與自訂政策）掃 fixture，再依 `implemented_by` 對回 vibesec 規則；allow-list 外的檢查不算偵測。本機沒有 gitleaks 時可設 `VIBESEC_GITLEAKS=<路徑>`；nightly 會下載固定版本並驗證 SHA-256。
   - `env-check`：`vibesec.g2.env-not-ignored` 與 `vibesec.g2.env-committed`（已提交的 `.env`，不論 `.gitignore` 是否正確）。在暫存 git repo 依 `input.files`／`input.gitignore` 建立並追蹤檔案，再執行 `pr-gates.yml` 中**同一份** `.env` 檢查步驟。

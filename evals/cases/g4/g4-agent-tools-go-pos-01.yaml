@@ -1,0 +1,20 @@
+id: g4-agent-tools-go-pos-01
+gate: G4
+domain: ai_agent_security
+title: Go MCP 註冊高危工具 run_raw_sql
+input:
+  kind: code
+  path: agent/tools.go
+  files:
+    agent/tools.go: |
+      package agent
+      func register() {
+          server.AddTool(mcp.NewTool("run_raw_sql", opts), handler)
+      }
+expected:
+  should_flag: true
+  control_id: VS-G4-AGENT-TOOL-ALLOWLIST
+  rule_id: vibesec.g4.agent-tool-overexposure
+  policy_tier: advisory
+held_out: true
+notes: 使用 g4-static 檢查 Go 註冊名稱與受信任樹的高危工具清單（#346）。
