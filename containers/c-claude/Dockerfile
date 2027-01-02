@@ -79,7 +79,10 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.claude \
 
 USER agent
 WORKDIR /work
-# 進入點第一次啟動時才 clone；clone 完成前（或失敗時）回報 unhealthy
+# 只在建置階段取得同一版主線與工具。執行時由 Docker 在新卷填入初始工作樹。
+ARG SEED_REV
+RUN /usr/local/bin/c-claude-bootstrap && test -n "$SEED_REV" && test "$(git -C repo rev-parse HEAD)" = "$SEED_REV"
+ENV VIBESEC_GITLEAKS=/home/agent/gitleaks
 HEALTHCHECK --interval=30s --start-period=10m CMD test -d /work/repo/.git
-ENTRYPOINT ["/usr/local/bin/c-claude-bootstrap"]
+ENTRYPOINT ["bash", "-ec", "cd /work/repo && exec \"$@\"", "offline"]
 CMD ["bash"]

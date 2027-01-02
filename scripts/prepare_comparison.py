@@ -216,11 +216,11 @@ def build(cases: list[dict], split_cfg: dict, providers_cfg: dict, arms: dict, d
 
 
 def write(result: dict, out: pathlib.Path) -> None:
-    out.mkdir(parents=True, exist_ok=False)   # 不覆寫既有實驗
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)   # 不覆寫既有實驗
     (out / "packets").mkdir()
     for rel, raw in result["packets"].items(): (out / rel).write_text(raw, encoding="utf-8")
     for name in ("plan.json", "answer-key.json", "run.sh"): (out / name).write_text(result[name], encoding="utf-8")
-    os.chmod(out / "run.sh", 0o755)
+    os.chmod(out / "run.sh", 0o700)
 
 
 def load_cases(root: pathlib.Path = ROOT) -> list[dict]:

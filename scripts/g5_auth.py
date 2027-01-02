@@ -75,7 +75,7 @@ def _extract_dotted(data: object, dotted: str) -> str | None:
 
 
 def _post_json_or_form(url: str, *, method: str, fmt: str, fields: dict[str, str], timeout: float = 15.0) -> tuple[int | None, str]:
-    """直接對外部 OAuth token_url 發送請求（非同 origin 時由呼叫端先驗 http/https）。"""
+    """只向受信任設定指定的 HTTPS 端點送出，不使用環境代理或跟隨重新導向。"""
     if fmt == "form":
         body = urllib.parse.urlencode(fields).encode("utf-8")
         ctype = "application/x-www-form-urlencoded"
@@ -84,10 +84,13 @@ def _post_json_or_form(url: str, *, method: str, fmt: str, fields: dict[str, str
         ctype = "application/json"
     req = urllib.request.Request(url, data=body, method=method, headers={"Content-Type": ctype, "User-Agent": "vibesec-g5-auth"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        client = urllib.request.OpenerDirector()
+        client.add_handler(urllib.request.HTTPSHandler())
+        with client.open(req, timeout=timeout) as resp:
             return resp.status, resp.read(65536).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
-        return e.code, ""
+        with e:
+            return e.code, ""
     except Exception:
         return None, ""
 
@@ -105,6 +108,13 @@ def _login_once(
     method = "POST" if auth_decl.kind == "oauth_client_credentials" else auth_decl.method
 
     if auth_decl.kind == "oauth_client_credentials" and auth_decl.token_url:
+        try:
+            url = urllib.parse.urlsplit(auth_decl.token_url)
+            if (url.scheme != "https" or not url.hostname or url.username is not None
+                    or url.fragment or url.port == 0 or any(c.isspace() for c in auth_decl.token_url)):
+                return None, "OAuth 端點必須使用 HTTPS 且不得含帳密或片段"
+        except (ValueError, TypeError):
+            return None, "OAuth 端點無效"
         if transport is not None:
             status, body = transport(auth_decl.token_url, method, fmt, fields)
         else:
@@ -236,7 +246,7 @@ def acquire_tokens(
 
 
 def _write_secret_file(path: pathlib.Path, content: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(content)
 
@@ -254,8 +264,9 @@ def main(argv=None, environ=None) -> int:
     ap.add_argument("--out-dir", required=True, type=pathlib.Path)
     ap.add_argument("--root", type=pathlib.Path, default=ROOT, help="受信任樹根目錄（預設本腳本所屬 repo）")
     a = ap.parse_args(argv)
-    a.out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(a.out_dir, 0o700)
+    a.out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if a.out_dir.is_symlink() or a.out_dir.stat().st_mode & 0o077:
+        ap.error("token 目錄必須是私有目錄，不能使用符號連結")
 
     prof = target_profile.load_target_profile(a.root, a.target_url)
     if isinstance(prof, target_profile.InvalidProfile):
