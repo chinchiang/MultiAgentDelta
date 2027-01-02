@@ -43,10 +43,13 @@ def proposal(context, before, after):
 
 def preview(plan, reviews):
     c = plan["context"]
-    eligible = g4_review.approvers_on_head(reviews, c["author"], c["head"], set(c["contributors"]))
-    last = {(r["user"]["login"].strip().lower()): r for r in reviews if r["state"] not in ("COMMENTED", "PENDING")}
+    # 內文不符的核准同樣會取代舊核准，不能直接從時間序列移除。
+    events = [dict(r, state="CHANGES_REQUESTED")
+              if r.get("state") == "APPROVED" and r.get("body") != plan["review_text"] else r
+              for r in reviews]
+    eligible = g4_review.approvers_on_head(events, c["author"], c["head"], set(c["contributors"]))
     return dict(status="incomplete", status_reason="未啟用。離線快照不具核准效力", can_merge=False,
-                simulated_match=any(last[n].get("body") == plan["review_text"] for n in eligible),
+                simulated_match=bool(eligible),
                 changes=plan["changes"], review_text=plan["review_text"])
 
 

@@ -33,6 +33,7 @@ class Draft(unittest.TestCase):
                        dict(user=dict(login="robot", type="Bot"))):
             self.assertFalse(check(dict(review, **values)))
         self.assertFalse(check(review, dict(review, state="DISMISSED")))
+        self.assertFalse(check(review, dict(review, body="other")))
         for key, value in (("pr", 739), ("rules_sha256", "e"*64), ("base", "f"*40)):
             old = self.context[key]
             self.context[key] = value
