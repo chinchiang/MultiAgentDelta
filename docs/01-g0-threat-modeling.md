@@ -103,10 +103,11 @@ Simon Willison 定義的三要素，對應 `agents[]` 三個布林欄位：
 | 不受信任內容 | `no_untrusted_input` | 不讓外部文件 / 網頁進入同一個上下文；或先經結構化擷取 |
 | （補償） | `human_in_the_loop` | 高影響動作需人工確認；**不算切腳**，只能與上列之一並用 |
 
-切腳的 mitigation 要以 `deny` 規則證明**真的切斷那隻腳**，規則表在 `config/g0/leg-cuts.yaml`（#535）：
+切腳的 mitigation 要以證據證明**真的切斷那隻腳**，規則表在 `config/g0/leg-cuts.yaml`（#535、#718）：
 
 - **對外通訊**：`deny` 要涵蓋整個 `Bash`（或 `Bash(*)`）、`WebFetch`、`WebSearch`。只擋前綴（例如 `Bash(curl *)`、`Bash(wget *)`）不算：`python -c`、`bash -c` 仍能外傳。與對外通訊無關的 `deny`（例如 `Bash(rm *)`）也不算。MCP 的對外工具無法枚舉，規則表不檢查；這是已知限制，宣告是否屬實仍屬人工／LLM 審查。
-- **私有資料**、**不受信任內容**：資料範圍與上下文隔離不是 `permissions` 能表達的，規則表沒有列這兩隻腳，宣告切這兩隻腳的 mitigation 以 `claude_permission` 為證據一律不採信，維持 blocking。
+- **私有資料**：資料範圍不是 `permissions` 能表達的，規則表的 `private_data` 沒有 `deny_all_of`，以 `claude_permission` 宣告切這隻腳一律不採信、維持 blocking。要切這隻腳，改用 `container_isolation` 證據（見下方「自動化作法」）：agent 在看不到主機任何檔案的容器裡執行，只從主機傳入規則表 `private_data.container_isolation.env_allowlist` 列出的環境變數（規則表沒有這份允許清單時一律不採信；本 repo 的清單預定只列 #701 的兩把權限有上限的憑證 `GH_TOKEN`、`ANTHROPIC_API_KEY`，另以獨立 PR 加入）。`accesses_private_data` 仍寫 `true`（沒有隔離時這個能力本來就存在），以 `trifecta_leg_cut: private_data` 加上經驗證的 `read_only_data` 切腳；改寫成 `false` 會讓證據完全不被檢查。
+- **不受信任內容**：上下文隔離不是 `permissions` 能表達的，規則表沒有列這隻腳，以 `claude_permission` 宣告切這隻腳一律不採信，維持 blocking。
 - 規則表讀不到或結構不對 → 切腳不採信（fail-closed），而且缺的證據要看得到：G0 閘門結果把規則表列為未完成項目寫進 `status_reason`（有 blocking 發現時狀態是 `fail`，否則 `incomplete`），`g0_trifecta.py` 獨立 CLI 與 `validate.py` 記 incomplete、不判定。判定時讀本 repo（CI 為 default branch）的版本；`scripts/validate.py` 檢查受驗樹版本的結構。
 
 暫時無法切腳時，只能由人類在獨立 PR 於 `config/policy/blocking-policy.yaml` 加上**有到期日**的例外（已接受風險）：G0 例外必須寫明 `agent_id`（只寫 `path_glob` 不套用，避免連同之後新增的 agent 一起放行），只對本 repo 的威脅模型生效；PR 若改了該 agent 的條目（例如新增工具），條目與 default branch 版本不同，例外就不套用（#163，見 docs/10）；命中時發現降為 advisory 但保留，`validate.py` 每次以警告列出，到期後自動恢復 blocking。
@@ -122,10 +123,17 @@ Simon Willison 定義的三要素，對應 `agents[]` 三個布林欄位：
 G0 本身是人工活動，但 harness 做四件確定性檢查：
 
 1. `project.threat_model` 存在且通過 `schemas/threat-model.schema.json` 驗證（`python3 scripts/validate.py`）。
-2. Lethal Trifecta：對每個 `agents[]` 計算三布林；全 true 且沒有任何「切腳」mitigation 通過驗證 → finding `rule_id: vibesec.g0.lethal-trifecta-open`（`control_id: VS-G0-LETHAL-TRIFECTA`，policy blocking）。**只宣告 mitigation 名稱不算數**：三要素全成立的 agent，mitigation 必須在 `mitigation_evidence` 附可驗證證據（支援四種類型：`claude_permission`、`k8s_network_policy`、`container_sandbox`、`tool_allowlist`，皆須指向受驗樹內一般檔案，拒絕 symlink 與跳出 repo，#382；無可解析設定檔的雲端主控台設定維持 fail-closed，須以 IaC 入庫或走人工例外）：
+2. Lethal Trifecta：對每個 `agents[]` 計算三布林；全 true 且沒有任何「切腳」mitigation 通過驗證 → finding `rule_id: vibesec.g0.lethal-trifecta-open`（`control_id: VS-G0-LETHAL-TRIFECTA`，policy blocking）。**只宣告 mitigation 名稱不算數**：三要素全成立的 agent，mitigation 必須在 `mitigation_evidence` 附可驗證證據（支援五種類型：`claude_permission`、`k8s_network_policy`、`container_sandbox`、`container_isolation`、`tool_allowlist`，皆須指向受驗樹內一般檔案，拒絕 symlink 與跳出 repo，#382；無可解析設定檔的雲端主控台設定維持 fail-closed，須以 IaC 入庫或走人工例外）：
    - `claude_permission`：列出的規則必須出現在該 Claude Code 設定檔的 `permissions.ask`／`deny`；**切腳的 mitigation 只採信 `deny`**——`ask` 是執行前問人，本質上就是 `human_in_the_loop`，不算切腳；而且 `deny` 要涵蓋 `config/g0/leg-cuts.yaml` 對該腳要求的規則（見 §5）；`human_in_the_loop` 另須以 `covers` 把 agent 的每個 `high_impact_tools` 對到至少一條規則。
    - `k8s_network_policy`（適用於 `egress_allowlist`／`sandbox`）：解析 K8s `NetworkPolicy` YAML（多文件可附 `name`），驗證 `policyTypes` 含 `Egress` 且 `egress` 為空清單或每條規則的 `to` 皆非空且不含 `0.0.0.0/0`／`::/0`。
    - `container_sandbox`（適用於 `sandbox`／`egress_allowlist`）：解析 `docker-compose*.yml` 或 K8s Pod／Deployment YAML，驗證指定 `target` 具備 `network_mode: none`（`egress_allowlist` 必備），或 `read_only: true`／`readOnlyRootFilesystem: true` 搭配 `cap_drop: [ALL]`。
+   - `container_isolation`（只適用於 `read_only_data`，#718）：解析 docker compose YAML，以**允許清單**驗證指定 `target`（service）看不到主機的私有資料。compose 的鍵太多，黑名單一定會漏（code review 實測 `device_cgroup_rules`、`develop.watch`、`build.ssh` 都能繞過），所以未列入允許清單的鍵一律不採信；未支援的空值鍵通常視同沒寫。`env_file` 即使為空也不採信。拒絕循環參照、錯誤型別的掛載及安全選項。條件：
+     - **compose 檔**：頂層鍵只限 `services`、`volumes`、`networks`、`name`、`version` 與 `x-` 擴充欄位（`include`、`secrets`、`configs` 會帶入其他檔案）；compose 檔旁邊不得有 `.env`（會被讀來展開變數，也能設 `COMPOSE_FILE` 合併其他檔案）或 `compose.override.*`／`docker-compose.override.*`（會自動合併）。
+     - **service**：鍵只限 `g0_trifecta._SERVICE_KEYS`（`privileged`、`cap_add`、`devices`、`device_cgroup_rules`、`env_file`、`volumes_from`、`secrets`、`configs`、`extends`、`develop`、`cgroup`、`runtime`、`userns_mode` 等都不在內）；`environment` 以外的任何值都不得含 `$`（變數展開後的值無法從 repo 驗證）；`pid`、`ipc`、`network_mode` 不得是 `host`，`pid`、`ipc` 也不得共用其他容器（`service:`／`container:`，可經 `/proc` 讀到那個容器的檔案）；`security_opt` 只能是 `no-new-privileges`。
+     - **build**：鍵只限 `context`、`dockerfile`、`target`（`args`、`ssh`、`secrets`、`additional_contexts` 會帶入主機的環境變數、金鑰或目錄）；`context` 必須是 repo 內的子目錄（repo 根目錄會把未進版控的檔案送進 image）。 明確設定的 context 必須是非空字串。Dockerfile（預設為 `Dockerfile`）以建置目錄為基準，解析後必須是該目錄內存在的一般檔案。
+     - **掛載**：沒有任何 bind mount（`volumes` 只能是 named volume、匿名 volume 或 tmpfs；來源以 `/`、`.`、`~` 開頭、`type: bind`、含反斜線的規格都不採信）；用到的 named volume 必須在頂層 `volumes` 宣告，宣告只能有 `driver: local` 與 `labels`（`driver_opts` 可綁主機路徑，`external`、`name` 會接上 compose 之外建立的 volume）。
+     - **環境變數**：只能是規則表 `private_data.container_isolation.env_allowlist` 上的名稱，值只能留空或寫成同名的 `${KEY}`（不得寫死值或改名傳入）。規則表讀不到或沒有允許清單 → 不採信。
+     - 已知限制：主機環境變數 `COMPOSE_FILE`、`docker compose -f` 額外指定的檔案無法從 repo 驗證，宣告是否屬實仍屬人工審查。
    - `tool_allowlist`（適用於 `tool_allowlist`／`read_only_data`）：解析 JSON／YAML 設定檔並依點號路徑 `field` 讀取非空工具白名單，驗證不含任何高危／高影響工具（`scripts/high_impact_tools.py` 或 agent 宣告的 `high_impact_tools`）。
    至少一項**切腳**的 mitigation（§5 表格中 `human_in_the_loop` 以外者）通過驗證才不報——`human_in_the_loop` 不算切腳，只有它通過驗證仍報。`trifecta_leg_cut` 同樣只是宣告：宣告了哪隻腳，就必須有切該腳的 mitigation（對外通訊：`sandbox`／`egress_allowlist`／`tool_allowlist`；私有資料：`read_only_data`；不受信任內容：`no_untrusted_input`）通過驗證，否則照報。決定性部分由 `scripts/g0_trifecta.py` 實作，`scripts/validate.py` 對 `project.threat_model` 執行（命中即錯誤、CI 失敗）；它只判斷模型的宣告，宣告是否屬實（mitigation 是否真的生效）仍屬人工／LLM 審查。G0 閘門結果中 `VS-G0-LETHAL-TRIFECTA` 的控制狀態：有未切斷的 agent → `fail`；`agents[]` 為空 → `not_applicable`（理由：威脅模型沒有宣告任何 agent），不記 `pass`，因為沒有可評估的對象不等於已確認切斷（#378）；其餘（每個 agent 都已切腳，或沒有一個三要素全成立）→ `pass`。
 3. `risk_tier` 一致性：threat-model 與 `vibesec.yaml` 相同；且宣告值不得低於決策樹推導值（宣告 L1 但有 `public` 暴露 → fail，附推導路徑）。以上由 `scripts/g0_threat_model.py` 判定；CI 的 `scripts/validate.py` 只檢查兩處一致（不一致時警告），不比對推導值。
@@ -151,7 +159,7 @@ G0 本身是人工活動，但 harness 做四件確定性檢查：
 
 LLM 輔助（非裁決）：harness 可請 `architecture` reviewer 依 DFD 提出遺漏的威脅候選，標 `evidence_grade: E0/E1`，由人決定是否收進 `threats[]`。
 
-**支援範圍**：威脅模型是 YAML（`schemas/threat-model.schema.json`），與受測專案的程式語言無關。切腳的可驗證證據支援 `claude_permission`、`k8s_network_policy`、`container_sandbox`、`tool_allowlist` 四種（#382）；無可解析設定檔的雲端主控台設定維持 fail-closed。
+**支援範圍**：威脅模型是 YAML（`schemas/threat-model.schema.json`），與受測專案的程式語言無關。切腳的可驗證證據支援 `claude_permission`、`k8s_network_policy`、`container_sandbox`、`container_isolation`、`tool_allowlist` 五種（#382、#718）；無可解析設定檔的雲端主控台設定維持 fail-closed。
 
 ## 工具與設定檔
 
