@@ -2152,7 +2152,7 @@ def _dockerfile_instructions(text: str) -> list[tuple[int, str, str]]:
     out, buf, start, heredocs = [], "", 0, []
 
     def flush():
-        name, _, args = buf.strip().partition(" ")
+        name, _, args = buf.strip().replace("\t", " ").partition(" ")
         name, args = name.upper(), args.strip()
         if name == "ONBUILD":
             name, _, args = args.partition(" ")
@@ -2216,7 +2216,7 @@ def dockerfile_pin_problems(text: str) -> list[str]:
             m = re.search(r"(?<!\S)--from=(\S+)", args)
             if m and m.group(1).lower() not in stages and not m.group(1).isdigit() and not _DIGEST_REF.fullmatch(m.group(1)):
                 out.append(f"第 {n} 行 COPY --from={m.group(1)!r} 沒有釘 sha256 digest")
-        elif name == "ADD" and re.search(r"(?<!\S)https?://", args, re.I) and not re.search(
+        elif name == "ADD" and re.search(r"(?:^|[\s'\"])https?://", args, re.I) and not re.search(
                 r"(?<!\S)--checksum=sha256:[0-9a-f]{64}(?!\S)", args):
             out.append(f"第 {n} 行 ADD 下載網址沒有帶 --checksum=sha256:<64 hex>")
         elif name == "RUN":

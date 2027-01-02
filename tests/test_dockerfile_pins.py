@@ -138,10 +138,6 @@ class RepoDockerfiles(unittest.TestCase):
         self.assertEqual(problems(f.read_text(encoding="utf-8")), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ContainerInputs(unittest.TestCase):
     def test_build_allowlist(self):
         path = ROOT / "containers/c-claude/.dockerignore"
@@ -159,3 +155,13 @@ class ContainerInputs(unittest.TestCase):
                                 env=dict(GH_TOKEN="fixture-one", ANTHROPIC_API_KEY="fixture-two"))
         self.assertEqual(result.returncode, 0)
         self.assertNotIn(b"fixture-", result.stdout)
+
+    def test_instruction_forms(self):
+        for line in ("FROM\tsample", "ONBUILD RUN\tcurl https://example.invalid/a",
+                     'ADD ["https://example.invalid/file", "/file"]'):
+            with self.subTest(line=line):
+                self.assertTrue(problems(line + "\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()
