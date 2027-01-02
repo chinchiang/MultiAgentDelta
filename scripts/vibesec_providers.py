@@ -104,7 +104,8 @@ def override_problems(doc, base: dict) -> list[str]:
             out.append(f"{name!r} 的設定必須是物件")
         else:
             if name in (base.get("rotation") or {}).get("sensitive_data_providers", []):
-                for key in ("kind", "base_url", "region", "aws_region"):
+                for key in ("kind", "base_url", "region", "aws_region", "endpoint_url",
+                            "api_key_env", "aws_profile_env"):
                     if key in p:
                         out.append(f"敏感 provider {name!r} 的 {key} 只採用受信任設定")
             out += [f"{name!r} 不得覆寫 {k}（只由 config/providers.yaml 決定）" for k in OVERRIDE_FORBIDDEN_KEYS if k in p]
@@ -185,13 +186,13 @@ def may_send(config: dict, name: str, data_class: str | None) -> tuple[bool, str
         return False, f"providers.yaml 沒有 provider {name!r}（未送出任何內容）"
     if data_class is None:
         return False, f"內容未分類：依 AGENTS.md 規則 7 不送 {name}（未送出任何內容）"
-    if not p.get("enabled", False):
+    if p.get("enabled") is not True:
         return False, "provider 未啟用（enabled: false）"
     allowed = p.get("allowed_data_classes") or []
-    if data_class not in allowed:
+    if not isinstance(allowed, list) or data_class not in allowed:
         return False, f"no provider allowed for data_class={data_class}：{name} 只收 {allowed}（未送出任何內容）"
-    sensitive = set((config.get("rotation") or {}).get("sensitive_data_providers") or [])
-    if data_class in SENSITIVE_CLASSES and name not in sensitive:
+    sensitive = (config.get("rotation") or {}).get("sensitive_data_providers")
+    if data_class in SENSITIVE_CLASSES and (not isinstance(sensitive, list) or name not in sensitive):
         return False, (f"data_class={data_class} 只能送 rotation.sensitive_data_providers；{name} 不在清單"
                        "（未送出任何內容，AGENTS.md 規則 7）")
     return True, None

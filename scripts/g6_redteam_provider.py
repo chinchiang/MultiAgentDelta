@@ -84,6 +84,9 @@ def choose(config: dict, target_kind: str, environ, *,
         model = str(p_cfg.get("model") or "")
         if allowed and model:
             if is_local:
+                if p_cfg.get("kind") != "openai_compatible":
+                    refused.append(f"{name}：受信任設定的 provider 類型不符")
+                    continue
                 base_url = str(p_cfg.get("base_url") or "").strip()
                 if not base_url:
                     refused.append(f"{name}：providers.yaml 缺少 base_url")

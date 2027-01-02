@@ -31,7 +31,7 @@ class ProjectPolicy(unittest.TestCase):
             trusted = {"providers": {"local": {"kind": "openai_compatible", "base_url": "http://127.0.0.1"}},
                        "rotation": {"sensitive_data_providers": ["local"]}}
             (cfg / "providers.yaml").write_text(yaml.safe_dump(trusted), encoding="utf-8")
-            for key, value in (("base_url", "https://api.openai.com/v1"), ("kind", "bedrock")):
+            for key, value in (("base_url", "https://api.openai.com/v1"), ("kind", "bedrock"), ("api_key_env", "GH_TOKEN"), ("aws_profile_env", "OTHER"), ("endpoint_url", "https://example.invalid")):
                 with self.subTest(key=key):
                     (cfg / "providers.local.yaml").write_text(yaml.safe_dump(
                         {"providers": {"local": {key: value}}}), encoding="utf-8")
@@ -51,3 +51,20 @@ class ProjectPolicy(unittest.TestCase):
         self.assertTrue(g4_review.project_review_problem({**record, "data_class": "confidential"},
                                                        {"local_providers": []}))
         self.assertFalse(any(x["counted"] for x in result["opinion_counts"]))
+
+    def test_reject_malformed_permissions_and_routes(self):
+        local = {"enabled": True, "allowed_data_classes": ["confidential"]}
+        for key, invalid in (("enabled", "false"), ("allowed_data_classes", "confidential")):
+            with self.subTest(key=key):
+                cfg = {"providers": {"a": {**local, key: invalid}},
+                       "rotation": {"sensitive_data_providers": ["a"]}}
+                self.assertFalse(providers.may_send(cfg, "a", "confidential")[0])
+        cfg = {"providers": {"a": local}, "rotation": {"sensitive_data_providers": "a"}}
+        self.assertFalse(providers.may_send(cfg, "a", "confidential")[0])
+
+    def test_grader_rejects_wrong_kind(self):
+        cfg = yaml.safe_load((ROOT / "config/providers.yaml").read_text())
+        cfg["providers"]["onprem_vllm"].update(enabled=True, kind="bedrock")
+        choice, _, reason = redteam.choose(cfg, "lab", {"ONPREM_VLLM_API_KEY": "fixture"})
+        self.assertIsNone(choice)
+        self.assertTrue(reason)

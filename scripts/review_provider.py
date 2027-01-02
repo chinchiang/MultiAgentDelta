@@ -197,7 +197,7 @@ def _bedrock(p, key, system, user, env, profile=""):
             session = boto3.Session(aws_access_key_id=key, aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
                                     aws_session_token=env.get("AWS_SESSION_TOKEN"), region_name=region)
         # 直連的 provider（#570）：proxies={} 讓 botocore 不讀環境變數的 proxy（None 才會去讀）
-        direct = {"proxies": {}} if p.get(DIRECT) else {}
+        direct = {"proxies": {}, "ignore_configured_endpoint_urls": True} if p.get(DIRECT) else {}
         client = session.client("bedrock-runtime", config=Config(connect_timeout=15,
                                 read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}, **direct))
         inference = {"maxTokens": p.get("max_tokens", 4096), "temperature": p.get("temperature", 0)}

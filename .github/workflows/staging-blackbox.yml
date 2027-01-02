@@ -393,6 +393,7 @@ jobs:
         run: |
           mkdir -p reports
           set +e
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy OPENAI_BASE_URL OPENAI_API_BASE_URL
           DECISION=$(python3 -I _trusted/scripts/g6_redteam_provider.py --target-kind "$TARGET_KIND" \
             --target-url "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/promptfoo-redteam.yaml"); rc=$?
           set -e
