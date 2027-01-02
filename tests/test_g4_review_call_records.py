@@ -259,6 +259,37 @@ class EvaluateAndGateCallRecordTests(unittest.TestCase):
         }
         return rec, ref, _signed_call_record(payload, self.key_ok)
 
+    def test_project_requires_matching_signed_first_rounds(self):
+        rec, _, cr = self._two_family_record()
+        rec.update(data_class="confidential", findings=[])
+        cfg = copy.deepcopy(self.cfg)
+        cfg["local_providers"] = ["first", "second"]
+        calls = {}
+        for index, row in enumerate(rec["providers"]):
+            name = cfg["local_providers"][index]
+            ref = "reviews/g4/calls/" + ("ab"[index] * 64) + ".json"
+            row.update(provider=name, raw_ref=ref)
+            cfg["provider_classes"][name] = ["confidential"]
+            cfg["provider_enabled"][name] = True
+            cfg["provider_family"][name] = row["family"]
+            payload = dict(cr["payload"], provider=name, model=row["model"], family=row["family"],
+                           data_class="confidential", requested_model=row["model"])
+            calls[ref] = _signed_call_record(payload, self.key_ok)
+
+        def check():
+            return g4_review.evaluate_project(rec, cfg, self.controls, call_records=calls,
+                verify_call=lambda data, sig: vibesec_signing.verify(data, sig, self.allowed))
+
+        result = check()
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["families"], 2)
+        for change in [dict(round=2), dict(peer_opinions_included=True),
+                       dict(review_scope=dict(commit=rec["commit"], files={"other.py": "a" * 40}))]:
+            calls[ref] = _signed_call_record({**payload, **change}, self.key_ok)
+            result = check()
+            self.assertLess(result["families"], 2)
+            self.assertTrue(result["incomplete"])
+
     def test_two_families_drop_to_one_when_call_record_removed(self):
         rec, ref, cr = self._two_family_record()
         vf = lambda data, sig: vibesec_signing.verify(data, sig, self.allowed)

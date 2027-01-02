@@ -299,7 +299,7 @@ def count_opinions(record: dict, call_records: dict[str, dict | None], verify_fn
 def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pathlib.Path | None = None,
              ruling_loader=_load_ruling, policy_load: tuple | None = None, now=None,
              call_records: dict[str, dict | None] | None = None, call_record_loader=_load_call_record,
-             verify_call=None) -> dict:
+             verify_call=None, require_independent=False) -> dict:
     """純邏輯（不碰 git）。回傳 {"errors": [...], "incomplete": [...], "findings": [有效狀態], "families": n, "family_notes": [...], "opinion_counts": [...]}。
     errors = 紀錄本身自相矛盾或違規（不得採用）；incomplete = 誠實的缺口（紀錄可採用，但閘門不能 pass）。
     families = 實際執行、而且可核對的 family 數（counted_family，#573；外部 provider 另須通過簽章呼叫紀錄驗證，#321）；
@@ -385,6 +385,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                 _merge_scope(sc.get("files") or {})
         elif not c["counted"]:
             uncounted_ops_by_provider.setdefault(c["provider"], []).append(c)
+    verified_refs = [(c["provider"], c["raw_ref"]) for c in op_counts
+                     if c["counted"] and c["provider"] in external_providers and c.get("raw_ref")]
     verified_provider_roles: set[str] = set()
 
     # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
@@ -424,6 +426,7 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
                             counted[p["provider"]] = family
                             if role_p:
                                 verified_provider_roles.add(role_p)
+                            verified_refs.append((p["provider"], p["raw_ref"]))
                             _merge_scope(files_p)
                             family_notes += [f"provider {p['provider']}：{why}"] if why else []
                         else:
@@ -441,6 +444,17 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         if prov in counted:
             for u in ulist:
                 family_notes.append(f"不計入的意見：{u['finding_id']} 第 {u['round']} 輪 {u['role']}／{u['provider']}（{u['reason']}）")
+    if require_independent:
+        independent = {name for name, ref in verified_refs
+                       if independent_call(loaded_calls[ref]["payload"], scope_union)}
+        for name in counted.keys() - independent:
+            del counted[name]
+            reason = f"{name} 缺少同一完整範圍且未交換意見的首輪簽章紀錄"
+            incomplete.append(reason)
+            for opinion in op_counts:
+                if opinion["provider"] == name and opinion["counted"]:
+                    opinion.update(counted=False, reason=reason)
+                    counted_op_set.discard((opinion["finding_id"], opinion["index"]))
     families = set(counted.values())
     if len(families) < cfg["min_families"]:
         incomplete.append(f"只有 {len(families)} 個 family 實際執行（需 ≥ {cfg['min_families']}）："
@@ -1090,8 +1104,16 @@ def project_review_problem(record: dict, cfg: dict) -> str | None:
     return None
 
 
+def independent_call(payload: dict, files: dict) -> bool:
+    """只有覆蓋整份受審範圍的第一輪簽章可證明獨立審查。"""
+    scope = payload.get("review_scope")
+    return (type(payload.get("round")) is int and payload["round"] == 1
+            and payload.get("peer_opinions_included") is False
+            and bool(files) and isinstance(scope, dict) and scope.get("files") == files)
+
+
 def evaluate_project(record: dict, cfg: dict, *args, **kwargs) -> dict:
-    ev = evaluate(record, cfg, *args, **kwargs)
+    ev = evaluate(record, cfg, *args, require_independent=True, **kwargs)
     if not ev["errors"] and (problem := project_review_problem(record, cfg)):
         ev["incomplete"].append(problem)
         ev["families"] = 0
