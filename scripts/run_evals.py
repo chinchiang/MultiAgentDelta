@@ -774,7 +774,7 @@ class GitleaksRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "dir", d, "--config", str(ROOT / "config/gitleaks.toml"),
                                     "--report-format", "json", "--report-path", str(report),
                                     "--exit-code", "0", "--no-banner", "--log-level", "error"],
-                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120, env=_scanner_env(out))
                 if p.returncode != 0:
                     return None, f"gitleaks 執行失敗：exit {p.returncode} {p.stderr.strip()[:120]}"
                 found = {f.get("RuleID") for f in json.loads(report.read_text(encoding="utf-8") or "[]")}
@@ -835,8 +835,8 @@ class EnvCheckRunner(Runner):
 
     def run(self, case):
         inp = case["input"]
-        with tempfile.TemporaryDirectory() as d:
-            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            git = lambda *a: subprocess.run([self.git, "-C", d, *a], env=_scanner_env(home), check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
             try:
                 git("init", "-q")
                 if inp.get("gitignore") is not None:
@@ -849,7 +849,7 @@ class EnvCheckRunner(Runner):
                     t.parent.mkdir(parents=True, exist_ok=True)
                     t.write_text(str(inp.get("content", "PLACEHOLDER=1\n")), encoding="utf-8")
                 git("add", "-f", "--", *inp["files"])  # 案例描述「已提交」：-f 即使被 ignore 也追蹤
-                subprocess.run(["bash", "-c", self.code], env={**os.environ,
+                subprocess.run(["bash", "-c", self.code], env={**_scanner_env(home),
                    "VIBESEC_CONFIG": str(ROOT / "vibesec.yaml")},
                                cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=60)
                 out = json.loads((pathlib.Path(d) / "reports/g2-envcheck.json").read_text(encoding="utf-8"))
@@ -898,8 +898,9 @@ def _js_assert_passes(code: str, output: str, vars_: dict) -> bool:
         raise RuntimeError(f"不支援以宣告開頭的單行 javascript 斷言：{code[:60]}")
     else:
         body = "return " + code.strip().rstrip(";")
-    p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
-                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+    with tempfile.TemporaryDirectory() as home:
+        p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
+                           env=_scanner_env(home), capture_output=True, text=True, encoding="utf-8", timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"javascript 斷言執行失敗：{(p.stderr or '').strip()[-200:]}")
     return bool(json.loads(p.stdout)["pass"])

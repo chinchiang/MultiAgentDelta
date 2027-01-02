@@ -505,8 +505,12 @@ jobs:
           fi
           if [ "$config_ok" = 1 ]; then
             # RestGenerator 的 proxies 是明示設定：requests 不因環境的 NO_PROXY 繞過（已實測 NO_PROXY=127.0.0.1 仍經代理）
-            env -i HOME="$GARAK_ROOT/home" PATH="$GARAK_ROOT/venv/bin:/usr/bin:/bin" PYTHONUTF8=1 HF_HUB_OFFLINE=1 \
-              garak --config "$RUNNER_TEMP/garak.yaml" --report_prefix g6-garak >reports/_garak.log 2>&1 || \
+            # 保留 CLI 與代理設定，工具只繼承此次驗收的環境。
+            garak() {
+              env -i HOME="$GARAK_ROOT/home" PATH="$GARAK_ROOT/venv/bin:/usr/bin:/bin" PYTHONUTF8=1 HF_HUB_OFFLINE=1 \
+                "$GARAK_ROOT/venv/bin/garak" "$@"
+            }
+            garak --config "$RUNNER_TEMP/garak.yaml" --report_prefix g6-garak >reports/_garak.log 2>&1 || \
               echo "::warning::garak 回傳非零 → 依報告內容判定"
             # garak 預設把報告寫在 ~/.local/share/garak/garak_runs/。只從這裡收：以前也搜工作區（.），
             # 分支裡預先提交的 g6-garak*.jsonl 會被當成本次掃描結果（第一輪審查 C3）
