@@ -143,13 +143,47 @@ class TargetTransport(typing.Protocol):
     def send(self, req: TransportRequest) -> HttpResponse | TransportError: ...
 
 
-def _target_opener() -> urllib.request.OpenerDirector:
+class _PinnedHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """固定本次已查驗的 TCP 目的地，讓標準函式庫照原主機名處理 Host、SNI 與憑證。"""
+
+    def __init__(self, addresses: list[str]):
+        super().__init__(context=https_only.tls_context())
+        self.addresses = addresses
+
+    def _connect(self, destination, timeout, source_address):
+        _, port = destination
+        last_error = OSError("缺少已查驗位址")
+        for address in self.addresses:
+            try:
+                sock = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(timeout)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect((address, port))
+                    return sock
+                except BaseException:
+                    sock.close()
+                    raise
+            except OSError as exc:
+                last_error = exc
+        raise last_error
+
+    def do_open(self, http_class, req, **kwargs):
+        def pinned_connection(*args, **options):
+            conn = http_class(*args, **options)
+            conn._create_connection = self._connect
+            return conn
+
+        return super().do_open(pinned_connection, req, **kwargs)
+
+
+def _target_opener(addresses: list[str]) -> urllib.request.OpenerDirector:
     """只裝空代理（忽略環境變數 proxy）與 HTTP／HTTPS（驗證 TLS），不裝 HTTPRedirectHandler 與本機檔案處理器。"""
     opener = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler({}),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(context=https_only.tls_context()),
+        _PinnedHandler(addresses),
         urllib.request.UnknownHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
@@ -188,6 +222,14 @@ def _is_loopback_host(host: str) -> bool:
     return ip.is_loopback
 
 
+def _embedded_ip(ip):
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in ipaddress.ip_network("64:ff9b::/96"):
+            return ipaddress.IPv4Address(ip.packed[-4:])
+        return ip.ipv4_mapped or ip.sixtofour or ip
+    return ip
+
+
 def _check_resolved_ip(host: str, ip_str: str) -> str | None:
     """檢查 DNS 解析出的 IP 是否落入不允許的位址範圍（回傳拒絕原因；None 表示允許）。"""
     raw = ip_str.split("%", 1)[0]
@@ -195,7 +237,7 @@ def _check_resolved_ip(host: str, ip_str: str) -> str | None:
         ip = ipaddress.ip_address(raw)
     except ValueError:
         return f"無法辨識解析位址 {ip_str!r}"
-    mapped = getattr(ip, "ipv4_mapped", None) or ip
+    mapped = _embedded_ip(ip)
     if any(mapped in n for n in METADATA_NETS) or any(ip in n for n in METADATA_NETS):
         return f"{host} 解析至雲端 metadata 位址（{ip}）"
     if mapped.is_link_local or ip.is_link_local:
@@ -215,12 +257,16 @@ class UrllibTransport:
     def __init__(self, *, resolver=socket.getaddrinfo) -> None:
         self._resolver = resolver
 
-    def _guard_dns(self, url: str) -> str | None:
+    def _guard_dns(self, url: str, addresses: list[str] | None = None) -> str | None:
         u = urllib.parse.urlsplit(url)
         if u.scheme.lower() not in ("http", "https"):
             return None
         host = u.hostname
-        if not host or _is_loopback_host(host):
+        if not host:
+            return "缺少主機名"
+        if _is_loopback_host(host):
+            if addresses is not None:
+                addresses.extend(["127.0.0.1", "::1"] if _norm(host) == "localhost" else [_norm(host)])
             return None
         port = u.port or (443 if u.scheme.lower() == "https" else 80)
         infos = self._resolver(host, port, type=socket.SOCK_STREAM)
@@ -231,18 +277,21 @@ class UrllibTransport:
             bad = _check_resolved_ip(host, addr)
             if bad:
                 return bad
+            if addresses is not None:
+                addresses.append(str(ipaddress.ip_address(addr.split("%", 1)[0])))
         return None
 
     def send(self, req: TransportRequest) -> HttpResponse | TransportError:
         t0 = time.monotonic()
         try:
             _validate_wire_request(req)
-            dns_bad = self._guard_dns(req.url)
+            addresses = []
+            dns_bad = self._guard_dns(req.url, addresses)
             if dns_bad:
                 elapsed = int((time.monotonic() - t0) * 1000)
                 return TransportError(url=req.url, reason=f"DNS 解析位址被拒：{dns_bad}", elapsed_ms=elapsed)
             u_req = urllib.request.Request(req.url, data=req.body, headers=dict(req.headers), method=req.method)
-            with _target_opener().open(u_req, timeout=req.timeout) as resp:
+            with _target_opener(addresses).open(u_req, timeout=req.timeout) as resp:
                 raw = resp.read(req.max_bytes + 1)
                 status = resp.status
                 hdrs = Headers(resp.headers.items())
@@ -333,7 +382,7 @@ def check(url: str, root: pathlib.Path | str | None = None) -> tuple[bool, str]:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if host in METADATA_HOSTS or (ip is not None and any(ip in n for n in METADATA_NETS)):
+    if host in METADATA_HOSTS or (ip is not None and any(_embedded_ip(ip) in n or ip in n for n in METADATA_NETS)):
         return False, f"{host} 是雲端 metadata 位址"
     for pat in cfg["denied_host_suffixes"]:
         if _match(host, pat):

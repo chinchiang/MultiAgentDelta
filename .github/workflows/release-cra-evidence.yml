@@ -34,16 +34,34 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: 清除受驗樹帶入的報告與保留路徑
+        id: clean
+        run: |
+          rm -rf -- reports _trusted
+          mkdir reports
+
+      - name: 取出受信任的判定程式、schema 與鎖定檔
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          persist-credentials: false
+          path: _trusted
+          sparse-checkout: |
+            .github/actions
+            scripts
+            schemas
+            config
+
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: 安裝 SBOM 核對相依
-        uses: ./.github/actions/vibesec-pip-install
+        uses: ./_trusted/.github/actions/vibesec-pip-install
         with:
           requirements: requirements-ci.txt
-          source: workspace
+          source: trusted
 
       - name: 安裝 Syft（官方 action，釘選 SHA）
         continue-on-error: true
@@ -58,11 +76,10 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          mkdir -p reports
           TAG="${INPUT_TAG:-$REF_NAME}"
           # 只讓完整且可重現的本次 SBOM 進入後續比對與簽章。
           rm -f reports/sbom.cdx.json
-          if python3 -I scripts/g1_sbom.py --target . --commit "$GITHUB_SHA" \
+          if python3 -I _trusted/scripts/g1_sbom.py --target . --commit "$GITHUB_SHA" \
               --sbom "$RUNNER_TEMP/checked.cdx.json" --json reports/g1-sbom.json --sarif reports/g1-sbom.sarif &&
               python3 -I -c 'import json,sys; sys.exit(json.load(open("reports/g1-sbom.json"))["status"] != "pass")'; then
             mv "$RUNNER_TEMP/checked.cdx.json" reports/sbom.cdx.json
@@ -70,7 +87,7 @@ jobs:
             echo "::error::SBOM 未通過完整性與可重現性核對，不採用"
           fi
           set +e
-          python3 -I scripts/cra_evidence.py \
+          python3 -I _trusted/scripts/cra_evidence.py \
             --commit "$COMMIT_SHA" \
             --release-tag "$TAG" \
             --sbom reports/sbom.cdx.json \
@@ -81,6 +98,11 @@ jobs:
             --out reports/cra-evidence-manifest.json
           rc=$?
           set -e
+          python3 -I - <<'PYTHON'
+          import json, jsonschema
+          with open("_trusted/schemas/cra-evidence.schema.json", encoding="utf-8") as schema, open("reports/cra-evidence-manifest.json", encoding="utf-8") as manifest:
+              jsonschema.validate(json.load(manifest), json.load(schema))
+          PYTHON
           if [ -f reports/sbom.cdx.json ]; then
             echo "sbom_sha256=$(sha256sum reports/sbom.cdx.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           fi
@@ -95,7 +117,7 @@ jobs:
           esac
 
       - name: Upload EU CRA 證據包（artifact 保存 90 天；企業須另歸檔 10 年）
-        if: always()
+        if: always() && steps.clean.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vibesec-cra-evidence
@@ -111,10 +133,14 @@ jobs:
         if: always()
         run: test -s reports/sbom.cdx.json
 
+      - name: 說明未簽章的原因
+        if: always() && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+        run: echo '目前 ref 非 main 或 tag，僅提供證據產物，不簽章。' >> "$GITHUB_STEP_SUMMARY"
+
   attest-evidence:
     name: 簽發 EU CRA 證據包來源證明（Sigstore）
     needs: collect-evidence
-    if: always()
+    if: success() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -125,6 +151,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch && format('refs/heads/{0}', github.event.repository.default_branch) || 'refs/heads/vibesec-default-branch-unknown' }}
+          path: _trusted
           persist-credentials: false
           sparse-checkout: |
             scripts
@@ -140,7 +168,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          python3 -I scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" --name vibesec-cra-evidence \
+          python3 -I _trusted/scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" --name vibesec-cra-evidence \
             --out "$RUNNER_TEMP/artifact-plan.json" --github-output "$GITHUB_OUTPUT"
 
       - name: 下載 EU CRA 證據包
