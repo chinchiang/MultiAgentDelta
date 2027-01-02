@@ -311,7 +311,9 @@ def _build_problem(build, compose_dir: Path, root: Path) -> str | None:
     extra = sorted(_set_keys(build) - _BUILD_KEYS)
     if extra:
         return f"的 build 鍵 {'、'.join(extra)} 未列入允許清單（可帶入主機檔案、金鑰或環境變數）"
-    ctx = str(build.get("context") or ".")
+    ctx = build.get("context", ".")
+    if not isinstance(ctx, str) or not ctx.strip():
+        return "的 build.context 無法驗證"
     if "\\" in ctx or "://" in ctx:
         return f"的 build.context {ctx!r} 無法驗證"
     try:
@@ -325,6 +327,16 @@ def _build_problem(build, compose_dir: Path, root: Path) -> str | None:
         return f"的 build.context {ctx!r} 跳出 repo"
     if rel == Path("."):
         return f"的 build.context {ctx!r} 是 repo 根目錄（會送進未進版控的檔案）"
+    # Compose 還會單獨傳送 Dockerfile，必須與 context 一起核對。
+    filename = build.get("dockerfile", "Dockerfile")
+    if not isinstance(filename, str) or not filename or "\\" in filename or Path(filename).is_absolute():
+        return "的 build.dockerfile 無法驗證"
+    try:
+        source = (directory / filename).resolve(strict=True)
+        if not source.is_relative_to(directory) or not source.is_file():
+            return "的 build.dockerfile 不是建置範圍內的檔案"
+    except (OSError, RuntimeError, ValueError):
+        return "的 build.dockerfile 不存在或無法解析"
     return None
 
 
@@ -346,7 +358,7 @@ def _service_problem(svc: dict, compose_dir: Path, root: Path) -> str | None:
     opts = svc.get("security_opt") or []
     if not isinstance(opts, list) or not all(isinstance(o, str) and _SECURITY_OPT.fullmatch(o.strip()) for o in opts):
         return "的 security_opt 只能是 no-new-privileges（其他選項可能放寬隔離，無法驗證）"
-    return _build_problem(svc["build"], compose_dir, root) if svc.get("build") else None
+    return _build_problem(svc["build"], compose_dir, root) if "build" in svc else None
 
 
 def _environment_problem(env, allowed: set[str]) -> str | None:

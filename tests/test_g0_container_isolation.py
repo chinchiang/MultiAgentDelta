@@ -144,6 +144,18 @@ class ContainerIsolationTest(unittest.TestCase):
                 self.assert_refused(rel, "override")
                 (self.root / "sandbox" / override).unlink()
 
+    def test_build_inputs(self):
+        self.compose()
+        box = self.root / "sandbox"
+        (self.root / "other").write_text("FROM scratch", encoding="utf-8")
+        (box / "link").symlink_to(self.root / "other")
+        for value in (False, 0, ["."], ""):
+            with self.subTest(value=value):
+                self.assert_refused(self.compose({"build": {"context": value}}), "build.context")
+        for value in ("../other", "link", "missing", ".", False):
+            with self.subTest(value=value):
+                self.assert_refused(self.compose({"build": {"dockerfile": value}}), "dockerfile")
+
     def test_build_context_requires_existing_directory(self):
         for ctx in ("not-created", "compose.yaml"):
             with self.subTest(context=ctx):
@@ -156,6 +168,7 @@ class ContainerIsolationTest(unittest.TestCase):
                            ({"context": "${CTX}"}, "build.context")]:
             with self.subTest(build=build):
                 self.assert_refused(self.compose({**GOOD_SERVICE, "build": build}), why)
+        (self.root / "sandbox/Dockerfile").write_text("FROM scratch", encoding="utf-8")
         for build in ({"context": ".", "dockerfile": "Dockerfile"}, "."):
             with self.subTest(build=build):
                 self.assertEqual(self.findings(self.compose({**GOOD_SERVICE, "build": build})), [])
