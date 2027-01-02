@@ -18,6 +18,15 @@ REGISTER = "server." + "registerTool(\n  \"lookup_order\",\n  { inputSchema: {} 
 
 
 class G0ToolSignalUsesTheAgentCodeExtensions(unittest.TestCase):
+    def test_dynamic_go_registration_keeps_location(self):
+        for prefix in ("", 'mcp.' + 'NewTool("lookup", opts)'):
+            with self.subTest(prefix), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                (root / "tool.go").write_text(prefix + "\nmcp." + "NewTool(name, opts)", encoding="utf-8")
+                signals, problems = g0_threat_model.tree_agent_signals(root, {})
+                self.assertEqual(bool(signals["tool"]), bool(prefix))
+                self.assertIn("tool.go:2", " ".join(problems))
+
     def test_the_tool_extensions_are_the_shared_ones(self):
         self.assertEqual(tuple(g0_threat_model.TOOL_EXTS), tuple(agent_signals.AGENT_CODE_EXTS))
 
