@@ -343,8 +343,8 @@ jobs:
           PF_DIR="$RUNNER_TEMP/promptfoo-cli"
           PF_SRC="_trusted/config/promptfoo"
           if [ ! -f "$PF_SRC/package-lock.json" ]; then
-            echo "::warning::default branch（_trusted/）沒有 config/promptfoo/package-lock.json，改用工作區的版本（仍以 npm ci --ignore-scripts 驗證 integrity）"
-            PF_SRC="config/promptfoo"
+            echo '::warning::缺少受信任的 promptfoo 鎖定檔，記為 untested'
+            exit 0
           fi
           rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
           cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
@@ -408,6 +408,12 @@ jobs:
               echo "::warning::無法判定 redteam 的評分 provider（exit ${rc}）：不送出，記為 untested"
               exit 0 ;;
           esac
+          case "$DECISION" in
+            provider=onprem_vllm) unset GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY ;;
+            provider=intranet-glm) unset ONPREM_VLLM_API_KEY DEEPSEEK_LOCAL_KEY ;;
+            provider=intranet-deepseek) unset ONPREM_VLLM_API_KEY GLM_LOCAL_KEY ;;
+            *) echo 'skipped=未核准的評分端點' >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
           # 以挑好 provider 的臨時設定為範本，依受測服務宣告產生 redteam 設定（#320）：缺少宣告的 plugin 不產生
           set +e
           python3 -I _trusted/scripts/g6_promptfoo_config.py --root _trusted --template "$RUNNER_TEMP/promptfoo-redteam.yaml" \
@@ -422,18 +428,10 @@ jobs:
                echo '::warning::無法依宣告產生 redteam 設定（exit '"${prc}"'）：不送出，記為 untested'; exit 0 ;;
           esac
           PF_DIR="$RUNNER_TEMP/promptfoo-cli"
-          if [ ! -x "$PF_DIR/node_modules/.bin/promptfoo" ]; then
-            PF_SRC="_trusted/config/promptfoo"
-            if [ ! -f "$PF_SRC/package-lock.json" ]; then
-              echo "::warning::default branch（_trusted/）沒有 config/promptfoo/package-lock.json，改用工作區的版本（仍以 npm ci --ignore-scripts 驗證 integrity）"
-              PF_SRC="config/promptfoo"
-            fi
-            rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
-            cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
-            if ! npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund >reports/_promptfoo-redteam-install.log 2>&1; then
-              echo 'skipped=promptfoo 安裝失敗，未執行 redteam；見 _promptfoo-redteam-install.log' >> "$GITHUB_OUTPUT"
-              echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-redteam-install.log; exit 0
-            fi
+          # 只使用前一步在無金鑰環境安裝的 CLI，不在帶金鑰的步驟執行 npm。
+          if [ ! -f _trusted/config/promptfoo/package-lock.json ] || [ ! -x "$PF_DIR/node_modules/.bin/promptfoo" ]; then
+            echo 'skipped=受信任的 promptfoo 未就緒，未執行 redteam' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           set +e
           timeout 1800 "$PF_DIR/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \

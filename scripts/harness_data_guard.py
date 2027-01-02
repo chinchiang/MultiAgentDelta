@@ -36,14 +36,25 @@ def project_data_class(target_root: pathlib.Path, threat_model_rel: str = "docs/
     if not tm_path.is_relative_to(base) or not tm_path.is_file():
         return "confidential", f"目標缺少威脅模型 {threat_model_rel}，依 docs/08 §12 視為 confidential"
     try:
-        doc = yaml.load(tm_path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
-    except (OSError, yaml.YAMLError) as e:
+        return model_data_class(tm_path.read_text(encoding="utf-8"), threat_model_rel)
+    except (OSError, UnicodeError) as e:
+        return "confidential", f"威脅模型無法讀取（{type(e).__name__}），依 docs/08 §12 視為 confidential"
+
+
+def model_data_class(text: str, threat_model_rel: str) -> tuple[str, str]:
+    """只判斷呼叫端提供的版本，避免用工作樹替代已提交的威脅模型。"""
+    try:
+        doc = yaml.load(text, Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as e:
         return "confidential", f"威脅模型無法讀取或解析（{type(e).__name__}），依 docs/08 §12 視為 confidential"
     if not isinstance(doc, dict):
         return "confidential", "威脅模型頂層不是對映，依 docs/08 §12 視為 confidential"
     assets = doc.get("assets")
     if not isinstance(assets, list) or not assets:
         return "confidential", "威脅模型缺少 assets[]，依 docs/08 §12 視為 confidential"
+    # secret 與無效項目都不能蓋掉其他資產已宣告的 pii。
+    if any(isinstance(a, dict) and a.get("sensitivity") == "pii" for a in assets):
+        return "pii", f"{threat_model_rel} 含 pii 資產"
     highest: str | None = None
     for a in assets:
         if not isinstance(a, dict):

@@ -63,8 +63,32 @@ class ProjectPolicy(unittest.TestCase):
         self.assertFalse(providers.may_send(cfg, "a", "confidential")[0])
 
     def test_grader_rejects_wrong_kind(self):
-        cfg = yaml.safe_load((ROOT / "config/providers.yaml").read_text())
+        cfg = yaml.safe_load((ROOT / "config/providers.yaml").read_text(encoding="utf-8"))
         cfg["providers"]["onprem_vllm"].update(enabled=True, kind="bedrock")
         choice, _, reason = redteam.choose(cfg, "lab", {"ONPREM_VLLM_API_KEY": "fixture"})
         self.assertIsNone(choice)
         self.assertTrue(reason)
+
+    def test_pii_in_committed_model_survives_secret_and_lower_base(self):
+        import subprocess
+        import review_packet
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "model.yaml"
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for levels in (("secret", "pii"), ("pii", "secret"), ("pii", "unknown")):
+                with self.subTest(levels=levels):
+                    path.write_text(yaml.safe_dump({"assets": [{"sensitivity": v} for v in levels]}), encoding="utf-8")
+                    self.assertEqual(guard.project_data_class(root, path.name)[0], "pii")
+                    subprocess.run(["git", "add", path.name], cwd=root, check=True)
+                    subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                                    "commit", "-qm", "model"], cwd=root, check=True)
+                    path.write_text("assets: []", encoding="utf-8")
+                    packet = review_packet.build({"data_class": "internal"}, root, threat_model=path.name,
+                                                 scan=lambda files: [], pepper=b"synthetic-test-fixture")
+                    self.assertEqual(packet["data_class"], "pii")
+
+    def test_no_untrusted_promptfoo_fallback(self):
+        wf = (ROOT / ".github/workflows/staging-blackbox.yml").read_text(encoding="utf-8")
+        self.assertNotIn('PF_SRC="config/promptfoo"', wf)
+        self.assertIn('unset GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY', wf)
