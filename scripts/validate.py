@@ -1300,18 +1300,12 @@ def _check_ci_invariants():
     import rule_refs as _rr
     try:
         _dockerfiles = [f for f in _rr.tracked_files(ROOT)
-                        if re.fullmatch(r"(?:.*/)?(?:Dockerfile|Containerfile)(?:\.[\w.-]+)?|(?:.*/)?[\w.-]+\.Dockerfile", f)
-                        and (ROOT / f).is_file()]
+                        if re.fullmatch(r"(?:.*/)?(?:Dockerfile|Containerfile)(?:\.[\w.-]+)?|(?:.*/)?[\w.-]+\.Dockerfile", f)]
     except RuntimeError as _e:
         err(f"Dockerfile 釘選：無法列出 git 追蹤的檔案（{_e}），無法檢查（#719）"); _n_ci += 1
         _dockerfiles = []
     for _f in _dockerfiles:
-        try:
-            _text = (ROOT / _f).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as _e:
-            err(f"{_f}: 無法讀取（{type(_e).__name__}），無法檢查釘選（#719）"); _n_ci += 1
-            continue
-        for _m in _ci.dockerfile_pin_problems(_text):
+        for _m in _ci.dockerfile_file_problems(ROOT, ROOT / _f):
             err(f"{_f}: {_m}（#719）"); _n_ci += 1
     if not _n_ci:
         ok("CI 設定不變式：job 逾時取自 timeout_seconds、workflow 的 semgrep 規則集與 semgrep_rules 一致、閘門 job 依賴 G1、Dockerfile 釘選、workflow 層級唯讀、listComments 分頁、pre-commit semgrep 與 CI 一致、staging 只跑 _trusted/ 且不以 sed 代入目標、判定交給 gate_verdict、G4 靜態檢查以受信任腳本執行、G6 redteam 的評分 provider 依資料分級挑選、G6 promptfoo 只讀依宣告產生的設定、本機 gitleaks 旗標與 PR CI 一致、改 PR 內文不觸發 pr-gates、semgrep 經 semgrep_registry.py 取得規則集、semgrep 的 baseline 不以環境變數設定、gitleaks 看得到 merge commit 的差異、行內抑制標記清單一致、checkov skip-path 錨定、Node.js 版本釘選")

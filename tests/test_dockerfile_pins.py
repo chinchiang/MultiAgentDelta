@@ -139,6 +139,25 @@ class RepoDockerfiles(unittest.TestCase):
 
 
 class ContainerInputs(unittest.TestCase):
+    def test_dockerfile_read(self):
+        import tempfile
+        check = getattr(ci_invariants, "dockerfile_file_problems", None)
+        self.assertTrue(callable(check))
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            file = root / "Dockerfile"
+            file.write_text("\ufeffFROM sample\n", encoding="utf-8")
+            self.assertTrue(any("digest" in m for m in check(root, file)))
+            file.write_text("FROM scratch\n", encoding="utf-8")
+            self.assertEqual(check(root, file), [])
+            link = root / "Containerfile"
+            link.symlink_to(file)
+            self.assertTrue(check(root, link))
+            file.write_bytes(b"FROM scratch\x00")
+            self.assertTrue(check(root, file))
+            file.unlink()
+            self.assertTrue(check(root, link))
+
     def test_build_allowlist(self):
         path = ROOT / "containers/c-claude/.dockerignore"
         self.assertTrue(path.is_file())

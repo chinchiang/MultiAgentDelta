@@ -2245,6 +2245,18 @@ def _run_pin_problem(n: int, args: str, hash_vars: set[str]) -> str | None:
     return None
 
 
+def dockerfile_file_problems(root: pathlib.Path, path: pathlib.Path) -> list[str]:
+    """只讀取受驗樹內一般檔案。首行 BOM 不應遮蔽 FROM。"""
+    import g1_manifests
+    try:
+        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(root.resolve()) or not path.is_file():
+            return ["不是受驗樹內的一般檔案，無法檢查釘選"]
+        text = g1_manifests.read_text(path)
+    except (OSError, RuntimeError, g1_manifests.TextUnreadable) as exc:
+        return [f"無法讀取（{type(exc).__name__}），無法檢查釘選"]
+    return dockerfile_pin_problems(text)
+
+
 def dockerfile_pin_problems(text: str) -> list[str]:
     """Dockerfile 的供應鏈釘選問題（#719）：tag 可以被移動，FROM 與 COPY --from 的映像一律以 sha256 digest 指定
     （可以接先前以 AS 命名的 stage 或 scratch）；ADD 網址要帶 --checksum；RUN 的規則見 _run_pin_problem。"""
