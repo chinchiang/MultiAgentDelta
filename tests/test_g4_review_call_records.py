@@ -290,6 +290,47 @@ class EvaluateAndGateCallRecordTests(unittest.TestCase):
             self.assertLess(result["families"], 2)
             self.assertTrue(result["incomplete"])
 
+    def test_project_counts_only_signed_model_and_each_findings_first_round(self):
+        rec, ref, cr = self._two_family_record()
+        cfg = copy.deepcopy(self.cfg)
+        rec["data_class"] = "confidential"
+        cfg["local_providers"] = ["first", "second"]
+        calls = {}
+        finding = rec["findings"][0]
+        for row, op, name in zip(rec["providers"], finding["opinions"], cfg["local_providers"]):
+            row.update(provider=name)
+            cfg["provider_classes"][name] = ["confidential"]
+            cfg["provider_enabled"][name] = True
+            cfg["provider_family"][name] = row["family"]
+            op.update(provider=name, raw_ref="reviews/g4/calls/" + name[0] * 64 + ".json")
+            if name == "second":
+                op["raw_ref"] = ref
+            payload = dict(cr["payload"], provider=name, model=op["model"], family=row["family"],
+                           data_class="confidential", requested_model=op["model"],
+                           opinion=dict(verdict=op["verdict"], rationale=op["rationale"]))
+            calls[op["raw_ref"]] = _signed_call_record(payload, self.key_ok)
+
+        def check():
+            ev = g4_review.evaluate_project(rec, cfg, self.controls, call_records=calls,
+                verify_call=lambda data, sig: vibesec_signing.verify(data, sig, self.allowed))
+            self.assertEqual(ev["errors"], [])
+            return ev
+
+        self.assertEqual(check()["families"], 2)
+        row["model"] = "claude-sonnet-5-5"
+        self.assertEqual(check()["families"], 1)
+        row["model"] = op["model"]
+        other = copy.deepcopy(finding)
+        other["id"] = "VS-20261005-1234abcd"
+        rec["findings"].append(other)
+        other["opinions"][1]["raw_ref"] = "reviews/g4/calls/" + "b" * 64 + ".json"
+        cross = "reviews/g4/calls/" + "c" * 64 + ".json"
+        other["opinions"].append(dict(op, round=2, raw_ref=cross))
+        calls[cross] = _signed_call_record(dict(payload, round=2, peer_opinions_included=True), self.key_ok)
+        ev = check()
+        self.assertEqual(ev["families"], 2)
+        self.assertTrue(any(other["id"] in msg and "首輪" in msg for msg in ev["incomplete"]))
+
     def test_two_families_drop_to_one_when_call_record_removed(self):
         rec, ref, cr = self._two_family_record()
         vf = lambda data, sig: vibesec_signing.verify(data, sig, self.allowed)

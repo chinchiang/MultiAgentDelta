@@ -439,7 +439,27 @@ jobs:
           fi
           set +e
           # 金鑰不出現在程序參數。只傳已挑選的單一地端金鑰，使用另一份 HOME。
-          run_redteam() { python3 -I _trusted/scripts/promptfoo_isolated.py "$@"; }
+          run_redteam() {
+            local key="" candidate home
+            for candidate in ONPREM_VLLM_API_KEY GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY; do
+              if [ -n "${!candidate:-}" ]; then
+                [ -z "$key" ] || return 2
+                key="$candidate"
+              fi
+            done
+            [ -n "$key" ] || return 2
+            home=$(mktemp -d "$RUNNER_TEMP/redteam.XXXXXXXX") || return 2
+            # 以 Bash 內建 printf 經管線傳遞，避免把金鑰放進 env 的參數。
+            builtin printf '%s\0' "${!key}" | env -i PATH="$PATH" HOME="$home" TMPDIR="$home" \
+              VIBESEC_TARGET_URL="$VIBESEC_TARGET_URL" PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1 \
+              PROMPTFOO_DISABLE_REMOTE_GENERATION=true npm_config_offline=true /bin/bash -eu -c '
+                cd "$HOME"
+                IFS= read -r -d "" "$1"
+                export "$1"
+                shift
+                exec /usr/bin/timeout 1800 "$@" </dev/null
+              ' redteam "$key" "$@"
+          }
           run_redteam "$PF_DIR/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
             --output "$PWD/reports/g6-promptfoo-redteam.json" </dev/null >reports/_promptfoo-redteam.log 2>&1
           code=$?

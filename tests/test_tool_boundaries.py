@@ -18,7 +18,7 @@ class ToolBoundaries(unittest.TestCase):
         self.assertTrue(script.is_file())
         lock = ROOT / "requirements-evals.txt"
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([sys.executable, "-I", script, lock, tmp], check=True)
+            subprocess.run([sys.executable, "-I", "-X", "utf8", script, lock, tmp], check=True)
             raw = lock.read_text(encoding="utf-8")
             for name, need, forbidden in (("semgrep", "mcp", {"checkov", "ecdsa", "orjson"}),
                                           ("checkov", "ecdsa", {"semgrep", "mcp"})):
@@ -39,7 +39,7 @@ class ToolBoundaries(unittest.TestCase):
             return next(s["run"] for job in wf["jobs"].values() for s in job["steps"]
                         if s.get("name", "").startswith(prefix))
         self.assertIn('env -i HOME="$PF_DIR/home"', step("G6 promptfoo eval"))
-        self.assertIn("_trusted/scripts/promptfoo_isolated.py", step("G6 promptfoo redteam"))
+        self.assertIn("run_redteam()", step("G6 promptfoo redteam"))
         self.assertIn('TMPDIR="$GARAK_ROOT/tmp"', step("G6 garak"))
 
     def test_redteam_environment(self):
@@ -51,7 +51,10 @@ class ToolBoundaries(unittest.TestCase):
             tool.chmod(0o700)
             env = dict(PATH=os.defpath, RUNNER_TEMP=tmp, GLM_LOCAL_KEY="fixture", OTHER="forbidden",
                        VIBESEC_TARGET_URL="http://127.0.0.1")
-            args = [sys.executable, "-I", ROOT / "scripts/promptfoo_isolated.py", tool, "redteam", "run"]
+            wf = yaml.safe_load((ROOT / ".github/workflows/staging-blackbox.yml").read_text(encoding="utf-8"))
+            code = next(s["run"] for job in wf["jobs"].values() for s in job["steps"] if s.get("id") == "pfred")
+            function = code[code.index("run_redteam()"):code.index('run_redteam "$PF_DIR')]
+            args = ["/bin/bash", "-eo", "pipefail", "-c", function + 'run_redteam "$@"', "test", tool, "redteam", "run"]
             subprocess.run(args, env=env, check=True)
             env["DEEPSEEK_LOCAL_KEY"] = "fixture"
             self.assertEqual(subprocess.run(args, env=env).returncode, 2)

@@ -377,16 +377,16 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             else:
                 scope_union[spath] = sblob
 
+    verified_refs = []
     for c in op_counts:
         if c["counted"] and c["provider"] in external_providers and c.get("raw_ref"):
+            verified_refs.append((c["provider"], c["raw_ref"]))
             cr = loaded_calls.get(c["raw_ref"])
             sc = ((cr or {}).get("payload") or {}).get("review_scope") if isinstance(cr, dict) else None
             if isinstance(sc, dict):
                 _merge_scope(sc.get("files") or {})
         elif not c["counted"]:
             uncounted_ops_by_provider.setdefault(c["provider"], []).append(c)
-    verified_refs = [(c["provider"], c["raw_ref"]) for c in op_counts
-                     if c["counted"] and c["provider"] in external_providers and c.get("raw_ref")]
     verified_provider_roles: set[str] = set()
 
     # providers：名稱與 family 必須與 providers.yaml 一致（避免「兩個 family」是寫出來的）
@@ -445,8 +445,14 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
             for u in ulist:
                 family_notes.append(f"不計入的意見：{u['finding_id']} 第 {u['round']} 輪 {u['role']}／{u['provider']}（{u['reason']}）")
     if require_independent:
-        independent = {name for name, ref in verified_refs
-                       if independent_call(loaded_calls[ref]["payload"], scope_union)}
+        first_refs = set()
+        independent = set()
+        for name, ref in verified_refs:
+            payload = loaded_calls[ref]["payload"]
+            if (name in counted and independent_call(payload, scope_union)
+                    and counted_family(cfg, name, payload.get("model"))[0] == counted[name]):
+                independent.add(name)
+                first_refs.add((name, ref))
         for name in counted.keys() - independent:
             del counted[name]
             reason = f"{name} 缺少同一完整範圍且未交換意見的首輪簽章紀錄"
@@ -544,6 +550,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         for idx, o in enumerate(f["opinions"]):
             if (fid, idx) not in counted_op_set:
                 continue
+            if require_independent and (o["round"] != 1 or (o["provider"], o.get("raw_ref")) not in first_refs):
+                continue
             family = counted.get(o["provider"])
             if family is not None and o.get("model") and counted_family(cfg, o["provider"], o["model"])[0] != family:
                 family = None
@@ -555,6 +563,8 @@ def evaluate(record: dict, cfg: dict, controls: set[str] | None = None, path: pa
         few_families = risk is not None and len(op_families) < cfg["min_families"]
         # 標籤上夠、可核對的不夠：紀錄不算違規（產生紀錄的環境可能有本機覆寫檔），但這筆發現要交人工裁決
         few_verified = risk is not None and len(op_verified) < cfg["min_families"]
+        if require_independent and few_verified:
+            incomplete.append(f"{fid} 缺少不同 family 的完整獨立首輪意見")
         if few_verified and not few_families:
             family_notes.append(f"{fid}: 高風險（{risk}）的意見只來自 {len(op_verified)} 個可核對的 family"
                                 f"（需 ≥ {cfg['min_families']}，標籤上有 {len(op_families)} 個）→ 交人工裁決")
