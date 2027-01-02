@@ -124,6 +124,12 @@ def _segment_to_regex(seg: str) -> str:
     return "".join(out)
 
 
+def _relative_path(path: str) -> bool:
+    """只接受受驗樹內的正規路徑，拒絕歧義而不自行消去元件（#712）。"""
+    return ("\\" not in path and not re.match(r"^[a-zA-Z]:/", path)
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
 @functools.lru_cache(maxsize=256)
 def compile_path_glob(pattern: str) -> re.Pattern[str]:
     """將嚴格路徑 glob 編譯為大小寫敏感的正規表示式（#159）。
@@ -137,6 +143,8 @@ def compile_path_glob(pattern: str) -> re.Pattern[str]:
     """
     if not isinstance(pattern, str) or not pattern:
         raise InvalidPathGlobError("path_glob 必須為非空字串")
+    if not _relative_path(pattern):
+        raise InvalidPathGlobError("path_glob 須為以 / 分隔的正規相對路徑")
     raw_segs = pattern.split("/")
     # 合併相鄰的 **，避免多餘回溯
     segs: list[str] = []
@@ -167,7 +175,8 @@ def compile_path_glob(pattern: str) -> re.Pattern[str]:
 
 def path_matches(path: str, pattern: str) -> bool:
     """以嚴格路徑 glob 比對受驗樹內以 / 分隔的相對路徑（大小寫敏感，#159）。樣式無法解析時拋出 InvalidPathGlobError。"""
-    return compile_path_glob(pattern).match(path) is not None
+    regex = compile_path_glob(pattern)
+    return _relative_path(path) and regex.match(path) is not None
 
 
 def rule_gate(rule_id: str) -> str | None:
@@ -448,6 +457,13 @@ class ProjectPolicy:
           - AGENT_SCOPED_RULES：agent（受驗樹的條目）要與政策樹同一路徑威脅模型的同一條目完全相同。"""
         tier = self._policy.cap(rule_id, requested)
         scoped = rule_id in AGENT_SCOPED_RULES
+        if path is not None and not _relative_path(path):
+            if any(e["rule_id"] == rule_id for e in self._valid):
+                msg = f"{rule_id}：發現路徑為非正規相對路徑，不套用例外"
+                if msg not in self.ignored:
+                    self._ignored.append((rule_id, msg))
+                    self.ignored.append(msg)
+            return {"policy_tier": tier, "exception": None}
         ex = None if path is None else next(
             (e for e in self._valid if e["rule_id"] == rule_id and path_matches(path, e["path_glob"])
              and (not scoped or (agent_id is not None and e.get("agent_id") == agent_id))), None)
@@ -713,6 +729,11 @@ def selftest() -> list[str]:
             fails.append("嚴格 glob：app/*.py 應命中 app/a.py、不命中 app/x/a.py")
         if not path_matches("a/b", "a/**/b") or not path_matches("a/x/b", "a/**/b") or path_matches("a/b", "a?b"):
             fails.append("嚴格 glob：a/**/b 應命中 a/b 與 a/x/b；? 不得比對 /")
+        if path_matches("a/x/../b", "a/**/b") or path_matches("examples/vulnapp/../../app/x.py", "examples/vulnapp/**"):
+            fails.append("上層路徑不可命中政策例外")
+        invalid = pps([dict(ok_ex, path_glob=g) for g in ("/examples/**", "./x/**", "a/../b")])
+        if len(invalid.ignored) != 3:
+            fails.append("非正規 glob 應全部列入 ignored")
         if path_matches("App/a.py", "app/*.py"):
             fails.append("嚴格 glob：應大小寫敏感")
         pp_bad = pps([dict(ok_ex, path_glob="a**b"), dict(ok_ex, path_glob="app/[a-z")])

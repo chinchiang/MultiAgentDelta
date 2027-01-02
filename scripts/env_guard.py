@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """G2 .env 防護 — 確保機密檔不入版控。一律執行，不可關閉（docs/03「.env 檢查」）。
 
-檢查：(1) 無已追蹤的 .env / .env.* 檔（.env.example / .env.sample 除外）；
+檢查：(1) 無已追蹤的 .env / .env.* / *.env / .envrc 檔（.env.example / .env.sample 除外）；
       (2) .gitignore 含 .env 規則。
 用法：python3 scripts/env_guard.py [--target <dir>] [--json]（預設本 repo；scripts/g2_secrets.py 以 record() 檢查被測專案）
       python3 scripts/env_guard.py selftest
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ALLOW = re.compile(r'\.env\.(example|sample|template)$')
 RULE_IGNORE = "vibesec.g2.env-not-ignored"
 RULE_COMMITTED = "vibesec.g2.env-committed"
-ENV_RE = re.compile(r'(^|/)\.env(\.[^/]*)?$')
+ENV_RE = re.compile(r'(^|/)(?:\.env(?:\.[^/]*)?|[^/]+\.env|\.envrc)\Z')
 
 def _printable(s: str) -> str:
     """輸出邊界：把 surrogateescape 保留的原始位元組轉成可輸出的 \\xNN，合法 UTF-8 原樣不動。"""
@@ -113,6 +113,9 @@ def check(root=ROOT):
 def selftest():
     import tempfile
     fails = []
+    for name in ("prod.env", "config/secrets.env", ".envrc", "sub/.envrc"):
+        if not ENV_RE.search(name) or ALLOW.search(name):
+            fails.append(f"{name} 必須受 .env 防護")
     with tempfile.TemporaryDirectory() as d:
         D = Path(d)
         if not any("無法列出" in e for e in check(D)):
