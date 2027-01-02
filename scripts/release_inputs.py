@@ -79,8 +79,12 @@ def check(expected, index, directory, at):
             state = data["status"]
             require(finalize(data)["status"] == state, "閘門與最終判定不符")
             require(state in {"pass", "fail"} or (kind == "G5" and state == "not_applicable"), "閘門未完成")
-            if state == "pass":
+            if state in {"pass", "fail"}:
                 require(data["tools"], "缺少工具紀錄")
+            if state == "fail":
+                # 最終判定保留 fail 的優先序。另以只含控制與工具的副本核對完整性，原判定照實保留。
+                coverage = dict(gate=kind, status="pass", coverage=data["coverage"], tools=data["tools"])
+                require(finalize(coverage)["status"] == "pass", "失敗閘門缺少完整控制或工具紀錄")
             states[kind] = state
         elif kind == "sbom":
             require(component_keys(data), "缺少可核對的 SBOM 元件")

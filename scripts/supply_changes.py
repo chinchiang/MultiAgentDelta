@@ -16,18 +16,25 @@ from g1_sbom import norm
 def npm(root):
     path = root / "config/promptfoo/package-lock.json"
     packages = read(manifests.read_text(path).encode("utf-8"))["packages"]
-    deps = packages[""]["dependencies"]
-    require(isinstance(deps, dict) and deps, "缺少根宣告")
+    root_pkg = packages[""]
+    require(isinstance(root_pkg, dict), "根宣告格式錯誤")
+    sections = {}
+    for section in manifests.DEP_SECTIONS:
+        deps = root_pkg.get(section, {})
+        require(isinstance(deps, dict), "根宣告區段格式錯誤")
+        for name, version in deps.items():
+            key = "node_modules/" + name
+            require(packages[key]["version"] == version, "npm 直接版本不符")
+            sections.setdefault(key, []).append(section)
+    require(sections, "缺少根宣告")
     entries = {}
     for key, pkg in packages.items():
         if not key:
             continue
         require(re.fullmatch(r"(?:node_modules/(?:@[\w.-]+/)?[\w.-]+/?)+", key)
                 and manifests.SEMVER.fullmatch(pkg["version"]), "非專案支援的 npm 鎖定格式")
-        entries[key] = dict(direct=key.removeprefix("node_modules/") in deps,
+        entries[key] = dict(direct=key in sections, sections=sections.get(key, []),
                             sha256=hashlib.sha256(json.dumps(pkg, sort_keys=True).encode()).hexdigest())
-    for name, version in deps.items():
-        require(packages["node_modules/" + name]["version"] == version, "npm 直接版本不符")
     return entries
 
 

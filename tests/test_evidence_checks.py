@@ -243,3 +243,27 @@ class Checks(unittest.TestCase):
     def test_selftests(self):
         for script in ["review_boundaries", "release_inputs", "supply_changes"]:
             self.assertEqual(self.run_report(script, "selftest").get("selftest"), "ok")
+
+    def test_incomplete_failure(self):
+        for change in (dict(coverage=[]), dict(tools=[]), dict(tools=[dict(name="sample", state="timeout")])):
+            with self.subTest(change):
+                rows = self.evidence()
+                path = self.base / "files/G1.json"
+                gate = json.loads(path.read_text(encoding="utf-8"))
+                self.put("files/G1.json", dict(gate, status="fail", **change))
+                rows[0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.release(rows)
+
+    def test_npm_root_sections(self):
+        lock = "config/promptfoo/package-lock.json"
+        packages = {"": dict(dependencies={"one": "1.0.0"}), "node_modules/one": dict(version="1.0.0"),
+                    "node_modules/two": dict(version="2.0.0")}
+        self.put("base/" + lock, dict(packages=packages))
+        packages[""]["devDependencies"] = {"two": "2.0.0"}
+        self.put("head/" + lock, dict(packages=packages))
+        args = [self.base / "base", self.base / "head", "--npm-only"]
+        self.assertEqual(self.run_report("supply_changes", *args, code=1)["npm_direct_changed"], ["node_modules/two"])
+        self.put("base/" + lock, dict(packages=packages))
+        packages[""]["optionalDependencies"] = packages[""].pop("devDependencies")
+        self.put("head/" + lock, dict(packages=packages))
+        self.assertEqual(self.run_report("supply_changes", *args, code=1)["npm_changed"], ["node_modules/two"])
