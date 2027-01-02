@@ -1,0 +1,40 @@
+name: vibesec-revision
+services:
+  broker:
+    build: .
+    read_only: true
+    mem_limit: 96m
+    cpus: 0.5
+    pids_limit: 16
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - channel:/run/vibesec
+  agent:
+    depends_on:
+      broker:
+        condition: service_healthy
+    build:
+      context: ../c-claude
+    network_mode: none
+    mem_limit: 4g
+    cpus: 2
+    pids_limit: 256
+    volumes:
+      - work:/work
+      - channel:/run/vibesec:ro
+      - scratch:/work/scratch
+      - claude-home:/home/agent/.claude
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    stdin_open: true
+    tty: true
+
+volumes:
+  channel:
+  work:
+  scratch:
+  claude-home:

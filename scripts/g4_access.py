@@ -495,7 +495,8 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         signers.write_text(f'selftest namespaces="{vibesec_signing.NAMESPACE}" {" ".join(spub)}\n', encoding="utf-8")
 
         def attach_signed_calls(record: dict, base_dir: pathlib.Path) -> dict:
-            r2, stubs = g4_review._make_stub_calls(record)
+            blob = git(repo, "rev-parse", f"{record['commit']}:app.py").stdout.strip()
+            r2, stubs = g4_review._make_stub_calls(record, scope_files={"app.py": blob})
             for cref, cr in stubs.items():
                 sig = vibesec_signing.sign(vibesec_signing.canonical_bytes(cr["payload"]), skey)
                 signed = {**cr, "signature": sig}

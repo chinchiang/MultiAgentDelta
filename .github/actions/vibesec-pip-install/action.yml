@@ -49,13 +49,20 @@ runs:
           FILE="$(dirname "$eval_lock")/requirements-ci.txt"
           install_locked
           tools=$(mktemp -d "$RUNNER_TEMP/scanners.XXXXXXXX")
-          python3 -I -m venv "$tools/venv"
-          FILE="$eval_lock"
-          (export PATH="$tools/venv/bin:$PATH"; install_locked; python3 -I -m pip check)
+          python3 -I "$GITHUB_ACTION_PATH/split.py" "$eval_lock" "$tools"
           mkdir "$tools/commands"
           for tool in semgrep checkov; do
-            test -x "$tools/venv/bin/$tool"
-            ln -s "$tools/venv/bin/$tool" "$tools/commands/$tool"
+            mkdir -p "$tools/$tool/home" "$tools/$tool/tmp"
+            python3 -I -m venv "$tools/$tool/venv"
+            FILE="$tools/$tool.txt"
+            (
+              export PATH="$tools/$tool/venv/bin:$PATH" HOME="$tools/$tool/home" TMPDIR="$tools/$tool/tmp"
+              export PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1
+              install_locked
+              python3 -I -m pip check
+            )
+            test -x "$tools/$tool/venv/bin/$tool"
+            ln -s "$tools/$tool/venv/bin/$tool" "$tools/commands/$tool"
           done
           echo "$tools/commands" >> "$GITHUB_PATH"
         else

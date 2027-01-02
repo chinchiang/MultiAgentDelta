@@ -104,9 +104,9 @@ def override_problems(doc, base: dict) -> list[str]:
             out.append(f"{name!r} 的設定必須是物件")
         else:
             if name in (base.get("rotation") or {}).get("sensitive_data_providers", []):
-                for key in ("kind", "base_url", "region", "aws_region", "endpoint_url",
-                            "api_key_env", "aws_profile_env"):
-                    if key in p:
+                allowed = {"enabled", "family", "model", "timeout_seconds", "max_tokens"}
+                for key in p:
+                    if key not in allowed:
                         out.append(f"敏感 provider {name!r} 的 {key} 只採用受信任設定")
             out += [f"{name!r} 不得覆寫 {k}（只由 config/providers.yaml 決定）" for k in OVERRIDE_FORBIDDEN_KEYS if k in p]
     return out

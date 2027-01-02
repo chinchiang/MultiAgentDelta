@@ -348,7 +348,8 @@ jobs:
           fi
           rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
           cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
-          if ! npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund >reports/_promptfoo-install.log 2>&1; then
+          mkdir -m 700 "$PF_DIR/home" "$PF_DIR/tmp"
+          if ! (cd "$PF_DIR" && env -i HOME="$PF_DIR/home" PATH="$PATH" TMPDIR="$PF_DIR/tmp" npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund) >reports/_promptfoo-install.log 2>&1; then
             echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-install.log; exit 0
           fi
           PORT_FILE="$RUNNER_TEMP/egress-promptfoo.port"; rm -f "$PORT_FILE"
@@ -362,9 +363,12 @@ jobs:
           PROXY="http://127.0.0.1:$(cat "$PORT_FILE")"
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
           set +e
-          HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" http_proxy="$PROXY" https_proxy="$PROXY" NO_PROXY="" no_proxy="" \
+          REPORTS="$PWD/reports"
+          (cd "$PF_DIR" && env -i HOME="$PF_DIR/home" TMPDIR="$PF_DIR/tmp" PATH="$PATH" \
+            PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1 VIBESEC_TARGET_URL="$VIBESEC_TARGET_URL" \
+            HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" http_proxy="$PROXY" https_proxy="$PROXY" NO_PROXY="" no_proxy="" \
             npm_config_offline=true "$PF_DIR/node_modules/.bin/promptfoo" eval -c "$RUNNER_TEMP/promptfoo-tests.yaml" --no-cache \
-            --output reports/g6-promptfoo.json </dev/null >reports/_promptfoo.log 2>&1
+            --output "$REPORTS/g6-promptfoo.json") </dev/null >reports/_promptfoo.log 2>&1
           code=$?
           set -e
           kill "$PROXY_PID" 2>/dev/null || true
@@ -434,8 +438,30 @@ jobs:
             exit 0
           fi
           set +e
-          timeout 1800 "$PF_DIR/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
-            --output reports/g6-promptfoo-redteam.json </dev/null >reports/_promptfoo-redteam.log 2>&1
+          # 金鑰不出現在程序參數。只傳已挑選的單一地端金鑰，使用另一份 HOME。
+          run_redteam() {
+            local key="" candidate home
+            for candidate in ONPREM_VLLM_API_KEY GLM_LOCAL_KEY DEEPSEEK_LOCAL_KEY; do
+              if [ -n "${!candidate:-}" ]; then
+                [ -z "$key" ] || return 2
+                key="$candidate"
+              fi
+            done
+            [ -n "$key" ] || return 2
+            home=$(mktemp -d "$RUNNER_TEMP/redteam.XXXXXXXX") || return 2
+            # 以 Bash 內建 printf 經管線傳遞，避免把金鑰放進 env 的參數。
+            builtin printf '%s\0' "${!key}" | env -i PATH="$PATH" HOME="$home" TMPDIR="$home" \
+              VIBESEC_TARGET_URL="$VIBESEC_TARGET_URL" PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1 \
+              PROMPTFOO_DISABLE_REMOTE_GENERATION=true npm_config_offline=true /bin/bash -eu -c '
+                cd "$HOME"
+                IFS= read -r -d "" "$1"
+                export "$1"
+                shift
+                exec /usr/bin/timeout 1800 "$@" </dev/null
+              ' redteam "$key" "$@"
+          }
+          run_redteam "$PF_DIR/node_modules/.bin/promptfoo" redteam run -c "$RUNNER_TEMP/promptfoo-redteam.rendered.yaml" --no-cache \
+            --output "$PWD/reports/g6-promptfoo-redteam.json" </dev/null >reports/_promptfoo-redteam.log 2>&1
           code=$?
           set -e
           echo "redteam exit=$code"
@@ -461,10 +487,11 @@ jobs:
           REQ=_trusted/requirements-garak.txt
           test -s "$REQ" || { echo '::error::缺少受信任的 garak 鎖定檔'; exit 2; }
           GARAK_ROOT=$(mktemp -d "$RUNNER_TEMP/garak.XXXXXXXX")
-          mkdir "$GARAK_ROOT/home"
+          mkdir -m 700 "$GARAK_ROOT/home" "$GARAK_ROOT/tmp"
           python3 -I -m venv "$GARAK_ROOT/venv"
           install_ok=1
-          "$GARAK_ROOT/venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes -r "$REQ" \
+          env -i HOME="$GARAK_ROOT/home" TMPDIR="$GARAK_ROOT/tmp" PATH="/usr/bin:/bin" PIP_CONFIG_FILE=/dev/null \
+            "$GARAK_ROOT/venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes -r "$REQ" \
             --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
             >reports/_garak-install.log 2>&1 || install_ok=0
           if [ "$install_ok" != 1 ]; then
@@ -504,8 +531,8 @@ jobs:
             # RestGenerator 的 proxies 是明示設定：requests 不因環境的 NO_PROXY 繞過（已實測 NO_PROXY=127.0.0.1 仍經代理）
             # 保留 CLI 與代理設定，工具只繼承此次驗收的環境。
             garak() {
-              env -i HOME="$GARAK_ROOT/home" PATH="$GARAK_ROOT/venv/bin:/usr/bin:/bin" PYTHONUTF8=1 HF_HUB_OFFLINE=1 \
-                "$GARAK_ROOT/venv/bin/garak" "$@"
+              (cd "$GARAK_ROOT" && env -i HOME="$GARAK_ROOT/home" TMPDIR="$GARAK_ROOT/tmp" PATH="$GARAK_ROOT/venv/bin:/usr/bin:/bin" PYTHONUTF8=1 HF_HUB_OFFLINE=1 \
+                "$GARAK_ROOT/venv/bin/garak" "$@")
             }
             garak --config "$RUNNER_TEMP/garak.yaml" --report_prefix g6-garak >reports/_garak.log 2>&1 || \
               echo "::warning::garak 回傳非零 → 依報告內容判定"
