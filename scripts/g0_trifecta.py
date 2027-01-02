@@ -419,20 +419,36 @@ def _verify_container_isolation(name: str, ev: dict, root: Path) -> tuple[bool, 
     path, err = _safe_repo_file(root, ev.get("ref"))
     if err or path is None:
         return False, f"{name}：{err}"
-    docs = _load_yaml_docs(path)
-    if not docs:
-        return False, f"{name}：{ev.get('ref')} 無法解析為 YAML"
-    hits = [d for d in docs if isinstance(d.get("services"), dict) and isinstance(d["services"].get(target), dict)]
-    if len(hits) != 1:
+    import yaml
+    from target_profile import _UniqueKeyLoader
+    from g1_manifests import read_text
+
+    class ComposeLoader(_UniqueKeyLoader):
+        def construct_mapping(self, node, deep=False):
+            values = super().construct_mapping(node, deep)
+            if not all(isinstance(key, str) for key in values):
+                raise yaml.YAMLError("Compose 鍵必須是字串")
+            return values
+
+    try:
+        doc = yaml.load(read_text(path), Loader=ComposeLoader)
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError, OverflowError):
+        doc = None
+    if not isinstance(doc, dict):
+        return False, f"{name}：{ev.get('ref')} 無法解析為鍵唯一的單份 Compose YAML"
+    services = doc.get("services")
+    if not isinstance(services, dict) or not isinstance(services.get(target), dict):
         return False, f"{name}：{ev.get('ref')} 找不到唯一的 service {target!r}"
-    problem = _compose_problem(docs, path)
+    svc = services[target]
+    if "build" not in svc and not (isinstance(svc.get("image"), str) and svc["image"].strip()):
+        return False, f"{name}：service {target} 缺少 image 或 build"
+    problem = _compose_problem([doc], path)
     if problem:
         return False, f"{name}：{ev.get('ref')} {problem}"
     allowed, problem = _container_env_allowlist()
     if problem:
         return False, f"{name}：無法取得環境變數允許清單（{problem}）"
-    svc = hits[0]["services"][target]
-    problem = _service_problem(svc, path.parent, root) or _volumes_problem(svc, hits[0])
+    problem = _service_problem(svc, path.parent, root) or _volumes_problem(svc, doc)
     env_problem = _environment_problem(svc.get("environment"), allowed)
     if env_problem and not problem:
         problem = f"的 environment {env_problem}"

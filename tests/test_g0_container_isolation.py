@@ -144,6 +144,19 @@ class ContainerIsolationTest(unittest.TestCase):
                 self.assert_refused(rel, "override")
                 (self.root / "sandbox" / override).unlink()
 
+    def test_ambiguous_service(self):
+        rel = self.compose()
+        good = "services: {agent: {image: sample}}"
+        for text in ("services: {}\n" + good, "---\n{}\n---\n" + good,
+                     "services: {agent: {image: sample, 2: true}}"):
+            with self.subTest(text=text):
+                (self.root / rel).write_text(text, encoding="utf-8")
+                try:
+                    self.assert_refused(rel, "無法解析")
+                except TypeError:
+                    self.fail("無效鍵必須回報原因")
+        self.assert_refused(self.compose({}), "image")
+
     def test_build_inputs(self):
         self.compose()
         box = self.root / "sandbox"
