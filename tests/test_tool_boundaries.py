@@ -18,7 +18,7 @@ class ToolBoundaries(unittest.TestCase):
         self.assertTrue(script.is_file())
         lock = ROOT / "requirements-evals.txt"
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([sys.executable, "-I", "-X", "utf8", script, lock, tmp], check=True)
+            subprocess.run([sys.executable, "-X", "utf8", "-I", script, lock, tmp], check=True)
             raw = lock.read_text(encoding="utf-8")
             for name, need, forbidden in (("semgrep", "mcp", {"checkov", "ecdsa", "orjson"}),
                                           ("checkov", "ecdsa", {"semgrep", "mcp"})):
