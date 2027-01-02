@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import g1_manifests as manifests
-from report_io import emit, require
+from report_io import emit, require, run_selftest
 
 LOCKS = ("requirements-ci.txt", "requirements-evals.txt", "requirements-garak.txt",
          "examples/vulnapp/uv.lock", "config/promptfoo/package-lock.json")
@@ -43,7 +43,7 @@ def inventory(root, locks):
                     "直接宣告與鎖定版本不符")
             direct = {normalize(n) for n, _, _ in deps}
         elif path.name == "uv.lock":
-            project = tomllib.loads(check(path.with_name("pyproject.toml")).read_text(encoding="utf-8"))
+            project = tomllib.loads(manifests.read_text(check(path.with_name("pyproject.toml"))))
             deps = project["project"]["dependencies"]
             require(isinstance(deps, list) and deps, "缺少執行期直接宣告")
             direct = set()
@@ -55,7 +55,7 @@ def inventory(root, locks):
                 require(any(normalize(e.name) == normalize(name) and (version is None or version == e.version)
                             for e in entries), "靶場直接宣告與鎖定版本不符")
         else:
-            packages = json.loads(path.read_text(encoding="utf-8"))["packages"]
+            packages = json.loads(manifests.read_text(path))["packages"]
             root_pkg = packages[""]
             declared = [section for section in manifests.DEP_SECTIONS if section in root_pkg]
             require(declared and any(root_pkg[k] for k in declared), "缺少 npm 根宣告")
@@ -72,7 +72,13 @@ def inventory(root, locks):
     return dict(items=items)
 
 
+def selftest():
+    return normalize("One_.Two") == "one-two"
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["selftest"]:
+        sys.exit(run_selftest(selftest))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("locks", nargs="*")

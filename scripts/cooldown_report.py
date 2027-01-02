@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import g1_screen
-from report_io import emit, records, require
+from report_io import emit, records, require, run_selftest
 
 
 def utc(value):
@@ -37,5 +37,11 @@ def main():
     return emit(lambda: report(args.source, args.at, g1_screen.cfg(g1_screen.build_env(None, git=None))["cooldown_days"]))
 
 
+def selftest():
+    return utc("2026-01-01T08:00:00+08:00") == utc("2026-01-01T00:00:00Z")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["selftest"]:
+        sys.exit(run_selftest(selftest))
     sys.exit(main())

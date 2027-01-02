@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_io import emit, records, require
+from report_io import emit, records, require, run_selftest
 
 
 def snapshot(path):
@@ -28,7 +28,17 @@ def compare(before, after):
                          if old[k] != new[k]])
 
 
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "snapshot.json"
+        path.write_text("[]", encoding="utf-8")
+        return not compare(path, path)["different"]
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["selftest"]:
+        sys.exit(run_selftest(selftest))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before")
     parser.add_argument("after")

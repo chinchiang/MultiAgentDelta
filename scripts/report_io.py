@@ -32,3 +32,11 @@ def emit(make):
     if result.get("status") == "incomplete":
         return 2
     return 1 if result.get("different") else 0
+
+
+def run_selftest(check):
+    def result():
+        ok = check()
+        return {"selftest": "ok"} if ok else {"selftest": "FAIL", "different": True}
+
+    return emit(result)

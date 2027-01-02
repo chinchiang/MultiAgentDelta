@@ -7,7 +7,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_evals
-from report_io import InvalidReport, emit, require
+from report_io import InvalidReport, emit, require, run_selftest
 
 GAPS = {"untested", "incomplete"}
 
@@ -87,7 +87,13 @@ def compare(before, after, trusted):
     return result
 
 
+def selftest():
+    return classify("FN", "TP") == "improvement" and classify("TP", "untested") == "coverage_lost"
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["selftest"]:
+        sys.exit(run_selftest(selftest))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before")
     parser.add_argument("after")

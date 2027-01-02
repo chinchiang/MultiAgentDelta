@@ -131,3 +131,16 @@ class Reports(unittest.TestCase):
         check(entries, 2)
         entries["node_modules/sample"]["version"] = "1.0.0"
         self.assertTrue(check(entries, 0)["items"][0]["direct"])
+        self.put(path, "\ufeff" + json.dumps({"lockfileVersion": 3, "packages": entries}))
+        self.assertTrue(self.report("dependency_inventory", self.root, path)["items"][0]["direct"])
+
+    def test_selftests(self):
+        for name in ("cooldown_report", "dependency_inventory", "eval_delta", "security_delta"):
+            with self.subTest(name):
+                self.assertEqual(self.report(name, "selftest"), {"selftest": "ok"})
+
+    def test_uv_bom(self):
+        self.put("examples/vulnapp/pyproject.toml", '\ufeff[project]\ndependencies = ["sample==1"]\n')
+        path = "examples/vulnapp/uv.lock"
+        self.put(path, '[[package]]\nname="sample"\nversion="1"\nsource={registry="https://pypi.org/simple"}\n')
+        self.assertTrue(self.report("dependency_inventory", self.root, path)["items"][0]["direct"])
