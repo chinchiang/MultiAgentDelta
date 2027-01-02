@@ -2100,6 +2100,53 @@ def inline_ruling_checks(wf: dict) -> list[str]:
     return out
 
 
+def attestation_ref_problems(doc: dict) -> list[str]:
+    """只採信明列的完整條件，避免額外的 OR 分支使簽章不限來源（#702）。"""
+    allowed = {
+        "always() && github.ref == 'refs/heads/main'",
+        "success() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))",
+    }
+    problems = []
+    for name, job in (doc.get("jobs") or {}).items():
+        permissions = job.get("permissions", doc.get("permissions"))
+        if permissions == "write-all" or (isinstance(permissions, dict) and permissions.get("attestations") == "write"):
+            if str(job.get("if", "")).strip() not in allowed:
+                problems.append(f"{name}：attestations: write 必須限制為 main 或 tag")
+    return problems
+
+
+def release_evidence_wiring(doc: dict) -> list[str]:
+    """收集證據前清空報告，判定與簽章只依據受信任樹（#702）。"""
+    problems = []
+    for name in ("collect-evidence", "attest-evidence"):
+        steps = (doc.get("jobs", {}).get(name) or {}).get("steps", [])
+        trusted = False
+        clean = name == "attest-evidence"
+        checked = False
+        for step in steps:
+            uses = str(step.get("uses", ""))
+            opts = step.get("with") or {}
+            unconditional = "if" not in step and not step.get("continue-on-error")
+            if uses.startswith("actions/checkout@"):
+                trusted = (unconditional and opts.get("path") == "_trusted" and opts.get("ref") == TRUSTED_REF_EXPR
+                           and opts.get("persist-credentials") is False)
+                if not trusted and name == "collect-evidence":
+                    clean = False
+            code = _code_lines(step)
+            if step.get("id") == "clean":
+                clean = unconditional and code.strip() == "rm -rf -- reports _trusted\nmkdir reports"
+            if step.get("id") == "evidence" and name == "collect-evidence":
+                checked = (clean and trusted and unconditional and
+                           _runs_prefix(code, "python3 -I _trusted/scripts/cra_evidence.py ") and
+                           "_trusted/schemas/cra-evidence.schema.json" in code and
+                           "python3 -I _trusted/scripts/g1_sbom.py --target ." in code)
+            if step.get("id") == "artifacts" and name == "attest-evidence":
+                checked = trusted and _runs_prefix(code, ARTIFACT_GUARD_TRUSTED + " plan ")
+        if not checked:
+            problems.append(f"{name}：發布證據缺少清理或未使用受信任樹")
+    return problems
+
+
 def unpinned_containers(doc: dict) -> list[str]:
     """job 的 container 與 services 映像沒有釘 sha256 digest 的（#330）：tag（例如 semgrep/semgrep:1.187.0）可以被移動，
     上游換掉映像就在 CI 裡執行。寫成 image@sha256:<64 hex>（可以保留 tag 方便閱讀：repo:tag@sha256:…）。"""
@@ -3368,6 +3415,11 @@ def _issue362_330_selftest() -> list[str]:
         ("註解裡的 decided_by 不算", wf(run="# decided_by 由 trust 判定\n" + call), False),
     ])
     digest = "sha256:" + "0" * 64
+    signing = {"permissions": {"attestations": "write"}}
+    fails += _wiring_cases("attestation_ref_problems", attestation_ref_problems, [
+        ("僅 main", {"jobs": {"sign": {**signing, "if": "always() && github.ref == 'refs/heads/main'"}}}, False),
+        ("任意 ref", {"jobs": {"sign": signing}}, "attestations: write"),
+    ])
     fails += _wiring_cases("unpinned_containers", unpinned_containers, [
         ("digest", {"jobs": {"j": {"container": {"image": f"semgrep/semgrep:1.187.0@{digest}"}}}}, False),
         ("字串寫法 digest", {"jobs": {"j": {"container": f"semgrep/semgrep@{digest}"}}}, False),
