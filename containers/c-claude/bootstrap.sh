@@ -7,6 +7,8 @@ REPO_URL=https://github.com/chinchiang/MultiAgentDelta.git
 REPO=/work/repo
 VENV=/work/venv
 export PATH=/usr/local/bin:/usr/bin:/bin
+# 初始化的子程序不需要操作憑證。只在設定 gh 及交接給使用者時重新匯出。
+export -n GH_TOKEN ANTHROPIC_API_KEY
 
 # 工作樹可能仍在受驗 PR。另取 main 的同一次提交，不使用工作樹的 remote、全域設定、鎖定檔或下載腳本。
 TRUSTED=$(mktemp -d /tmp/c-claude-main.XXXXXXXX)
@@ -50,7 +52,7 @@ fi
 
 # GH_TOKEN 由主機的環境變數傳入；讓 git push 經 gh 取得憑證（設定寫在 GIT_CONFIG_GLOBAL，不寫 token 本身）
 if [ -n "${GH_TOKEN:-}" ]; then
-  gh auth setup-git
+  (export GH_TOKEN; gh auth setup-git)
 fi
 
 # gitleaks 依 nightly 的釘選版本下載並核對雜湊（快取在 volume，之後不再下載）；拿不到時只提醒，
@@ -66,4 +68,5 @@ rm -rf -- "$TRUSTED"
 trap - EXIT
 export PATH="$VENV/bin:$PATH"
 cd "$REPO"
+export GH_TOKEN ANTHROPIC_API_KEY
 exec "$@"

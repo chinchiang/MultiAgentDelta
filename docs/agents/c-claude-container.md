@@ -54,6 +54,7 @@ claude                                                 # 在容器內啟動 Clau
 
 ## 更新
 
+- 建置時只送出 Dockerfile、bootstrap.sh 與 managed-settings.json。初始化時不把操作憑證匯出給下載程序。設定 Git 時 gh 只接收 GH_TOKEN，最後指定的指令仍能使用傳入的憑證。
 - **映像**：版本與雜湊寫在 `Dockerfile` 的 `ARG`，更新時兩者一起改，雜湊取自上游 release 的 checksum 檔或 manifest（Claude Code 是 `https://downloads.claude.ai/claude-code-releases/<版本>/manifest.json` 的 `platforms.linux-x64.checksum`），經 PR 合併。主機上以 `docker compose build --no-cache` 重建，apt 套件的安全更新也會一起進來。Claude Code 的自動更新已關閉（`DISABLE_UPDATES`）。
 - **repo**：在容器內照常 `git pull`／開分支。main 的 `requirements-ci.txt` 改變時，下次啟動會自動重建 Python 環境。
 - **重來**：`docker compose down -v` 會刪掉三個 volume，包含 Claude Code 的登入狀態與 memory，以及還沒推送的分支，執行前先確認。
@@ -152,6 +153,7 @@ The managed settings enable the Bash sandbox with `failIfUnavailable: false`. Do
 
 ## Updating
 
+- Build inputs are limited to Dockerfile, bootstrap.sh and managed-settings.json. Startup downloads do not inherit the operating credentials. Git setup receives only GH_TOKEN. The final command receives the supplied credentials.
 - **Image**: versions and hashes are `ARG`s in the `Dockerfile`; change both together, taking the hash from the upstream release's checksum file or manifest (for Claude Code, `platforms.linux-x64.checksum` in `https://downloads.claude.ai/claude-code-releases/<version>/manifest.json`), and merge through a PR. On the host, rebuild with `docker compose build --no-cache`, which also picks up apt security updates. Claude Code auto-updates are disabled (`DISABLE_UPDATES`).
 - **Repo**: `git pull` and branch inside the container as usual. When `requirements-ci.txt` changes on main, the next start rebuilds the Python environment automatically.
 - **Starting over**: `docker compose down -v` deletes all three volumes, including Claude Code's login state and memory and any unpushed branches; check before running it.

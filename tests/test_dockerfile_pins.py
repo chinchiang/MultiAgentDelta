@@ -140,3 +140,22 @@ class RepoDockerfiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContainerInputs(unittest.TestCase):
+    def test_build_allowlist(self):
+        path = ROOT / "containers/c-claude/.dockerignore"
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_text(encoding="utf-8").splitlines(),
+                         ["*", "!Dockerfile", "!bootstrap.sh", "!managed-settings.json"])
+
+    def test_bootstrap_environment(self):
+        import subprocess
+        source = (ROOT / "containers/c-claude/bootstrap.sh").read_text(encoding="utf-8")
+        # 只執行初始化變數的區段，在第一次下載前確認子程序拿不到測試值。
+        prefix, marker, _ = source.partition("TRUSTED=$(mktemp")
+        self.assertTrue(marker)
+        result = subprocess.run(["bash", "-c", prefix + "env"], capture_output=True, timeout=5,
+                                env=dict(GH_TOKEN="fixture-one", ANTHROPIC_API_KEY="fixture-two"))
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn(b"fixture-", result.stdout)
