@@ -45,6 +45,13 @@ class TreeTestCase(unittest.TestCase):
         (self.root / "config").mkdir()
         shutil.copy(ROOT / "config/providers.yaml", self.root / "config/providers.yaml")
 
+    def enable_approved_routes(self):
+        cfg = committed()
+        for n in INTRANET:
+            cfg["providers"][n]["base_url"] = OVERRIDE["providers"][n]["base_url"]
+        (self.root / "config/providers.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        self.write_override({"providers": {n: {"enabled": True} for n in INTRANET}})
+
     def write_override(self, doc=None, text=None):
         (self.root / "config/providers.local.yaml").write_text(
             text if text is not None else yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
@@ -93,7 +100,7 @@ class PlaceholderUrlTest(unittest.TestCase):
         cfg["providers"]["intranet-glm"]["enabled"] = True
         self.assertEqual(vibesec_providers.config_problems(cfg),
                          ["provider 'intranet-glm' 是 enabled: true，但 base_url 是範例佔位網域（https://llm.example.internal/v1）："
-                          "改由 config/providers.local.yaml 提供實際端點（#537）"])
+                          "請以受信任的 config/providers.yaml 設定核准端點（#708）"])
 
     def test_disabled_placeholder_is_fine(self):
         cfg = committed()
@@ -107,7 +114,7 @@ class OverrideTest(TreeTestCase):
         self.assertEqual(vibesec_providers.load_config(self.root), committed())
 
     def test_override_restores_the_same_confidential_receivers(self):
-        self.write_override(OVERRIDE)
+        self.enable_approved_routes()
         cfg = vibesec_providers.load_config(self.root)
         self.assertEqual(confidential_receivers(cfg), CONFIDENTIAL_BEFORE)
         self.assertIn("intranet-glm", cfg["providers"])
@@ -151,7 +158,7 @@ class OverrideTest(TreeTestCase):
 
     def test_review_provider_reads_the_override(self):
         import review_provider
-        self.write_override(OVERRIDE)
+        self.enable_approved_routes()
         try:
             p = review_provider.load_provider("intranet-glm", self.root)
         except KeyError as e:

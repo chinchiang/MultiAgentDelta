@@ -35,11 +35,8 @@ def complete(messages: list[Message], json_schema: dict, temperature: float = 0)
 
 `model_families:` 區塊是 family → 模型名稱樣式（正規表示式，不分大小寫）的對照表，用來核對審查紀錄裡的 `model` 屬於哪個 family（§5「family 怎麼算」）。換用樣式沒涵蓋的模型（例如 qwen）時要先在這裡補樣式；本機覆寫檔不能改這一段。
 
-**本機覆寫（#537）**：組織自己的端點寫在不入版控的 config/providers.local.yaml（`.gitignore`），由 `scripts/vibesec_providers.py` 的 `load_config` 合併到 `providers.yaml`。`review_provider.py`、`g4_review.py`、`prepare_comparison.py` 都經由它讀設定。
-- 格式只有 `providers` 一個鍵，例如 `providers: {intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}}`。
-- 只能改 `providers.yaml` 已有的 provider，可以改 `allowed_data_classes` 以外的任何設定。
-  - 注意：改 `kind`、`base_url` 就是改「資料送到哪裡」，改 `family` 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
-  - 例如把能收 `pii` 的內網 provider 的 `base_url` 改成雲端端點，`pii` 就會送到雲端。覆寫檔只放本機確實是地端／內網的端點。
+**本機覆寫（#537、#708）**。所有專案資料的最低分級為 `confidential`。敏感接收者的服務端點、類型與區域由組織私有受信任樹的 `config/providers.yaml` 決定。請先核准端點，再移除本機覆寫檔的路由欄位。若保留，設定載入會失敗。
+- config/providers.local.yaml 只覆寫既有 provider，例如 `providers: {intranet-glm: {enabled: true}}`。
 - `allowed_data_classes` 與 `rotation` 只由 `providers.yaml` 決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
 - 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider，或合併後啟用中的 provider 仍是範例佔位網域（例如只寫了 `enabled: true`）→ 載入失敗，不送出任何內容。
 - CI 從受信任樹讀設定，那裡沒有覆寫檔；覆寫檔被 git 追蹤時 validate 報錯。

@@ -372,11 +372,11 @@ jobs:
           echo "promptfoo eval exit=$code"
 
       # 生成層：會把目標的回應送給 provider 生成攻擊並評分（AGENTS.md 規則 7）。評分 provider 由受信任樹的
-      # scripts/g6_redteam_provider.py 依目標回應的資料分級挑選：靶場是 internal；外部目標是未分類 → 一律不送（#356，
+      # scripts/g6_redteam_provider.py 依目標回應的資料分級挑選：靶場至少 confidential；外部目標是未分類 → 一律不送（#356，
       # 宣告分級的途徑見 #359）。沒有金鑰、沒有可收該分級的 provider → skipped（記為 untested）。
       # 腳本出錯或受信任樹沒有這支腳本（只會發生在引入它的 PR 合併前）→ 一律當 skipped，不送出。金鑰只經 env 傳入，不寫入 log。
-      # 不經出口代理（#505）：生成與評分必須連往 provider；外部目標一律 skipped（#356），所以只會打 job 內啟動的靶場。
-      - name: G6 promptfoo redteam（選用；需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY secret）
+      # 不經出口代理（#505）：生成與評分必須連往 provider；外部目標未分類時一律 skipped。
+      - name: G6 promptfoo redteam（選用；需核准的地端金鑰）
         id: pfred
         if: steps.target.outputs.allowed == 'true'
         continue-on-error: true
@@ -387,8 +387,6 @@ jobs:
           PROMPTFOO_DISABLE_TELEMETRY: "1"
           # 不用 promptfoo 雲端遠端生成：purpose 與靶場回應不得送往 providers.yaml 以外的服務（AGENTS.md 規則 7）
           PROMPTFOO_DISABLE_REMOTE_GENERATION: "true"
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ONPREM_VLLM_API_KEY: ${{ secrets.ONPREM_VLLM_API_KEY }}
           GLM_LOCAL_KEY: ${{ secrets.GLM_LOCAL_KEY }}
           DEEPSEEK_LOCAL_KEY: ${{ secrets.DEEPSEEK_LOCAL_KEY }}

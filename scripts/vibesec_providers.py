@@ -2,7 +2,7 @@
 """VibeSec provider 的送出判斷（AGENTS.md 規則 7「不得外傳」）：某份內容能不能送給某個 provider，只有這一份判斷。
 
   load_config(root)                         讀 config/providers.yaml（整份：providers 與 rotation），合併不入版控的
-                                            config/providers.local.yaml（只能改既有 provider 的 allowed_data_classes 以外的設定，#537）
+                                            config/providers.local.yaml（不得改分級與敏感 provider 路由，#537）
   config_problems(config)                    providers.yaml 的問題：啟用中的 provider 用範例占位網域（validate 用）
   override_tracked(root)                     覆寫檔是否被 git 追蹤（validate 用）
   may_send(config, name, data_class)         → (True, None) 或 (False, 原因)
@@ -26,6 +26,9 @@ import ipaddress, pathlib, sys, urllib.parse
 
 import yaml
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from target_profile import _UniqueKeyLoader
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SENSITIVE_CLASSES = ("confidential", "pii")
 BUDGET_KEYS = ("max_calls_per_run", "max_calls_per_finding")
@@ -42,18 +45,25 @@ PLACEHOLDER_TLDS = ("invalid", "test")
 PLACEHOLDER_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 
 
+def project_class(level: str) -> str:
+    """所有專案資料至少為 confidential，pii 維持原級。"""
+    if level not in ("public", "internal", "confidential", "pii"):
+        raise ValueError("未知的專案資料分級")
+    return "pii" if level == "pii" else "confidential"
+
+
 def load_config(root: pathlib.Path = ROOT) -> dict:
     """config/providers.yaml 的內容，合併 root 下不入版控的 config/providers.local.yaml（有的話，#537）。
     檔案讀不到、不是 YAML 物件、覆寫檔有問題（override_problems），或覆寫檔改到的 provider 合併後啟用中、
     卻仍是範例佔位網域（例如只寫了 enabled: true）→ 拋例外（呼叫端決定 fail-closed 的方式）。
     版控中 providers.yaml 本身的佔位網域由 validate 檢查（config_problems）；測試以佔位網域搭配假的傳輸層是正當用法。"""
-    data = yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8"))
+    data = yaml.load((root / "config/providers.yaml").read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
         raise ValueError("config/providers.yaml 必須是含 providers 物件的 YAML")
     path = root / LOCAL_OVERRIDE
     if path.exists():
         try:
-            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
         except yaml.YAMLError as e:
             raise ValueError(f"{LOCAL_OVERRIDE} 不是有效的 YAML（{type(e).__name__}）：不採用任何覆寫") from None
         problems = override_problems(doc, data)
@@ -93,6 +103,10 @@ def override_problems(doc, base: dict) -> list[str]:
         elif not isinstance(p, dict):
             out.append(f"{name!r} 的設定必須是物件")
         else:
+            if name in (base.get("rotation") or {}).get("sensitive_data_providers", []):
+                for key in ("kind", "base_url", "region", "aws_region"):
+                    if key in p:
+                        out.append(f"敏感 provider {name!r} 的 {key} 只採用受信任設定")
             out += [f"{name!r} 不得覆寫 {k}（只由 config/providers.yaml 決定）" for k in OVERRIDE_FORBIDDEN_KEYS if k in p]
     return out
 
@@ -113,7 +127,7 @@ def is_placeholder_url(url) -> bool:
 def config_problems(config: dict) -> list[str]:
     """providers 設定的問題：enabled: true 的 provider 用範例佔位網域（validate 檢查版控中的檔案；load_config 檢查覆寫檔改到的 provider，#537）。"""
     return [f"provider {name!r} 是 enabled: true，但 base_url 是範例佔位網域（{p.get('base_url')}）："
-            f"改由 {LOCAL_OVERRIDE} 提供實際端點（#537）"
+            f"請以受信任的 config/providers.yaml 設定核准端點（#708）"
             for name, p in (config.get("providers") or {}).items()
             if isinstance(p, dict) and p.get("enabled") is True and is_placeholder_url(p.get("base_url"))]
 

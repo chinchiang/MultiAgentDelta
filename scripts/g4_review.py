@@ -218,6 +218,8 @@ def _verify_provider_call(provider_row: dict, record: dict, call_records: dict[s
         return False, f"provider 不符（紀錄 {provider_row.get('provider')!r}，呼叫紀錄 {payload.get('provider')!r}）", None, {}
     if payload.get("family") != provider_row.get("family"):
         return False, f"family 不符（紀錄 {provider_row.get('family')!r}，呼叫紀錄 {payload.get('family')!r}）", None, {}
+    if payload.get("data_class") != record.get("data_class"):
+        return False, "呼叫紀錄的 data_class 不符", None, {}
     if payload.get("model") != provider_row.get("model"):
         return False, f"model 不符（紀錄 {provider_row.get('model')!r}，呼叫紀錄 {payload.get('model')!r}）", None, {}
     files = scope.get("files") if isinstance(scope, dict) and isinstance(scope.get("files"), dict) else {}
@@ -267,6 +269,7 @@ def count_opinions(record: dict, call_records: dict[str, dict | None], verify_fn
             mismatch = None
             for field, rec_val, call_val in (
                 ("provider", prov, payload.get("provider")),
+                ("data_class", record.get("data_class"), payload.get("data_class")),
                 ("family", op.get("family"), payload.get("family")),
                 ("model", eff_model, payload.get("model")),
                 ("prompt_version", op.get("prompt_version"), payload.get("prompt_version")),
@@ -1075,6 +1078,31 @@ def comment_markdown(gate: dict, record_ref: str | None, llm_findings=()) -> str
     return "\n".join(lines) + "\n"
 
 
+def project_review_problem(record: dict, cfg: dict) -> str | None:
+    """保留歷史紀錄的原始分級，現行專案閘門只採用符合目前外送政策的證據。"""
+    if record.get("data_class") not in vibesec_providers.SENSITIVE_CLASSES:
+        return "專案審查紀錄低於 confidential，需以核准的 provider 重新審查"
+    permitted = set(cfg.get("local_providers") or [])
+    used = {p["provider"] for p in record["providers"] if p["state"] == "ran"}
+    used.update(op["provider"] for finding in record["findings"] for op in finding["opinions"])
+    if not used <= permitted:
+        return "專案審查使用未核准的敏感資料接收者"
+    return None
+
+
+def evaluate_project(record: dict, cfg: dict, *args, **kwargs) -> dict:
+    ev = evaluate(record, cfg, *args, **kwargs)
+    if not ev["errors"] and (problem := project_review_problem(record, cfg)):
+        ev["incomplete"].append(problem)
+        ev["families"] = 0
+        for finding in ev["findings"]:
+            if not finding.get("ruling_ref"):
+                finding.update(validation_status="pending", requires_human=True)
+        for opinion in ev["opinion_counts"]:
+            opinion.update(counted=False, reason=problem)
+    return ev
+
+
 def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | None = None,
                 base: str | None = None, *, require_base: bool = True) -> tuple[dict | None, dict | None, str | None, str | None]:
     """對 head 有效（依受審範圍 scope_freshness，#361；非 rebase 的 scope: diff 另查 review_scope_problem，#571）的紀錄。
@@ -1093,7 +1121,7 @@ def find_record(head: str, cfg: dict, controls: set[str], policy_load: tuple | N
             rec = _yaml(p)
         except yaml.YAMLError as e:
             notes.append(f"{rel} 無法解析（{type(e).__name__}）"); continue
-        ev = evaluate(rec, cfg, controls, p, policy_load=policy_load)
+        ev = evaluate_project(rec, cfg, controls, p, policy_load=policy_load)
         if ev["errors"]:
             notes.append(f"{rel} 違規：{ev['errors'][0]}"); continue
         # 非 rebase 的 scope: diff 仍保留 #571 的 diff_base 檢查（空範圍／只審最後一個 commit）；

@@ -48,7 +48,7 @@ class TestHarnessDataGuard(unittest.TestCase):
         self.assertEqual(rc_local, 0)
         self.assertIn("允許", out_local)
 
-    def test_internal_project_allows_cloud_orchestrator(self):
+    def test_internal_project_blocks_cloud_orchestrator(self):
         target = self.tmp / "internal-proj"
         (target / "docs").mkdir(parents=True)
         (target / "docs/threat-model.yaml").write_text(
@@ -57,8 +57,8 @@ class TestHarnessDataGuard(unittest.TestCase):
         )
         pr = self.make_policy_root()
         rc, out = self.run_cli(target, pr, "anthropic-cloud")
-        self.assertEqual(rc, 0)
-        self.assertIn("data_class=internal", out)
+        self.assertEqual(rc, 2)
+        self.assertIn("data_class=confidential", out)
 
     def test_pii_project_blocks_cloud_and_allows_enabled_local(self):
         target = self.tmp / "pii-proj"

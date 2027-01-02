@@ -1086,7 +1086,7 @@ def build(inputs: dict, ctx: Context) -> dict:
     if inputs.get("high_risk_review") is not None:
         import g4_review
         import high_risk_review
-        hr_ev = high_risk_review.evaluate(inputs["high_risk_review"], g4_review.load_cfg(ROOT), min_families=ctx.min_families)
+        hr_ev = high_risk_review.evaluate_project(inputs["high_risk_review"], g4_review.load_cfg(ROOT), min_families=ctx.min_families)
         hr_viols = high_risk_review.apply_to_findings(findings, hr_ev, min_families=ctx.min_families, rule_controls=ctx.rule_controls)
         for g, _fid, why in hr_viols:
             add(g, why)

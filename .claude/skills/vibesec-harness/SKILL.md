@@ -157,7 +157,7 @@ if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/tests.yaml
      --out reports/raw/G6/promptfoo-tests.yaml --skips reports/raw/G6/profile-skips-eval.json; then
   promptfoo eval -c reports/raw/G6/promptfoo-tests.yaml -o reports/raw/G6/promptfoo.json --no-cache   # 不需金鑰；退出碼 100 = 有測試失敗（≠ incomplete）
 fi
-# 選用生成層（需 ANTHROPIC_API_KEY 或 OPENAI_API_KEY；只允許 internal 資料可送的 provider）：同樣先以 promptfooconfig.yaml 為範本產生設定
+# 選用生成層（需核准的地端金鑰；所有專案資料至少 confidential）：同樣先以 promptfooconfig.yaml 為範本產生設定
 # if python3 scripts/g6_promptfoo_config.py --template config/promptfoo/promptfooconfig.yaml --target "$VIBESEC_TARGET_URL" \
 #      --out reports/raw/G6/promptfoo-redteam.yaml --skips reports/raw/G6/profile-skips-redteam.json; then
 #   promptfoo redteam run -c reports/raw/G6/promptfoo-redteam.yaml -o reports/raw/G6/promptfoo-redteam.json

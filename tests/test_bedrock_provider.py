@@ -32,14 +32,15 @@ class Bedrock(unittest.TestCase):
         self.sign_key.chmod(0o600)
         self.sign_env_key = vibesec_signing.SIGNING_KEY_ENV
 
-    def call(self, classification='internal', env=None):
-        packet = vibesec_provenance.seal(self.packet, 'review-packet', self.prov_key.encode())
+    def call(self, classification='internal', env=None, kind='eval-fixture'):
+        packet = vibesec_provenance.seal(self.packet, kind, self.prov_key.encode())
         env = {**(self.env if env is None else env), vibesec_provenance.PEPPER_ENV: self.prov_key,
                self.sign_env_key: str(self.sign_key), 'HOME': str(self.root)}
         return provider.call('bedrock','architecture',classification,packet,self.root,env)
 
     def test_no_network_for_disallowed_data_or_missing_secret(self):
         with patch.object(provider, '_bedrock') as backend:
+            self.assertEqual(self.call('public', kind='review-packet')['state'], 'refused')
             self.assertEqual(self.call('confidential')['state'],'refused')
             self.assertEqual(self.call(env={'AWS_ACCESS_KEY_ID':'synthetic-access'})['state'],'missing')
             backend.assert_not_called()

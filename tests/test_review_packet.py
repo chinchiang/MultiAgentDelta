@@ -172,6 +172,7 @@ class CrossRoundPeerOpinions(unittest.TestCase):
                                             vibesec_signing.SIGNING_KEY_ENV: str(skey)})
             finally:
                 srv.shutdown()
+                srv.server_close()
             self.assertEqual(res["state"], "ran", res)
             self.assertEqual(res["round"], 2)
             self.assertIs(res["peer_opinions_included"], True)

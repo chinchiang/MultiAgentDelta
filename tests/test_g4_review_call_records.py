@@ -368,11 +368,11 @@ class ProviderCallRecordEndToEndTests(unittest.TestCase):
                 (D / "config/harness/roles/architecture.md").write_text("---\nprompt_version: architecture@2026-01-01.1\n---\nrole\n", encoding="utf-8")
                 mk = lambda model, **kw: {"family": "openai", "kind": "openai_compatible", "base_url": base,
                                           "api_key_env": "K", "model": model, "timeout_seconds": 0.4,
-                                          "allowed_data_classes": ["public", "internal"], "enabled": True, **kw}
+                                          "allowed_data_classes": ["public", "internal", "confidential"], "enabled": True, **kw}
                 (D / "config/providers.yaml").write_text(yaml.safe_dump({"providers": {
                     "ok": mk("m"), "slow": mk("slow"), "boom": mk("boom"),
                     "pub": mk("m", allowed_data_classes=["public"]),
-                }, "rotation": {"budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}), encoding="utf-8")
+                }, "rotation": {"sensitive_data_providers": ["ok", "slow", "boom"], "budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}), encoding="utf-8")
                 skey = D / "key"
                 pub = _gen_key(skey)
                 allowed = D / "allowed_signers"

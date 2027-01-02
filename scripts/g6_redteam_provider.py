@@ -5,7 +5,7 @@
   python3 scripts/g6_redteam_provider.py selftest
 
 redteam 會把目標的回應送給 provider 生成攻擊與評分。目標回應的資料分級由本腳本決定（受信任樹），workflow 只傳目標種類：
-  - lab（examples/vulnapp 靶場）：internal；
+  - lab（examples/vulnapp 靶場）：最低 confidential；
   - external（其他受測服務）：未分類 → 一律不送（規則 7：未分類資料留在地端；宣告分級的途徑見 #359）。
 候選依序為 anthropic-cloud、openai-cloud（只看有設定金鑰的；金鑰只看環境變數名稱是否有值，不讀出、不輸出），
 每個候選都要通過 vibesec_providers.may_send（enabled、allowed_data_classes、sensitive_data_providers）。
@@ -37,7 +37,7 @@ CANDIDATES = (
 )
 DATA_CLASS_ORDER = {"public": 0, "internal": 1, "confidential": 2, "pii": 3}
 # 目標種類 → 預設資料分級。None = 未分類（必須於 target-profiles.yaml 明確宣告 data_class，#359）
-TARGET_DATA_CLASS = {"lab": "internal", "external": None}
+TARGET_DATA_CLASS = {"lab": "confidential", "external": None}
 EXTERNAL_REASON = "外部目標的回應未宣告資料分級（target-profiles.yaml 缺 data_class），依規則 7 不送出評分"
 # 固定文字（與 #356 以前的 workflow 相同）：不從 providers.yaml 的 api_key_env 組字串再印出，
 # CodeQL 會依名稱把它當成密碼（py/clear-text-logging-sensitive-data，#230、#356）
@@ -47,7 +47,7 @@ PROMPTFOO_CONFIG = "config/promptfoo/promptfooconfig.yaml"
 
 def resolve_data_class(target_kind: str, target_url: str | None, root: pathlib.Path) -> tuple[str | None, str | None]:
     """依目標種類與受信任樹 target-profiles.yaml 決定資料分級（#359）。
-    - lab：預設 internal；若 profile 宣告更嚴格分級則從嚴；宣告檔無效 → 拒絕。
+    - lab：預設 confidential；若 profile 宣告更嚴格分級則從嚴；宣告檔無效 → 拒絕。
     - external：必須於 target-profiles.yaml 明確宣告 data_class；未宣告一律視為未分類（None），即使有地端 provider 也不猜測放行。"""
     default_dc = TARGET_DATA_CLASS[target_kind]
     if not target_url:
@@ -59,10 +59,10 @@ def resolve_data_class(target_kind: str, target_url: str | None, root: pathlib.P
     if target_kind == "external":
         if declared is None:
             return None, EXTERNAL_REASON
-        return declared, None
+        return vibesec_providers.project_class(declared), None
     # lab：取 default_dc 與 declared 中較嚴格者
     if declared is not None and DATA_CLASS_ORDER.get(declared, -1) > DATA_CLASS_ORDER.get(default_dc or "", -1):
-        return declared, None
+        return vibesec_providers.project_class(declared), None
     return default_dc, None
 
 
@@ -163,17 +163,20 @@ def selftest() -> list[str]:
         both = {"ANTHROPIC_API_KEY": secret, "OPENAI_API_KEY": secret}
         stale = D / "out.yaml"
 
-        # lab：依序挑 anthropic、openai；臨時設定的兩個 provider 欄位都換成該模型，其餘設定照舊
-        for label, env, want_name, want_pid in [
-            ("lab＋anthropic", both, "anthropic-cloud", f"anthropic:messages:{real_cfg['anthropic-cloud']['model']}"),
-            ("lab＋只有 openai", {"OPENAI_API_KEY": secret}, "openai-cloud", f"openai:chat:{real_cfg['openai-cloud']['model']}"),
-        ]:
+        # 低分級與雲端金鑰不能降低專案資料下限。
+        for env in (both, {"OPENAI_API_KEY": secret}):
             rc, out, text = run(real, "lab", env)
-            cfg = yaml.safe_load(text) if text else {}
-            if rc != 0 or out != f"provider={want_name}" or (cfg.get("redteam") or {}).get("provider") != want_pid \
-                    or ((cfg.get("defaultTest") or {}).get("options") or {}).get("provider") != want_pid \
-                    or not (cfg.get("redteam") or {}).get("plugins"):
-                fails.append(f"{label} → exit 0、provider={want_name}、臨時設定換成 {want_pid}（得到 {rc}、{out!r}）")
+            if rc or not out.startswith("skipped=") or "confidential" not in out or text is not None:
+                fails.append("只有雲端金鑰時不得傳送")
+        local = tree("local", lambda p: p["onprem_vllm"].update(enabled=True))
+        rc, out, text = run(local, "lab", {**both, "ONPREM_VLLM_API_KEY": secret})
+        cfg = yaml.safe_load(text) if text else {}
+        expected = {"id": "openai:chat:" + real_cfg["onprem_vllm"]["model"],
+                    "config": {"apiBaseUrl": real_cfg["onprem_vllm"]["base_url"], "apiKeyEnvar": "ONPREM_VLLM_API_KEY"}}
+        if (rc or out != "provider=onprem_vllm" or cfg.get("redteam", {}).get("provider") != expected
+                or cfg.get("defaultTest", {}).get("options", {}).get("provider") != expected
+                or not cfg.get("redteam", {}).get("plugins")):
+            fails.append("兩個 provider 欄位都必須採用核准的地端設定")
 
         # skipped：stdout 寫原因、不寫出臨時設定（先放一份舊檔，必須被刪掉）
         for label, root, kind, env, needle in [
@@ -182,7 +185,7 @@ def selftest() -> list[str]:
             ("external 沒有金鑰", real, "external", {}, EXTERNAL_REASON),
             ("兩個都 enabled: false", tree("off", lambda p: [p[n].update(enabled=False) for n, _, _ in CANDIDATES]),
              "lab", both, "enabled: false"),
-            ("兩個都不收 internal", tree("pub", lambda p: [p[n].update(allowed_data_classes=["public"]) for n, _, _ in CANDIDATES]),
+            ("兩個都不收 confidential", tree("pub", lambda p: [p[n].update(allowed_data_classes=["public"]) for n, _, _ in CANDIDATES]),
              "lab", both, "只收"),
         ]:
             stale.write_text("old: config\n", encoding="utf-8")
@@ -190,12 +193,12 @@ def selftest() -> list[str]:
             if rc != 0 or not out.startswith("skipped=") or needle not in out or text is not None:
                 fails.append(f"{label} → exit 0、skipped（原因含 {needle!r}）、不留臨時設定（得到 {rc}、{out!r}、設定 {text is not None}）")
 
-        # anthropic 不能收 internal → 換下一個有金鑰的候選
+        # 兩個雲端候選都不得接收專案內容
         for label, mutate in (("停用", lambda p: p["anthropic-cloud"].update(enabled=False)),
-                              ("不收 internal", lambda p: p["anthropic-cloud"].update(allowed_data_classes=["public"]))):
+                              ("不收 confidential", lambda p: p["anthropic-cloud"].update(allowed_data_classes=["public"]))):
             rc, out, _ = run(tree(f"one-{len(label)}", mutate), "lab", both)
-            if rc != 0 or out != "provider=openai-cloud":
-                fails.append(f"anthropic-cloud {label}、兩種金鑰都有 → 改挑 openai-cloud（得到 {rc}、{out!r}）")
+            if rc != 0 or not out.startswith("skipped="):
+                fails.append(f"anthropic-cloud {label}、兩種金鑰都有 → 不得改挑 openai-cloud（得到 {rc}、{out!r}）")
 
         # skipped 原因含換行也只輸出一行（workflow 直接寫進 GITHUB_OUTPUT）：暫時換掉原因常數來驗證這道防線
         saved = globals()["EXTERNAL_REASON"]
