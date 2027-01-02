@@ -45,9 +45,9 @@ class G6PromptfooWiringTests(unittest.TestCase):
                 EVAL, "python3 -I _trusted/scripts/g6_promptfoo_config.py", "python3 -I scripts/g6_promptfoo_config.py"),
             "eval ignores the renderer exit code": (EVAL, 'case "$prc" in', 'case "$other" in'),
             "eval runs promptfoo when undeclared": (
-                EVAL, '3) echo "::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;', "3) ;;"),
+                EVAL, "3) echo '::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）'; exit 0 ;;", "3) ;;"),
             "eval without a catch-all branch": (
-                EVAL, '*) echo "::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit ${prc}），記為 untested"; exit 0 ;;', ""),
+                EVAL, '*) echo \'::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit \'"${prc}"\'），記為 untested\'; exit 0 ;;', ""),
             "eval renders from another template": (
                 EVAL, "--template _trusted/config/promptfoo/tests.yaml", "--template config/promptfoo/tests.yaml"),
             "redteam runs the provider output, not the rendered config": (
