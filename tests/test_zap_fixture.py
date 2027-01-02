@@ -73,3 +73,22 @@ class ZapFixture(unittest.TestCase):
         self.assertIn(ZapRunner.BETA_SHA256, prepare)
         self.assertIn("sha256sum --check", prepare)
         self.assertIn("VIBESEC_ZAP_BETA=", prepare)
+
+    def test_beta_diagnostics(self):
+        self.assertTrue(hasattr(ZapRunner, "beta_observed"))
+        first = "WARN-NEW: Permissions Policy Header Not Set [10063] x 1 "
+        second = "PASS: Cross-Origin-Embedder-Policy [90004]"
+        self.assertTrue(ZapRunner.beta_observed(first + "\n" + second))
+        for log in ("", first, second, first + "\nDEBUG: rule [90004]"):
+            self.assertFalse(ZapRunner.beta_observed(log))
+
+    def test_truncated_download(self):
+        import http.client
+        def broken(*args, **kwargs):
+            raise http.client.IncompleteRead(b"partial")
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                with self.assertRaises(OSError):
+                    ZapRunner().stage_rules(Path(tmp), broken)
+            except http.client.HTTPException:
+                self.fail("下載中斷未正規化為 I/O 錯誤")

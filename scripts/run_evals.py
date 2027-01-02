@@ -1172,7 +1172,10 @@ class ZapRunner(Runner):
                 if not self.network:
                     raise OSError("離線評測需要預先備妥 VIBESEC_ZAP_BETA")
                 from fetch_gitleaks import https_download
-                (download or https_download)(url, dest, max_bytes=596114, opener=self.rule_opener().open)
+                try:
+                    (download or https_download)(url, dest, max_bytes=596114, opener=self.rule_opener().open)
+                except http.client.HTTPException as exc:
+                    raise OSError("ZAP 規則下載中斷") from exc
                 data = dest.read_bytes()
             if hashlib.sha256(data).hexdigest() != self.BETA_SHA256:
                 raise ValueError("ZAP 被動規則雜湊不符")
@@ -1180,6 +1183,12 @@ class ZapRunner(Runner):
         dest.write_bytes(self._beta)
         dest.chmod(0o644)
         return dest
+
+    @staticmethod
+    def beta_observed(log):
+        # 固定映像逐一列出已載入的掃描規則。正反例都要有執行證據，不要求命中。
+        observed = set(re.findall(r"^(?:PASS|WARN-NEW|FAIL-NEW|INFO|IGNORE): [^\r\n]+? \[(\d+)\](?: x \d+)?[ \t]*$", log, re.M))
+        return {"10063", "90004"} <= observed
 
     @staticmethod
     def baseline_ok(code):
@@ -1257,6 +1266,8 @@ class ZapRunner(Runner):
                 rep = pathlib.Path(d) / "report.json"
                 if not self.baseline_ok(p.returncode):
                     return None, f"ZAP baseline 執行失敗（exit {p.returncode}）"
+                if not self.beta_observed(p.stdout or ""):
+                    return None, "ZAP 缺少 beta 被動規則執行紀錄"
                 if dk("cp", f"{name}:/zap/wrk/report.json", str(rep)).returncode:
                     return None, "ZAP 報告複製失敗"
                 if not rep.exists():
