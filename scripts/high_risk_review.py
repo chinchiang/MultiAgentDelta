@@ -127,6 +127,13 @@ def evaluate(
     return {"valid": True, "errors": [], "by_id": by_id, "by_fingerprint": by_fp}
 
 
+def evaluate_project(record: dict, cfg: dict, **kwargs) -> dict:
+    ev = evaluate(record, cfg, **kwargs)
+    if ev["valid"] and (problem := g4_review.project_review_problem(record, cfg)):
+        return {"valid": False, "errors": [problem], "by_id": {}, "by_fingerprint": {}}
+    return ev
+
+
 def apply_to_findings(
     findings: list[dict],
     eval_result: dict | None,

@@ -23,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import yaml  # noqa: E402
 import vibesec_providers  # noqa: E402
+from target_profile import _UniqueKeyLoader
 
 DATA_CLASS_ORDER = {"public": 0, "internal": 1, "confidential": 2, "pii": 3}
 DEFAULT_ORCHESTRATOR = "anthropic-cloud"
@@ -35,14 +36,25 @@ def project_data_class(target_root: pathlib.Path, threat_model_rel: str = "docs/
     if not tm_path.is_relative_to(base) or not tm_path.is_file():
         return "confidential", f"目標缺少威脅模型 {threat_model_rel}，依 docs/08 §12 視為 confidential"
     try:
-        doc = yaml.safe_load(tm_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as e:
+        return model_data_class(tm_path.read_text(encoding="utf-8"), threat_model_rel)
+    except (OSError, UnicodeError) as e:
+        return "confidential", f"威脅模型無法讀取（{type(e).__name__}），依 docs/08 §12 視為 confidential"
+
+
+def model_data_class(text: str, threat_model_rel: str) -> tuple[str, str]:
+    """只判斷呼叫端提供的版本，避免用工作樹替代已提交的威脅模型。"""
+    try:
+        doc = yaml.load(text, Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as e:
         return "confidential", f"威脅模型無法讀取或解析（{type(e).__name__}），依 docs/08 §12 視為 confidential"
     if not isinstance(doc, dict):
         return "confidential", "威脅模型頂層不是對映，依 docs/08 §12 視為 confidential"
     assets = doc.get("assets")
     if not isinstance(assets, list) or not assets:
         return "confidential", "威脅模型缺少 assets[]，依 docs/08 §12 視為 confidential"
+    # secret 與無效項目都不能蓋掉其他資產已宣告的 pii。
+    if any(isinstance(a, dict) and a.get("sensitivity") == "pii" for a in assets):
+        return "pii", f"{threat_model_rel} 含 pii 資產"
     highest: str | None = None
     for a in assets:
         if not isinstance(a, dict):
@@ -53,7 +65,7 @@ def project_data_class(target_root: pathlib.Path, threat_model_rel: str = "docs/
         if highest is None or DATA_CLASS_ORDER[sens] > DATA_CLASS_ORDER[highest]:
             highest = sens
     assert highest is not None
-    return highest, f"取自 {threat_model_rel} assets[].sensitivity 最高等級（{highest}）"
+    return vibesec_providers.project_class(highest), f"最低 confidential，取自 {threat_model_rel} assets[].sensitivity 最高等級（{highest}）"
 
 
 def check_orchestrator(config: dict, data_class: str, orchestrator_provider: str = DEFAULT_ORCHESTRATOR) -> tuple[bool, str]:
@@ -107,11 +119,11 @@ def selftest() -> list[str]:
         (t / "docs").mkdir()
         (t / "docs/threat-model.yaml").write_text("assets:\n  - id: a1\n    sensitivity: internal\n", encoding="utf-8")
         dc2, _ = project_data_class(t)
-        if dc2 != "internal":
-            fails.append(f"internal 威脅模型應回 internal（得到 {dc2}）")
+        if dc2 != "confidential":
+            fails.append(f"internal 威脅模型應回 confidential（得到 {dc2}）")
         ok2, _ = check_orchestrator(cfg, dc2, "anthropic-cloud")
-        if not ok2:
-            fails.append("internal 應允許 anthropic-cloud 擔任 orchestrator")
+        if ok2:
+            fails.append("專案資料不得允許 anthropic-cloud 擔任 orchestrator")
     return fails
 
 

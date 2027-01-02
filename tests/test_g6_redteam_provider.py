@@ -55,7 +55,7 @@ class TestG6ExternalDataClass(unittest.TestCase):
         self.assertIn("data_class", out)
         self.assertIsNone(cfg)
 
-    def test_external_internal_uses_cloud_provider(self):
+    def test_external_internal_blocks_cloud_provider(self):
         root = self.make_tree({"https://staging.example:443": {"name": "stg", "data_class": "internal", "checks": {}}})
         rc, out, cfg = self.run_cli(
             root,
@@ -63,9 +63,9 @@ class TestG6ExternalDataClass(unittest.TestCase):
             {"ANTHROPIC_API_KEY": self.secret},
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(out, "provider=anthropic-cloud")
-        self.assertIsNotNone(cfg)
-        self.assertTrue(str(cfg["redteam"]["provider"]).startswith("anthropic:messages:"))
+        self.assertTrue(out.startswith("skipped="))
+        self.assertIn("confidential", out)
+        self.assertIsNone(cfg)
 
     def test_external_confidential_rejects_cloud_and_uses_onprem(self):
         root = self.make_tree(

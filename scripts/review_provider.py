@@ -143,7 +143,8 @@ def _openai(p: dict, key: str, system: str, user: str) -> tuple[dict, str | None
             d = _post(url, {"Authorization": f"Bearer {key}"}, body, p.get("timeout_seconds", 120), direct=bool(p.get(DIRECT)))
             break
         except urllib.error.HTTPError as e:
-            msg = e.read(4096).decode(errors="replace")[:500]
+            with e:
+                msg = e.read(4096).decode(errors="replace")[:500]
             if e.code == 400 and "max_tokens" in msg and "max_tokens" in body:
                 body["max_completion_tokens"] = body.pop("max_tokens"); notes.append("改用 max_completion_tokens"); continue
             if e.code == 400 and "temperature" in msg and "temperature" in body:
@@ -196,7 +197,7 @@ def _bedrock(p, key, system, user, env, profile=""):
             session = boto3.Session(aws_access_key_id=key, aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
                                     aws_session_token=env.get("AWS_SESSION_TOKEN"), region_name=region)
         # 直連的 provider（#570）：proxies={} 讓 botocore 不讀環境變數的 proxy（None 才會去讀）
-        direct = {"proxies": {}} if p.get(DIRECT) else {}
+        direct = {"proxies": {}, "ignore_configured_endpoint_urls": True} if p.get(DIRECT) else {}
         client = session.client("bedrock-runtime", config=Config(connect_timeout=15,
                                 read_timeout=p.get("timeout_seconds", 120), retries={"max_attempts": 0}, **direct))
         inference = {"maxTokens": p.get("max_tokens", 4096), "temperature": p.get("temperature", 0)}
@@ -379,6 +380,8 @@ def _call(provider: str, role: str, data_class: str, packet: dict, root: pathlib
         raise ValueError(f"審查包的 data_class {declared!r} 不是 {'／'.join(DATA_CLASSES)} 之一")
     if declared is not None and DATA_CLASSES.index(declared) > DATA_CLASSES.index(data_class):
         data_class = declared   # 取較嚴格者：--data-class 不能把審查包自己宣告的分級往下降（規則 7）
+    if kind == "review-packet":
+        data_class = vibesec_providers.project_class(data_class)
     out = {"provider": provider, "family": p.get("family"), "model": p.get("model"), "role": role,
            "prompt_version": prompt_version, "data_class": data_class, "state": None, "opinion": None, "note": None,
            "round": round_no, "peer_opinions_included": peer_opinions_included}
@@ -553,6 +556,14 @@ def selftest() -> list[str]:
             "flip": mk("flip"), "needhint": mk("needhint"), "bad": mk("bad"), "nojson": mk("nojson"), "noopinions": mk("noopinions"), "badconcern": mk("badconcern"), "badverdict": mk("badverdict"), "norationale": mk("norationale"), "noev": mk("noev"), "http500": mk("http500")},
             "rotation": {"sensitive_data_providers": ["onprem"],
                          "budget": {"max_calls_per_run": 400, "max_calls_per_finding": 24}}}))
+        # 測試用回環服務模擬已核准的地端接收者，保留負例。
+        config_file = root / "config/providers.yaml"
+        local = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+        for name, item in local["providers"].items():
+            if name not in ("pub", "leaky", "onprem"):
+                item["allowed_data_classes"].append("confidential")
+                local["rotation"]["sensitive_data_providers"].append(name)
+        config_file.write_text(yaml.safe_dump(local), encoding="utf-8")
         # 來源標記（#329）與簽章私鑰（#321）：皆以暫存測試金鑰注入，不碰真的家目錄
         from vibesec_provenance import PEPPER_ENV, seal
         PK, home = "p" * 40, str(root)
@@ -713,6 +724,7 @@ def selftest() -> list[str]:
         if r["state"] != "error" or calls.get("http500") != 1: fails.append(f"HTTP 錯誤不重試：{r}／{calls.get('http500')}")
         if output_contract({"output_contract": "finding-opinion", **g4}) != "finding-opinion": fails.append("明列 output_contract 優先")
     srv.shutdown()
+    srv.server_close()
     # 本 repo 的 providers.yaml（#537）：內網 provider 預設停用 → confidential 審查包 refused、不連線；
     # 提供本機覆寫檔後通過分級判斷（沒有金鑰 → missing，同樣不連線）。能收 confidential 的集合與修改前相同
     with tempfile.TemporaryDirectory() as d:
@@ -731,9 +743,13 @@ def selftest() -> list[str]:
         r = call("intranet-glm", "architecture", "confidential", pk, root, env)
         if r["state"] != "refused" or "enabled: false" not in (r["note"] or ""):
             fails.append(f"沒有覆寫檔：intranet-glm → refused（enabled: false）（得到 {r['state']}、{r['note']!r}）")
+        trusted = yaml.safe_load((root / "config/providers.yaml").read_text(encoding="utf-8"))
+        for name in ("intranet-glm", "intranet-deepseek"):
+            trusted["providers"][name]["base_url"] = "https://llm.corp.override-host.net/v1"
+        (root / "config/providers.yaml").write_text(yaml.safe_dump(trusted), encoding="utf-8")
         (root / "config/providers.local.yaml").write_text(yaml.safe_dump({"providers": {
-            "intranet-glm": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"},
-            "intranet-deepseek": {"enabled": True, "base_url": "https://llm.corp.override-host.net/v1"}}}), encoding="utf-8")
+            "intranet-glm": {"enabled": True},
+            "intranet-deepseek": {"enabled": True}}}), encoding="utf-8")
         after = receivers()
         if after != ["intranet-deepseek", "intranet-glm", "lmstudio-local"]:
             fails.append(f"有覆寫檔：能收 confidential 的應與修改前相同（intranet-deepseek、intranet-glm、lmstudio-local），得到 {after}")

@@ -50,6 +50,13 @@ class TestHighRiskReview(unittest.TestCase):
             "recorded_by": {"handle": "alice", "at": "2026-12-31T00:00:00Z"},
         }
 
+    def test_old_internal_calls_are_not_current_project_evidence(self):
+        ev = high_risk_review.evaluate_project(self.record, self.cfg, call_records=self.calls,
+                                               verify_call=lambda *_: (True, "ok"))
+        self.assertFalse(ev["valid"])
+        self.assertIn("confidential", ev["errors"][0])
+        self.assertEqual(ev["by_id"], {})
+
     def test_two_valid_families_with_matching_blob_passes(self):
         ev = high_risk_review.evaluate(
             self.record, self.cfg,

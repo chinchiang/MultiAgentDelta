@@ -52,6 +52,8 @@ class ProviderProxy(unittest.TestCase):
     def setUp(self):
         self.at_provider, self.at_proxy = [], []
         self.provider, self.proxy = serve(self.at_provider), serve(self.at_proxy)
+        self.addCleanup(self.provider.server_close)
+        self.addCleanup(self.proxy.server_close)
         self.addCleanup(self.provider.shutdown)
         self.addCleanup(self.proxy.shutdown)
         self.base = f"http://127.0.0.1:{self.provider.server_address[1]}"
@@ -100,7 +102,8 @@ class ProviderProxy(unittest.TestCase):
         self.assertEqual(len(self.at_provider), 1)
 
     def test_a_plain_http_endpoint_does_not_pass_through_the_proxy_even_when_not_sensitive(self):
-        r = review_provider.call("plain", "architecture", "internal", self.packet, self.root, self.env)
+        packet = seal({"fixture": "synthetic"}, "eval-fixture", PEPPER.encode())
+        r = review_provider.call("plain", "architecture", "internal", packet, self.root, self.env)
         self.assertEqual(r["state"], "ran", r)
         self.assertEqual(self.at_proxy, [], "純 HTTP 的請求以明文經過了 proxy")
         self.assertEqual(len(self.at_provider), 1)

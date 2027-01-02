@@ -86,9 +86,11 @@ class Checks(unittest.TestCase):
                    rotation=dict(sensitive_data_providers=["local"]))
         self.put("config/providers.yaml", cfg)
         self.put("config/providers.local.yaml", {"providers": {"local": {"base_url": "https://127.0.0.1:8888/v1"}}})
+        self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=2)
+        self.put("config/providers.local.yaml", {"providers": {"local": {"enabled": True}}})
         result = self.run_report("review_boundaries", self.base, self.base, "--reference-class", "internal", code=1)
         self.assertTrue(result["below_reference"])
-        self.assertEqual(result["changed_endpoints"], 1)
+        self.assertEqual(result["changed_endpoints"], 0)
         self.assertEqual(result["relative_scripts"], [1])
         self.assertEqual(result["temporary_paths"], [2])
         self.assertNotIn("127.0.0.1:8888", json.dumps(result))
@@ -109,7 +111,7 @@ class Checks(unittest.TestCase):
         key = "unit-test-synthetic-pepper-value-123456"
         env = {provenance.PEPPER_ENV: key, "K": "fixture", "HOME": str(self.base)}
         with patch.object(review_provider, "_post") as send:
-            for declared, requested in [("pii", "public"), ("public", "confidential")]:
+            for declared, requested in [("pii", "public"), ("public", "confidential"), ("public", "public")]:
                 packet = provenance.seal(dict(data_class=declared, round=1), "review-packet", key.encode())
                 result = review_provider.call("sample", "test", requested, packet, self.base, env)
                 self.assertEqual(result["state"], "refused")

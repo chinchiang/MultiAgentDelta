@@ -26,7 +26,7 @@ Claude Code 的 reviewer sub-agent 能自己讀 repo，scripts/review_provider.p
     被測程式碼的 `gitleaks:allow` 註解不採信
     （--ignore-gitleaks-allow）：那是被測專案自己寫的，不能決定祕密要不要送出去。
     gitleaks 缺席或失敗 → 無法確認祕密已遮罩，不產生審查包（exit 2）。審查包的資料分級取自 --base（必須宣告，否則不產生）；
-    gitleaks 有命中時至少提升為 confidential（docs/08 §12：含祕密，即使已遮罩；pii 不降），--base 宣告的 internal／public 不沿用（#489）。
+    所有專案審查包至少為 confidential（docs/08 §12：含祕密，即使已遮罩；pii 不降），--base 宣告的 internal／public 不沿用（#489）。
     --base 內容一併掃描遮罩。
   - 超過 --max-bytes → 不產生（exit 2），不默默截斷：截斷後的審查包會讓模型以為看到了全部。
 離開碼：0 產生；2 無法產生（缺指紋金鑰、缺 gitleaks、掃描失敗、遮罩後仍有殘留、超過上限、找不到 commit 或威脅模型）；
@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse, hashlib, hmac, json, os, pathlib, re, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from harness_data_guard import model_data_class  # noqa: E402
 import vibesec_provenance as provenance   # noqa: E402  金鑰讀取與來源標記只有一份（#329）
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -44,7 +45,6 @@ REF = re.compile(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):\d+")
 DATA_CLASSES = ("public", "internal", "confidential", "pii")
 ROUNDS = (1, 2, 3)   # docs/09 §4：第 1 輪獨立，之後最多兩輪交叉
 OPINION_KEYS = ("opinions", "review", "verdict", "rationale", "minority", "peer_opinions")   # 第 1 輪的 --base 不得帶他人意見（規則 6）
-SECRET_DATA_CLASS = "confidential"   # gitleaks 有命中時的最低分級（config/providers.yaml：confidential 含遮罩祕密的片段）
 BASE_SCAN_NAME = ".vibesec-packet-base.json"   # 掃描用的暫存檔名（不會出現在 git 追蹤的路徑）
 PEER_SCAN_NAME = ".vibesec-packet-peers.json"   # 交叉輪其他意見的掃描暫存檔名（#468，規則 7）
 # 遮罩專用設定：G2 的 config/gitleaks.toml 有全域 allowlist（lock 檔路徑、sample／canary 等 stopwords、${VAR} 樣式）
@@ -333,12 +333,13 @@ def build(base: dict, target: pathlib.Path, commit: str = "HEAD", diff_base: str
     scope_blobs = {mask(name, hits, pepper): _git(target, "rev-parse", f"{sha}:{name}").strip() for name in scope_paths}
     skipped = [mask(name, hits, pepper) for name in skipped]
     pkt = mask_obj(dict(base), hits, pepper)
+    project_class, _ = model_data_class(tm, threat_model)
     raised = ""
-    if hits and DATA_CLASSES.index(pkt["data_class"]) < DATA_CLASSES.index(SECRET_DATA_CLASS):
+    if DATA_CLASSES.index(pkt["data_class"]) < DATA_CLASSES.index(project_class):
         # 含祕密（即使已遮罩）→ 至少 confidential（docs/08 §12、#489）；pii 不降
-        raised = (f"資料分級由 --base 宣告的 {pkt['data_class']} 提升為 {SECRET_DATA_CLASS}：含祕密的片段即使已遮罩，"
+        raised = (f"資料分級由 --base 宣告的 {pkt['data_class']} 提升為 {project_class}：專案資料即使未命中祕密，"
                   "也只能送給允許該分級的 provider（docs/08 §12）。")
-        pkt["data_class"] = SECRET_DATA_CLASS
+        pkt["data_class"] = project_class
     pkt["target"] = {**(base.get("target") or {}), "commit": sha, "scope": scope,
                      "note": "唯讀審查被測專案；只能依本審查包判斷。source_files 是 commit 的原文，每行前綴為行號，引用時用 path:line。" + UNTRUSTED_NOTE}
     if diff_base:
@@ -412,6 +413,7 @@ def selftest() -> list[str]:
                                          {"K": "k", PEPPER_ENV: K.decode(), "HOME": d})
         finally:
             srv.shutdown()
+            srv.server_close()
         # 確認是分級擋下的（不是來源標記、角色檔或設定出錯而 refused）
         if r["state"] != "refused" or sent or r["data_class"] != "confidential" or "confidential" not in (r["note"] or ""):
             return f"得到 state={r['state']!r}、data_class={r['data_class']!r}、note={r['note']!r}、送出 {len(sent)} 次"
@@ -532,10 +534,10 @@ def selftest() -> list[str]:
               lambda: None if build({**base, "data_class": "pii"}, repo, scan=fake, pepper=K)["data_class"] == "pii" else "分級被改了")
         def t_no_hit():
             p = build(base, repo, scan=lambda texts: [], pepper=K)
-            if p["data_class"] != "internal":
+            if p["data_class"] != "confidential":
                 return f"得到 {p['data_class']!r}"
-            return "沒有提升卻寫了提升" if "提升為" in p["source_files_note"] else None
-        check("沒有命中時，分級沿用 --base 的 internal、note 不提提升", t_no_hit)
+            return "缺少提升說明" if "提升為" not in p["source_files_note"] else None
+        check("沒有命中時仍提升至 confidential 並記錄原因", t_no_hit)
         check("命中祕密的審查包，只收 public／internal 的 provider 必須 refused、不送出", lambda: t_refused_after_hit(pkt))
         # 輪次（#501）：寫進審查包；第 1 輪拒絕帶他人意見的 --base（任何深度），第 2 輪起允許
         def t_round():

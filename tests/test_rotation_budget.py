@@ -85,16 +85,16 @@ class ReviewProviderBudgetRuntimeTest(unittest.TestCase):
         (tmp / "config/harness/roles").mkdir(parents=True)
         (tmp / "config/harness/roles/architecture.md").write_text(
             "---\nprompt_version: architecture@2026-01-01.1\n---\n角色\n", encoding="utf-8")
-        rot: dict = {"sensitive_data_providers": []}
+        rot: dict = {"sensitive_data_providers": ["local"]}
         if budget is not None:
             rot["budget"] = budget
         cfg = {
             "providers": {
-                "openai-cloud": {
+                "local": {
                     "enabled": True, "family": "openai", "kind": "openai_compatible",
                     "base_url": self.base_url, "api_key_env": "TEST_KEY",
                     "model": "gpt-5", "timeout_seconds": 5,
-                    "allowed_data_classes": ["public", "internal"],
+                    "allowed_data_classes": ["public", "internal", "confidential"],
                 }
             },
             "rotation": rot,
@@ -130,14 +130,14 @@ class ReviewProviderBudgetRuntimeTest(unittest.TestCase):
 
             # 發現 A 第 1、2 次放行
             for i in range(2):
-                r = review_provider.call("openai-cloud", "architecture", "internal",
+                r = review_provider.call("local", "architecture", "internal",
                                          self._packet("VS-20261231-aaaa1111", pepper), root, env, budget_dir=bdir)
                 self.assertEqual(r["state"], "ran", r)
                 self._write_record(bdir, i, r)
             self.assertEqual(self.hits, 2)
 
             # 發現 A 第 3 次達 max_calls_per_finding=2 → refused、0 次新增 HTTP
-            r_cap_f = review_provider.call("openai-cloud", "architecture", "internal",
+            r_cap_f = review_provider.call("local", "architecture", "internal",
                                            self._packet("VS-20261231-aaaa1111", pepper), root, env, budget_dir=bdir)
             self.assertEqual(r_cap_f["state"], "refused")
             self.assertTrue(r_cap_f.get("budget_exhausted"))
@@ -147,14 +147,14 @@ class ReviewProviderBudgetRuntimeTest(unittest.TestCase):
             self._write_record(bdir, 99, r_cap_f)
 
             # 發現 B 第 1 次（累計 run=2 < 3）仍可放行
-            r_b = review_provider.call("openai-cloud", "architecture", "internal",
+            r_b = review_provider.call("local", "architecture", "internal",
                                        self._packet("VS-20261231-bbbb2222", pepper), root, env, budget_dir=bdir)
             self.assertEqual(r_b["state"], "ran", r_b)
             self._write_record(bdir, 2, r_b)
             self.assertEqual(self.hits, 3)
 
             # 發現 C 第 1 次達 max_calls_per_run=3 → refused、0 次新增 HTTP
-            r_cap_r = review_provider.call("openai-cloud", "architecture", "internal",
+            r_cap_r = review_provider.call("local", "architecture", "internal",
                                            self._packet("VS-20261231-cccc3333", pepper), root, env, budget_dir=bdir)
             self.assertEqual(r_cap_r["state"], "refused")
             self.assertTrue(r_cap_r.get("budget_exhausted"))
@@ -165,7 +165,7 @@ class ReviewProviderBudgetRuntimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tmp = pathlib.Path(d)
             root, env = self._setup_root(tmp, budget=None)
-            r = review_provider.call("openai-cloud", "architecture", "internal",
+            r = review_provider.call("local", "architecture", "internal",
                                      self._packet("VS-20261231-aaaa1111", env[provenance.PEPPER_ENV]), root, env)
             self.assertEqual(r["state"], "refused")
             self.assertIn("rotation.budget", r["note"])

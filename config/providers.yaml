@@ -130,10 +130,10 @@ providers:
   # ------------------------------------------------------------ 內網 LLM 範例
   # 組織內網的 OpenAI 相容端點。人工決定（2026-10-10，repo 擁有者）：視同地端，允許四種分級（AGENTS.md 規則 7）。
   # 本檔只放範例佔位、預設停用：實際端點依組織而異，不寫進公開的範本（#537）。
-  # 要使用時，在不入版控的 config/providers.local.yaml 覆寫（見本檔最後的說明），例如：
+  # 請先在組織的受信任樹設定端點，再於 config/providers.local.yaml 啟用（見本檔最後的說明），例如：
   #   providers:
-  #     intranet-glm:      {enabled: true, base_url: https://<內網主機>/v1}
-  #     intranet-deepseek: {enabled: true, base_url: https://<內網主機>/v1}
+  #     intranet-glm:      {enabled: true}
+  #     intranet-deepseek: {enabled: true}
   # 連不到 → state: error，審查記 incomplete，不改送雲端。
   # GLM 與 DeepSeek 是兩個不同 family：兩者都可用時，高風險審查的 2 family 可完全在內網達成。
   intranet-glm:
@@ -147,7 +147,7 @@ providers:
     temperature: 0
     json_mode: true                   # 端點不支援 response_format 時改 false，靠事後契約驗證
     allowed_data_classes: [public, internal, confidential, pii]
-    enabled: false                    # 在 config/providers.local.yaml 提供實際 base_url 後改 true
+    enabled: false                    # 在受信任設定核准 base_url 後改 true
 
   intranet-deepseek:
     family: deepseek
@@ -160,7 +160,7 @@ providers:
     temperature: 0
     json_mode: true
     allowed_data_classes: [public, internal, confidential, pii]
-    enabled: false                    # 在 config/providers.local.yaml 提供實際 base_url 後改 true
+    enabled: false                    # 在受信任設定核准 base_url 後改 true
 
   # --------------------------------------------------------- 本機 LM Studio
   # 只聽 127.0.0.1，資料不離開本機 → 四種分級皆可。family 依載入的權重填（nemotron = nvidia）；
@@ -213,13 +213,11 @@ rotation:
     max_calls_per_finding: 24         # 4 角色 × 2 family × 3 輪
 
 # ------------------------------------------------------------- 本機覆寫（#537）
-# config/providers.local.yaml（.gitignore，不入版控）：本機或組織自己的端點寫在這裡，由
+# config/providers.local.yaml（.gitignore，不入版控）：只覆寫非敏感路由設定，由
 # scripts/vibesec_providers.py 的 load_config 合併到本檔。格式只有 providers 一個鍵，例如
 #   providers:
-#     intranet-glm: {enabled: true, base_url: https://<內網主機>/v1}
-# - 只能改本檔已有的 provider；可以改 allowed_data_classes 以外的任何設定（base_url、model、enabled、family…）。
-#   注意：改 kind、base_url 就是改「資料送到哪裡」，改 family 會影響「至少兩個 family」的計算（AGENTS.md 規則 6、7）。
-#   例如把能收 pii 的內網 provider 的 base_url 改成雲端端點，pii 就會送到雲端：覆寫檔只放本機確實是地端／內網的端點。
+#     intranet-glm: {enabled: true}
+# - 敏感 provider 的 base_url、kind 與區域只採受信任設定。請在組織私有受信任樹核准，勿將內網位址提交到公開範本。
 # - allowed_data_classes 與 rotation 只由本檔決定（AGENTS.md 規則 7：哪個 provider 收哪些分級要經 PR 審查）。
 # - 覆寫檔壞掉、寫了不准改的鍵或不存在的 provider → 載入失敗，審查不送出任何內容（fail-closed）。
 # - CI 從受信任樹（_trusted/）讀設定，那裡沒有覆寫檔；validate 發現覆寫檔被 git 追蹤就報錯。

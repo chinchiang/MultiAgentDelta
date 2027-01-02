@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 class AgentIsolation(unittest.TestCase):
     def test_default_runtime_has_no_external_network(self):
-        config = yaml.safe_load((ROOT / "containers/c-claude/compose.yaml").read_text())
+        config = yaml.safe_load((ROOT / "containers/c-claude/compose.yaml").read_text(encoding="utf-8"))
         agent = config["services"]["c-claude"]
         self.assertEqual(agent.get("network_mode"), "none")
         self.assertFalse(agent.get("environment"))
@@ -21,7 +21,7 @@ class AgentIsolation(unittest.TestCase):
 
 class ToolIsolation(unittest.TestCase):
     def test_evals_exports_only_scanner_commands(self):
-        action = yaml.safe_load((ROOT / ".github/actions/vibesec-pip-install/action.yml").read_text())
+        action = yaml.safe_load((ROOT / ".github/actions/vibesec-pip-install/action.yml").read_text(encoding="utf-8"))
         run = action["runs"]["steps"][0]["run"]
         self.assertIn("requirements-evals.txt", run)
         self.assertIn("python3 -I -m venv", run)

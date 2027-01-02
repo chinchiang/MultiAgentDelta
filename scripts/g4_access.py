@@ -182,7 +182,7 @@ def find_external_record(target: pathlib.Path, commit: str, cfg: dict, controls:
         except (OSError, json.JSONDecodeError):
             return None
         return data if isinstance(data, dict) else None
-    ev = g4_review.evaluate(rec, cfg, controls, path, call_record_loader=_load_ext_call)
+    ev = g4_review.evaluate_project(rec, cfg, controls, path, call_record_loader=_load_ext_call)
     if ev["errors"]:
         return None, None, None, f"{rel} 違規：{ev['errors'][0]}", None
     scope_problem = g4_review.review_scope_problem(rec, None, commit, repo=target)   # 審查範圍不得是空的（#571）
@@ -286,13 +286,25 @@ def selftest() -> list[str]:
         return [f"找不到 {STATIC_SCRIPT}"]
     from vibesec_policy import tree_copy
     with tree_copy("mode: shadow") as shadow_tree, tree_copy("mode: enforce") as enforce_tree:
-        return _selftest(shadow_tree, enforce_tree)
+        from unittest.mock import patch
+        cfg = g4_review.load_cfg()
+        for name in ("intranet-glm", "intranet-deepseek"):
+            cfg["provider_enabled"][name] = True
+        with patch.object(g4_review, "load_cfg", return_value=cfg):
+            return _selftest(shadow_tree, enforce_tree)
 
 
 def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str]:
     from jsonschema import Draft202012Validator
     import yaml
     fails: list[str] = []
+    def clean_record(commit):
+        rec = g4_review._example()
+        rec.update(commit=commit, scope="full", diff_base=None, findings=[], data_class="confidential",
+                   providers=[dict(provider="intranet-glm", family="glm", model="GLM-5.3-Flash-FP8", state="ran"),
+                              dict(provider="intranet-deepseek", family="deepseek", model="DeepSeek-V4-Flash", state="ran")])
+        return rec
+
     schema = Draft202012Validator(json.loads((ROOT / "schemas/gate-result.schema.json").read_text(encoding="utf-8")))
     static = lambda tree: tree / "scripts/g4_static.py"
     script = static(shadow_tree)   # 固定 shadow：有 blocking 也 exit 0（enforce 的退出碼另外測）
@@ -495,7 +507,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         saved_signers = g4_review.ALLOWED_SIGNERS
         g4_review.ALLOWED_SIGNERS = signers
         try:
-            rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
+            rec = clean_record(c1)
             for c in rec["coverage"]:
                 c.update(state="pass", reason=None)
             rec = attach_signed_calls(rec, home)
@@ -543,7 +555,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
             rec_human = g4_review._example(); rec_human.update(commit=c1, scope="full", diff_base=None)   # 有待人工裁決的發現：照 g4_review 的規則推導
             put(rec_human); git(home, "commit", "-qam", "needs ruling"); git(home, "update-ref", "refs/remotes/origin/main", "HEAD")
             g, why, _ = ext("外部紀錄待裁決")
-            ev = g4_review.evaluate(rec_human, g4_review.load_cfg(), g4_review.known_controls())
+            ev = g4_review.evaluate_project(rec_human, g4_review.load_cfg(), g4_review.known_controls())
             expected = g4_review.derive_gate(none_gate, rec_human, ev, None, rel)[0]["status"]
             if g["status"] != expected or "待人工裁決" not in why:
                 fails.append(f"外部紀錄的狀態照 g4_review 的規則推導（預期 {expected}，得到 {g['status']}：{why}）")
@@ -581,7 +593,7 @@ def _selftest(shadow_tree: pathlib.Path, enforce_tree: pathlib.Path) -> list[str
         spub2 = pathlib.Path(str(skey2) + ".pub").read_text(encoding="utf-8").strip().split()[:2]
         signers2 = D / "allowed_signers_2"
         signers2.write_text(f'selftest namespaces="{vibesec_signing.NAMESPACE}" {" ".join(spub2)}\n', encoding="utf-8")
-        rec = g4_review._example(); rec.update(commit=c1, scope="full", diff_base=None, findings=[])
+        rec = clean_record(c1)
         for c in rec["coverage"]:
             c.update(state="pass", reason=None)
         c1_app_blob = git(repo, "rev-parse", f"{c1}:app.py").stdout.strip()

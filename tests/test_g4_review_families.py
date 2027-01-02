@@ -232,8 +232,10 @@ class LocalOverride(Base):
         return root
 
     def test_enabled_by_the_override_counts(self):
-        root = self.tree({"providers": {n: {"enabled": True, "base_url": "https://llm.corp.test-override.net/v1"}
+        root = self.tree({"providers": {n: {"enabled": True}
                                         for n in ("intranet-glm", "intranet-deepseek")}})
+        cfg = root / "config/providers.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("llm.example.internal", "llm.corp.test-override.net"), encoding="utf-8")
         ev = self.evaluate(record(self.RECORD, data_class="confidential"), cfg=g4_review.load_cfg(root))
         self.assertEqual(ev["families"], 2)
         self.assertEqual(ev["incomplete"], [])
