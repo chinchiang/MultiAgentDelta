@@ -251,21 +251,21 @@ def _set_keys(d: dict) -> set[str]:
     return {k for k, v in d.items() if v not in (None, False, [], {}, "")}
 
 
-def _interpolated_at(obj, where: str, seen=None) -> str | None:
-    """第一個含 $（變數展開）的字串位置；展開後的值無法從 repo 驗證。"""
-    if isinstance(obj, str):
-        return where if "$" in obj else None
-    # YAML 錨點可共用同一子樹，每次檢查同一容器只走訪一次。
-    if seen is None:
-        seen = set()
-    if id(obj) in seen:
-        return None
-    seen.add(id(obj))
-    items = obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()
-    for k, v in items:
-        hit = _interpolated_at(v, f"{where}.{k}" if isinstance(obj, dict) else f"{where}[{k}]", seen)
-        if hit:
-            return hit
+def _interpolated_at(obj, where: str) -> str | None:
+    """用迭代走訪共用子樹。展開後的值無法從 repo 驗證。"""
+    seen = set()
+    stack = [(obj, where)]
+    while stack:
+        value, pos = stack.pop()
+        if isinstance(value, str) and "$" in value:
+            return pos
+        if not isinstance(value, (list, dict)) or id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, dict):
+            stack.extend((value[key], f"{pos}.{key}") for key in reversed(value))
+        else:
+            stack.extend((value[i], f"{pos}[{i}]") for i in reversed(range(len(value))))
     return None
 
 

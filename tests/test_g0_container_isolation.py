@@ -174,6 +174,15 @@ class ContainerIsolationTest(unittest.TestCase):
         path.write_text("services: {agent: {image: a, command: &args [a], entrypoint: *args}}", encoding="utf-8")
         self.assertEqual(self.findings(rel), [])
 
+    def test_deep_shared_command(self):
+        value = "$VALUE"
+        for _ in range(sys.getrecursionlimit() + 1):
+            value = [value]
+        try:
+            self.assertTrue(g0_trifecta._interpolated_at(value, ".command"))
+        except RecursionError:
+            self.fail("深層子樹應可回報變數位置")
+
     def test_build_inputs(self):
         self.compose()
         box = self.root / "sandbox"
