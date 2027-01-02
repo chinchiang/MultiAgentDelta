@@ -251,13 +251,19 @@ def _set_keys(d: dict) -> set[str]:
     return {k for k, v in d.items() if v not in (None, False, [], {}, "")}
 
 
-def _interpolated_at(obj, where: str) -> str | None:
+def _interpolated_at(obj, where: str, seen=None) -> str | None:
     """第一個含 $（變數展開）的字串位置；展開後的值無法從 repo 驗證。"""
     if isinstance(obj, str):
         return where if "$" in obj else None
+    # YAML 錨點可共用同一子樹，每次檢查同一容器只走訪一次。
+    if seen is None:
+        seen = set()
+    if id(obj) in seen:
+        return None
+    seen.add(id(obj))
     items = obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()
     for k, v in items:
-        hit = _interpolated_at(v, f"{where}.{k}" if isinstance(obj, dict) else f"{where}[{k}]")
+        hit = _interpolated_at(v, f"{where}.{k}" if isinstance(obj, dict) else f"{where}[{k}]", seen)
         if hit:
             return hit
     return None
@@ -342,6 +348,8 @@ def _build_problem(build, compose_dir: Path, root: Path) -> str | None:
 
 def _service_problem(svc: dict, compose_dir: Path, root: Path) -> str | None:
     """service 層級：鍵只限允許清單、不得變數展開、不得共用主機或其他容器的 namespace、security_opt 只能加強。"""
+    if "env_file" in svc:
+        return "的 env_file 無法驗證"
     extra = sorted(_set_keys(svc) - _SERVICE_KEYS)
     if extra:
         return f"的鍵 {'、'.join(extra)} 未列入允許清單（可帶入主機檔案或權限，無法驗證）"
@@ -355,7 +363,7 @@ def _service_problem(svc: dict, compose_dir: Path, root: Path) -> str | None:
         # 共用其他容器的 pid／ipc namespace：可經 /proc/<pid>/root 讀到那個容器（可能有 bind mount）的檔案；network 只共用網路
         if k != "network_mode" and mode.startswith(("service:", "container:")):
             return f"的 {k} 共用其他容器的 namespace（{svc.get(k)}）"
-    opts = svc.get("security_opt") or []
+    opts = svc.get("security_opt", [])
     if not isinstance(opts, list) or not all(isinstance(o, str) and _SECURITY_OPT.fullmatch(o.strip()) for o in opts):
         return "的 security_opt 只能是 no-new-privileges（其他選項可能放寬隔離，無法驗證）"
     return _build_problem(svc["build"], compose_dir, root) if "build" in svc else None
@@ -383,7 +391,7 @@ def _environment_problem(env, allowed: set[str]) -> str | None:
 
 def _volumes_problem(svc: dict, compose: dict) -> str | None:
     """service 的掛載：沒有 bind mount；用到的 named volume 都在頂層宣告，且宣告不能把它綁到主機或外部建立的 volume。"""
-    vols, declared = svc.get("volumes") or [], compose.get("volumes") or {}
+    vols, declared = svc.get("volumes", []), compose.get("volumes", {})
     if not isinstance(vols, list) or not isinstance(declared, dict):
         return "的 volumes 無法驗證"
     for spec in vols:
@@ -394,7 +402,9 @@ def _volumes_problem(svc: dict, compose: dict) -> str | None:
             continue
         if m.named_volume not in declared:
             return f"的 named volume {m.named_volume!r} 未在頂層 volumes 宣告，無法驗證"
-        decl = declared[m.named_volume] or {}
+        decl = declared[m.named_volume]
+        if decl is None:
+            decl = {}
         if not isinstance(decl, dict):
             return f"的 named volume {m.named_volume!r} 宣告無法驗證"
         extra = sorted(_set_keys(decl) - _VOLUME_DECL_KEYS)
@@ -406,6 +416,20 @@ def _volumes_problem(svc: dict, compose: dict) -> str | None:
         if decl.get("driver", "local") != "local":
             return f"的 named volume {m.named_volume!r} 使用 driver {decl.get('driver')!r}"
     return None
+
+
+def _check_compose_graph(value, active, done):
+    """循環參照不能當作隔離證據。已完成的非循環別名可重用。"""
+    if not isinstance(value, (dict, list)) or id(value) in done:
+        return
+    key = id(value)
+    if key in active:
+        raise ValueError("Compose 含循環參照")
+    active.add(key)
+    for child in value.values() if isinstance(value, dict) else value:
+        _check_compose_graph(child, active, done)
+    active.remove(key)
+    done.add(key)
 
 
 def _verify_container_isolation(name: str, ev: dict, root: Path) -> tuple[bool, str]:
@@ -432,6 +456,7 @@ def _verify_container_isolation(name: str, ev: dict, root: Path) -> tuple[bool, 
 
     try:
         doc = yaml.load(read_text(path), Loader=ComposeLoader)
+        _check_compose_graph(doc, set(), set())
     except (yaml.YAMLError, ValueError, TypeError, RecursionError, OverflowError):
         doc = None
     if not isinstance(doc, dict):

@@ -157,6 +157,23 @@ class ContainerIsolationTest(unittest.TestCase):
                     self.fail("無效鍵必須回報原因")
         self.assert_refused(self.compose({}), "image")
 
+    def test_invalid_optional_fields(self):
+        for key, value in (("env_file", []), ("env_file", None), ("volumes", False), ("security_opt", {})):
+            with self.subTest(key=key, value=value):
+                self.assert_refused(self.compose({**GOOD_SERVICE, key: value}), key)
+        self.assert_refused(self.compose(volumes={**GOOD_VOLUMES, "repo": False}), "宣告無法驗證")
+
+    def test_recursive_alias(self):
+        rel = self.compose()
+        path = self.root / rel
+        path.write_text("services: {agent: {image: a, command: &args [*args]}}", encoding="utf-8")
+        try:
+            self.assert_refused(rel, "無法解析")
+        except RecursionError:
+            self.fail("循環參照應拒絕採信")
+        path.write_text("services: {agent: {image: a, command: &args [a], entrypoint: *args}}", encoding="utf-8")
+        self.assertEqual(self.findings(rel), [])
+
     def test_build_inputs(self):
         self.compose()
         box = self.root / "sandbox"
