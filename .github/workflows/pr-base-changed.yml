@@ -83,5 +83,5 @@ jobs:
           sys.exit(1)
           PY
           else
-            echo "pr-gates 依目前的目標分支 ${TO_REF} 執行（事件 ${ACTION}）"
+            echo 'pr-gates 依目前的目標分支 '"${TO_REF}"' 執行（事件 '"${ACTION}"'）'
           fi

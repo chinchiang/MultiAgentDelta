@@ -21,7 +21,7 @@ upstream:
   version: "5.0.0"
   url: "https://owasp.org/www-project-application-security-verification-standard/"
   reviewed: "2026-12-31"
-  notes: "2026-12-31 對照 OWASP ASVS 5.0.0（2025-05-30 發布，共 17 章 V1–V17，https://github.com/OWASP/ASVS）核對章節清單與威脅建模說法（#558）；逐條官方三段編號對照由 #393 追蹤"
+  notes: '2026-12-31 對照 OWASP ASVS 5.0.0（2025-05-30 發布，共 17 章 V1–V17，https://github.com/OWASP/ASVS）核對章節清單與威脅建模說法（#558）；逐條官方三段編號對照由 #393 追蹤'
 
 id_scheme: "ASVS5-V<chapter>.<section>"
 official_numbering: false
@@ -29,11 +29,11 @@ official_numbering: false
 principles:
   # 心智圖「標準範圍與原則」節點；非控制，供 G0 與報告引用語意
   levels:
-    L1: "第一層防禦的最低要求（約佔 20%）"
-    L2: "標準安全實踐的全方位視角（約佔 50%）— vibesec 預設基線"
-    L3: "高級高保證需求與縱深防禦（約佔 30%）— 高價值系統；ASVS 5.0 已移除 4.0 獨立威脅建模章節、改分散於各章與 V15.1，VibeSec 於 L3 仍要求正式威脅建模（#558）"
-  verification_semantics: "驗證結果必須為通過或失敗；vibesec 另加 pending / untested / not_applicable / incomplete，且 incomplete 永不等於 pass"
-  documented_security_decisions: "規劃安全設計與實作機制；定義輸入驗證與權限規則文件（對應 ASVS5-V15.1 與各章 x.1 文件化節）"
+    L1: '第一層防禦的最低要求（約佔 20%）'
+    L2: '標準安全實踐的全方位視角（約佔 50%）— vibesec 預設基線'
+    L3: '高級高保證需求與縱深防禦（約佔 30%）— 高價值系統；ASVS 5.0 已移除 4.0 獨立威脅建模章節、改分散於各章與 V15.1，VibeSec 於 L3 仍要求正式威脅建模（#558）'
+  verification_semantics: '驗證結果必須為通過或失敗；vibesec 另加 pending / untested / not_applicable / incomplete，且 incomplete 永不等於 pass'
+  documented_security_decisions: '規劃安全設計與實作機制；定義輸入驗證與權限規則文件（對應 ASVS5-V15.1 與各章 x.1 文件化節）'
 
 chapters:
   - chapter: V1
@@ -45,39 +45,39 @@ chapters:
         title_zh: 編碼與淨化架構
         level: 1
         topics:
-          - "正則化解碼：僅解碼一次並在處理前完成"
-          - "輸出編碼：解釋器使用前的最終步驟"
+          - '正則化解碼：僅解碼一次並在處理前完成'
+          - '輸出編碼：解釋器使用前的最終步驟'
         gates: [G3, G6]
         domains: [xss, input_validation]
-        notes: "XSS 輸出編碼；AI 輸出渲染到 DOM 前同樣適用"
+        notes: 'XSS 輸出編碼；AI 輸出渲染到 DOM 前同樣適用'
       - id: ASVS5-V1.2
         title_zh: 注入防範
         level: 1
         topics:
-          - "HTML 與 XML：根據上下文進行相關編碼"
-          - "動態 URL：依內容進行 URL 或 base64url 編碼"
-          - "資料庫查詢：使用參數化查詢或 ORM"
-          - "OS 指令：使用參數化 OS 查詢或命令列編碼"
-          - "CSV 與公式注入：遵循 RFC 4180 轉義規則"
+          - 'HTML 與 XML：根據上下文進行相關編碼'
+          - '動態 URL：依內容進行 URL 或 base64url 編碼'
+          - '資料庫查詢：使用參數化查詢或 ORM'
+          - 'OS 指令：使用參數化 OS 查詢或命令列編碼'
+          - 'CSV 與公式注入：遵循 RFC 4180 轉義規則'
         gates: [G3, G5, G6]
         domains: [general_vulnerabilities, xss]
-        notes: "AI 字串拼接 SQL / Command 的主要落點"
+        notes: 'AI 字串拼接 SQL / Command 的主要落點'
       - id: ASVS5-V1.3
         title_zh: 淨化機制
         level: 1
         topics:
-          - "HTML 淨化：使用安全函式庫處理 WYSIWYG 輸入"
-          - "動態執行：避免使用 eval() 或 SpEL"
-          - "SSRF 防範：驗證協定、網域與連接埠白名單"
+          - 'HTML 淨化：使用安全函式庫處理 WYSIWYG 輸入'
+          - '動態執行：避免使用 eval() 或 SpEL'
+          - 'SSRF 防範：驗證協定、網域與連接埠白名單'
         gates: [G3, G5]
         domains: [general_vulnerabilities, xss]
       - id: ASVS5-V1.4
         title_zh: 記憶體與序列化
         level: 2
         topics:
-          - "記憶體安全：防止堆疊或緩衝區溢位"
-          - "XML 解析：停用外部實體以防 XXE 攻擊"
-          - "安全反序列化：使用型別白名單限制物件"
+          - '記憶體安全：防止堆疊或緩衝區溢位'
+          - 'XML 解析：停用外部實體以防 XXE 攻擊'
+          - '安全反序列化：使用型別白名單限制物件'
         gates: [G3]
         domains: [general_vulnerabilities]
 
@@ -90,36 +90,36 @@ chapters:
         title_zh: 驗證與商業邏輯文件
         level: 1
         topics:
-          - "輸入驗證規則：定義預期結構的檢查方式"
-          - "商業邏輯限制：記錄全域與使用者級別限制"
+          - '輸入驗證規則：定義預期結構的檢查方式'
+          - '商業邏輯限制：記錄全域與使用者級別限制'
         gates: []
         domains: [application_architecture, input_validation]
-        notes: "G0 設計期文件化產出"
+        notes: 'G0 設計期文件化產出'
       - id: ASVS5-V2.2
         title_zh: 輸入驗證
         level: 1
         topics:
-          - "業務期望驗證：使用正面驗證與白名單"
-          - "信任服務層：於伺服器端強制執行驗證"
+          - '業務期望驗證：使用正面驗證與白名單'
+          - '信任服務層：於伺服器端強制執行驗證'
         gates: [G3, G5]
         domains: [input_validation]
       - id: ASVS5-V2.3
         title_zh: 商業邏輯安全
         level: 2
         topics:
-          - "順序流程：按順序處理且不可略過步驟"
-          - "多人審批：高價值業務流程需多方授權"
+          - '順序流程：按順序處理且不可略過步驟'
+          - '多人審批：高價值業務流程需多方授權'
         gates: [G4]
         domains: [general_vulnerabilities, ai_agent_security]
-        notes: "Agent 高影響動作的 Human-in-the-Loop 對應此節"
+        notes: 'Agent 高影響動作的 Human-in-the-Loop 對應此節'
       - id: ASVS5-V2.4
         title_zh: 防自動化
         level: 2
         topics:
-          - "反自動化控制：防止過度呼叫與資源耗盡"
+          - '反自動化控制：防止過度呼叫與資源耗盡'
         gates: [G5, G6]
         domains: [general_vulnerabilities, ai_agent_security]
-        notes: "登入 / 重設密碼 Rate Limiting、Captcha；LLM Denial of Wallet"
+        notes: '登入 / 重設密碼 Rate Limiting、Captcha；LLM Denial of Wallet'
 
   - chapter: V3
     title_zh: 網頁前端安全
@@ -130,36 +130,36 @@ chapters:
         title_zh: 未預期內容解釋
         level: 1
         topics:
-          - "內容渲染控制：防止錯誤上下文呈現"
+          - '內容渲染控制：防止錯誤上下文呈現'
         gates: [G5]
         domains: [xss]
       - id: ASVS5-V3.2
         title_zh: Cookie 設定
         level: 1
         topics:
-          - "Secure 屬性：確保 Cookie 僅透過加密傳輸"
-          - "SameSite 屬性：限制跨站請求偽造（CSRF）"
-          - "__Host- 前綴：加強 Cookie 安全性"
-          - "HttpOnly 屬性：防止前端指令碼存取敏感 Cookie"
+          - 'Secure 屬性：確保 Cookie 僅透過加密傳輸'
+          - 'SameSite 屬性：限制跨站請求偽造（CSRF）'
+          - '__Host- 前綴：加強 Cookie 安全性'
+          - 'HttpOnly 屬性：防止前端指令碼存取敏感 Cookie'
         gates: [G5]
         domains: [authentication, general_vulnerabilities]
       - id: ASVS5-V3.3
         title_zh: 瀏覽器安全標頭
         level: 1
         topics:
-          - "CORS 設定：嚴格驗證跨來源資源共用"
-          - "Content-Security-Policy（CSP）：限制載入受信任資源"
-          - "X-Content-Type-Options：禁止 MIME 類型嗅探"
-          - "Referrer-Policy：防止敏感資料洩漏"
+          - 'CORS 設定：嚴格驗證跨來源資源共用'
+          - 'Content-Security-Policy（CSP）：限制載入受信任資源'
+          - 'X-Content-Type-Options：禁止 MIME 類型嗅探'
+          - 'Referrer-Policy：防止敏感資料洩漏'
         gates: [G3, G5]
         domains: [csp, general_vulnerabilities]
-        notes: "IaC / 程式層 CORS 萬用字元由 G3 靜態攔截，G5 以實際回應標頭驗證"
+        notes: 'IaC / 程式層 CORS 萬用字元由 G3 靜態攔截，G5 以實際回應標頭驗證'
       - id: ASVS5-V3.4
         title_zh: 瀏覽器來源隔離
         level: 1
         topics:
-          - "請求偽造防範：驗證防偽權杖或自訂標頭"
-          - "postMessage 驗證：確保訊息來源可信"
+          - '請求偽造防範：驗證防偽權杖或自訂標頭'
+          - 'postMessage 驗證：確保訊息來源可信'
         gates: [G5]
         domains: [general_vulnerabilities, xss]
 
@@ -172,25 +172,25 @@ chapters:
         title_zh: 通用網頁服務安全
         level: 1
         topics:
-          - "Content-Type 標頭：確保與回應內容相符"
+          - 'Content-Type 標頭：確保與回應內容相符'
         gates: [G5]
         domains: [input_validation]
       - id: ASVS5-V4.2
         title_zh: HTTP 訊息結構驗證
         level: 2
         topics:
-          - "請求走私防範：正確判定 HTTP 訊息邊界"
+          - '請求走私防範：正確判定 HTTP 訊息邊界'
         gates: [G5]
         domains: [general_vulnerabilities]
       - id: ASVS5-V4.3
         title_zh: GraphQL 與 WebSocket
         level: 2
         topics:
-          - "GraphQL 限制：使用深度限制與查詢成本分析防範 DoS"
-          - "WebSocket 安全：所有連線強制使用 TLS（WSS）"
+          - 'GraphQL 限制：使用深度限制與查詢成本分析防範 DoS'
+          - 'WebSocket 安全：所有連線強制使用 TLS（WSS）'
         gates: [G5]
         domains: [general_vulnerabilities, application_architecture]
-        notes: "GraphQL Introspection 外溢亦掛於此節（配合 ASVS5-V13.4）"
+        notes: 'GraphQL Introspection 外溢亦掛於此節（配合 ASVS5-V13.4）'
 
   - chapter: V5
     title_zh: 檔案處理
@@ -201,15 +201,15 @@ chapters:
         title_zh: 檔案處理文件
         level: 1
         topics:
-          - "上傳規範：定義允許的副檔名與大小限制"
+          - '上傳規範：定義允許的副檔名與大小限制'
         gates: []
         domains: [input_validation, application_architecture]
       - id: ASVS5-V5.2
         title_zh: 檔案上傳與儲存
         level: 1
         topics:
-          - "解壓縮檢查：檢查未壓縮大小與檔案數量"
-          - "路徑安全：使用內部產生資料取代使用者檔名以防路徑走訪"
+          - '解壓縮檢查：檢查未壓縮大小與檔案數量'
+          - '路徑安全：使用內部產生資料取代使用者檔名以防路徑走訪'
         gates: [G3, G5]
         domains: [general_vulnerabilities, input_validation]
 
@@ -222,21 +222,21 @@ chapters:
         title_zh: 密碼安全
         level: 1
         topics:
-          - "密碼長度：最少 8 個字元，強烈建議 15 個字元以上"
-          - "密碼變更：需提供目前與新密碼"
-          - "密碼黑名單：檢查前 3000 個常見密碼"
-          - "密碼外洩檢查：比對已外洩的密碼資料庫"
+          - '密碼長度：最少 8 個字元，強烈建議 15 個字元以上'
+          - '密碼變更：需提供目前與新密碼'
+          - '密碼黑名單：檢查前 3000 個常見密碼'
+          - '密碼外洩檢查：比對已外洩的密碼資料庫'
         gates: [G5]
         domains: [authentication]
       - id: ASVS5-V6.2
         title_zh: 通用身分驗證安全
         level: 2
         topics:
-          - "多因數驗證（MFA）：L2 以上應用程式強制要求"
-          - "硬體驗證：L3 應用程式使用受信執行環境（TEE）"
+          - '多因數驗證（MFA）：L2 以上應用程式強制要求'
+          - '硬體驗證：L3 應用程式使用受信執行環境（TEE）'
         gates: [G5]
         domains: [authentication]
-        notes: "登入 / 重設密碼節流與 Captcha 的黑箱驗證掛於此節與 ASVS5-V2.4"
+        notes: '登入 / 重設密碼節流與 Captcha 的黑箱驗證掛於此節與 ASVS5-V2.4'
 
   # ---------------------------------------------------------------------------
   # 以下為 vibesec-extension：依 ASVS 5.0.0 官方章名補的占位章節。
@@ -251,11 +251,11 @@ chapters:
         title_zh: Session 管理（占位）
         level: 1
         topics:
-          - "伺服器端 Session 驗證：每個受保護 API 都必須驗證 Session / Token，不可只在前端判斷"
-          - "登出與逾時撤銷"
+          - '伺服器端 Session 驗證：每個受保護 API 都必須驗證 Session / Token，不可只在前端判斷'
+          - '登出與逾時撤銷'
         gates: [G4, G5]
         domains: [authentication]
-        notes: "前端防禦假象：後端 API 缺 Session 驗證"
+        notes: '前端防禦假象：後端 API 缺 Session 驗證'
 
   - chapter: V8
     title_zh: 授權
@@ -266,26 +266,26 @@ chapters:
         title_zh: 授權文件化（占位）
         level: 1
         topics:
-          - "角色 × 資源 × 操作矩陣；租戶隔離規則"
+          - '角色 × 資源 × 操作矩陣；租戶隔離規則'
         gates: []
         domains: [authorization, application_architecture]
       - id: ASVS5-V8.2
         title_zh: 一般授權 / 物件層級授權（占位）
         level: 1
         topics:
-          - "每筆資料存取綁定當前已驗證主體（owner binding；防 BOLA / IDOR）"
-          - "資料層強制（Row Level Security），不只依賴應用層"
+          - '每筆資料存取綁定當前已驗證主體（owner binding；防 BOLA / IDOR）'
+          - '資料層強制（Row Level Security），不只依賴應用層'
         gates: [G4, G5]
         domains: [authorization]
       - id: ASVS5-V8.3
         title_zh: 操作與欄位層級授權（占位）
         level: 2
         topics:
-          - "功能層級授權（BFLA）；管理功能不可僅靠單一 middleware 判斷"
-          - "縱深防禦：路由層 + 服務層 + 資料層"
+          - '功能層級授權（BFLA）；管理功能不可僅靠單一 middleware 判斷'
+          - '縱深防禦：路由層 + 服務層 + 資料層'
         gates: [G4, G5]
         domains: [authorization]
-        notes: "CVE-2025-29927（Next.js middleware 繞過）為代表案例"
+        notes: 'CVE-2025-29927（Next.js middleware 繞過）為代表案例'
 
   - chapter: V9
     title_zh: 自含式權杖
@@ -296,9 +296,9 @@ chapters:
         title_zh: 自含式權杖（JWT）驗證（占位）
         level: 1
         topics:
-          - "拒絕 alg:none；演算法白名單固定於伺服器端"
-          - "防 RS256 / HS256 混淆：公鑰不得被當成 HMAC 密鑰"
-          - "驗證 exp / aud / iss"
+          - '拒絕 alg:none；演算法白名單固定於伺服器端'
+          - '防 RS256 / HS256 混淆：公鑰不得被當成 HMAC 密鑰'
+          - '驗證 exp / aud / iss'
         gates: [G3, G5]
         domains: [authentication]
 
@@ -311,8 +311,8 @@ chapters:
         title_zh: OAuth / OIDC 受眾綁定（占位）
         level: 2
         topics:
-          - "Access Token 必須綁定受眾（audience）；MCP 伺服器套用 RFC 8707 Resource Indicators"
-          - "拒絕非為本資源簽發的 Token（防 token passthrough / confused deputy）"
+          - 'Access Token 必須綁定受眾（audience）；MCP 伺服器套用 RFC 8707 Resource Indicators'
+          - '拒絕非為本資源簽發的 Token（防 token passthrough / confused deputy）'
         gates: [G4]
         domains: [authentication, authorization, ai_agent_security]
 
@@ -325,11 +325,11 @@ chapters:
         title_zh: 密碼學演算法與金鑰管理（占位）
         level: 2
         topics:
-          - "使用現代經驗證的加密演算法與安全亂數來源；停用弱雜湊與弱密碼模式"
-          - "金鑰產生、儲存、輪替與撤銷不硬編碼於原始碼"
+          - '使用現代經驗證的加密演算法與安全亂數來源；停用弱雜湊與弱密碼模式'
+          - '金鑰產生、儲存、輪替與撤銷不硬編碼於原始碼'
         gates: [G2, G3]
         domains: [general_vulnerabilities, secret_exposure]
-        notes: "依 ASVS 5.0.0 官方章名 V11 Cryptography 補齊占位（#558）；官方三段需求編號待 #393 核對"
+        notes: '依 ASVS 5.0.0 官方章名 V11 Cryptography 補齊占位（#558）；官方三段需求編號待 #393 核對'
 
   - chapter: V12
     title_zh: 安全通訊
@@ -340,11 +340,11 @@ chapters:
         title_zh: 傳輸加密與憑證驗證（占位）
         level: 1
         topics:
-          - "所有對外與服務間連線強制 TLS 並驗證伺服器憑證，停用不安全協定版本"
-          - "強制 HTTPS 與 HSTS，避免明文傳輸憑證與敏感資料"
+          - '所有對外與服務間連線強制 TLS 並驗證伺服器憑證，停用不安全協定版本'
+          - '強制 HTTPS 與 HSTS，避免明文傳輸憑證與敏感資料'
         gates: [G3, G5]
         domains: [general_vulnerabilities, application_architecture]
-        notes: "依 ASVS 5.0.0 官方章名 V12 Secure Communication 補齊占位（#558）；官方三段需求編號待 #393 核對"
+        notes: '依 ASVS 5.0.0 官方章名 V12 Secure Communication 補齊占位（#558）；官方三段需求編號待 #393 核對'
 
   - chapter: V13
     title_zh: 組態
@@ -355,32 +355,32 @@ chapters:
         title_zh: 組態文件化（占位）
         level: 1
         topics:
-          - "記錄環境差異（dev / staging / prod）與哪些除錯功能必須在正式環境關閉"
+          - '記錄環境差異（dev / staging / prod）與哪些除錯功能必須在正式環境關閉'
         gates: []
         domains: [application_architecture]
       - id: ASVS5-V13.2
         title_zh: 後端通訊組態（占位）
         level: 2
         topics:
-          - "服務對服務通訊的身分與最小權限；雲端中繼資料端點（IMDS）強制 IMDSv2"
-          - "出向連線 allow-list"
+          - '服務對服務通訊的身分與最小權限；雲端中繼資料端點（IMDS）強制 IMDSv2'
+          - '出向連線 allow-list'
         gates: [G3, G5]
         domains: [application_architecture, general_vulnerabilities]
       - id: ASVS5-V13.3
         title_zh: 祕密管理（占位）
         level: 1
         topics:
-          - "祕密不得硬編碼於原始碼、Git 歷史、前端 bundle、容器層"
-          - "使用祕密管理服務或環境注入；.env 不入版控；外洩即撤銷與輪替"
+          - '祕密不得硬編碼於原始碼、Git 歷史、前端 bundle、容器層'
+          - '使用祕密管理服務或環境注入；.env 不入版控；外洩即撤銷與輪替'
         gates: [G2]
         domains: [secret_exposure]
-        notes: "對應舊版 ASVS V13.3 編號語意；正文可寫「組態／祕密管理章節」"
+        notes: '對應舊版 ASVS V13.3 編號語意；正文可寫「組態／祕密管理章節」'
       - id: ASVS5-V13.4
         title_zh: 非預期資訊洩漏（占位）
         level: 1
         topics:
-          - "正式環境關閉 Debug Mode、Stack Trace、Swagger UI / OpenAPI 文件、GraphQL Introspection"
-          - "錯誤訊息不洩漏內部實作"
+          - '正式環境關閉 Debug Mode、Stack Trace、Swagger UI / OpenAPI 文件、GraphQL Introspection'
+          - '錯誤訊息不洩漏內部實作'
         gates: [G5]
         domains: [error_handling]
 
@@ -393,11 +393,11 @@ chapters:
         title_zh: 敏感資料分類與保護（占位）
         level: 2
         topics:
-          - "辨識並分級敏感資料（個資、商業機密），定義靜態保護、留存與遮罩規則"
-          - "防止敏感資料未經授權外傳至外部模型或第三方服務（對應 AGENTS.md 規則 7）"
+          - '辨識並分級敏感資料（個資、商業機密），定義靜態保護、留存與遮罩規則'
+          - '防止敏感資料未經授權外傳至外部模型或第三方服務（對應 AGENTS.md 規則 7）'
         gates: [G2, G4]
         domains: [data_integrity, secret_exposure, application_architecture]
-        notes: "依 ASVS 5.0.0 官方章名 V14 Data Protection 補齊占位（#558，L3 個資系統重點）；官方三段需求編號待 #393 核對"
+        notes: '依 ASVS 5.0.0 官方章名 V14 Data Protection 補齊占位（#558，L3 個資系統重點）；官方三段需求編號待 #393 核對'
 
   - chapter: V15
     title_zh: 安全編碼與架構
@@ -408,17 +408,17 @@ chapters:
         title_zh: 安全編碼與架構文件（占位）
         level: 1
         topics:
-          - "文件化安全決策、高風險元件與第三方修補時限（VibeSec 另於 G0 L3 要求正式威脅建模）"
-          - "資料流圖、信任邊界、Agent 能力盤點"
+          - '文件化安全決策、高風險元件與第三方修補時限（VibeSec 另於 G0 L3 要求正式威脅建模）'
+          - '資料流圖、信任邊界、Agent 能力盤點'
         gates: []
         domains: [application_architecture, build_supply_chain, github_actions]
-        notes: "G0 產出；NIST AI RMF Map 功能與 ISO 27001:2022 文件化決策對接點"
+        notes: 'G0 產出；NIST AI RMF Map 功能與 ISO 27001:2022 文件化決策對接點'
       - id: ASVS5-V15.2
         title_zh: 安全架構與相依性（占位）
         level: 1
         topics:
-          - "第三方元件清單（SBOM）、已知漏洞比對、來源可信度"
-          - "拒絕來源不明 / 幻覺 / 冷卻期未滿的套件；安裝腳本審查"
+          - '第三方元件清單（SBOM）、已知漏洞比對、來源可信度'
+          - '拒絕來源不明 / 幻覺 / 冷卻期未滿的套件；安裝腳本審查'
         gates: [G1]
         domains: [dependency, build_supply_chain]
 
@@ -431,11 +431,11 @@ chapters:
         title_zh: 安全事件日誌（占位）
         level: 2
         topics:
-          - "Agent 工具呼叫、LLM 請求量與成本必須可稽核"
-          - "用量限制 / 熔斷事件記錄"
+          - 'Agent 工具呼叫、LLM 請求量與成本必須可稽核'
+          - '用量限制 / 熔斷事件記錄'
         gates: [G4, G6]
         domains: [error_handling, ai_agent_security]
-        notes: "MAESTRO-L5 Evaluation & Observability 對接點"
+        notes: 'MAESTRO-L5 Evaluation & Observability 對接點'
 
 # -----------------------------------------------------------------------------
 # vibesec 自有控制（VS-G<N>-<NAME>）：ASVS 未直接涵蓋、但本框架要求的控制。
@@ -451,7 +451,7 @@ vibesec_controls:
     title_zh: 風險分級 L1/L2/L3 已決定並寫入 vibesec.yaml
     gates: []
     domains: []
-    domains_exempt_reason: "專案層級的風險分級治理決策，不屬於單一技術審查領域"
+    domains_exempt_reason: '專案層級的風險分級治理決策，不屬於單一技術審查領域'
   - id: VS-G1-SLOPSQUAT
     title_zh: 幻覺套件 / 名稱相似度 / 黑名單比對
     gates: [G1]
@@ -480,7 +480,7 @@ vibesec_controls:
     title_zh: 授權類發現經多模型審查（≥ 2 family）；分歧交人工裁決（docs/09）
     gates: [G4]
     domains: []
-    domains_exempt_reason: "多模型審查流程的後設控制（meta-control），用來驗證審查程序本身而非單一技術領域"
+    domains_exempt_reason: '多模型審查流程的後設控制（meta-control），用來驗證審查程序本身而非單一技術領域'
   - id: VS-G4-MCP-RESOURCE-INDICATOR
     title_zh: MCP 伺服器 OAuth 使用 RFC 8707 Resource Indicators
     gates: [G4]

@@ -5,24 +5,24 @@
 
 version: 1
 upstream:
-  name: "VibeSec Review Domains（docs/09-multi-model-review.md §8）"
+  name: 'VibeSec Review Domains（docs/09-multi-model-review.md §8）'
   version: null
   url: null
   reviewed: "2026-12-29"
-  notes: "VibeSec 框架自有審查領域目錄，唯一來源為本檔與 docs/09-multi-model-review.md §8，無外部上游標準"
+  notes: 'VibeSec 框架自有審查領域目錄，唯一來源為本檔與 docs/09-multi-model-review.md §8，無外部上游標準'
 domains:
   - id: application_architecture
     number: 1
     doc_title: "Application architecture"
-    title_zh: "應用程式架構"
+    title_zh: '應用程式架構'
     title_en: "Application architecture"
     roles:
       - role: architecture
     gates: [G0, G4]
   - id: general_vulnerabilities
     number: 2
-    doc_title: "一般安全弱點"
-    title_zh: "一般安全弱點"
+    doc_title: '一般安全弱點'
+    title_zh: '一般安全弱點'
     title_en: "General security vulnerabilities"
     roles:
       - role: appsec
@@ -30,7 +30,7 @@ domains:
   - id: xss
     number: 3
     doc_title: "XSS"
-    title_zh: "跨站指令碼（XSS）"
+    title_zh: '跨站指令碼（XSS）'
     title_en: "XSS"
     roles:
       - role: appsec
@@ -38,7 +38,7 @@ domains:
   - id: csp
     number: 4
     doc_title: "CSP"
-    title_zh: "內容安全政策（CSP）"
+    title_zh: '內容安全政策（CSP）'
     title_en: "CSP"
     roles:
       - role: appsec
@@ -46,7 +46,7 @@ domains:
   - id: authentication
     number: 5
     doc_title: "Authentication"
-    title_zh: "身分驗證"
+    title_zh: '身分驗證'
     title_en: "Authentication"
     roles:
       - role: identity-authz
@@ -54,7 +54,7 @@ domains:
   - id: authorization
     number: 6
     doc_title: "Authorization"
-    title_zh: "授權控制"
+    title_zh: '授權控制'
     title_en: "Authorization"
     roles:
       - role: identity-authz
@@ -62,15 +62,15 @@ domains:
   - id: dependency
     number: 7
     doc_title: "Dependency security"
-    title_zh: "相依套件安全"
+    title_zh: '相依套件安全'
     title_en: "Dependency security"
     roles:
       - role: supplychain-cicd
     gates: [G1]
   - id: build_supply_chain
     number: 8
-    doc_title: "建置與發布供應鏈"
-    title_zh: "建置與發布供應鏈"
+    doc_title: '建置與發布供應鏈'
+    title_zh: '建置與發布供應鏈'
     title_en: "Build and release supply chain"
     roles:
       - role: supplychain-cicd
@@ -78,7 +78,7 @@ domains:
   - id: github_actions
     number: 9
     doc_title: "GitHub Actions security"
-    title_zh: "GitHub Actions 安全"
+    title_zh: 'GitHub Actions 安全'
     title_en: "GitHub Actions security"
     roles:
       - role: supplychain-cicd
@@ -86,7 +86,7 @@ domains:
   - id: secret_exposure
     number: 10
     doc_title: "Secret exposure"
-    title_zh: "祕密外洩"
+    title_zh: '祕密外洩'
     title_en: "Secret exposure"
     roles:
       - role: identity-authz
@@ -94,7 +94,7 @@ domains:
   - id: input_validation
     number: 11
     doc_title: "Input validation"
-    title_zh: "輸入驗證"
+    title_zh: '輸入驗證'
     title_en: "Input validation"
     roles:
       - role: appsec
@@ -102,30 +102,30 @@ domains:
   - id: error_handling
     number: 12
     doc_title: "Insecure error handling"
-    title_zh: "不安全錯誤處理"
+    title_zh: '不安全錯誤處理'
     title_en: "Insecure error handling"
     roles:
       - role: appsec
-        scope: "洩漏"
+        scope: '洩漏'
       - role: architecture
         scope: "fail-open"
     gates: [G3, G5]
   - id: data_integrity
     number: 13
-    doc_title: "資料可信度與完整性"
-    title_zh: "資料可信度與完整性"
+    doc_title: '資料可信度與完整性'
+    title_zh: '資料可信度與完整性'
     title_en: "Data trustworthiness and integrity"
     roles:
       - role: architecture
     gates: [G4, G5]
   - id: ai_agent_security
     number: 14
-    doc_title: "AI／Agent 安全"
-    title_zh: "AI／Agent 安全"
+    doc_title: 'AI／Agent 安全'
+    title_zh: 'AI／Agent 安全'
     title_en: "AI / Agent security"
     roles:
       - role: architecture
-        scope: "信任傳遞"
+        scope: '信任傳遞'
       - role: identity-authz
-        scope: "工具越權"
+        scope: '工具越權'
     gates: [G4, G6]

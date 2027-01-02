@@ -175,6 +175,12 @@ class Runner:
         raise NotImplementedError
 
 
+def _scanner_env(home: str) -> dict[str, str]:
+    # 工具只需要本機 fixture。使用獨立家目錄，避免讀取既有登入設定或將快取寫入受測目錄。
+    return {"PATH": os.environ.get("PATH", os.defpath), "HOME": home,
+            "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1", "SEMGREP_SEND_METRICS": "off"}
+
+
 class SemgrepRunner(Runner):
     name = "semgrep"
 
@@ -196,7 +202,7 @@ class SemgrepRunner(Runner):
 
     def run(self, case):
         inp = case["input"]
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             # 保留 input.path 的目錄，並以暫存目錄為掃描根（同 CI 掃 repo 根）：規則的 paths.include／exclude
             # （例如 supabase-table-without-rls 只看 **/supabase/migrations/**）是相對掃描根比對的；
             # 只留檔名或直接掃單一檔案，這類規則對任何 fixture 都不執行（空洞的 FN／TN）
@@ -211,7 +217,7 @@ class SemgrepRunner(Runner):
                 p = subprocess.run([self.bin, "--config", str(SEMGREP_RULES), "--json", "--quiet",
                                     "--metrics=off", "--disable-version-check", "."],
                                    capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=d,
-                                   env={**os.environ, "PYTHONUTF8": "1"})   # semgrep 是 Python 程式（#557）
+                                   env=_scanner_env(home))
                 if p.returncode not in (0, 1) or not p.stdout.strip():   # 1 = 有發現；其他 = 崩潰，不是「沒發現」（第四次審視 S-12）
                     return None, f"semgrep 執行失敗（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}"
                 data = json.loads(p.stdout)
@@ -786,14 +792,14 @@ class CheckovRunner(_MappedToolRunner):
         super().__init__(os.environ.get("VIBESEC_CHECKOV") or shutil.which("checkov"))
 
     def run(self, case):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             _write_fixture(d, case["input"], "main.tf")
             try:
                 p = subprocess.run([self.bin, "-d", d, "--config-file", str(ROOT / "config/checkov/.checkov.yaml"),
                                     "--external-checks-dir", str(ROOT / "config/checkov/custom"),
                                     "-o", "json", "--output-file-path", "console", "--soft-fail"],
                                    capture_output=True, text=True, encoding="utf-8", timeout=300, cwd=d,
-                                   env={**os.environ, "PYTHONUTF8": "1"})   # checkov 是 Python 程式（#557）
+                                   env=_scanner_env(home))
                 data = json.loads(p.stdout or "[]")
             except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"checkov 執行失敗：{type(e).__name__}"
