@@ -31,3 +31,9 @@ python3 -I scripts/evidence_rehearsal.py release expected.json index.json files 
 - files 另放 G1.zip、G3.zip、G5.zip、sbom.zip、findings.zip。每份壓縮檔根目錄只允許一個同名 JSON 成員。來源摘要核對 ZIP，獨立索引的 sha256 核對 JSON。工作流程未成功、時間無效、缺任一檔案或 SBOM 未涵蓋指定提交的鎖定版本皆不得據以發布。
 
 這是限定格式的演練。無法自行驗證 API 快照取得途徑或列舉完整性。取得快照時另用 artifact_guard 核對同名重複與總數，並記錄提交、執行 ID、產物 ID、摘要及取證時間。若來源不明、欄位不符或重跑後 ID 改變，隔離該份資料，重新取得同一提交的全部證據。不得把舊結果移到新提交，不得沿用過期的核對結果。
+
+## 本機補充驗證
+
+- 在已審查的乾淨工作樹執行 `bash containers/c-claude/verify.sh`。需要 Docker、Compose、公開網路及建置空間。使用隨機專案與空憑證，驗兩次啟動、映像、權限、三個具名卷與清理。容器會取得遠端主分支，兩次印出的提交應與預期一致。結果不授予 G0 例外。
+- `python3 -I scripts/dependency_inventory.py . --alerts alerts.json --sbom bom.json` 使用 security_delta 的正規化警報與 CycloneDX 快照。按清單與名稱列出所有候選版本，只核對鎖定項目是否收錄，不推定每個版本受影響或已安裝。
+- `python3 -I scripts/review_boundaries.py . . --reference-class confidential` 逐級統計本機覆寫對傳送資格的影響，不傳送內容。回傳 1 需複核，2 為證據不足。僅對已核對模型及呼叫的 count_opinions 結果使用 family_gaps，計算缺少兩個不同外部 provider、家族及獨立首輪參照的發現數。工具無法證明模型權重來源或審查者之間沒有交換結論。

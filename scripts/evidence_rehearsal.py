@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import lzma
 import math
 from pathlib import Path
 import sys
@@ -144,7 +145,7 @@ def main():
     except release.EvidenceError as exc:
         data = dict(status="incomplete", status_reason=str(exc))
     except (ValueError, KeyError, OSError, RuntimeError, TypeError, AttributeError, OverflowError, EOFError,
-            zipfile.BadZipFile, zlib.error, yaml.YAMLError, g1_sbom.SbomError):
+            zipfile.BadZipFile, lzma.LZMAError, zlib.error, yaml.YAMLError, g1_sbom.SbomError):
         data = dict(status="incomplete", status_reason="證據缺件、格式錯誤或無法核對")
     print(json.dumps(data, ensure_ascii=False))
     if data.get("status") == "incomplete":
