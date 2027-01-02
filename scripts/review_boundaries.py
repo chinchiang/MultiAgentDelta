@@ -35,6 +35,24 @@ def opinion_gaps(rows):
     return dict(exempt=exempt, rejected=rejected, repeated=repeated, distinct=len(seen))
 
 
+def family_gaps(rows):
+    """只盤點已驗證意見的首輪證明，不改變既有採計或裁決。"""
+    require(rows, "缺少審查紀錄")
+    groups = {}
+    for row in rows:
+        refs = groups.setdefault(row["finding_id"], {})
+        if row["counted"] is not True or row["provider"] in g4_review.PROVIDER_ALIASES or row["round"] != 1:
+            continue
+        require(row["raw_ref"] and row["family"], "缺少呼叫或家族")
+        refs.setdefault(row["raw_ref"], set()).add((row["provider"], row["family"]))
+    gaps = 0
+    for refs in groups.values():
+        pairs = {next(iter(values)) for values in refs.values() if len(values) == 1}
+        if len({p for p, _ in pairs}) < 2 or len({f for _, f in pairs}) < 2:
+            gaps += 1
+    return gaps
+
+
 def declared_class(target):
     # 與 harness 使用相同排序。對照報告需要實際宣告，無法以預設的 confidential 取代。
     path = (target / "docs/threat-model.yaml").resolve()
@@ -59,6 +77,9 @@ def inspect(root, target, reference):
     current = vibesec_providers.load_config(root)
     sensitive = current.get("rotation", {}).get("sensitive_data_providers", [])
     require(isinstance(sensitive, list), "敏感接收者格式錯誤")
+    routes = {key: sum(vibesec_providers.may_send(original, name, key)[0] !=
+                       vibesec_providers.may_send(current, name, key)[0] for name in original["providers"])
+              for key in order}
     endpoints = []
     for name in sensitive:
         before, after = (cfg["providers"][name] for cfg in (original, current))
@@ -67,9 +88,9 @@ def inspect(root, target, reference):
     scripts = [i for i, r in enumerate(rules, 1) if re.search(r"(?:^|[\s(])(?:\./)?scripts/", r)]
     temporary = [i for i, r in enumerate(rules, 1) if "/tmp/" in r]
     lower = order[declared] < order[reference] if declared is not None else None
-    result = dict(project_class=declared, below_reference=lower, changed_endpoints=len(endpoints),
+    result = dict(route_changes=routes, project_class=declared, below_reference=lower, changed_endpoints=len(endpoints),
                 relative_scripts=scripts, temporary_paths=temporary, allow_count=len(rules),
-                review_needed=bool(declared is None or lower or endpoints or scripts or temporary))
+                review_needed=bool(declared is None or lower or any(routes.values()) or endpoints or scripts or temporary))
     if declared is None:
         result.update(status="incomplete", status_reason="缺少可核對的資產分級，未套用任何分級映射")
     return result

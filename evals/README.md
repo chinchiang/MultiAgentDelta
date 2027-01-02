@@ -108,3 +108,7 @@ PR 另有 `pr-gates.yml` 的 `evals` job（#512）：只跑 `--no-network --no-t
 **既有案例只允許新增**（#511）：`scripts/validate.py` 以 default branch 的版本比對受驗樹——案例不得刪除或改名，`gate`、`domain`、`input`、`expected`、`held_out` 不得改變，baseline 的 `executed` 不得移出項目，`evals/fixtures/` 的檔案不得刪改；`title`、`notes` 可以改。沒有繞過開關：要刻意修改（例如案例的期望寫錯），由人類開獨立 PR 決定，該 PR 的受信任驗證會照實轉紅。
 
 **每個案例都必須列在 baseline 裡**，沒有例外清單（#469）。新增案例時，除了 `evals/split.yaml`，也要把它的 ID 補進 `evals/baseline.yaml` 的 `executed`（維持排序，只新增），`scripts/validate.py` 會擋下漏列的案例。補之前，在有對應工具的環境確認它是 TP／TN：`run_evals.py --cases '<glob>'` 可以只跑這幾個案例。`run_evals.py --write-baseline <暫存檔>` 可以產生比對用的清單，但**不要直接覆蓋** `evals/baseline.yaml`：它只寫出本次是 TP／TN 的案例，本機缺工具時會漏掉案例，覆蓋上去就等於縮減 baseline。從 baseline 移除案例，或設例外，都等於放寬檢查，必須由人類在獨立 PR 中決定（AGENTS.md 規則 1）。
+
+### 本機 ZAP 被動規則
+
+評測的標頭案例使用固定映像和 [官方清單](https://github.com/zaproxy/zap-admin/blob/004869721fb1c3e9ab385f9ffaa9cd534f713afd/ZapVersions-2.17.xml) 的 pscanrulesBeta 50。預設從 GitHub release 取得檔案，設定 `VIBESEC_ZAP_BETA` 可指定已下載的檔案。兩者都核對 SHA-256，容器啟動時以 `-silent` 避免再次更新附加元件。離線重跑須預先備妥映像和規則。這項調整只限評測，不改動 staging。更新時核對映像的 commonlib 相容性、規則集和所有案例的完整 hits，保留差異。下載、複製、啟動或報告失敗皆不得當作零命中。

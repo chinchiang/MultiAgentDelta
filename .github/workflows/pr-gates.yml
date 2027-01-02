@@ -1042,6 +1042,13 @@ jobs:
         run: |
           set -euo pipefail
           command -v semgrep checkov node
+          # 兩棵樹共用固定的 ZAP 輸入。離線評測不得在缺件時退回動態下載。
+          docker pull ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8
+          beta="$RUNNER_TEMP/pscanrulesBeta-beta-50.zap"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 90 --max-filesize 596114 \
+            https://github.com/zaproxy/zap-extensions/releases/download/pscanrulesBeta-v50/pscanrulesBeta-beta-50.zap --output "$beta"
+          echo "a979f7cd5d8be10e0338b417e006ec1e2f6ec79101010d570ddb5199892e921b  $beta" | sha256sum --check
+          echo "VIBESEC_ZAP_BETA=$beta" >> "$GITHUB_ENV"
           gitleaks="$(python3 -I _trusted/scripts/fetch_gitleaks.py)"
           echo "VIBESEC_GITLEAKS=$gitleaks" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ev/main" "$RUNNER_TEMP/ev/pr"

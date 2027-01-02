@@ -72,6 +72,35 @@ def inventory(root, locks):
     return dict(items=items)
 
 
+def audit(root, locks, alerts, sbom):
+    result = inventory(root, locks)
+    items = result["items"]
+    if alerts:
+        from security_delta import snapshot
+        rows = []
+        for alert in snapshot(alerts).values():
+            name = alert["name"]
+            manifest = alert["manifest"]
+            npm = manifest.endswith("package-lock.json")
+            versions = sorted({x["version"] for x in items if x["manifest"] == manifest and
+                               (x["name"] == name if npm else normalize(x["name"]) == normalize(name))})
+            require(versions, "警報無法對應鎖定套件")
+            rows.append(dict(alert, versions=versions))
+        result["alerts"] = rows
+    if sbom:
+        from g1_sbom import component_keys, norm, SbomError
+        from release_inputs import read
+        try:
+            keys = component_keys(read(sbom.read_bytes()))
+        except SbomError:
+            require(False, "SBOM 無法解析")
+        for item in items:
+            eco = item["ecosystem"]
+            require((eco, norm(eco, item["name"]), item["version"]) in keys, "SBOM 缺少鎖定版本")
+        result["sbom_checked"] = len(items)
+    return result
+
+
 def selftest():
     return normalize("One_.Two") == "one-two"
 
@@ -82,5 +111,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("locks", nargs="*")
+    parser.add_argument("--alerts", type=Path)
+    parser.add_argument("--sbom", type=Path)
     args = parser.parse_args()
-    sys.exit(emit(lambda: inventory(args.root, args.locks or LOCKS)))
+    sys.exit(emit(lambda: audit(args.root, args.locks or LOCKS, args.alerts, args.sbom)))

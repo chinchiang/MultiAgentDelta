@@ -1136,7 +1136,67 @@ class ZapRunner(Runner):
     name = "zap"
     IMAGE = os.environ.get("VIBESEC_ZAP_IMAGE", "ghcr.io/zaproxy/zaproxy:stable@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8")   # = staging-blackbox.yml 的 ZAP_IMAGE
 
-    def __init__(self):
+    # zap-admin 004869721fb1c3e9ab385f9ffaa9cd534f713afd 的 ZapVersions-2.17.xml。
+    # 原本每次執行都會線上更新附加元件。保留 beta 被動規則，改用核對過的固定版本。
+    BETA_FILE = "pscanrulesBeta-beta-50.zap"
+    BETA_SHA256 = "a979f7cd5d8be10e0338b417e006ec1e2f6ec79101010d570ddb5199892e921b"
+
+    @staticmethod
+    def rule_opener():
+        import urllib.request
+        from https_only import _https_only_opener
+
+        class Redirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not newurl.startswith("https://"):
+                    raise OSError("拒絕非 HTTPS 轉址")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = _https_only_opener()
+        opener.add_handler(Redirect())
+        return opener
+
+    def pull_options(self):
+        return [] if self.network else ["--pull=never"]
+
+    def stage_rules(self, directory, download=None):
+        import hashlib
+        dest = directory / self.BETA_FILE
+        if not hasattr(self, "_beta"):
+            url = "https://github.com/zaproxy/zap-extensions/releases/download/pscanrulesBeta-v50/" + self.BETA_FILE
+            local = os.environ.get("VIBESEC_ZAP_BETA")
+            if local and download is None:
+                with open(local, "rb") as source:
+                    data = source.read(596115)
+            else:
+                if not self.network:
+                    raise OSError("離線評測需要預先備妥 VIBESEC_ZAP_BETA")
+                from fetch_gitleaks import https_download
+                try:
+                    (download or https_download)(url, dest, max_bytes=596114, opener=self.rule_opener().open)
+                except http.client.HTTPException as exc:
+                    raise OSError("ZAP 規則下載中斷") from exc
+                data = dest.read_bytes()
+            if hashlib.sha256(data).hexdigest() != self.BETA_SHA256:
+                raise ValueError("ZAP 被動規則雜湊不符")
+            self._beta = data
+        dest.write_bytes(self._beta)
+        dest.chmod(0o644)
+        return dest
+
+    @staticmethod
+    def beta_observed(log):
+        # 固定映像逐一列出已載入的掃描規則。正反例都要有執行證據，不要求命中。
+        observed = set(re.findall(r"^(?:PASS|WARN-NEW|FAIL-NEW|INFO|IGNORE): [^\r\n]+? \[(\d+)\](?: x \d+)?[ \t]*$", log, re.M))
+        return {"10063", "90004"} <= observed
+
+    @staticmethod
+    def baseline_ok(code):
+        # 1、2 表示命中規則，仍須讀完整報告。3 或啟動錯誤不得採信殘留報告。
+        return code in (0, 1, 2)
+
+    def __init__(self, network=True):
+        self.network = network
         self.docker = shutil.which("docker")
         self._daemon: str | None | bool = False   # False = 尚未檢查
 
@@ -1188,23 +1248,32 @@ class ZapRunner(Runner):
         try:
             with tempfile.TemporaryDirectory() as d:
                 # 新 volume 的根目錄屬於 root：先以一次性容器把它交給 zap 使用者（只動這個隔離的 volume，首次會拉映像）
-                own = dk("run", "--rm", "--user", "root", "-v", f"{name}:/zap/wrk", "--entrypoint", "chown", self.IMAGE,
+                own = dk("run", *self.pull_options(), "--rm", "--user", "root", "-v", f"{name}:/zap/wrk", "--entrypoint", "chown", self.IMAGE,
                          "zap:zap", "/zap/wrk", timeout=900)
                 if own.returncode != 0:
                     return None, f"ZAP 工作目錄準備失敗：{(own.stderr or '').strip()[-120:]}"
-                created = dk("create", "--name", name, "--network", "host", "-v", f"{name}:/zap/wrk", self.IMAGE,
+                created = dk("create", *self.pull_options(), "--name", name, "--network", "host", "-v", f"{name}:/zap/wrk", self.IMAGE,
                              "zap-baseline.py", "-t", f"http://127.0.0.1:{srv.server_address[1]}",
-                             "-c", "api-scan.conf", "-J", "report.json", "-I")
+                             "-c", "api-scan.conf", "-J", "report.json", "-I", "-z", "-silent")
                 if created.returncode != 0:
                     return None, f"ZAP 容器建立失敗：{(created.stderr or '').strip()[-120:]}"
-                dk("cp", str(ROOT / "config/zap/api-scan.conf"), f"{name}:/zap/wrk/api-scan.conf")
+                plugin = self.stage_rules(pathlib.Path(d))
+                if dk("cp", str(plugin), f"{name}:/zap/plugin/{self.BETA_FILE}").returncode:
+                    return None, "ZAP 被動規則安裝失敗"
+                if dk("cp", str(ROOT / "config/zap/api-scan.conf"), f"{name}:/zap/wrk/api-scan.conf").returncode:
+                    return None, "ZAP 設定複製失敗"
                 p = dk("start", "-a", name, timeout=900)
                 rep = pathlib.Path(d) / "report.json"
-                dk("cp", f"{name}:/zap/wrk/report.json", str(rep))
+                if not self.baseline_ok(p.returncode):
+                    return None, f"ZAP baseline 執行失敗（exit {p.returncode}）"
+                if not self.beta_observed(p.stdout or ""):
+                    return None, "ZAP 缺少 beta 被動規則執行紀錄"
+                if dk("cp", f"{name}:/zap/wrk/report.json", str(rep)).returncode:
+                    return None, "ZAP 報告複製失敗"
                 if not rep.exists():
                     return None, f"ZAP baseline 沒有產出報告（exit {p.returncode}）：{(p.stderr or p.stdout or '').strip()[-120:]}"
                 out = pathlib.Path(d) / "g5-zap.json"
-                subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
+                subprocess.run([sys.executable, "-X", "utf8", "-I", str(ROOT / "scripts/g5_zap.py"), "--report", f"baseline={rep}",
                                 "--conf", str(ROOT / "config/zap/api-scan.conf"),
                                 "--target", f"http://127.0.0.1:{srv.server_address[1]}", "--out", str(out)],
                                check=True, capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=ROOT)
@@ -1881,7 +1950,7 @@ def main(argv=None) -> int:
         cases = [c for c in cases if bool(c.get("held_out")) == want]
     targets = None if a.no_target else {name: Vulnapp(mode) for name, mode in TARGET_MODES.items()}
     runners: list[Runner] = [SemgrepRunner(), SlopcheckRunner(network=not a.no_network), RulesFileRunner(network=not a.no_network), KevRunner(network=not a.no_network), G1FixtureRunner(), G0TrifectaRunner(), G0CoverageRunner(), G0ModelTreeRunner(), G4StaticRunner(),
-                             GitleaksRunner(), CheckovRunner(), EnvCheckRunner(), VulnappRunner(targets), ZapRunner(), IntegrationRunner()]
+                             GitleaksRunner(), CheckovRunner(), EnvCheckRunner(), VulnappRunner(targets), ZapRunner(network=not a.no_network), IntegrationRunner()]
     try:
         rows = evaluate(cases, runners)
     finally:
