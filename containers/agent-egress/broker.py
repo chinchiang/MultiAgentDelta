@@ -1,5 +1,6 @@
 """啟動時擷取一次固定公開版本。用戶端無法決定外送內容或觸發新的連線。"""
-import http.client
+import sys
+import urllib.request
 import os
 import re
 import socket
@@ -8,18 +9,31 @@ import ssl
 CHANNEL = "/run/vibesec/revision.sock"
 
 
+def opener():
+    # 只註冊 HTTPS，沒有環境代理、其他協定或重新導向處理器。
+    client = urllib.request.OpenerDirector()
+    client.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return client
+
+
 def revision():
-    conn = http.client.HTTPSConnection("api.github.com", timeout=10, context=ssl.create_default_context())
-    try:
-        conn.request("GET", "/repos/chinchiang/MultiAgentDelta/commits/main",
-                     headers={"User-Agent": "vibesec-revision", "Accept": "application/vnd.github.sha"})
-        response = conn.getresponse()
+    request = urllib.request.Request(
+        "https://api.github.com/repos/chinchiang/MultiAgentDelta/commits/main",
+        headers={"User-Agent": "vibesec-revision", "Accept": "application/vnd.github.sha"})
+    with opener().open(request, timeout=10) as response:
         value = response.read(41)
         if response.status != 200 or not re.fullmatch(b"[a-f0-9]{40}", value):
             raise ValueError("無法驗證公開版本")
         return value
-    finally:
-        conn.close()
+
+
+def health():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(1)
+        client.connect(CHANNEL)
+        client.send(b"main")
+        if not re.fullmatch(b"[a-f0-9]{40}", client.recv(41)):
+            raise ValueError("版本通道未就緒")
 
 
 def reply(channel, value):
@@ -45,4 +59,7 @@ def serve():
 
 
 if __name__ == "__main__":
-    serve()
+    if sys.argv[1:] == ["health"]:
+        health()
+    else:
+        serve()

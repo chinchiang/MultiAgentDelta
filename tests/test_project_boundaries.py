@@ -21,10 +21,14 @@ class ProjectBoundaries(unittest.TestCase):
             self.assertFalse(valid({**payload, **change}, scope))
         self.assertFalse(valid(payload, {**scope, "b": "0" * 40}))
 
-    def test_channel(self):
+    def broker(self):
         spec = importlib.util.spec_from_file_location("broker", ROOT / "containers/agent-egress/broker.py")
         broker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(broker)
+        return broker
+
+    def test_channel(self):
+        broker = self.broker()
         for request in (b"main", b"main\x00", b"https://example.invalid", b"main" * 300):
             client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
             with client, server:
@@ -37,3 +41,30 @@ class ProjectBoundaries(unittest.TestCase):
         cfg = {"providers": {"local": {}}, "rotation": {"sensitive_data_providers": ["local"]}}
         for key in ["transport", "proxy", "kind", "base_url", "endpoint", "headers"]:
             self.assertTrue(providers.override_problems({"providers": {"local": {key: "other"}}}, cfg), key)
+
+    def test_fixed_https(self):
+        import ssl
+        import urllib.request
+        from unittest.mock import patch, MagicMock
+        broker = self.broker()
+        self.assertTrue(hasattr(broker, "opener"))
+        client = broker.opener()
+        self.assertEqual([type(h) for h in client.handlers], [urllib.request.HTTPSHandler])
+        tls = client.handlers[0]._context
+        self.assertEqual(tls.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(tls.check_hostname)
+        with patch.object(urllib.request.HTTPSHandler, "https_open") as request:
+            response = MagicMock()
+            request.return_value.__enter__.return_value = response
+            for response.status, value in [(302, b"1" * 40), (200, b"1" * 41), (200, b"x" * 40)]:
+                response.read.return_value = value
+                with self.assertRaises(ValueError):
+                    broker.revision()
+            self.assertEqual(request.call_count, 3)
+            for call in request.call_args_list:
+                self.assertEqual(call.args[0].full_url, "https://api.github.com/repos/chinchiang/MultiAgentDelta/commits/main")
+
+    def test_health_in_image(self):
+        image = (ROOT / "containers/agent-egress/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("HEALTHCHECK ", image)
+        self.assertIn('"health"', image)

@@ -10,11 +10,6 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - channel:/run/vibesec
-    healthcheck:
-      test: ["CMD", "test", "-S", "/run/vibesec/revision.sock"]
-      interval: 2s
-      retries: 10
-      timeout: 2s
   agent:
     depends_on:
       broker:
