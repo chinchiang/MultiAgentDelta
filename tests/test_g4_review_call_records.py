@@ -317,9 +317,11 @@ class EvaluateAndGateCallRecordTests(unittest.TestCase):
             return ev
 
         self.assertEqual(check()["families"], 2)
-        row["model"] = "claude-sonnet-5-5"
+        op["model"] = "claude-sonnet-5-5"
+        calls[ref] = _signed_call_record(dict(payload, model=op["model"]), self.key_ok)
         self.assertEqual(check()["families"], 1)
-        row["model"] = op["model"]
+        op["model"] = row["model"]
+        calls[ref] = _signed_call_record(payload, self.key_ok)
         other = copy.deepcopy(finding)
         other["id"] = "VS-20261005-1234abcd"
         rec["findings"].append(other)
