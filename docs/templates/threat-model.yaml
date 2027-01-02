@@ -20,12 +20,12 @@ assets:
     store: secrets-manager
 
 components:
-  - { id: c-browser,  name: 瀏覽器 SPA,      kind: browser,         zone: z-public }
-  - { id: c-api,      name: FastAPI 後端,     kind: api,             zone: z-app,    maestro_layer: 6 }
+  - { id: c-browser,  name: '瀏覽器 SPA',      kind: browser,         zone: z-public }
+  - { id: c-api,      name: 'FastAPI 後端',     kind: api,             zone: z-app,    maestro_layer: 6 }
   - { id: c-db,       name: Postgres,        kind: db,              zone: z-data }
-  - { id: c-llm,      name: 對話 LLM,         kind: llm,             zone: z-app,    maestro_layer: 1 }
-  - { id: c-agent,    name: 客服 Agent,       kind: agent,           zone: z-app,    maestro_layer: 3 }
-  - { id: c-web,      name: 外部網頁擷取工具,  kind: tool,            zone: z-app }
+  - { id: c-llm,      name: '對話 LLM',         kind: llm,             zone: z-app,    maestro_layer: 1 }
+  - { id: c-agent,    name: '客服 Agent',       kind: agent,           zone: z-app,    maestro_layer: 3 }
+  - { id: c-web,      name: '外部網頁擷取工具',  kind: tool,            zone: z-app }
 
 flows:
   - { from: c-browser, to: c-api, data: [credentials, notes], protocol: https, authenticated: true,  crosses_boundary: true }
@@ -34,8 +34,8 @@ flows:
   - { from: c-agent,   to: c-llm, data: [prompt, rag_context], protocol: https, authenticated: true }
 
 trust_boundaries:
-  - { id: tb-edge, name: 公開網路邊界,   zones: [z-public, z-app] }
-  - { id: tb-data, name: 資料層邊界,     zones: [z-app, z-data] }
+  - { id: tb-edge, name: '公開網路邊界',   zones: [z-public, z-app] }
+  - { id: tb-data, name: '資料層邊界',     zones: [z-app, z-data] }
 
 # 致命三要素盤點：三者皆 true 且沒有「切腳」mitigation 附可驗證證據 → G0 不得放行（docs/01 §5）
 # human_in_the_loop 不算切腳；trifecta_leg_cut 只是宣告，須有切該腳的 mitigation 並在 mitigation_evidence 附證據

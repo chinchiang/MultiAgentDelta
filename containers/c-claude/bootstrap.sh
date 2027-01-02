@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# c-claude 容器的進入點（#719）：第一次啟動時從 GitHub 全新 clone repo 到 /work/repo，
+# c-claude 容器的進入點（#719）：建置時從 GitHub 全新 clone repo 到 /work/repo，
 # 依雜湊鎖定檔建立 Python 環境，然後執行指定的指令（預設 bash）。重複啟動保留工作樹。
 set -euo pipefail
 
@@ -7,14 +7,16 @@ REPO_URL=https://github.com/chinchiang/MultiAgentDelta.git
 REPO=/work/repo
 VENV=/work/venv
 export PATH=/usr/local/bin:/usr/bin:/bin
-# 初始化的子程序不需要操作憑證。只在設定 gh 及交接給使用者時重新匯出。
-export -n GH_TOKEN ANTHROPIC_API_KEY
+# 建置時不使用操作憑證。
+unset GH_TOKEN GITHUB_TOKEN ANTHROPIC_API_KEY
 
 # 工作樹可能仍在受驗 PR。另取 main 的同一次提交，不使用工作樹的 remote、全域設定、鎖定檔或下載腳本。
 TRUSTED=$(mktemp -d /tmp/c-claude-main.XXXXXXXX)
 trap 'rm -rf -- "$TRUSTED"' EXIT
 env -u GH_TOKEN -u ANTHROPIC_API_KEY GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
   git -C "$TRUSTED" clone --quiet --depth 1 --no-tags --single-branch --branch main --no-checkout "$REPO_URL" source
+test -n "${SEED_REV:-}"
+test "$(git -C "$TRUSTED/source" rev-parse HEAD)" = "$SEED_REV"
 mkdir -p "$TRUSTED/scripts" "$TRUSTED/.github/workflows"
 for file in requirements-ci.txt scripts/fetch_gitleaks.py .github/workflows/nightly-full.yml; do
   GIT_CONFIG_GLOBAL=/dev/null git -C "$TRUSTED/source" show "HEAD:$file" > "$TRUSTED/$file"
@@ -25,7 +27,8 @@ done
 if [ ! -d "$REPO/.git" ]; then
   echo "c-claude：從 $REPO_URL clone 到 $REPO"
   rm -rf "$REPO.partial"
-  git clone --quiet "$REPO_URL" "$REPO.partial"
+  git clone --quiet --no-local "$TRUSTED/source" "$REPO.partial"
+  git -C "$REPO.partial" remote set-url origin "$REPO_URL"
   mv "$REPO.partial" "$REPO"
 fi
 
@@ -50,23 +53,6 @@ if [ ! -x "$VENV/bin/python3" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$want" ];
   echo "$want" > "$STAMP"
 fi
 
-# GH_TOKEN 由主機的環境變數傳入；讓 git push 經 gh 取得憑證（設定寫在 GIT_CONFIG_GLOBAL，不寫 token 本身）
-if [ -n "${GH_TOKEN:-}" ]; then
-  (export GH_TOKEN; gh auth setup-git)
-fi
-
-# gitleaks 依 nightly 的釘選版本下載並核對雜湊（快取在 volume，之後不再下載）；拿不到時只提醒，
-# 推送前的本機 gitleaks（workflow.md 第 7 步）自己會再要求它
-if VIBESEC_GITLEAKS=$(python3 -I "$TRUSTED/scripts/fetch_gitleaks.py") && [ -x "$VIBESEC_GITLEAKS" ]; then
-  export VIBESEC_GITLEAKS
-else
-  unset VIBESEC_GITLEAKS
-  echo "c-claude：gitleaks 沒有就位（請檢查上方受信任版本的錯誤訊息）" >&2
-fi
-
-rm -rf -- "$TRUSTED"
-trap - EXIT
-export PATH="$VENV/bin:$PATH"
-cd "$REPO"
-export GH_TOKEN ANTHROPIC_API_KEY
-exec "$@"
+# 建置失敗時不得交付缺少掃描工具的映像。
+binary=$(python3 -I "$TRUSTED/scripts/fetch_gitleaks.py")
+install -m 0755 "$binary" /home/agent/gitleaks

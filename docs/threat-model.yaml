@@ -13,28 +13,28 @@ system:
   methodologies: [STRIDE, MAESTRO]
 
 assets:
-  - { id: a-gh-token,       name: GITHUB_TOKEN（各 job 的寫入範圍：security-events／pull-requests／issues／id-token／attestations）, sensitivity: secret,       store: GitHub Actions 執行期 }
-  - { id: a-llm-keys,       name: ANTHROPIC_API_KEY／OPENAI_API_KEY（G6 redteam 生成層）；GEMINI_API_KEY（多模型審查第二 family，只在 harness session）, sensitivity: secret, store: GitHub Actions secrets／session 環境變數 }
-  - { id: a-staging-tokens, name: staging 雙帳號 token（VIBESEC_TOKEN_A/B 或靶場登入取得）,                              sensitivity: secret,       store: "$RUNNER_TEMP/vibesec-tokens（0600，G5 結束即刪）" }
-  - { id: a-oidc,           name: Sigstore OIDC 簽章身分（SBOM 來源證明）,                                              sensitivity: secret,       store: GitHub OIDC（僅 nightly g1-attest；該 job 不跑第三方 action） }
-  - { id: a-policy,         name: 閘門與政策（vibesec.yaml、config/policy、providers、catalogs、evals/baseline.yaml）,  sensitivity: internal,     store: repo（CODEOWNERS） }
-  - { id: a-rulings,        name: 人工裁決紀錄 rulings/*.yaml,                                                        sensitivity: internal,     store: repo（CODEOWNERS + repo-validate 作者檢查） }
-  - { id: a-findings,       name: Code Scanning 結果與追蹤 issue（閘門結論的對外呈現）,                                   sensitivity: internal,     store: GitHub Security／Issues }
-  - { id: a-source,         name: 原始碼與文件,                                                                      sensitivity: public,       store: repo }
+  - { id: a-gh-token,       name: 'GITHUB_TOKEN（各 job 的寫入範圍：security-events／pull-requests／issues／id-token／attestations）', sensitivity: secret,       store: 'GitHub Actions 執行期' }
+  - { id: a-llm-keys,       name: 'ANTHROPIC_API_KEY／OPENAI_API_KEY（G6 redteam 生成層）；GEMINI_API_KEY（多模型審查第二 family，只在 harness session）', sensitivity: secret, store: 'GitHub Actions secrets／session 環境變數' }
+  - { id: a-staging-tokens, name: 'staging 雙帳號 token（VIBESEC_TOKEN_A/B 或靶場登入取得）',                              sensitivity: secret,       store: '$RUNNER_TEMP/vibesec-tokens（0600，G5 結束即刪）' }
+  - { id: a-oidc,           name: 'Sigstore OIDC 簽章身分（SBOM 來源證明）',                                              sensitivity: secret,       store: 'GitHub OIDC（僅 nightly g1-attest；該 job 不跑第三方 action）' }
+  - { id: a-policy,         name: '閘門與政策（vibesec.yaml、config/policy、providers、catalogs、evals/baseline.yaml）',  sensitivity: internal,     store: 'repo（CODEOWNERS）' }
+  - { id: a-rulings,        name: '人工裁決紀錄 rulings/*.yaml',                                                        sensitivity: internal,     store: 'repo（CODEOWNERS + repo-validate 作者檢查）' }
+  - { id: a-findings,       name: 'Code Scanning 結果與追蹤 issue（閘門結論的對外呈現）',                                   sensitivity: internal,     store: 'GitHub Security／Issues' }
+  - { id: a-source,         name: '原始碼與文件',                                                                      sensitivity: public,       store: repo }
 
 components:
-  - { id: c-pr-author,   name: PR 作者（含 fork 與 Dependabot）,                  kind: external_service, zone: z-internet }
-  - { id: c-github,      name: GitHub（repo、PR、Issues、Code Scanning、Actions 變數與 secrets）, kind: external_service, zone: z-github }
-  - { id: c-ci-pr,       name: pr-gates（G1–G4、repo-validate；pull_request 觸發）,  kind: ci,               zone: z-runner }
-  - { id: c-ci-nightly,  name: nightly-full（Semgrep 全量、全量 G1、g1-attest SBOM 簽章、g2-history 全歷史祕密掃描、評測、notify）, kind: ci, zone: z-runner }
-  - { id: c-ci-staging,  name: staging-blackbox（目標授權檢查、G5 ZAP＋探針、G6 promptfoo／garak／成本探針、notify）, kind: ci, zone: z-runner }
-  - { id: c-lab,         name: 靶場 examples/vulnapp（runner 內 127.0.0.1:8000）,    kind: api,              zone: z-runner }
-  - { id: c-target,      name: 外部授權目標（vars.VIBESEC_TARGET_URL，僅 admin 可設）, kind: external_service, zone: z-internet }
-  - { id: c-llm,         name: LLM provider（Anthropic／OpenAI API；多模型審查另用 Google Gemini）, kind: llm,              zone: z-vendor, maestro_layer: 1 }
-  - { id: c-registries,  name: 套件與情資來源（npm、PyPI、deps.dev、CISA KEV、FIRST EPSS、grype DB）, kind: external_service, zone: z-vendor }
-  - { id: c-sigstore,    name: Sigstore／GitHub attestations,                         kind: external_service, zone: z-vendor }
-  - { id: c-claude,      name: Claude Code（在 repo 上開 PR、跑 /vibesec-harness、合併經核准的 PR）, kind: agent, zone: z-agent, maestro_layer: 3 }
-  - { id: c-reviewers,   name: reviewer 子代理（architecture／appsec／identity／supplychain）, kind: agent,  zone: z-agent, maestro_layer: 3 }
+  - { id: c-pr-author,   name: 'PR 作者（含 fork 與 Dependabot）',                  kind: external_service, zone: z-internet }
+  - { id: c-github,      name: 'GitHub（repo、PR、Issues、Code Scanning、Actions 變數與 secrets）', kind: external_service, zone: z-github }
+  - { id: c-ci-pr,       name: 'pr-gates（G1–G4、repo-validate；pull_request 觸發）',  kind: ci,               zone: z-runner }
+  - { id: c-ci-nightly,  name: 'nightly-full（Semgrep 全量、全量 G1、g1-attest SBOM 簽章、g2-history 全歷史祕密掃描、評測、notify）', kind: ci, zone: z-runner }
+  - { id: c-ci-staging,  name: 'staging-blackbox（目標授權檢查、G5 ZAP＋探針、G6 promptfoo／garak／成本探針、notify）', kind: ci, zone: z-runner }
+  - { id: c-lab,         name: '靶場 examples/vulnapp（runner 內 127.0.0.1:8000）',    kind: api,              zone: z-runner }
+  - { id: c-target,      name: '外部授權目標（vars.VIBESEC_TARGET_URL，僅 admin 可設）', kind: external_service, zone: z-internet }
+  - { id: c-llm,         name: 'LLM provider（Anthropic／OpenAI API；多模型審查另用 Google Gemini）', kind: llm,              zone: z-vendor, maestro_layer: 1 }
+  - { id: c-registries,  name: '套件與情資來源（npm、PyPI、deps.dev、CISA KEV、FIRST EPSS、grype DB）', kind: external_service, zone: z-vendor }
+  - { id: c-sigstore,    name: 'Sigstore／GitHub attestations',                         kind: external_service, zone: z-vendor }
+  - { id: c-claude,      name: 'Claude Code（在 repo 上開 PR、跑 /vibesec-harness、合併經核准的 PR）', kind: agent, zone: z-agent, maestro_layer: 3 }
+  - { id: c-reviewers,   name: 'reviewer 子代理（architecture／appsec／identity／supplychain）', kind: agent,  zone: z-agent, maestro_layer: 3 }
 
 flows:
   - { from: c-pr-author,  to: c-github,     data: [pr_code, pr_text],                       protocol: https, authenticated: true,  crosses_boundary: true }
@@ -56,10 +56,10 @@ flows:
   - { from: c-claude,     to: c-llm,        data: [review_package_public],                  protocol: https, authenticated: true,  crosses_boundary: true }
 
 trust_boundaries:
-  - { id: tb-pr,      name: 不可信 PR 內容進入 CI（fork 唯讀權杖、無 secrets）,          zones: [z-internet, z-runner] }
-  - { id: tb-secrets, name: 持有 secrets 的 job 與執行期下載的第三方程式碼,             zones: [z-runner, z-vendor] }
-  - { id: tb-target,  name: 攻擊性探針只打靶場或授權目標（AGENTS.md 規則 8）,           zones: [z-runner, z-internet] }
-  - { id: tb-agent,   name: AI agent 讀取不可信 GitHub 內容並持有 repo 寫入權,          zones: [z-github, z-agent] }
+  - { id: tb-pr,      name: '不可信 PR 內容進入 CI（fork 唯讀權杖、無 secrets）',          zones: [z-internet, z-runner] }
+  - { id: tb-secrets, name: '持有 secrets 的 job 與執行期下載的第三方程式碼',             zones: [z-runner, z-vendor] }
+  - { id: tb-target,  name: '攻擊性探針只打靶場或授權目標（AGENTS.md 規則 8）',           zones: [z-runner, z-internet] }
+  - { id: tb-agent,   name: 'AI agent 讀取不可信 GitHub 內容並持有 repo 寫入權',          zones: [z-github, z-agent] }
 
 # 致命三要素：c-claude 三者皆成立且沒有切斷任何一隻腳——靠 HITL（合併前由維護者核准、政策變更交人類）與工具限制降低風險。
 # reviewer 子代理只讀 repo、不對外通訊（只回傳 JSON 給 harness）→ 對外通訊不成立。

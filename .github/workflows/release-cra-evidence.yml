@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "發布標籤（未填則使用目前 ref 名稱）"
+        description: '發布標籤（未填則使用目前 ref 名稱）'
         required: false
         type: string
 

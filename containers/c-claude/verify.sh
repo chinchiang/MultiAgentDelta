@@ -24,13 +24,27 @@ cleanup_check() {
 trap cleanup_check EXIT
 compose_check config -q
 image="$project-c-claude:latest"
-docker build --iidfile "$tmp/id" --tag "$image" .
+rev=$(git rev-parse --verify refs/remotes/origin/main)
+docker build --build-arg SEED_REV="$rev" --iidfile "$tmp/id" --tag "$image" .
 id=$(cat "$tmp/id")
 test "$(docker image inspect "$image" --format '{{.Id}}')" = "$id"
 for round in first second; do
     cid=$(compose_check run -d -T --no-deps c-claude bash -ec '
         test -z "${GH_TOKEN:-}${ANTHROPIC_API_KEY:-}${GITHUB_TOKEN:-}"
         test -x "$VIBESEC_GITLEAKS"
+        test "$(ls /sys/class/net)" = lo
+        python3 -I -c "import socket
+for family, host in [(socket.AF_INET, \"192.0.2.1\"), (socket.AF_INET6, \"2001:db8::1\")]:
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect((host, 443))
+        except OSError as exc:
+            import errno
+            if exc.errno != errno.ENETUNREACH:
+                raise
+        else:
+            raise SystemExit(1)"
+        echo "對外路由已封鎖"
         test -L scratch
         test ! -e /var/run/docker.sock
         python3 -I -m pip check
@@ -49,6 +63,9 @@ for round in first second; do
         sleep 2
     done
     docker exec "$cid" test -f /tmp/ready
+    test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$cid")" = none
+    test "$(docker inspect --format '{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$cid")" = "256 4294967296 2000000000"
+    test "$(docker exec "$cid" git -C /work/repo rev-parse HEAD)" = "$rev"
     uid=$(docker exec "$cid" id -u)
     caps=$(docker exec "$cid" awk '/^CapEff:/{print $2}' /proc/self/status)
     nnp=$(docker exec "$cid" awk '/^NoNewPrivs:/{print $2}' /proc/self/status)

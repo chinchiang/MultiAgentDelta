@@ -138,7 +138,7 @@ jobs:
           HELP=$(python3 _trusted/scripts/g4_review.py external-trust --help 2>/dev/null || true)
           case "$HELP" in
             *--commits*) COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json") ;;
-            *) echo "::warning::default branch 的 g4_review.py external-trust 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）" ;;
+            *) echo '::warning::default branch 的 g4_review.py external-trust 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）' ;;
           esac
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py external-trust \
             --base "$BASE_SHA" --head "$HEAD_SHA" --pr-author "$PR_AUTHOR" \

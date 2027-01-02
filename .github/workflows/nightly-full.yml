@@ -465,7 +465,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           echo "gitleaks exit=$code"
-          if [ "$code" != "0" ]; then rm -f reports/g2-history.sarif; echo "::error::gitleaks 執行失敗（exit $code）→ G2 incomplete"; fi
+          if [ "$code" != "0" ]; then rm -f reports/g2-history.sarif; echo '::error::gitleaks 執行失敗（exit '"$code"'）→ G2 incomplete'; fi
       - name: .env 檢查（與 PR Gates 相同格式）
         shell: bash
         run: |
@@ -707,7 +707,7 @@ jobs:
             0) ;;
             1) echo "::error::G3 全量有 blocking 發現 → exit 1" ;;
             2) echo "::error::G3 全量的判定讀不到政策或設定 → exit 2" ;;
-            *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
+            *) echo '::error::gate_verdict 執行失敗（exit '"$rc"'），無法判定 → exit 2'; rc=2 ;;
           esac
           if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
           exit "$rc"
@@ -773,17 +773,17 @@ jobs:
         run: |
           mkdir -p reports
           missing=0
-          if [ ! -f reports/g4-gate.json ]; then echo "::error::reports/g4-gate.json 缺席（G4 靜態檢查沒有跑完）→ incomplete"; missing=1; fi
+          if [ ! -f reports/g4-gate.json ]; then echo '::error::reports/g4-gate.json 缺席（G4 靜態檢查沒有跑完）→ incomplete'; missing=1; fi
           rc=0
-          python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title "G4 靜態檢查全量（nightly；以 enforce 的規則判定）" \
+          python3 scripts/gate_verdict.py enforce --trusted-root . --mode enforce --title 'G4 靜態檢查全量（nightly；以 enforce 的規則判定）' \
             --gate G4=reports/g4-gate.json --partial "nightly 只判定 G4 全量" \
             --markdown-out reports/g4-full-status.md --json-out reports/g4-full-verdict.json || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/g4-full-status.md ]; then cat reports/g4-full-status.md >> "$GITHUB_STEP_SUMMARY"; fi
           case "$rc" in
             0) ;;
-            1) echo "::error::G4 靜態檢查全量有 blocking 發現 → exit 1" ;;
-            2) echo "::error::G4 靜態檢查全量的判定讀不到政策或設定 → exit 2" ;;
-            *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
+            1) echo '::error::G4 靜態檢查全量有 blocking 發現 → exit 1' ;;
+            2) echo '::error::G4 靜態檢查全量的判定讀不到政策或設定 → exit 2' ;;
+            *) echo '::error::gate_verdict 執行失敗（exit '"$rc"'），無法判定 → exit 2'; rc=2 ;;
           esac
           if [ "$rc" = 0 ] && [ "$missing" = 1 ]; then rc=2; fi
           exit "$rc"
@@ -996,7 +996,7 @@ jobs:
             --scope full --out-dir reports/nightly || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             if [ "$rc" -eq 0 ]; then
-              echo "- 夜間報告彙整（vibesec-nightly-reports）：成功產出（findings.json、risk_register.json、vibesec.sarif、summary.md）" >> "$GITHUB_STEP_SUMMARY"
+              echo '- 夜間報告彙整（vibesec-nightly-reports）：成功產出（findings.json、risk_register.json、vibesec.sarif、summary.md）' >> "$GITHUB_STEP_SUMMARY"
             else
               echo "- 夜間報告彙整（vibesec-nightly-reports）：產出失敗（exit $rc）" >> "$GITHUB_STEP_SUMMARY"
             fi

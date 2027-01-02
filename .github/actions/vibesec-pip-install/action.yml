@@ -40,4 +40,24 @@ runs:
         test -f "$FILE" || { echo "::error::找不到鎖定檔 $FILE"; exit 2; }
         echo "使用鎖定檔：$FILE"
         # -I：工作目錄是受驗樹（PR head），-m 會把目前目錄放在 sys.path 最前面；PR 放的 pip/ 會取代真正的 pip（#533）
-        python3 -I -m pip install --disable-pip-version-check --require-hashes -r "$FILE"
+        install_locked() {
+          python3 -I -m pip install --disable-pip-version-check --require-hashes -r "$FILE"
+        }
+        if [[ "$REQ" == requirements-evals.txt ]]; then
+          # 主程式只裝 CI 相依。工具環境不加入 PATH，只公開兩個掃描器。
+          eval_lock="$FILE"
+          FILE="$(dirname "$eval_lock")/requirements-ci.txt"
+          install_locked
+          tools=$(mktemp -d "$RUNNER_TEMP/scanners.XXXXXXXX")
+          python3 -I -m venv "$tools/venv"
+          FILE="$eval_lock"
+          (export PATH="$tools/venv/bin:$PATH"; install_locked; python3 -I -m pip check)
+          mkdir "$tools/commands"
+          for tool in semgrep checkov; do
+            test -x "$tools/venv/bin/$tool"
+            ln -s "$tools/venv/bin/$tool" "$tools/commands/$tool"
+          done
+          echo "$tools/commands" >> "$GITHUB_PATH"
+        else
+          install_locked
+        fi

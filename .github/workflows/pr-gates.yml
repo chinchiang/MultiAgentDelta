@@ -246,7 +246,7 @@ jobs:
               --kev-feed "$RUNNER_TEMP/vibesec-kev/kev.json" --kev-source reports/kev-source.json \
               --out reports/enrichment.json --summary-out "${GITHUB_STEP_SUMMARY:-/dev/null}" --online
           else
-            echo "::warning::default branch 尚未有受信任的富化腳本（合併後生效）"
+            echo '::warning::default branch 尚未有受信任的富化腳本（合併後生效）'
           fi
 
       - name: Upload G1 reports（artifact）
@@ -330,7 +330,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           echo "gitleaks exit=$code（範圍：${RANGE}）"
-          if [ "$code" != "0" ]; then rm -f results.sarif; echo "::error::gitleaks 執行失敗（exit $code）→ G2 incomplete"; exit "$code"; fi
+          if [ "$code" != "0" ]; then rm -f results.sarif; echo '::error::gitleaks 執行失敗（exit '"$code"'）→ G2 incomplete'; exit "$code"; fi
 
       - name: 檢查 .env 是否在 .gitignore 且無已追蹤的 .env 檔
         continue-on-error: ${{ steps.trusted.outputs.shadow == 'true' }}
@@ -344,7 +344,7 @@ jobs:
           ROOT=$(dirname "${VIBESEC_CONFIG:-$PWD/_trusted/vibesec.yaml}")
           if ! python3 -I "$ROOT/scripts/env_guard.py" --target . --json > reports/g2-envcheck.json; then
             rm -f reports/g2-envcheck.json   # 缺檔 → summary 判 G2 incomplete（不是 pass）
-            echo "::error::env_guard.py 執行失敗：無法確認 .env 未入版控"; exit 1
+            echo '::error::env_guard.py 執行失敗：無法確認 .env 未入版控'; exit 1
           fi
           eval "$(python3 -I - reports/g2-envcheck.json <<'PY'
           import json, shlex, sys
@@ -467,7 +467,7 @@ jobs:
             _trusted/config/semgrep/vibesec-rules.yaml p/owasp-top-ten p/security-audit); rc=$?
           set -e
           if [ "$rc" != "0" ] || [ -z "$CONFIGS" ]; then
-            echo "::error::semgrep registry 規則集取得失敗（semgrep_registry exit ${rc}；原因見上方 log 與 reports/semgrep-rulesets.json）→ 不執行 semgrep，G3 incomplete"
+            echo '::error::semgrep registry 規則集取得失敗（semgrep_registry exit '"${rc}"'；原因見上方 log 與 reports/semgrep-rulesets.json）→ 不執行 semgrep，G3 incomplete'
             exit 0
           fi
           args=()
@@ -482,12 +482,12 @@ jobs:
           [ -s "$RAW" ] || exit 0   # 沒有輸出 → 沒有 SARIF → sarif_gate 記 G3 incomplete
           # 規則集紀錄寫進 SARIF 每個 run 的 properties.vibesec_semgrep_rulesets；寫不進去 → 不產生 SARIF（看不出用了哪一版規則集 → incomplete）
           if ! python3 -I _trusted/scripts/semgrep_registry.py annotate --sarif "$RAW" --record reports/semgrep-rulesets.json; then
-            echo "::error::無法在 semgrep SARIF 寫入規則集紀錄 → 不產生 SARIF，G3 incomplete"
+            echo '::error::無法在 semgrep SARIF 寫入規則集紀錄 → 不產生 SARIF，G3 incomplete'
             exit 0
           fi
           # 移除 snippet／contextRegion、改寫祕密類 message；失敗 → 不產生 reports/semgrep.sarif（G3 incomplete；不改傳原始 SARIF）
           if ! python3 -I _trusted/scripts/sarif_redact.py --in "$RAW" --out reports/semgrep.sarif; then
-            echo "::error::semgrep SARIF 遮罩失敗 → 不產生 SARIF，G3 incomplete"
+            echo '::error::semgrep SARIF 遮罩失敗 → 不產生 SARIF，G3 incomplete'
           fi
 
       - name: Upload Semgrep SARIF
@@ -764,7 +764,7 @@ jobs:
           HELP=$(python3 _trusted/scripts/g4_review.py gate --help 2>/dev/null || true)
           case "$HELP" in
             *--commits*) COMMITS_ARG=(--commits "$RUNNER_TEMP/pr-commits.json") ;;
-            *) echo "::warning::default branch 的 g4_review.py gate 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）" ;;
+            *) echo '::warning::default branch 的 g4_review.py gate 不支援 --commits：本次未排除 PR 內 commit 的作者（合併後生效）' ;;
           esac
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 _trusted/scripts/g4_review.py gate --static reports/g4-gate.json --head "$HEAD_SHA" \
             --base "$BASE_SHA" --pr-author "$PR_AUTHOR" --approvers "$APPROVERS" "${COMMITS_ARG[@]}" \
@@ -988,7 +988,7 @@ jobs:
           # 過渡：引入本 job 的 PR（#508）合併前，default branch 的 validate.py 不認 VIBESEC_VALIDATE_NO_TARGET_CODE，
           # 仍會執行受驗樹的 selftest 與 tests/（與以前相同，沒有更弱）；合併後即不再發生
           if ! grep -q VIBESEC_VALIDATE_NO_TARGET_CODE _trusted/scripts/validate.py; then
-            echo "::warning::default branch 的 validate.py 尚不支援 VIBESEC_VALIDATE_NO_TARGET_CODE，本次仍會執行受驗樹的 selftest"
+            echo '::warning::default branch 的 validate.py 尚不支援 VIBESEC_VALIDATE_NO_TARGET_CODE，本次仍會執行受驗樹的 selftest'
           fi
           VIBESEC_PROJECT_ROOT="$GITHUB_WORKSPACE" python3 -I _trusted/scripts/validate.py
 
@@ -1214,7 +1214,7 @@ jobs:
             --expect-digest "vibesec-g4-reports=$G4_DIGEST"
           )
           if ! grep -q -- '--expect-digest' _trusted/scripts/artifact_guard.py; then
-            echo "::warning::default branch 的 artifact_guard.py 尚不支援 --expect-digest，本次只檢查同名份數（#579 合併後即核對 digest）"
+            echo '::warning::default branch 的 artifact_guard.py 尚不支援 --expect-digest，本次只檢查同名份數（#579 合併後即核對 digest）'
             EXPECT=()
           fi
           python3 -I _trusted/scripts/artifact_guard.py plan --repo "$REPO" --run-id "$RUN_ID" \
@@ -1350,7 +1350,7 @@ jobs:
             0) ;;
             1) echo "::error::enforce 模式下存在 blocking 發現 → exit 1" ;;
             2) echo "::error::enforce 模式下 blocking 閘門 incomplete，或 mode／政策讀不到 → exit 2" ;;
-            *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;;
+            *) echo '::error::gate_verdict 執行失敗（exit '"$rc"'），無法判定 → exit 2'; rc=2 ;;
           esac
           exit "$rc"
 
@@ -1372,7 +1372,7 @@ jobs:
           HELP=$(python3 -I _trusted/scripts/build_reports.py --help 2>/dev/null || true)
           case "$HELP" in
             *--enrichment*) ENRICH_ARG=(--enrichment "$A/vibesec-g1-reports/enrichment.json") ;;
-            *) echo "::warning::default branch 的報告彙整腳本尚不支援 --enrichment（合併後生效）" ;;
+            *) echo '::warning::default branch 的報告彙整腳本尚不支援 --enrichment（合併後生效）' ;;
           esac
           python3 -I _trusted/scripts/build_reports.py \
             --gate G1=reports/g1-gate.json --gate G2=reports/g2-gate.json \
@@ -1388,7 +1388,7 @@ jobs:
             --review-findings G4=$A/vibesec-g4-reports/g4-llm-findings.json \
             "${ENRICH_ARG[@]}" \
             --verdict reports/verdict.json --scope diff --out-dir reports || rc=$?
-          [ "$rc" -eq 0 ] || echo "::error::build_reports 失敗（exit $rc），報告未產生"
+          [ "$rc" -eq 0 ] || echo '::error::build_reports 失敗（exit '"$rc"'），報告未產生'
           exit "$rc"
 
       - name: Upload 彙整 reports

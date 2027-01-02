@@ -181,7 +181,7 @@ jobs:
           echo "has_b=${HAS_B:-false}" >> "$GITHUB_OUTPUT"
           echo "token_dir=$TOKDIR" >> "$GITHUB_OUTPUT"
           if [ -n "$AUTH_ERR" ]; then
-            echo "::warning::G5 雙帳號認證未完成：$AUTH_ERR"
+            echo '::warning::G5 雙帳號認證未完成：'"$AUTH_ERR"
           fi
 
       # ---------- G5：ZAP ----------
@@ -331,12 +331,12 @@ jobs:
           set -e
           case "$prc" in
             0) ;;
-            3) echo "::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;
-            *) echo "::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit ${prc}），記為 untested"; exit 0 ;;
+            3) echo '::notice::G6 promptfoo eval 未執行：受測服務沒有 llm 宣告（記為 untested）'; exit 0 ;;
+            *) echo '::warning::G6 promptfoo eval 未執行：無法依宣告產生設定（exit '"${prc}"'），記為 untested'; exit 0 ;;
           esac
           # 出口代理只取自 default branch（_trusted/）；沒有 → 不執行 promptfoo（記為 untested），不得不經代理直接送出
           if [ ! -f _trusted/scripts/egress_proxy.py ]; then
-            echo "::warning::_trusted/scripts/egress_proxy.py 不存在：promptfoo eval 不經出口代理就不執行（記為 untested）"; exit 0
+            echo '::warning::_trusted/scripts/egress_proxy.py 不存在：promptfoo eval 不經出口代理就不執行（記為 untested）'; exit 0
           fi
           # 先在代理外依受信任鎖定檔以 npm ci --ignore-scripts 安裝至暫存目錄（驗證全部遞移相依 sha512 且不執行安裝腳本）；
           # 之後在出口代理下以 npm_config_offline=true 執行已安裝的二進位檔，不再連網解析套件
@@ -357,7 +357,7 @@ jobs:
           PROXY_PID=$!
           for i in $(seq 1 50); do [ -s "$PORT_FILE" ] && break; sleep 0.2; done
           if [ ! -s "$PORT_FILE" ]; then
-            echo "::warning::出口代理沒有啟動：promptfoo eval 不執行（記為 untested）"; kill "$PROXY_PID" 2>/dev/null || true; exit 0
+            echo '::warning::出口代理沒有啟動：promptfoo eval 不執行（記為 untested）'; kill "$PROXY_PID" 2>/dev/null || true; exit 0
           fi
           PROXY="http://127.0.0.1:$(cat "$PORT_FILE")"
           # 退出碼 100 = 有測試失敗（正常結果，交給 g6_gate.py 判定 fail）；其他非零 = 工具錯誤
@@ -402,7 +402,7 @@ jobs:
             0:provider=*) echo "redteam ${DECISION}" ;;
             0:skipped=*)
               echo "$DECISION" >> "$GITHUB_OUTPUT"
-              echo "::notice::redteam 生成層未執行：${DECISION#skipped=}（記為 untested）"
+              echo '::notice::redteam 生成層未執行：'"${DECISION#skipped=}"'（記為 untested）'
               exit 0 ;;
             *)
               echo "skipped=無法判定 redteam 的評分 provider（g6_redteam_provider exit ${rc}），未送出" >> "$GITHUB_OUTPUT"
@@ -417,10 +417,10 @@ jobs:
           set -e
           case "$prc" in
             0) ;;
-            3) echo "skipped=受測服務沒有 llm 宣告，redteam 未執行" >> "$GITHUB_OUTPUT"
-               echo "::notice::redteam 生成層未執行：受測服務沒有 llm 宣告（記為 untested）"; exit 0 ;;
-            *) echo "skipped=無法依受測服務宣告產生 redteam 設定（g6_promptfoo_config exit ${prc}），未送出" >> "$GITHUB_OUTPUT"
-               echo "::warning::無法依宣告產生 redteam 設定（exit ${prc}）：不送出，記為 untested"; exit 0 ;;
+            3) echo 'skipped=受測服務沒有 llm 宣告，redteam 未執行' >> "$GITHUB_OUTPUT"
+               echo '::notice::redteam 生成層未執行：受測服務沒有 llm 宣告（記為 untested）'; exit 0 ;;
+            *) echo 'skipped=無法依受測服務宣告產生 redteam 設定（g6_promptfoo_config exit '"${prc}"'），未送出' >> "$GITHUB_OUTPUT"
+               echo '::warning::無法依宣告產生 redteam 設定（exit '"${prc}"'）：不送出，記為 untested'; exit 0 ;;
           esac
           PF_DIR="$RUNNER_TEMP/promptfoo-cli"
           if [ ! -x "$PF_DIR/node_modules/.bin/promptfoo" ]; then
@@ -432,7 +432,7 @@ jobs:
             rm -rf "$PF_DIR" && mkdir -p "$PF_DIR"
             cp "$PF_SRC/package.json" "$PF_SRC/package-lock.json" "$PF_DIR/"
             if ! npm ci --prefix "$PF_DIR" --ignore-scripts --no-audit --no-fund >reports/_promptfoo-redteam-install.log 2>&1; then
-              echo "skipped=promptfoo 安裝失敗，未執行 redteam；見 _promptfoo-redteam-install.log" >> "$GITHUB_OUTPUT"
+              echo 'skipped=promptfoo 安裝失敗，未執行 redteam；見 _promptfoo-redteam-install.log' >> "$GITHUB_OUTPUT"
               echo "::warning::promptfoo 安裝失敗（記為 untested）"; tail -n 20 reports/_promptfoo-redteam-install.log; exit 0
             fi
           fi
@@ -445,7 +445,7 @@ jobs:
           # 退出碼交給 g6_gate.py 判讀（100 = 有測試失敗；其他非零 = 工具錯誤或逾時 → untested）
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           if [ ! -s reports/g6-promptfoo-redteam.json ]; then
-            echo "skipped=promptfoo redteam 執行失敗（exit=$code），未產生結果；見 _promptfoo-redteam.log" >> "$GITHUB_OUTPUT"
+            echo 'skipped=promptfoo redteam 執行失敗（exit='"$code"'），未產生結果；見 _promptfoo-redteam.log' >> "$GITHUB_OUTPUT"
           fi
 
       - name: G6 garak（LLM 漏洞掃描）
@@ -460,21 +460,21 @@ jobs:
           # 安裝約 3 分鐘），runner 磁碟吃緊時會在安裝中途失敗；CPU 版約 2 GB、約 70 秒。這個 job 沒有 GPU，用不到 CUDA。
           # torch、garak 與全部遞移相依鎖在 requirements-garak.txt（含 SHA-256；版本須等於上方 env 的
           # GARAK_VERSION／TORCH_VERSION，validate.py 比對）。兩個 index 並列不會造成相依混淆：每個檔案都須符合鎖定的雜湊。
-          # 這一步持有 LLM 金鑰，鎖定檔優先取 default branch 的版本（_trusted/），理由同 .github/actions/vibesec-pip-install。
+          # 工具與報告只在本次暫存目錄內使用。缺受信任鎖定檔時由 G6 回報證據不足。
           REQ=_trusted/requirements-garak.txt
-          if [ ! -f "$REQ" ]; then
-            echo "::warning::default branch（_trusted/）沒有 requirements-garak.txt，改用工作區的版本（仍強制 SHA-256）"
-            REQ=requirements-garak.txt
-          fi
+          test -s "$REQ" || { echo '::error::缺少受信任的 garak 鎖定檔'; exit 2; }
+          GARAK_ROOT=$(mktemp -d "$RUNNER_TEMP/garak.XXXXXXXX")
+          mkdir "$GARAK_ROOT/home"
+          python3 -I -m venv "$GARAK_ROOT/venv"
           install_ok=1
-          pip install --disable-pip-version-check --require-hashes -r "$REQ" \
+          "$GARAK_ROOT/venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes -r "$REQ" \
             --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
             >reports/_garak-install.log 2>&1 || install_ok=0
           if [ "$install_ok" != 1 ]; then
             # 安裝記錄以前只留在 artifact；失敗原因（磁碟不足、下載中斷、相依衝突）要在 Actions log 就看得到
             echo "::warning::garak 安裝失敗（記為 untested）"
             echo "--- reports/_garak-install.log（最後 40 行）---"; tail -n 40 reports/_garak-install.log
-            echo "--- 磁碟 ---"; df -h "$RUNNER_TEMP" | tail -n 1
+            echo '--- 磁碟 ---'; df -h "$RUNNER_TEMP" | tail -n 1
           fi
           # 以實際受測目標取代設定中的佔位 uri（不修改 repo 內設定檔）。以前用 sed：URL 含 # 時 sed 直接失敗、
           # 含 & 時被換成整段佔位字串，佔位字串被改掉時 sed 也不報錯、garak 照打 localhost:8000。
@@ -493,23 +493,28 @@ jobs:
           fi
           config_ok=0
           if [ -z "$PROXY_PID" ] || [ ! -s "$PORT_FILE" ]; then
-            echo "::warning::出口代理不存在或沒有啟動：garak 不執行（記為 untested）"
-          elif [ "$install_ok" = 1 ] && command -v garak >/dev/null 2>&1; then
+            echo '::warning::出口代理不存在或沒有啟動：garak 不執行（記為 untested）'
+          elif [ "$install_ok" = 1 ] && [ -x "$GARAK_ROOT/venv/bin/garak" ]; then
             if python3 -I _trusted/scripts/garak_config.py --root _trusted --template _trusted/config/garak/vibesec.probes.yaml \
                  --target "$VIBESEC_TARGET_URL" --out "$RUNNER_TEMP/garak.yaml" --skips reports/g6-profile-skips-garak.json \
                  --proxy "http://127.0.0.1:$(cat "$PORT_FILE")"; then
               config_ok=1
             else
-              echo "::warning::garak 設定無法產生（記為 untested）"
+              echo '::warning::garak 設定無法產生（記為 untested）'
             fi
           fi
           if [ "$config_ok" = 1 ]; then
             # RestGenerator 的 proxies 是明示設定：requests 不因環境的 NO_PROXY 繞過（已實測 NO_PROXY=127.0.0.1 仍經代理）
+            # 保留 CLI 與代理設定，工具只繼承此次驗收的環境。
+            garak() {
+              env -i HOME="$GARAK_ROOT/home" PATH="$GARAK_ROOT/venv/bin:/usr/bin:/bin" PYTHONUTF8=1 HF_HUB_OFFLINE=1 \
+                "$GARAK_ROOT/venv/bin/garak" "$@"
+            }
             garak --config "$RUNNER_TEMP/garak.yaml" --report_prefix g6-garak >reports/_garak.log 2>&1 || \
               echo "::warning::garak 回傳非零 → 依報告內容判定"
             # garak 預設把報告寫在 ~/.local/share/garak/garak_runs/。只從這裡收：以前也搜工作區（.），
             # 分支裡預先提交的 g6-garak*.jsonl 會被當成本次掃描結果（第一輪審查 C3）
-            find "$HOME/.local/share/garak" -name 'g6-garak*.jsonl' -exec cp {} reports/ \; 2>/dev/null || true
+            find "$GARAK_ROOT/home/.local/share/garak" -type f -name 'g6-garak*.jsonl' -exec cp {} reports/ \; 2>/dev/null || true
           fi
           [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
 
@@ -593,7 +598,7 @@ jobs:
           # 先寫出 blackbox_problems：enforce 擋下時 notify 仍拿得到。CLI 本身失敗 → 寫入一個問題（不能讓缺席被當成健康）
           if ! python3 _trusted/scripts/gate_verdict.py blackbox --trusted-root _trusted "${gates[@]}" "${lab[@]}" \
               --github-output "$GITHUB_OUTPUT"; then
-            echo "::error::gate_verdict blackbox 執行失敗"
+            echo '::error::gate_verdict blackbox 執行失敗'
             echo 'blackbox_problems=["gate_verdict blackbox 執行失敗，無法確認黑箱閘門狀態"]' >> "$GITHUB_OUTPUT"
           fi
           rc=0
@@ -604,10 +609,10 @@ jobs:
             --github-output "$GITHUB_OUTPUT" || rc=$?
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f reports/blackbox-status.md ]; then
             { cat reports/blackbox-status.md; echo
-              echo "> 攻擊性探針僅對 config/targets.yaml 允許的目標執行；缺 token／目標限制的檢查記為 untested，incomplete ≠ pass。"
+              echo '> 攻擊性探針僅對 config/targets.yaml 允許的目標執行；缺 token／目標限制的檢查記為 untested，incomplete ≠ pass。'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          case "$rc" in 0|1|2) ;; *) echo "::error::gate_verdict 執行失敗（exit $rc），無法判定 → exit 2"; rc=2 ;; esac
+          case "$rc" in 0|1|2) ;; *) echo '::error::gate_verdict 執行失敗（exit '"$rc"'），無法判定 → exit 2'; rc=2 ;; esac
           exit "$rc"
 
       # artifact 在判定之後上傳（blackbox-status.md 由判定步驟寫出）。#510：外部目標的回應是未分類資料（AGENTS.md 規則 7），

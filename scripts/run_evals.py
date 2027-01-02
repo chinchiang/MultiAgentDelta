@@ -175,6 +175,12 @@ class Runner:
         raise NotImplementedError
 
 
+def _scanner_env(home: str) -> dict[str, str]:
+    # 工具只需要本機 fixture。使用獨立家目錄，避免讀取既有登入設定或將快取寫入受測目錄。
+    return {"PATH": os.environ.get("PATH", os.defpath), "HOME": home,
+            "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1", "SEMGREP_SEND_METRICS": "off"}
+
+
 class SemgrepRunner(Runner):
     name = "semgrep"
 
@@ -196,7 +202,7 @@ class SemgrepRunner(Runner):
 
     def run(self, case):
         inp = case["input"]
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             # 保留 input.path 的目錄，並以暫存目錄為掃描根（同 CI 掃 repo 根）：規則的 paths.include／exclude
             # （例如 supabase-table-without-rls 只看 **/supabase/migrations/**）是相對掃描根比對的；
             # 只留檔名或直接掃單一檔案，這類規則對任何 fixture 都不執行（空洞的 FN／TN）
@@ -211,7 +217,7 @@ class SemgrepRunner(Runner):
                 p = subprocess.run([self.bin, "--config", str(SEMGREP_RULES), "--json", "--quiet",
                                     "--metrics=off", "--disable-version-check", "."],
                                    capture_output=True, text=True, encoding="utf-8", timeout=180, cwd=d,
-                                   env={**os.environ, "PYTHONUTF8": "1"})   # semgrep 是 Python 程式（#557）
+                                   env=_scanner_env(home))
                 if p.returncode not in (0, 1) or not p.stdout.strip():   # 1 = 有發現；其他 = 崩潰，不是「沒發現」（第四次審視 S-12）
                     return None, f"semgrep 執行失敗（exit {p.returncode}）：{(p.stderr or '').strip()[-120:]}"
                 data = json.loads(p.stdout)
@@ -768,7 +774,7 @@ class GitleaksRunner(_MappedToolRunner):
                 p = subprocess.run([self.bin, "dir", d, "--config", str(ROOT / "config/gitleaks.toml"),
                                     "--report-format", "json", "--report-path", str(report),
                                     "--exit-code", "0", "--no-banner", "--log-level", "error"],
-                                   capture_output=True, text=True, encoding="utf-8", timeout=120)
+                                   capture_output=True, text=True, encoding="utf-8", timeout=120, env=_scanner_env(out))
                 if p.returncode != 0:
                     return None, f"gitleaks 執行失敗：exit {p.returncode} {p.stderr.strip()[:120]}"
                 found = {f.get("RuleID") for f in json.loads(report.read_text(encoding="utf-8") or "[]")}
@@ -786,14 +792,14 @@ class CheckovRunner(_MappedToolRunner):
         super().__init__(os.environ.get("VIBESEC_CHECKOV") or shutil.which("checkov"))
 
     def run(self, case):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             _write_fixture(d, case["input"], "main.tf")
             try:
                 p = subprocess.run([self.bin, "-d", d, "--config-file", str(ROOT / "config/checkov/.checkov.yaml"),
                                     "--external-checks-dir", str(ROOT / "config/checkov/custom"),
                                     "-o", "json", "--output-file-path", "console", "--soft-fail"],
                                    capture_output=True, text=True, encoding="utf-8", timeout=300, cwd=d,
-                                   env={**os.environ, "PYTHONUTF8": "1"})   # checkov 是 Python 程式（#557）
+                                   env=_scanner_env(home))
                 data = json.loads(p.stdout or "[]")
             except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as e:
                 return None, f"checkov 執行失敗：{type(e).__name__}"
@@ -829,8 +835,8 @@ class EnvCheckRunner(Runner):
 
     def run(self, case):
         inp = case["input"]
-        with tempfile.TemporaryDirectory() as d:
-            git = lambda *a: subprocess.run([self.git, "-C", d, *a], check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            git = lambda *a: subprocess.run([self.git, "-C", d, *a], env=_scanner_env(home), check=True, capture_output=True, text=True, encoding="utf-8", timeout=30)
             try:
                 git("init", "-q")
                 if inp.get("gitignore") is not None:
@@ -843,7 +849,7 @@ class EnvCheckRunner(Runner):
                     t.parent.mkdir(parents=True, exist_ok=True)
                     t.write_text(str(inp.get("content", "PLACEHOLDER=1\n")), encoding="utf-8")
                 git("add", "-f", "--", *inp["files"])  # 案例描述「已提交」：-f 即使被 ignore 也追蹤
-                subprocess.run(["bash", "-c", self.code], env={**os.environ,
+                subprocess.run(["bash", "-c", self.code], env={**_scanner_env(home),
                    "VIBESEC_CONFIG": str(ROOT / "vibesec.yaml")},
                                cwd=d, capture_output=True, text=True, encoding="utf-8", timeout=60)
                 out = json.loads((pathlib.Path(d) / "reports/g2-envcheck.json").read_text(encoding="utf-8"))
@@ -892,8 +898,9 @@ def _js_assert_passes(code: str, output: str, vars_: dict) -> bool:
         raise RuntimeError(f"不支援以宣告開頭的單行 javascript 斷言：{code[:60]}")
     else:
         body = "return " + code.strip().rstrip(";")
-    p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
-                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+    with tempfile.TemporaryDirectory() as home:
+        p = subprocess.run([node, "-e", _JS_RUNNER], input=json.dumps({"body": body, "output": output, "vars": vars_}),
+                           env=_scanner_env(home), capture_output=True, text=True, encoding="utf-8", timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"javascript 斷言執行失敗：{(p.stderr or '').strip()[-200:]}")
     return bool(json.loads(p.stdout)["pass"])

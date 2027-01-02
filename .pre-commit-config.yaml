@@ -12,7 +12,7 @@ repos:
     rev: 4fb43823ef3d152d239e92d7d5cb04783b548062   # v8.28.0；與 CI（pr-gates、nightly g2-history／evals）同版
     hooks:
       - id: gitleaks
-        name: "G2 gitleaks protect --staged（祕密掃描）"
+        name: 'G2 gitleaks protect --staged（祕密掃描）'
         entry: gitleaks protect --staged --redact --config config/gitleaks.toml
         language: golang
         pass_filenames: false
@@ -22,7 +22,7 @@ repos:
     rev: 59a2f3607a3f960ceec6f7e7f1d2b48292d15e68   # v1.190.0；與 CI（pr-gates、nightly 的 semgrep/semgrep:1.190.0、evals 的 semgrep==1.190.0）同版
     hooks:
       - id: semgrep
-        name: "G3 semgrep（vibesec 規則，SAST 快篩）"
+        name: 'G3 semgrep（vibesec 規則，SAST 快篩）'
         args:
           - "--config=config/semgrep/vibesec-rules.yaml"
           - "--config=p/owasp-top-ten"
@@ -39,9 +39,9 @@ repos:
     rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b   # v5.0.0
     hooks:
       - id: detect-private-key
-        name: "偵測私鑰"
+        name: '偵測私鑰'
       - id: check-added-large-files
-        name: "阻擋過大檔案"
+        name: '阻擋過大檔案'
         args: ["--maxkb=1024"]
       - id: end-of-file-fixer
       - id: trailing-whitespace
@@ -50,13 +50,13 @@ repos:
   - repo: local
     hooks:
       - id: vibesec-g1-slopcheck
-        name: "G1 供應鏈快篩（存在性/相似度/冷卻期）"
+        name: 'G1 供應鏈快篩（存在性/相似度/冷卻期）'
         entry: python3 scripts/g1_slopcheck.py --staged
         language: system
         pass_filenames: false
         files: '((?:package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|requirements.*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|\.cursorrules|\.mdc|\.md)|(?:^|/)(?:bun\.lockb?|pdm\.lock|pylock(?:\.[^/]+)?\.toml))$'   # 規則檔與 vibesec.yaml scan_agent_rule_files 一致（含 **/*.md、.cursor/rules/*.mdc）
       - id: vibesec-env-guard
-        name: "G2 .env 防護（不得追蹤 .env，且須在 .gitignore）"
+        name: 'G2 .env 防護（不得追蹤 .env，且須在 .gitignore）'
         entry: python3 scripts/env_guard.py
         language: system
         pass_filenames: false
