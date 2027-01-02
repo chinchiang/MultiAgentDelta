@@ -86,17 +86,17 @@ def text_problems(text: str, n_rules: int) -> list[tuple[int, str]]:
     return out
 
 
-def tracked_files(root: pathlib.Path) -> list[str]:
+def tracked_files(root: pathlib.Path, *, exclude_dirs=EXCLUDE_DIRS) -> list[str]:
     """root 底下 git 追蹤的檔案，加上尚未 git add、沒被 .gitignore 排除的新檔（相對路徑；不含 reports/）；
     git 失敗 → RuntimeError。巢狀 repo（例如 CI 的 _trusted/）會以目錄出現，由 problems 略過。"""
     try:
-        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        r = subprocess.run(["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                            capture_output=True, text=True, encoding="utf-8", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"無法執行 git：{type(e).__name__}") from e
     if r.returncode != 0:
         raise RuntimeError(f"git ls-files 失敗：{r.stderr.strip()[:200]}")
-    return sorted({f for f in r.stdout.split("\0") if f and not f.startswith(EXCLUDE_DIRS)})
+    return sorted({f for f in r.stdout.split("\0") if f and not f.startswith(exclude_dirs)})
 
 
 def problems(root) -> list[str]:

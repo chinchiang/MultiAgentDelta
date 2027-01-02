@@ -1370,3 +1370,8 @@ def screen(request: Request, env: Env) -> Outcome:
             stdout_reason=stdout_reason,
         ),
     )
+
+
+if __name__ == "__main__":
+    print("這是供程式匯入的模組。請在專案根目錄執行 python3 -m unittest tests/test_g1_screen.py", file=sys.stderr)
+    sys.exit(2)
